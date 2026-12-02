@@ -122,8 +122,6 @@ function strVal(v: unknown): string {
   return v == null ? '' : String(v)
 }
 
-const currentConfigKeys = computed(() => Object.keys(tabs[activeTab.value].config))
-
 onMounted(() => { loadTab('clash'); loadExtToken() })
 </script>
 
@@ -150,7 +148,7 @@ onMounted(() => { loadTab('clash'); loadExtToken() })
               <v-col
                 v-for="key in Object.keys(tabs[fmt].config)"
                 :key="key"
-                :cols="fieldType(fmt, key) === 'template' ? 12 : 12"
+                :cols="12"
                 :md="fieldType(fmt, key) === 'template' ? 12 : 6"
               >
                 <!-- template 大文本框 -->

@@ -20,6 +20,19 @@ const testing = ref(false)
 const testResult = ref<ExtTestResult | null>(null)
 const copiedKey = ref('')
 const mode = ref<'public' | 'lan'>('public')
+// loadError and testError exist because the previous catch blocks only called
+// console.warn: the card then rendered empty inputs, which reads as "never
+// configured", and a failed test left the button spinning back to idle with no
+// verdict at all - the operator could not tell "not tested" from "test failed".
+const loadError = ref('')
+const testError = ref('')
+
+function errText(e: unknown): string {
+  // The API reports failures as {"error": "..."}; falling back to String(e) keeps
+  // network errors readable when there is no response body at all.
+  const anyE = e as { response?: { data?: { error?: string; message?: string } } }
+  return anyE?.response?.data?.error || anyE?.response?.data?.message || String(e)
+}
 
 // Do not hardcode the NAS address here: this file is committed, and a LAN IP in a
 // public source tree is an internal detail that does not belong in it. In a
@@ -30,7 +43,9 @@ const lanBase = computed(() => `http://${window.location.hostname || 'localhost'
 const linkRows = computed(() => {
   const tok = info.value?.token ?? ''
   const q = tok ? `?token=${encodeURIComponent(tok)}` : ''
-  const base = mode.value === 'lan' ? lanBase.value : `https://${info.value?.public_host ?? 'sub.lencf.dpdns.org'}`
+  // || not ??: an emptied public_host is '', which ?? passes through and turns
+  // into https:///clash - a URL with no host.
+  const base = mode.value === 'lan' ? lanBase.value : `https://${info.value?.public_host || 'sub.lencf.dpdns.org'}`
   return [
     { key: 'clash', label: 'Clash', url: `${base}/clash${q}` },
     { key: 'singbox', label: 'Sing-box', url: `${base}/singbox${q}` },
@@ -44,14 +59,21 @@ async function load() {
     info.value = res.data?.data ?? res.data
     tokenDraft.value = info.value?.token ?? ''
     hostDraft.value = info.value?.public_host ?? ''
+    loadError.value = ''
   } catch (e) {
+    // Without this the card rendered empty inputs, which reads as "never
+    // configured" rather than "the read failed".
+    loadError.value = errText(e)
     console.warn('[ExtAccessCard] load failed', e)
   }
 }
 
 async function saveToken() {
   const tok = tokenDraft.value.trim()
-  if (tok.length < 16) return
+  if (tok.length < 16) {
+    window.dispatchEvent(new CustomEvent('paily-notify', { detail: '令牌至少需要 16 位' }))
+    return
+  }
   saving.value = true
   try {
     await setExtToken(tok)
@@ -90,18 +112,29 @@ async function saveHost() {
 
 async function runTest() {
   testing.value = true
+  testError.value = ''
   try {
     const res: any = await testExtAccess()
     testResult.value = res.data?.data ?? res.data
   } catch (e) {
+    testError.value = errText(e)
     console.warn('[ExtAccessCard] test', e)
   } finally {
     testing.value = false
   }
 }
 
-function copy(url: string, key: string) {
-  copyText(url)
+async function copy(url: string, key: string) {
+  // Awaited, like Dashboard.vue and FormatConfigs.vue do it. Without the await the
+  // checkmark appeared before copyText resolved, so a failed copy (execCommand on
+  // an insecure origin) still told the user it had worked.
+  const ok = await copyText(url)
+  if (!ok) {
+    // Same global channel Nodes.vue uses; AdminLayout listens and shows the
+    // snackbar, so this card needs no notification plumbing of its own.
+    window.dispatchEvent(new CustomEvent('paily-notify', { detail: '复制失败，请手动复制' }))
+    return
+  }
   copiedKey.value = key
   setTimeout(() => (copiedKey.value = ''), 1500)
 }
@@ -126,6 +159,12 @@ onMounted(load)
       <v-btn variant="text" size="small" :loading="testing" @click="runTest">测试</v-btn>
     </v-card-title>
     <v-card-text>
+      <v-alert v-if="loadError" type="error" variant="tonal" density="compact" class="mb-3">
+        读取配置失败：{{ loadError }}
+      </v-alert>
+      <v-alert v-if="testError" type="warning" variant="tonal" density="compact" class="mb-3">
+        测试请求失败：{{ testError }}
+      </v-alert>
       <v-row dense>
         <v-col cols="12" md="6">
           <v-text-field

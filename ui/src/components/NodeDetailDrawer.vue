@@ -39,48 +39,60 @@ const loadingDeep = ref(false)
 const deepTagFilter = ref('')
 
 const checkerTags = ref<string[]>([])
+let requestVersion = 0
 
 async function loadDetail() {
+  const version = requestVersion
+  const nodeId = props.nodeId
   loadingDetail.value = true
   try {
-    const res = await getNode(props.nodeId)
-    detail.value = res.data
+    const res = await getNode(nodeId)
+    if (version === requestVersion && nodeId === props.nodeId) detail.value = res.data
   } finally {
-    loadingDetail.value = false
+    if (version === requestVersion && nodeId === props.nodeId) loadingDetail.value = false
   }
 }
 
 async function loadInitialChecks(p = 1) {
+  const version = requestVersion
+  const nodeId = props.nodeId
   loadingInitial.value = true
   try {
     const params: Record<string, unknown> = { page: p, limit: 20 }
     if (initialTagFilter.value) params.tag = initialTagFilter.value
-    const res = await getInitialChecks(props.nodeId, params)
-    initialChecks.value = res.data.data
-    initialTotal.value = res.data.pagination.total
-    initialPage.value = p
+    const res = await getInitialChecks(nodeId, params)
+    if (version === requestVersion && nodeId === props.nodeId) {
+      initialChecks.value = res.data.data
+      initialTotal.value = res.data.pagination.total
+      initialPage.value = p
+    }
   } finally {
-    loadingInitial.value = false
+    if (version === requestVersion && nodeId === props.nodeId) loadingInitial.value = false
   }
 }
 
 async function loadDeepChecks(p = 1) {
+  const version = requestVersion
+  const nodeId = props.nodeId
   loadingDeep.value = true
   try {
     const params: Record<string, unknown> = { page: p, limit: 20 }
     if (deepTagFilter.value) params.tag = deepTagFilter.value
-    const res = await getDeepChecks(props.nodeId, params)
-    deepChecks.value = res.data.data
-    deepTotal.value = res.data.pagination.total
-    deepPage.value = p
+    const res = await getDeepChecks(nodeId, params)
+    if (version === requestVersion && nodeId === props.nodeId) {
+      deepChecks.value = res.data.data
+      deepTotal.value = res.data.pagination.total
+      deepPage.value = p
+    }
   } finally {
-    loadingDeep.value = false
+    if (version === requestVersion && nodeId === props.nodeId) loadingDeep.value = false
   }
 }
 
 watch(
   () => [props.modelValue, props.nodeId] as const,
   ([open]) => {
+    requestVersion++
     if (open) {
       activeTab.value = 'info'
       detail.value = null
@@ -89,7 +101,13 @@ watch(
       initialTagFilter.value = ''
       deepTagFilter.value = ''
       loadDetail()
-      getCheckers().then((r) => { checkerTags.value = r.data.checkers }).catch(() => {})
+      // Logged, not swallowed: this list drives both table filters below, so a
+      // failure left two dropdowns permanently empty with nothing to explain why.
+      // Kept as a warning rather than new UI state - the dropdowns already show an
+      // empty list, and the console is enough to answer "why is it empty".
+      getCheckers()
+        .then((r) => { checkerTags.value = r.data.checkers })
+        .catch((e: unknown) => { console.warn('[NodeDetailDrawer] getCheckers failed', e) })
     }
   },
   { immediate: true },

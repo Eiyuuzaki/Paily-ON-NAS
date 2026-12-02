@@ -42,6 +42,13 @@ function openNodeDrawer(id: string) {
   nodeDrawerVisible.value = true
 }
 
+function errMsg(e: unknown): string {
+  // API failures arrive as {"error": "..."}; reading only "message" threw that
+  // reason away and left "AxiosError: Request failed with status code 400".
+  const anyE = e as { response?: { data?: { error?: string; message?: string } } }
+  return anyE?.response?.data?.error || anyE?.response?.data?.message || String(e)
+}
+
 function snack(text: string) {
   snake.value = text
   setTimeout(() => (snake.value = null), 1800)
@@ -55,7 +62,6 @@ const createForm = reactive({
   content: '',
   identifier: '',
   info: '',
-  priority: 0,
 })
 const nodeForm = reactive({
   formatType: 'mixed' as 'mixed' | 'clash' | 'singbox',
@@ -75,13 +81,17 @@ const editForm = reactive({
 })
 
 // ── fetch ───────────────────────────────────────────────────────────────
+// Same guard as Nodes.vue: a stale response must not overwrite a newer page, and
+// must not clear the loading flag while a newer request is still in flight.
+let fetchSeq = 0
+
 async function fetchSources() {
+  const mySeq = ++fetchSeq
   loading.value = true
   try {
+    let res: Awaited<ReturnType<typeof getSources>>
     if (advancedMode.value && exprValue.value.trim()) {
-      const res = await searchSources({ expr: exprValue.value.trim(), page: page.value, limit: pageSize.value })
-      tableData.value = res.data.data
-      total.value = res.data.pagination.total
+      res = await searchSources({ expr: exprValue.value.trim(), page: page.value, limit: pageSize.value })
     } else {
       const params: Record<string, unknown> = { page: page.value, limit: pageSize.value }
       if (filters.type) params.type = filters.type
@@ -90,12 +100,13 @@ async function fetchSources() {
       if (filters.info) params.info = filters.info
       if (filters.sort_by) params.sort_by = filters.sort_by
       if (filters.sort_dir) params.sort_dir = filters.sort_dir
-      const res = await getSources(params)
-      tableData.value = res.data.data
-      total.value = res.data.pagination.total
+      res = await getSources(params)
     }
+    if (mySeq !== fetchSeq) return
+    tableData.value = res.data.data
+    total.value = res.data.pagination.total
   } finally {
-    loading.value = false
+    if (mySeq === fetchSeq) loading.value = false
   }
 }
 
@@ -142,9 +153,13 @@ async function handleIgnoreDead(row: SourceSummary, val: boolean) {
 // ── delete ───────────────────────────────────────────────────────────────
 async function handleDelete(row: SourceSummary) {
   if (!confirm(`确定删除来源 "${row.identifier || row.id}"？`)) return
-  await deleteSource(row.id)
-  snack('已删除')
-  fetchSources()
+  try {
+    await deleteSource(row.id)
+    snack('已删除')
+    fetchSources()
+  } catch (e: unknown) {
+    snack('删除失败：' + errMsg(e))
+  }
 }
 
 async function copyId(id: string) {
@@ -166,7 +181,7 @@ function openDetail(row: SourceSummary) {
 
 // ── create ────────────────────────────────────────────────────────────────
 function openCreate() {
-  Object.assign(createForm, { type: 'subscribe', content: '', identifier: '', info: '', priority: 0 })
+  Object.assign(createForm, { type: 'subscribe', content: '', identifier: '', info: '' })
   Object.assign(nodeForm, { formatType: 'mixed', nodeContent: '' })
   createDialogVisible.value = true
 }
@@ -263,8 +278,6 @@ function quotaPct(row: SourceSummary): number | null {
   const used = (row.upload || 0) + (row.download || 0)
   return Math.min(100, Math.round((used / t) * 100))
 }
-
-const hasAnyQuota = computed(() => tableData.value.some((s) => (s.total || 0) > 0))
 
 onMounted(fetchSources)
 </script>
@@ -589,6 +602,7 @@ onMounted(fetchSources)
       v-model="drawerVisible"
       :source-id="selectedSourceId"
       @open-node="openNodeDrawer"
+      @deleted="fetchSources()"
     />
     <NodeDetailDrawer
       v-if="selectedNodeId"

@@ -18,14 +18,6 @@ export function formatLatency(ms: number): string {
 }
 
 /**
- * Truncate a string to n characters, appending '…' if longer.
- */
-export function truncate(str: string, n = 40): string {
-    if (!str) return ''
-    return str.length > n ? str.slice(0, n) + '…' : str
-}
-
-/**
  * Format a byte count into a human-readable string (B / KB / MB / GB / TB).
  */
 export function formatBytes(bytes: number | null | undefined): string {
@@ -47,18 +39,3 @@ export function formatUnixDate(sec: number | null | undefined): string {
     return d.toLocaleDateString('zh-CN')
 }
 
-/**
- * Decode a JWT payload without verifying signature.
- * Returns the exp timestamp (seconds) or null if not present / invalid.
- * For display/debugging only — never use for security decisions.
- */
-export function decodeJwtExp(token: string): number | null {
-    try {
-        const payload = token.split('.')[1]
-        if (!payload) return null
-        const decoded = JSON.parse(atob(payload.replace(/-/g, '+').replace(/_/g, '/')))
-        return typeof decoded.exp === 'number' ? decoded.exp : null
-    } catch {
-        return null
-    }
-}
