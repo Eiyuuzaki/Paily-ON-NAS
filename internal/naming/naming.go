@@ -111,6 +111,10 @@ type nodeFields struct {
 	// Speed is the measured single-flow throughput of the entry ("18M"),
 	// empty when unmeasured. Latency cannot stand in for it: see speedLabel.
 	Speed string `expr:"speed"`
+	// EntryKind is "cf" for a first-party Cloudflare anycast entry, "relay" for
+	// a third-party relay, "" for a hostname. A relay's Speed describes its own
+	// uplink, so the template should say so rather than imply edge capacity.
+	EntryKind string `expr:"entry_kind"`
 }
 
 // namingEnv is the top-level context for the node naming expression.
@@ -131,7 +135,7 @@ func nodeGrade(entry *cache.NodeCacheEntry, gradeS, gradeA, gradeB, gradeC float
 }
 
 // defaultTemplate is used when no node_name_template config entry exists.
-const defaultTemplate = `(unlock_flags != "" ? "[" + unlock_flags + "] " : "") + node.grade + (node.speed != "" ? " " + node.speed : "") + " · " + (node.entry_region == "" || node.entry_region == node.region ? node.region_flag + node.region : node.entry_region + "→" + node.region) + " " + node.seq + (node.sponsor != "" ? " [" + node.sponsor + "]" : "")`
+const defaultTemplate = `(unlock_flags != "" ? "[" + unlock_flags + "] " : "") + node.grade + (node.speed != "" ? " " + node.speed + (node.entry_kind == "relay" ? "R" : "") : "") + " · " + (node.entry_region == "" || node.entry_region == node.region ? node.region_flag + node.region : node.entry_region + "→" + node.region) + " " + node.seq + (node.sponsor != "" ? " [" + node.sponsor + "]" : "")`
 
 // cfNameRe extracts the region from a self-built CF node name like CF-HKG-245
 // (optional single-letter account segment, e.g. CF-C-SG-01).
@@ -205,6 +209,44 @@ func entrySpeed(ip string) int {
 	coloMu.RLock()
 	defer coloMu.RUnlock()
 	return speedMap[ip]
+}
+
+// cfOfficialV4 are Cloudflare's published anycast ranges (GET /client/v4/ips).
+// Used only to tell a first-party edge from a third-party relay in the node
+// name: a relay reaches Cloudflare from its own host, so its measured
+// throughput describes THAT MACHINE's uplink, not the edge (2026-11-27: two
+// HK relays measured 28.5 and 0.78 MB/s through the same HKG colo).
+var cfOfficialV4 = mustCIDRs(
+	"173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+	"141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
+	"197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+	"104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+)
+
+func mustCIDRs(cidrs ...string) []*net.IPNet {
+	out := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
+		if _, n, err := net.ParseCIDR(c); err == nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// entryKind labels where a node's dial target sits: \"cf\" for a first-party
+// Cloudflare anycast address, \"relay\" for a third-party machine that forwards
+// to Cloudflare, \"\" when the server is not a literal IP.
+func entryKind(server string) string {
+	a := net.ParseIP(strings.TrimSpace(server))
+	if a == nil {
+		return ""
+	}
+	for _, n := range cfOfficialV4 {
+		if n.Contains(a) {
+			return "cf"
+		}
+	}
+	return "relay"
 }
 
 // speedLabel renders a throughput reading as the short tag carried in node
@@ -395,6 +437,7 @@ func Render(ctx context.Context, entry *cache.NodeCacheEntry, seqNo int, unlockF
 			Seq:            seqID(region, seqNo),
 			Server:         entry.Server,
 			Speed:          speedLabel(entry.Server),
+			EntryKind:      entryKind(entry.Server),
 			Protocol:       entry.Protocol,
 			Alive:          entry.Alive,
 			Streaming:      entry.StreamingResult,
