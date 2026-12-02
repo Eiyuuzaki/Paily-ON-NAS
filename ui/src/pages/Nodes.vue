@@ -127,7 +127,11 @@ async function handleDelete(node: NodeSummary) {
     snack('已删除')
     fetchNodes()
   } catch (e: unknown) {
-    snack('删除失败：' + errMsg(e))
+    // The interceptor already shows the backend's reason in the global
+    // snackbar; a second page-level toast just stacks on top of it. Log the
+    // real error and refresh so a surviving row is not left looking deleted.
+    console.warn('[Nodes] delete failed', e)
+    fetchNodes()
   }
 }
 
@@ -185,7 +189,8 @@ async function copyShare(item: { id: string }) {
   let ok = false
   try { ok = document.execCommand('copy') } catch { ok = false }
   document.body.removeChild(ta)
-  window.dispatchEvent(new CustomEvent('paily-notify', { detail: ok ? '节点链接已复制' : '复制失败，请手动复制' }))
+  const detail = ok ? '节点链接已复制' : { text: '复制失败，请手动复制', color: 'error' }
+  window.dispatchEvent(new CustomEvent<{ text: string; color: string } | string>('paily-notify', { detail }))
 }
 
 onMounted(async () => {

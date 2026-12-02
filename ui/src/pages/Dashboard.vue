@@ -54,6 +54,12 @@ const trafficLoading = ref(true)
 // 分开记录，才能让空状态说明自己是哪一种。
 const trafficError = ref('')
 const obsError = ref('')
+// axios 的 e.message 只是 "Request failed with status code NNN"，后端真正的原因在
+// response.data.error；和其他页面的 errMsg() 取法一致。
+function errMsg(e: unknown): string {
+  const anyE = e as { response?: { data?: { error?: string; message?: string } } }
+  return anyE?.response?.data?.error || anyE?.response?.data?.message || String(e)
+}
 const copiedKey = ref<string | null>(null)
 
 const extToken = ref('')
@@ -187,7 +193,8 @@ async function fetchTraffic() {
   } catch (e: unknown) {
     if (mySeq !== trafficSeq) return
     traffic.value = null
-    trafficError.value = e instanceof Error ? e.message : String(e)
+    trafficError.value = errMsg(e)
+    console.warn('[Dashboard] traffic stats failed', e)
   } finally {
     if (mySeq === trafficSeq) trafficLoading.value = false
   }
@@ -226,7 +233,8 @@ async function fetchObservability() {
     if (mySeq !== obsSeq) return
     failData.value = null
     trendData.value = null
-    obsError.value = e instanceof Error ? e.message : String(e)
+    obsError.value = errMsg(e)
+    console.warn('[Dashboard] observability failed', e)
   } finally {
     if (mySeq === obsSeq) obsLoading.value = false
   }
