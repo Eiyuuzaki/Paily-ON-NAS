@@ -24,3 +24,22 @@ func TestIsUnroutableServer(t *testing.T) {
 		}
 	}
 }
+
+// A node whose type, server or port is missing must not share one empty hash:
+// every such entry would otherwise be merged into a single polluted row.
+func TestNodeHashRejectsIncompleteIdentity(t *testing.T) {
+	cases := []map[string]any{
+		{"server": "example.com", "port": 443},          // missing type
+		{"type": "vless", "port": 443},                  // missing server
+		{"type": "vless", "server": "example.com"},     // missing port
+	}
+	for i, input := range cases {
+		if got := nodeHash(input); got != "" {
+			t.Errorf("case %d: nodeHash() = %q, want empty for incomplete identity", i, got)
+		}
+	}
+	valid := nodeHash(map[string]any{"type": "vless", "server": "example.com", "port": 443})
+	if valid == "" {
+		t.Error("complete identity should produce a non-empty hash")
+	}
+}

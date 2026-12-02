@@ -102,10 +102,15 @@ func (u *UpsertService) UpsertFromFetchResult(
 		if isUnroutableServer(srv) {
 			continue
 		}
+		hash := nodeHash(fields)
+		if hash == "" {
+			log.Warn().Msg("node upsert: skipping node with incomplete identity")
+			continue
+		}
 		auth := nodeAuth(proto, fields)
 		compact, _ := json.Marshal(fields)
 		incoming = append(incoming, parsedNode{
-			hash:     nodeHash(fields),
+			hash:     hash,
 			protocol: proto,
 			server:   srv,
 			port:     clashPort(fields),
