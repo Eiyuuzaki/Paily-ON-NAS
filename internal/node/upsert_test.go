@@ -29,9 +29,9 @@ func TestIsUnroutableServer(t *testing.T) {
 // every such entry would otherwise be merged into a single polluted row.
 func TestNodeHashRejectsIncompleteIdentity(t *testing.T) {
 	cases := []map[string]any{
-		{"server": "example.com", "port": 443},          // missing type
-		{"type": "vless", "port": 443},                  // missing server
-		{"type": "vless", "server": "example.com"},     // missing port
+		{"server": "example.com", "port": 443},     // missing type
+		{"type": "vless", "port": 443},             // missing server
+		{"type": "vless", "server": "example.com"}, // missing port
 	}
 	for i, input := range cases {
 		if got := nodeHash(input); got != "" {
