@@ -69,10 +69,12 @@ warning 提示订阅已暴露。基础链接可在管理界面的仪表盘和格
 | --- | --- |
 | 1. 丢弃 | 无地区或地区为 `UN` 的节点排除（保证每条都有国旗）；明文 HTTP/SOCKS 默认排除（`dist_allow_plaintext`）。 |
 | 2. 分桶 | 每个地区内分成三桶：CF 节点、安全非 CF、自签非 CF。 |
-| 3. CF 配额 | 同一 CF Worker 最多 `cf_per_worker_max`（默认 4）个入口——多入口共用一个 Worker 日配额，刷屏只会挤爆 429。 |
+| 3. CF 配额 | 同一 CF Worker 最多 `cf_per_worker_max`（默认 6）个入口——多入口共用一个 Worker 日配额，刷屏只会挤爆 429。 |
+| 3b. 质量门槛 | 非 CF 退出须达到 `dist_other_min_score`（默认 0.70）。**数量配额管「最多给几个」，这条管「够不够格」**：不加它，弱区域会用劣质节点把配额填满（2026-11-26 实测 SG 16/16 低于 0.85、DE p90 3.7s）。CF 豁免——CF 共用 Worker，降级时分数同跌，共享门槛会整批踢出。 |
+| 3c. 保底 | 一个区域非 CF 全低于门槛时保留其最佳 1 个，但该最佳也须 ≥ `dist_other_fallback_min`（默认 0.35），否则整区不下发。自签桶同等受限，且区域已有安全幸存者时不许自签补位。 |
 | 4. 路径配额 | 其余节点按「同一路径」最多 `dist_per_path_max`（默认 2）个——一台机器的多个端口/UUID 不算冗余。 |
 | 5. 非 CF 上限 | 每地区最多 `region_other_max`（默认 16）个非 CF 安全节点。 |
-| 6. 自签兜底 | 按 `dist_selfsigned_fallback`：`short`=补满到 `region_other_max`，`empty`=仅地区为空时补，`none`=不补。付费/最高来源的自签由 `dist_allow_paid_selfsigned` 直接算作安全节点。 |
+| 6. 自签兜底 | 按 `dist_selfsigned_fallback`：`short`=补满到 `region_other_max`，`empty`=仅地区为空时补，`none`=不补。付费/最高来源的自签由 `dist_allow_paid_selfsigned` 直接算作安全节点。⚠️ 兜底同样受 `dist_other_min_score`/`dist_other_fallback_min` 约束（见 3b/3c）：否则门槛砍掉的配额会被自签节点立刻填回，等于白做。 |
 | 7. 排序 | 地区成块输出，地区按「入选节点分数之和」降序；区内按分数降序编号。 |
 
 以上参数均可在管理界面「配置」页实时调整，无需重启。

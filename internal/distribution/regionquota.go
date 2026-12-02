@@ -69,6 +69,33 @@ func rankDisplay(xs []*cache.NodeCacheEntry) {
 	})
 }
 
+// regionAlreadyServed reports whether the self-signed bucket can serve this
+// region by itself, i.e. it holds at least one entry that will actually ship.
+// "Will ship" means it clears the third-party floor or the fallback bar — an
+// entire bucket of sub-floor entries is not a survivor, so a region left with
+// only those still deserves the secure fallback.
+//
+// Under selfSignedFallback "none" the bucket never ships, so it cannot be the
+// region's survivor; treating it as one there stripped the secure bucket of its
+// keep-one fallback and emptied regions that had a perfectly usable secure exit.
+func regionAlreadyServed(skipOther []*cache.NodeCacheEntry, selfSignedFallback string) bool {
+	if len(skipOther) == 0 || selfSignedFallback == "none" {
+		return false
+	}
+	floor := currentOtherMinScore()
+	fallback := currentOtherFallbackMin()
+	best := 0.0
+	for _, e := range skipOther {
+		if e.Score > best {
+			best = e.Score
+		}
+	}
+	if floor <= 0 {
+		return true
+	}
+	return best >= floor || (fallback > 0 && best >= fallback)
+}
+
 func capPerEgressLimit(entries []*cache.NodeCacheEntry, limit int) []*cache.NodeCacheEntry {
 	if limit <= 0 || len(entries) == 0 {
 		return entries
@@ -134,6 +161,24 @@ func SelectRegionQuota(candidates []*cache.NodeCacheEntry, cfPerWorker, otherMax
 		}
 		cf = capPerEgressLimit(cf, cfPerWorker)
 		rankPick(secureOther)
+		// Quality floor before the count caps, so the slots that survive are the
+		// good ones rather than "the best N of whatever exists" (see
+		// applyOtherScoreFloor). CF is untouched on purpose.
+		//
+		// The keep-one fallback is gated on the WHOLE region, not this bucket: the
+		// fallback exists so a region is not left with nothing, and a region whose
+		// CF or self-signed half already survives needs no weak secure entry on
+		// top. Bucket-scoped gating shipped exactly that on 2026-12-01: DE held 13
+		// entries (0.72-0.81) yet still got a 0.617 secure node, because its
+		// secure bucket happened to hold only that one entry and looked empty.
+		regionHasSurvivor := len(cf) > 0 || regionAlreadyServed(skipOther, selfSignedFallback)
+		secureOther = applyOtherScoreFloor(secureOther, !regionHasSurvivor)
+		// Same machine, second port: an airport publishing 443 + a spare 8443 is
+		// one exit, not two. Collapsing here keeps the subscriber from seeing
+		// duplicate regions and saves a client url-test probe per twin. Entries
+		// whose region differs are left alone — a multi-egress relay's four ports
+		// really are four countries.
+		secureOther = dedupeSameServer(secureOther)
 		// Per-path cap for everything else too (2026-11-18). Measured on the live
 		// pool: 208 shipped entries covered only 43 distinct paths, 94% of them
 		// duplicated, because one host could fill a whole region's quota with
@@ -159,6 +204,20 @@ func SelectRegionQuota(candidates []*cache.NodeCacheEntry, cfPerWorker, otherMax
 		}
 		if topup > 0 && len(skipOther) > 0 {
 			rankPick(skipOther)
+			// Self-signed entries are the last resort (skip-cert-verify is the
+			// project's "meaningless node" signal). They must clear the same
+			// floor, or the topup simply refills the quota the floor just freed:
+			// on 2026-11-26 the floor cut 16 weak exits from SG and topup put 14
+			// of them back as http+skip-cert nodes averaging 0.585. A region that
+			// already has a survivor (CF included) gets no weak self-signed padding:
+			// gating on the secure bucket alone let a region with healthy CF
+			// entries and no secure ones still ship sub-floor skip-cert nodes.
+			skipOther = applyOtherScoreFloor(skipOther, !regionHasSurvivor)
+			// The self-signed bucket needs the same (server, region) collapse as
+			// the secure one: nearly all airport twins carry skip-cert-verify,
+			// so without this the 443/8443 duplicate survived every filter
+			// (2026-12-01: 14.225.71.128 shipped twice).
+			skipOther = dedupeSameServer(skipOther)
 			skipOther = capPerEgressLimit(skipOther, pathMax)
 			n := topup
 			if len(skipOther) < n {

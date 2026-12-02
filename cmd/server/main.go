@@ -265,6 +265,28 @@ func main() {
 		}
 	}()
 
+	// Refresh each CF entry's measured colo on its own schedule. Off the request
+	// path on purpose: a full sweep over the pool takes minutes, and the earlier
+	// inline version inside the checker's PostResults stretched one cycle to 41
+	// minutes (2026-11-26). A drift therefore surfaces one cycle late, which is
+	// the right trade — the label is a measurement, not a gate.
+	go func() {
+		time.Sleep(2 * time.Minute) // let startup traffic settle first
+		tick := time.NewTicker(6 * time.Hour)
+		defer tick.Stop()
+		for {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+			n, err := entryip.ProbeColos(ctx, database, entryip.ProbeOptions{})
+			cancel()
+			if err != nil {
+				log.Warn().Err(err).Msg("entryip: colo probe failed")
+			} else {
+				log.Info().Int("updated", n).Msg("entryip: colo probe")
+			}
+			<-tick.C
+		}
+	}()
+
 	// Repair nodes left unscored by a scoring/config change: a node with history
 	// but score 0 is unranked and sinks to the bottom of every subscription.
 	go func() {

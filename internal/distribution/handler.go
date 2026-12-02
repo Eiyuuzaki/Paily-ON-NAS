@@ -146,6 +146,9 @@ func (h *Handler) Distribute(
 	// probe against the same daily request budget, so shipping hundreds of
 	// them burns the quota without adding redundancy users can perceive.
 	SetPerEgressCap(configInt(h.db, "distribute_per_egress_max", DefaultPerEgressMax))
+	SetOtherMinScore(configFloat(h.db, "dist_other_min_score", DefaultOtherMinScore))
+	SetOtherFallbackMin(configFloat(h.db, "dist_other_fallback_min", DefaultOtherFallbackMin))
+	SetSameServerDedup(configInt(h.db, "dist_dedupe_same_server", 1) != 0)
 	cfPerWorker := configInt(h.db, "cf_per_worker_max", 4)
 	otherMax := configInt(h.db, "region_other_max", 16)
 
