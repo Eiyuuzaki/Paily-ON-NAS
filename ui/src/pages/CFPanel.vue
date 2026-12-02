@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, reactive, onMounted, computed } from 'vue'
-import { getCFStatus, activateCF, deactivateCF, getCFAccounts, createCFAccount, updateCFAccount, deleteCFAccount, checkCFAccount, getCFSummary, setCFToken, getCFTokenStatus, getAccountUsage, type CFAccount, type CFSummary } from '../api/cf'
+import { getCFStatus, activateCF, deactivateCF, getCFAccounts, createCFAccount, updateCFAccount, deleteCFAccount, checkCFAccount, getCFSummary, setCFToken, getAccountUsage, type CFAccount, type CFSummary } from '../api/cf'
 import { getExtAccess } from '../api/extaccess'
 
 // ── activation ───────────────────────────────────────────────────────
@@ -60,8 +60,10 @@ const isEditing = ref(false)
 const editingId = ref("")
 const form = reactive({ name: "", role: "backup", worker_url: "", worker_name: "", subdomain: "", uuid: "", note: "" })
 
-const healthColor = (h: string) => (h === "ok" ? "success" : h === "degraded" ? "warning" : h === "down" ? "error" : "grey")
-const healthText = (h: string) => ({ ok: "正常", degraded: "降级", down: "宕机", unknown: "未知" }[h] || h)
+const healthColor = (h: string) =>
+  h === "ok" ? "success" : h === "degraded" ? "warning" : h === "exhausted" ? "info" : h === "down" ? "error" : "grey"
+const healthText = (h: string) =>
+  ({ ok: "正常", degraded: "入口偏少", down: "宕机", exhausted: "配额耗尽", unknown: "未知" }[h] || h)
 const roleText = (r: string) => ({ main: "主力", backup: "备用", asset: "资产" }[r] || r)
 
 async function loadAccounts() {
@@ -105,9 +107,13 @@ async function save() {
 
 async function remove(a: CFAccount) {
   if (!confirm(`删除账号 ${a.name}？`)) return
-  await deleteCFAccount(a.id)
-  notify("已删除")
-  await reloadAll()
+  try {
+    await deleteCFAccount(a.id)
+    notify("已删除")
+    await reloadAll()
+  } catch (e: unknown) {
+    notify("删除失败：" + errMsg(e), "error")
+  }
 }
 
 const checking = ref<string | null>(null)
@@ -115,9 +121,16 @@ async function check(a: CFAccount) {
   checking.value = a.id
   try {
     const res = await checkCFAccount(a.id)
-    a.health = res.data.health
-    a.last_check_at = res.data.checked_at
-    notify(`${a.name}: ${healthText(a.health)}`, a.health === "ok" ? "success" : "warning")
+    // 表格渲染的是 mergedAccounts 里 computed 生成的普通对象副本，行内按钮传进来的
+    // 就是那份副本：改它既不会写回 accounts，也不会触发重渲染（它不是响应式代理）。
+    // 所以必须按 id 找回 accounts 里的原对象再改。"全部探活"看起来有效只是因为它在
+    // 循环结束后调了 loadSummary()，让 summary 换了新值、computed 重算了一遍。
+    const t = accounts.value.find((x) => x.id === a.id)
+    if (t) {
+      t.health = res.data.health
+      t.last_check_at = res.data.checked_at
+    }
+    notify(`${a.name}: ${healthText(res.data.health)}`, res.data.health === "ok" ? "success" : "warning")
   } catch (e: unknown) { notify("探活失败：" + errMsg(e), "error") }
   finally { checking.value = null }
 }
@@ -154,7 +167,11 @@ const realUsage = computed(() => {
   }
   return null
 })
-const realUsagePct = computed(() => realUsage.value ? Math.min(100, Math.round(realUsage.value.total / 100000 * 1000) / 10) : 0)
+// 每号配额取自接口，而不是写死 100k。两个数字目前相同，所以写死时看不出问题；
+// 一旦后端调配额，比例与轴标会一起错，而且不会有任何报错。
+const quotaDaily = computed(() => summary.value?.quota_daily ?? 100000)
+const quotaK = computed(() => quotaDaily.value / 1000)
+const realUsagePct = computed(() => realUsage.value ? Math.min(100, Math.round(realUsage.value.total / quotaDaily.value * 1000) / 10) : 0)
 const resetText = computed(() => {
   if (!summary.value) return ''
   const h = summary.value.quota_reset_hours
@@ -252,21 +269,41 @@ async function checkAll() {
   await loadSummary()
 }
 
-onMounted(async () => {
-  await loadExtToken()
-  await loadStatus()
-  if (activated.value) {
-    await loadAccounts()
-    await loadSummary()
-    loadUsages()
+// 加载失败时 activated 停在 null，而模板里激活向导 v-if="activated === false"、
+// 主体 v-if="activated === true" —— 两支都不成立，整页只剩页头，没有一个字说明发生了什么。
+// 这里显式记录失败并给出重试入口，而不是把 activated 置成 false（那会显示激活向导，
+// 诱导用户重新激活并覆盖掉已有的 repo_url）。
+const loadError = ref("")
+
+async function bootstrap() {
+  loadError.value = ""
+  try {
+    await loadExtToken()
+    await loadStatus()
+    if (activated.value) {
+      await loadAccounts()
+      await loadSummary()
+      loadUsages()
+    }
+  } catch (e: unknown) {
+    loadError.value = errMsg(e)
+    notify("加载 CF 状态失败：" + errMsg(e), "error")
   }
-})
+}
+
+onMounted(bootstrap)
 </script>
 
 
 
 <template>
   <div>
+    <v-alert v-if="loadError" type="error" variant="tonal" class="mb-4">
+      加载 CF 模块状态失败：{{ loadError }}
+      <template #append>
+        <v-btn size="small" variant="text" @click="bootstrap">重试</v-btn>
+      </template>
+    </v-alert>
     <!-- 页头：标题 | 状态标签 + 辅助链接 + 次要操作 -->
     <div class="page-head">
       <div>
@@ -347,17 +384,17 @@ onMounted(async () => {
             </span>
           </div>
         </div>
-      </v-card><!-- 配额水位（inline，非卡片）--><!-- 配额水位（inline，非卡片）-->
+      </v-card><!-- 配额水位（inline，非卡片）-->
       <div class="mb-6">
         <div class="d-flex align-center mb-2 quota-title-row">
           <span class="text-subtitle-2 font-weight-medium">配额</span>
           <v-spacer />
           <span class="text-body-2 text-medium-emphasis">
             <template v-if="realUsage">
-              <b>{{ realUsage.name }}</b> {{ realUsage.total.toLocaleString() }} / 100k（{{ realUsagePct }}%）· {{ resetText }}后重置
+              <b>{{ realUsage.name }}</b> {{ realUsage.total.toLocaleString() }} / {{ quotaK }}k（{{ realUsagePct }}%）· {{ resetText }}后重置
             </template>
             <template v-else>
-              {{ summary?.probes_today?.toLocaleString() ?? 0 }} / 100k（{{ probePctOfQuota }}%）
+              {{ summary?.probes_today?.toLocaleString() ?? 0 }} / {{ quotaK }}k（{{ probePctOfQuota }}%）
             </template>
           </span>
         </div>
@@ -368,7 +405,7 @@ onMounted(async () => {
       <div class="mb-4">
         <div class="d-flex align-center ga-2 flex-wrap mb-2">
           <span class="text-subtitle-1 font-weight-medium">号池</span>
-          <span class="text-caption text-medium-emphasis">2 个账号</span>
+          <span class="text-caption text-medium-emphasis">{{ mergedAccounts.length }} 个账号</span>
           <v-spacer />
           <v-tooltip text="依次检测所有账号的 Worker 可用性" location="bottom">
             <template #activator="{ props }">

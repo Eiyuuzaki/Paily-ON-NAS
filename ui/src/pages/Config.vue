@@ -78,7 +78,7 @@ const localConfig = reactive<ConfigMap>({})
 const search = ref('')
 
 const EXPR_KEYS = ['node_name_template', 'node_distribute_filter']
-const DIST_KEYS = ['cf_per_worker_max', 'region_other_max', 'dist_allow_paid_selfsigned', 'dist_allow_plaintext', 'dist_selfsigned_fallback']
+const DIST_KEYS = ['cf_per_worker_max', 'region_other_max', 'dist_allow_paid_selfsigned', 'dist_allow_plaintext', 'dist_selfsigned_fallback', 'dist_require_ipv4']
 // Internal/technical keys that should not appear as editable fields.
 // grade_*_ms / priority_ratio / *_check_history_days are inert: the grade band is
 // cut from the score (scoring/grade.go) so nothing reads the millisecond edges,
@@ -131,6 +131,7 @@ const DEFAULTS: Record<string, string> = {
   dist_allow_paid_selfsigned: '1',
   dist_allow_plaintext: '0',
   dist_selfsigned_fallback: 'short',
+  dist_require_ipv4: '0',
 }
 
 function showSnack(text: string, color = 'success') {

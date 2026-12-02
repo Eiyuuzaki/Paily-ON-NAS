@@ -50,15 +50,12 @@ const stats = ref<Stats>({
 const traffic = ref<TrafficStatsResponse | null>(null)
 const loading = ref(true)
 const trafficLoading = ref(true)
+// 失败和「确实没流量」在页面上长得一样，都会落到空状态。
+// 分开记录，才能让空状态说明自己是哪一种。
+const trafficError = ref('')
+const obsError = ref('')
 const copiedKey = ref<string | null>(null)
 
-// 构建时若未注入 VITE_API_BASE，就按当前访问地址推导 core 的地址，
-// 这样界面上显示/复制的是完整链接，而不是空的相对路径 /clash。
-const BASE =
-  (import.meta.env.VITE_API_BASE as string) ||
-  (typeof window !== 'undefined'
-    ? `${window.location.protocol}//${window.location.hostname}:21380`
-    : '')
 const extToken = ref('')
 const linkMode = ref<'lan' | 'public'>('lan')
 const PUBLIC_HOST = 'https://sub.relay.example.com'
@@ -156,28 +153,43 @@ async function copyUrl(key: string, url: string) {
   }
 }
 
+// Each of these three is guarded separately: they load independent panels, and two
+// of them are re-run when the user switches a time range. Without the guard a slow
+// response for the old range lands after the new one and the panel shows numbers
+// that belong to a different range than the one selected.
+let statsSeq = 0
+let trafficSeq = 0
+let obsSeq = 0
+
 async function fetchStats() {
+  const mySeq = ++statsSeq
   loading.value = true
   try {
     const res = await getStats()
+    if (mySeq !== statsSeq) return
     stats.value.totalNodes = res.data.total_nodes
     stats.value.aliveNodes = res.data.alive_nodes
     stats.value.totalSources = res.data.total_sources
     stats.value.deadSources = res.data.dead_sources
   } finally {
-    loading.value = false
+    if (mySeq === statsSeq) loading.value = false
   }
 }
 
 async function fetchTraffic() {
+  const mySeq = ++trafficSeq
   trafficLoading.value = true
   try {
     const res = await getTrafficStats(trafficRange.value)
+    if (mySeq !== trafficSeq) return
     traffic.value = res.data
-  } catch {
+    trafficError.value = ''
+  } catch (e: unknown) {
+    if (mySeq !== trafficSeq) return
     traffic.value = null
+    trafficError.value = e instanceof Error ? e.message : String(e)
   } finally {
-    trafficLoading.value = false
+    if (mySeq === trafficSeq) trafficLoading.value = false
   }
 }
 
@@ -199,19 +211,24 @@ const failData = ref<FailReasonsResponse | null>(null)
 const trendData = ref<HealthTrendResponse | null>(null)
 
 async function fetchObservability() {
+  const mySeq = ++obsSeq
   obsLoading.value = true
   try {
     const [f, t] = await Promise.all([
       getFailReasons(obsHours.value),
       getHealthTrend(obsHours.value),
     ])
+    if (mySeq !== obsSeq) return
     failData.value = f.data
     trendData.value = t.data
-  } catch {
+    obsError.value = ''
+  } catch (e: unknown) {
+    if (mySeq !== obsSeq) return
     failData.value = null
     trendData.value = null
+    obsError.value = e instanceof Error ? e.message : String(e)
   } finally {
-    obsLoading.value = false
+    if (mySeq === obsSeq) obsLoading.value = false
   }
 }
 
@@ -417,6 +434,9 @@ onMounted(() => {
         </div>
 
         <div class="card-body">
+          <v-alert v-if="trafficError" type="error" variant="tonal" density="compact" class="mb-2">
+            流量统计加载失败：{{ trafficError }}
+          </v-alert>
           <template v-if="trafficLoading">
             <v-skeleton-loader type="list-item-two-line" />
           </template>
@@ -565,6 +585,9 @@ onMounted(() => {
           </v-btn-toggle>
         </div>
         <div class="card-body">
+          <v-alert v-if="obsError" type="error" variant="tonal" density="compact" class="mb-2">
+            失败原因分布加载失败：{{ obsError }}
+          </v-alert>
           <template v-if="obsLoading">
             <v-skeleton-loader type="image" height="240" />
           </template>
@@ -579,6 +602,9 @@ onMounted(() => {
           <span class="md3-title-medium">池子健康趋势</span>
 </div>
         <div class="card-body">
+          <v-alert v-if="obsError" type="error" variant="tonal" density="compact" class="mb-2">
+            池子健康趋势加载失败：{{ obsError }}
+          </v-alert>
           <template v-if="obsLoading">
             <v-skeleton-loader type="image" height="240" />
           </template>

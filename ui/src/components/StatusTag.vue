@@ -5,8 +5,8 @@ const props = defineProps<{ status: string }>()
 
 const color = computed(() => {
   const s = props.status
-  if (s === 'alive' || s === 'active' || s === '成功' || s === 'true') return 'success'
-  if (s === 'dead' || s === '失败' || s === 'false') return 'error'
+  if (s === 'alive' || s === 'active' || s === '成功') return 'success'
+  if (s === 'dead' || s === '失败') return 'error'
   return 'default'
 })
 </script>

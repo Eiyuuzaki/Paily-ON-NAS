@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, reactive, onMounted, computed } from 'vue'
+import { ref, reactive, onMounted } from 'vue'
 import StatusTag from '../components/StatusTag.vue'
 import ExprEditor from '../components/ExprEditor.vue'
 import NodeDetailDrawer from '../components/NodeDetailDrawer.vue'
@@ -51,13 +51,28 @@ function openSourceDrawer(id: string) {
   sourceDrawerVisible.value = true
 }
 
+function errMsg(e: unknown): string {
+  // API failures arrive as {"error": "..."}; reading only "message" threw that
+  // reason away and left "AxiosError: Request failed with status code 400".
+  const anyE = e as { response?: { data?: { error?: string; message?: string } } }
+  return anyE?.response?.data?.error || anyE?.response?.data?.message || String(e)
+}
+
 function snack(text: string) {
   snake.value = text
   setTimeout(() => (snake.value = null), 1800)
 }
 
 // ── fetch ──────────────────────────────────────────────────────────────
+// Guards against an earlier request landing after a later one. Paging quickly or
+// changing a filter while a request is in flight lets the stale response overwrite
+// the newer one, and the table then shows rows that match neither the page number
+// nor the filters displayed above it. A response is applied only while it is still
+// the newest request, and only the newest one clears the loading flag.
+let fetchSeq = 0
+
 async function fetchNodes() {
+  const mySeq = ++fetchSeq
   loading.value = true
   try {
     let res: { data: NodeListResponse }
@@ -78,10 +93,11 @@ async function fetchNodes() {
       if (filters.sort_dir) params.sort_dir = filters.sort_dir
       res = await getNodes(params)
     }
+    if (mySeq !== fetchSeq) return
     tableData.value = res.data.data
     total.value = res.data.pagination.total
   } finally {
-    loading.value = false
+    if (mySeq === fetchSeq) loading.value = false
   }
 }
 
@@ -103,9 +119,16 @@ function resetFilters() {
 
 async function handleDelete(node: NodeSummary) {
   if (!confirm(`确定删除节点 ${node.server}？`)) return
-  await deleteNode(node.id)
-  snack('已删除')
-  fetchNodes()
+  // Without a try/catch the global interceptor still reports the failure, but it
+  // cannot say which row survived - and the list is not refreshed either, so the
+  // row silently stays while the user believes it went.
+  try {
+    await deleteNode(node.id)
+    snack('已删除')
+    fetchNodes()
+  } catch (e: unknown) {
+    snack('删除失败：' + errMsg(e))
+  }
 }
 
 async function copyId(id: string) {
@@ -170,7 +193,11 @@ onMounted(async () => {
   try {
     const res = await getCheckers()
     checkerTags.value = res.data.checkers
-  } catch { /* non-critical */ }
+  } catch (e: unknown) {
+    // The checker filter dropdown would just be empty, which reads as "there are
+    // no checkers" rather than "the list failed to load".
+    console.warn('[Nodes] getCheckers failed', errMsg(e))
+  }
 })
 </script>
 
@@ -393,6 +420,7 @@ onMounted(async () => {
       v-model="sourceDrawerVisible"
       :source-id="selectedSourceId"
       @open-node="(id: string) => { selectedNodeId = id; drawerVisible = true }"
+      @deleted="fetchNodes()"
     />
 
     <v-snackbar :model-value="!!snake" :timeout="1800" location="bottom">

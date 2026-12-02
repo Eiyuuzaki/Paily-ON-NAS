@@ -17,6 +17,13 @@ const activeTab = ref('info')
 const snack = ref<string | null>(null)
 const snackColor = ref('success')
 
+function errMsg(e: unknown): string {
+  // API failures arrive as {"error": "..."}; reading only "message" threw that
+  // reason away and left "AxiosError: Request failed with status code 400".
+  const anyE = e as { response?: { data?: { error?: string; message?: string } } }
+  return anyE?.response?.data?.error || anyE?.response?.data?.message || String(e)
+}
+
 function notify(text: string, color = 'success') {
   snack.value = text
   snackColor.value = color
@@ -57,41 +64,51 @@ const quotaPct = computed(() => {
   return t > 0 ? Math.min(100, Math.round((quotaUsed.value / t) * 100)) : 0
 })
 const hasQuota = computed(() => (detail.value?.total || 0) > 0)
+let requestVersion = 0
 
 async function loadDetail() {
+  const version = requestVersion
+  const sourceId = props.sourceId
   loadingDetail.value = true
   try {
-    const res = await getSource(props.sourceId)
-    detail.value = res.data
+    const res = await getSource(sourceId)
+    if (version === requestVersion && sourceId === props.sourceId) detail.value = res.data
   } finally {
-    loadingDetail.value = false
+    if (version === requestVersion && sourceId === props.sourceId) loadingDetail.value = false
   }
 }
 
 async function loadFetchLogs() {
+  const version = requestVersion
+  const sourceId = props.sourceId
   loadingLogs.value = true
   try {
-    const res = await getFetchLogs({ source_id: props.sourceId, limit: 20 })
-    fetchLogs.value = res.data.data
+    const res = await getFetchLogs({ source_id: sourceId, limit: 20 })
+    if (version === requestVersion && sourceId === props.sourceId) fetchLogs.value = res.data.data
   } finally {
-    loadingLogs.value = false
+    if (version === requestVersion && sourceId === props.sourceId) loadingLogs.value = false
   }
 }
 
 async function loadSourceNodes() {
+  const version = requestVersion
+  const sourceId = props.sourceId
   loadingNodes.value = true
   try {
-    const res = await getSourceNodes(props.sourceId, { limit: 50 })
-    sourceNodes.value = res.data.data
-    nodesTotal.value = res.data.pagination.total
+    const res = await getSourceNodes(sourceId, { limit: 50 })
+    if (version === requestVersion && sourceId === props.sourceId) {
+      sourceNodes.value = res.data.data
+      nodesTotal.value = res.data.pagination.total
+    }
   } finally {
-    loadingNodes.value = false
+    if (version === requestVersion && sourceId === props.sourceId) loadingNodes.value = false
   }
 }
 
 watch(
   () => [props.modelValue, props.sourceId] as const,
   ([open]) => {
+    requestVersion++
     if (open) {
       activeTab.value = 'info'
       detail.value = null
@@ -139,16 +156,27 @@ async function submitEdit() {
 
 async function handleDelete() {
   if (!confirm('确定删除该来源？此操作不可恢复。')) return
-  await deleteSource(props.sourceId)
-  notify('已删除')
-  emit('update:modelValue', false)
-  emit('deleted', props.sourceId)
+  // Closing the drawer and emitting 'deleted' only on success: otherwise the
+  // parent reloads a list that still contains the row and the user believes the
+  // delete worked because the dialog went away.
+  try {
+    await deleteSource(props.sourceId)
+    notify('已删除')
+    emit('update:modelValue', false)
+    emit('deleted', props.sourceId)
+  } catch (e: unknown) {
+    notify('删除失败：' + errMsg(e), 'error')
+  }
 }
 
 async function handleIgnoreDead(val: boolean) {
   if (!detail.value) return
-  await ignoreDeadSource(props.sourceId, val)
-  detail.value.ignore_dead = val
+  try {
+    await ignoreDeadSource(props.sourceId, val)
+    detail.value.ignore_dead = val
+  } catch (e: unknown) {
+    notify('保存失败：' + errMsg(e), 'error')
+  }
 }
 
 async function changePriority(val: number) {

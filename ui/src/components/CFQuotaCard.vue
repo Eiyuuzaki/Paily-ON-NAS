@@ -7,6 +7,9 @@ const usageMap = ref<Record<string, number>>({})
 const alive = ref<number | null>(null)
 const total = ref<number | null>(null)
 const loaded = ref(false)
+const loadFailed = ref(false)
+// 每号每日配额，来自接口的 quota_daily；100000 只是它当前的默认值。
+const quotaPerAccount = ref(100000)
 
 // 段/圆点配色映射到左卡同款类（airport=primary / free=tertiary）
 const SEGS = ['split-airport', 'split-free']
@@ -23,20 +26,22 @@ const rows = computed(() => {
       name: a.name,
       used,
       pct: 0,
-      pctOfAccount: Math.min(100, Math.round(used / 100) / 10),
+      pctOfAccount: Math.min(100, Math.round((used / quotaPerAccount.value) * 1000) / 10),
       segClass: SEGS[i % SEGS.length],
       dotClass: DOTS[i % DOTS.length],
       unknown,
     })
     i++
   }
-  const tq = out.length * 100000
+  const tq = out.length * quotaPerAccount.value
   for (const r of out) r.pct = Math.min(100, Math.round(r.used / tq * 1000) / 10)
   return out.sort((x, y) => y.used - x.used)
 })
 
-// 总配额 = 每号 100k × 号数；条的总宽代表总配额池，每段宽 = 该号已用/总配额
-const totalQuota = computed(() => accounts.value.length * 100000)
+// 总配额 = 每号配额 × 号数；条的总宽代表总配额池，每段宽 = 该号已用/总配额。
+// 每号配额读接口的 quota_daily，不再写死 100k：那个数字恰好等于当前值，
+// 所以写死时肉眼看不出问题，一旦后端调配额，比例、轴标、剩余量会同时错且无任何报错。
+const totalQuota = computed(() => accounts.value.length * quotaPerAccount.value)
 
 const resetText = computed(() => {
   const now = new Date()
@@ -49,6 +54,7 @@ async function fetchData() {
   const [sum, acc] = await Promise.all([getCFSummary(), getCFAccounts()])
   alive.value = sum.data.cf_alive ?? 0
   total.value = sum.data.cf_total ?? 0
+  quotaPerAccount.value = sum.data.quota_daily ?? 100000
   accounts.value = acc.data.data
   loaded.value = true
   for (const a of accounts.value) {
@@ -70,6 +76,7 @@ onMounted(async () => {
       break
     } catch (e) { console.warn('[CFQuotaCard] attempt', attempt, 'failed:', e instanceof Error ? e.message : e) }
   }
+  if (!loaded.value) loadFailed.value = true
 })
 </script>
 
@@ -86,7 +93,7 @@ onMounted(async () => {
         <div v-for="r in rows" :key="r.name" class="split-seg" :class="r.segClass"
              :style="{ width: r.pct + '%' }" />
       </div>
-      <!-- 配额轴标：0 → 单号完整配额 100k -->
+      <!-- 配额轴标：0 → 单号完整配额 -->
       <div class="bar-axis md3-label-small">
         <span>0</span>
         <span>{{ totalQuota.toLocaleString() }}</span>
@@ -97,12 +104,12 @@ onMounted(async () => {
           <div>
             <div class="md3-label-medium legend-name">{{ r.name }} 号</div>
             <div class="md3-title-large legend-val">{{ r.unknown ? '—' : r.used.toLocaleString() }}</div>
-            <div class="md3-body-small legend-pct">{{ r.pctOfAccount }}% · 剩余 {{ r.unknown ? '—' : (100000 - r.used).toLocaleString() }}</div>
+            <div class="md3-body-small legend-pct">{{ r.pctOfAccount }}% · 剩余 {{ r.unknown ? '—' : (quotaPerAccount - r.used).toLocaleString() }}</div>
           </div>
         </div>
       </div>
       <div v-else class="md3-body-small" style="color: rgb(var(--v-theme-on-surface-variant))">
-        {{ loaded ? '暂无用量数据' : '加载中…' }}
+        {{ loadFailed ? '加载失败，请刷新页面重试' : loaded ? '暂无用量数据' : '加载中…' }}
       </div>
       <v-divider class="my-3" />
       <div class="md3-body-medium" style="color: rgb(var(--v-theme-on-surface))">

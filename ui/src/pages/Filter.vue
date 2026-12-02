@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed } from 'vue'
+import { ref } from 'vue'
 import ExprEditor from '../components/ExprEditor.vue'
 import StatusTag from '../components/StatusTag.vue'
 import { previewFilter } from '../api/filter'
@@ -8,6 +8,13 @@ import type { NodeSummary, SourceSummary, FilterTarget } from '../types/api'
 const activeTab = ref<FilterTarget>('node')
 const snack = ref<string | null>(null)
 const snackColor = ref('success')
+
+function errMsg(e: unknown): string {
+  // Same shape as CFPanel's helper: the API always reports failures as {"error":
+  // "..."}, and reading "message" alone threw that reason away.
+  const anyE = e as { response?: { data?: { error?: string; message?: string } } }
+  return anyE?.response?.data?.error || anyE?.response?.data?.message || String(e)
+}
 
 function notify(text: string, color = 'success') {
   snack.value = text
@@ -35,8 +42,11 @@ async function previewNodes() {
     const res = await previewFilter({ expr: nodeExpr.value.trim(), target: 'node' })
     nodeResults.value = res.data.nodes ?? []
     notify(`匹配 ${nodeResults.value.length} 个节点`)
-  } catch {
-    nodeResults.value = []
+  } catch (e: unknown) {
+    // Clearing the table on failure made a broken expression look like "no
+    // matches": the empty-state text says "输入表达式后点击预览", implying the user
+    // had not run anything. Keep the previous results and say what went wrong.
+    notify(errMsg(e), 'error')
   } finally {
     nodeLoading.value = false
   }
@@ -52,8 +62,8 @@ async function previewSources() {
     const res = await previewFilter({ expr: sourceExpr.value.trim(), target: 'source' })
     sourceResults.value = res.data.sources ?? []
     notify(`匹配 ${sourceResults.value.length} 个来源`)
-  } catch {
-    sourceResults.value = []
+  } catch (e: unknown) {
+    notify(errMsg(e), 'error')
   } finally {
     sourceLoading.value = false
   }

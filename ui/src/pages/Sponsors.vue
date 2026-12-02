@@ -16,6 +16,13 @@ const pageOptions = [20, 50, 100]
 const snack = ref<string | null>(null)
 const snackColor = ref('success')
 
+function errMsg(e: unknown): string {
+  // API failures arrive as {"error": "..."}; reading only "message" threw that
+  // reason away and left "AxiosError: Request failed with status code 400".
+  const anyE = e as { response?: { data?: { error?: string; message?: string } } }
+  return anyE?.response?.data?.error || anyE?.response?.data?.message || String(e)
+}
+
 function notify(text: string, color = 'success') {
   snack.value = text
   snackColor.value = color
@@ -34,22 +41,32 @@ const previewVisible = ref(false)
 const previewLoading = ref(false)
 const previewNodes = ref<NodeSummary[]>([])
 
+// Same guard as the other list pages: a stale page must not replace the rows the
+// pager is currently showing.
+let fetchSeq = 0
+
 async function fetchSponsors() {
+  const mySeq = ++fetchSeq
   loading.value = true
   try {
     const res = await getSponsors({ page: page.value, limit: pageSize.value })
+    if (mySeq !== fetchSeq) return
     tableData.value = res.data.data
     total.value = res.data.pagination.total
   } finally {
-    loading.value = false
+    if (mySeq === fetchSeq) loading.value = false
   }
 }
 
 async function handleDelete(row: SponsorSummary) {
   if (!confirm(`确定删除自建出口 "${row.name}"？`)) return
-  await deleteSponsor(row.id)
-  notify('已删除')
-  fetchSponsors()
+  try {
+    await deleteSponsor(row.id)
+    notify('已删除')
+    fetchSponsors()
+  } catch (e: unknown) {
+    notify('删除失败：' + errMsg(e), 'error')
+  }
 }
 
 function openCreate() {

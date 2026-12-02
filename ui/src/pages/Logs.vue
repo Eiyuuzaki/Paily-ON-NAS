@@ -33,17 +33,25 @@ const fetchPageSize = ref(20)
 const fetchLoading = ref(false)
 const fetchFilter = reactive({ source_id: '' })
 
+// Separate guards for the two tabs: fetch and check logs page independently, and
+// a stale page arriving late would otherwise replace the rows for the page the
+// pager currently shows.
+let fetchLogsSeq = 0
+let checkLogsSeq = 0
+
 async function loadFetchLogs(p = fetchPage.value) {
+  const mySeq = ++fetchLogsSeq
   fetchLoading.value = true
   fetchPage.value = p
   try {
     const params: Record<string, unknown> = { page: p, limit: fetchPageSize.value }
     if (fetchFilter.source_id) params.source_id = fetchFilter.source_id
     const res = await getFetchLogs(params)
+    if (mySeq !== fetchLogsSeq) return
     fetchLogs.value = res.data.data
     fetchTotal.value = res.data.pagination.total
   } finally {
-    fetchLoading.value = false
+    if (mySeq === fetchLogsSeq) fetchLoading.value = false
   }
 }
 
@@ -56,16 +64,18 @@ const checkLoading = ref(false)
 const checkFilter = reactive({ node_id: '' })
 
 async function loadCheckLogs(p = checkPage.value) {
+  const mySeq = ++checkLogsSeq
   checkLoading.value = true
   checkPage.value = p
   try {
     const params: Record<string, unknown> = { page: p, limit: checkPageSize.value }
     if (checkFilter.node_id) params.node_id = checkFilter.node_id
     const res = await getCheckLogs(params)
+    if (mySeq !== checkLogsSeq) return
     checkLogs.value = res.data.data
     checkTotal.value = res.data.pagination.total
   } finally {
-    checkLoading.value = false
+    if (mySeq === checkLogsSeq) checkLoading.value = false
   }
 }
 
@@ -231,6 +241,7 @@ onMounted(() => loadFetchLogs(1))
       v-model="sourceDrawerVisible"
       :source-id="selectedSourceId"
       @open-node="openNode"
+      @deleted="loadFetchLogs(); loadCheckLogs()"
     />
     <NodeDetailDrawer
       v-if="selectedNodeId"

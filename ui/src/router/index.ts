@@ -75,6 +75,11 @@ const routes: RouteRecordRaw[] = [
       },
     ],
   },
+  // Catch-all: without it an unknown path matches nothing and router-view renders
+  // blank - no message, no way back except editing the address by hand. The guard
+  // below sends authenticated users here from anywhere, and this sends them to a
+  // page that exists.
+  { path: '/:pathMatch(.*)*', redirect: '/dashboard' },
 ]
 
 const router = createRouter({

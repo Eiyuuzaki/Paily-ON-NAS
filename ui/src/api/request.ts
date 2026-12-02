@@ -38,6 +38,12 @@ request.interceptors.response.use(
         return request(cfg)
       } catch {
         useAuthStore().logout()
+        // logout() 只清 token，而 router.beforeEach 只在【导航时】生效，
+        // 当前页面不会重新导航 —— 用户会停在原页，所有请求持续 401，
+        // 表现为"数据一直加载不出来"，而不是"登录过期"。
+        if (!window.location.pathname.startsWith('/login')) {
+          window.location.replace('/login')
+        }
         return Promise.reject(error)
       }
     }
