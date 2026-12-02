@@ -305,7 +305,7 @@ func (h *CFHandler) CheckAccount(c *gin.Context) {
 	// 直连 WorkerURL 探测在 SNI 黑名单时代不可信（GFW 封 workers.dev/dpdns.org，
 	// 客户端走 ECH 能通但直连必 RST），只作辅助信号。
 	// 规则本身在 cfhealth 包里：checker 每轮用同一个函数刷新，避免两处口径漂移。
-	health, aliveCnt, totalCnt, err := cfhealth.Compute(h.db.WithContext(c), row.WorkerURL)
+	health, aliveCnt, totalCnt, err := cfhealth.ComputeAccount(h.db.WithContext(c), row.ID, row.WorkerURL)
 	if err != nil {
 		// 空 worker_url 会让 LIKE 变成 '%%'，把整池节点算到这个号头上。
 		response.BadRequest(c, "worker_url is not configured for this account")

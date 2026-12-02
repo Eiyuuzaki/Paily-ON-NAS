@@ -15,21 +15,43 @@ package cfhealth
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/cfquota"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 )
 
 // Account health values stored in cf_accounts.health.
+//
+// The verdict answers one operational question: can this account serve clients
+// right now, and if not, what should the operator do? Four answers, four
+// different actions. The earlier rule was a bare alive/total ratio, which
+// reported "degraded" for a pool that had merely accumulated archived-but-
+// retained dead rows -- and since dead rows are deliberately kept (the unique
+// hash index must keep blocking re-ingestion), that verdict was permanent and
+// carried no information. Measured 2026-11-25: C reported degraded at 254/504
+// while its quota stood at 8% and 24/24 sampled entries completed a real
+// WebSocket upgrade.
 const (
-	OK       = "ok"       // every node in the pool is alive
-	Degraded = "degraded" // some nodes alive
-	Down     = "down"     // pool exists, nothing alive
-	Unknown  = "unknown"  // no nodes in the pool: no evidence either way
+	OK        = "ok"        // enough live entries to serve, quota in hand
+	Degraded  = "degraded"  // live entries exist but fewer than cf_account_min_alive
+	Down      = "down"      // pool exists, nothing alive
+	Exhausted = "exhausted" // pool is fine, the account has spent its daily quota
+	Unknown   = "unknown"   // no nodes in the pool: no evidence either way
 )
+
+// DefaultMinAlive is how many live entries an account needs before it counts
+// as OK. It is an absolute count, not a ratio: the pool's total is inflated by
+// retained dead rows that will never come back, so a ratio measures bookkeeping
+// rather than capacity. 100 sits comfortably above max_distribute (200) once
+// the per-egress cap of 16 is applied, so a pool at or above it can fill a
+// subscription even if a region is thin.
+const DefaultMinAlive = 100
 
 // HostOf pulls the host part of a worker URL for node matching.
 func HostOf(workerURL string) string {
@@ -51,6 +73,19 @@ func HostOf(workerURL string) string {
 // not deployed" and "this account is broken" are different facts, and the panel
 // should not present an unused backup account as a failure.
 func Compute(db *gorm.DB, workerURL string) (health string, alive, total int64, err error) {
+	return ComputeAccount(db, uuid.Nil, workerURL)
+}
+
+// ComputeAccount is Compute plus the account-level facts that the pool alone
+// cannot express. accountID may be uuid.Nil when the caller only has a URL.
+//
+// Quota is checked before the pool: an exhausted account's nodes are all
+// healthy and will still be dropped from distribution (cfquota filters them),
+// so reporting Down or Degraded there would send the operator hunting a fault
+// that is really a spent budget. This mirrors cfquota's own contract, which
+// keeps quota out of node health precisely so a quota blip does not punish
+// healthy nodes.
+func ComputeAccount(db *gorm.DB, accountID uuid.UUID, workerURL string) (health string, alive, total int64, err error) {
 	host := HostOf(workerURL)
 	if host == "" {
 		return "", 0, 0, fmt.Errorf("cfhealth: worker_url has no host")
@@ -71,14 +106,38 @@ func Compute(db *gorm.DB, workerURL string) (health string, alive, total int64, 
 		return "", 0, 0, err
 	}
 
-	switch {
-	case alive == 0:
-		return Down, alive, total, nil
-	case alive < total:
-		return Degraded, alive, total, nil
-	default:
-		return OK, alive, total, nil
+	// Quota first: an exhausted account's nodes are healthy but unfilterable
+	// into a subscription, and calling that "down" sends the operator after the
+	// wrong fault.
+	if accountID != uuid.Nil {
+		if _, spent := cfquota.Exhausted(db)[accountID]; spent {
+			return Exhausted, alive, total, nil
+		}
 	}
+	if alive == 0 {
+		return Down, alive, total, nil
+	}
+	if alive < int64(minAlive(db)) {
+		return Degraded, alive, total, nil
+	}
+	return OK, alive, total, nil
+}
+
+// minAlive reads cf_account_min_alive, falling back to DefaultMinAlive when the
+// row is absent or unreadable. A config-table problem must never make a working
+// account look broken, so every failure path keeps the built-in default.
+func minAlive(db *gorm.DB) int {
+	var row model.Config
+	if err := db.First(&row, "key = ?", "cf_account_min_alive").Error; err != nil {
+		return DefaultMinAlive
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(row.Value))
+	if err != nil || n < 0 {
+		log.Warn().Str("key", "cf_account_min_alive").Str("value", row.Value).
+			Msg("cfhealth: invalid int config; using default")
+		return DefaultMinAlive
+	}
+	return n
 }
 
 // RefreshAll recomputes health for every account in one pass.
@@ -95,7 +154,7 @@ func RefreshAll(ctx context.Context, db *gorm.DB) (int, error) {
 	now := time.Now()
 	updated := 0
 	for _, a := range accounts {
-		health, _, _, err := Compute(db.WithContext(ctx), a.WorkerURL)
+		health, _, _, err := ComputeAccount(db.WithContext(ctx), a.ID, a.WorkerURL)
 		if err != nil {
 			// An empty worker_url is a configuration gap, not a cycle failure:
 			// log it and keep refreshing the remaining accounts.

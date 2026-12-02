@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cfquota"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/config"
@@ -17,6 +19,29 @@ import (
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 )
+
+// defaultMaxStaleHours is how old a node's own last DIRECT check may be before
+// it stops being distributed. 12h is three times the alive-check window
+// (node_alive_check_window_minutes default 240m), so a node that the rotation
+// simply has not reached yet is never confused with one that stopped working.
+const defaultMaxStaleHours = 12
+
+// readConfigInt returns the integer stored under key, or fallback when the row
+// is absent or unparsable. A config-table hiccup must never empty the pool, so
+// every failure path falls back to the built-in default.
+func readConfigInt(db *gorm.DB, key string, fallback int) int {
+	var row model.Config
+	if err := db.First(&row, "key = ?", key).Error; err != nil {
+		return fallback
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(row.Value))
+	if err != nil || n < 0 {
+		log.Warn().Str("key", key).Str("value", row.Value).
+			Msg("cache: invalid int config; using default")
+		return fallback
+	}
+	return n
+}
 
 // Rebuild reads alive nodes from db, partitions them by checker tag, and
 // atomically replaces the per-tag and global sub-caches inside c.
@@ -34,6 +59,36 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	var nodes []model.Node
 	if err := db.WithContext(ctx).Where("alive = ?", true).Find(&nodes).Error; err != nil {
 		return err
+	}
+	// A1b. Freshness gate.
+	//
+	// nodes.alive is only rewritten when a node is actually probed, and
+	// representative probing deliberately skips most members of a large
+	// shared-egress group (checker.batchAliveDecision). A member that stops
+	// being picked therefore keeps the verdict of its last check forever --
+	// together with the score, grade and latency snapshot taken then.
+	// Measured 2026-11-25: 61 of 256 alive CF entries had not been checked for
+	// over 12h; two of them still carried grade=S and score 0.86 while the
+	// endpoint answered an Akamai 400 and could no longer reach the Worker at
+	// all. Silence is not evidence of death, but it is evidence of absence, so
+	// a node stays in distribution only while its own measurement is young
+	// enough to still describe it. Nodes never probed are kept: a fresh ingest
+	// has no evidence yet and the checker picks it up shortly. 0 disables it.
+	if maxStaleHours := readConfigInt(db, "node_max_stale_hours", defaultMaxStaleHours); maxStaleHours > 0 {
+		cutoff := time.Now().Add(-time.Duration(maxStaleHours) * time.Hour)
+		kept := nodes[:0]
+		for i := range nodes {
+			if t := nodes[i].LastDirectCheckAt; t != nil && t.Before(cutoff) {
+				continue
+			}
+			kept = append(kept, nodes[i])
+		}
+		if dropped := len(nodes) - len(kept); dropped > 0 {
+			log.Info().Int("dropped", dropped).Int("kept", len(kept)).
+				Int("max_stale_hours", maxStaleHours).
+				Msg("cache: stale nodes excluded from distribution")
+		}
+		nodes = kept
 	}
 	if len(nodes) == 0 {
 		c.swap(map[string]*tagSubCache{"": {

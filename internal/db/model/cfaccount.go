@@ -21,7 +21,7 @@ type CFAccount struct {
 	UUID        string     `gorm:"" json:"uuid"`      // vless uuid
 	RepoURL     string     `gorm:"" json:"repo_url"`  // GitHub repo (activation)
 	Enabled     bool       `gorm:"not null;default:true" json:"enabled"`
-	Health      string     `gorm:"not null;default:unknown" json:"health"` // ok | degraded | down | unknown
+	Health      string     `gorm:"not null;default:unknown" json:"health"` // ok | degraded | down | exhausted | unknown
 	LastCheckAt *time.Time `gorm:"" json:"last_check_at"`
 	Note        string     `gorm:"" json:"note"`
 	CreatedAt   time.Time  `json:"created_at"`
