@@ -56,6 +56,105 @@ func SetPerEgressCap(n int) {
 	perEgressCap.Store(int32(n))
 }
 
+// otherMinScore is a quality floor for third-party (non-CF) exits only.
+//
+// The per-region count caps bound HOW MANY exits ship but say nothing about how
+// good they are: region_other_max=16 means "take the best 16 there are", so a
+// region whose whole non-CF pool is weak still ships 16 weak exits. Measured
+// 2026-11-26: SG had 16 of 16 non-CF entries below score 0.85 (median 0.645,
+// 373ms) while its CF half was fine; DE/NL shipped p90 latencies of 3.7s/1.9s.
+// A floor is what removes that tail — dropping SG to the entries that clear the
+// bar took it to 8 entries at median 0.920/86ms.
+//
+// CF nodes are deliberately exempt: they all hang off one Worker, so when the
+// Worker degrades every CF score falls together and a shared floor would evict
+// the entire CF half of the pool at once. 0 disables the floor.
+var otherMinScore atomic.Uint64
+
+// DefaultOtherMinScore is the third-party exit floor (0..1 score).
+const DefaultOtherMinScore = 0.70
+
+// fallbackMin is the score a region's BEST third-party entry must reach for the
+// keep-one fallback to apply. The fallback exists so a region with an
+// unremarkable pool still offers something instead of vanishing, but a region
+// whose best entry is near-zero offers nothing usable: on 2026-11-26 the
+// fallback alone kept EE at 0.061, PL at 0.114 and ES at 0.223, which a client
+// can only ever fail to connect to. Below this bar the region is dropped whole.
+var fallbackMin atomic.Uint64
+
+// DefaultOtherFallbackMin is the minimum best-score for keeping a fallback node.
+const DefaultOtherFallbackMin = 0.35
+
+func init() {
+	otherMinScore.Store(math.Float64bits(DefaultOtherMinScore))
+	fallbackMin.Store(math.Float64bits(DefaultOtherFallbackMin))
+}
+
+// SetOtherFallbackMin updates the fallback bar (0 = always keep one).
+func SetOtherFallbackMin(v float64) {
+	if v < 0 {
+		v = 0
+	}
+	fallbackMin.Store(math.Float64bits(v))
+}
+
+func currentOtherFallbackMin() float64 {
+	return math.Float64frombits(fallbackMin.Load())
+}
+
+// SetOtherMinScore updates the floor (0 = off). Called by the handler after
+// reading dist_other_min_score from the configs table.
+func SetOtherMinScore(v float64) {
+	if v < 0 {
+		v = 0
+	}
+	otherMinScore.Store(math.Float64bits(v))
+}
+
+func currentOtherMinScore() float64 {
+	return math.Float64frombits(otherMinScore.Load())
+}
+
+// applyOtherScoreFloor drops non-CF entries below the floor but never empties a
+// region: when nothing clears the bar it keeps the single best-scoring entry, so
+// a region that only has weak nodes still offers its best instead of vanishing
+// from every subscription (IT's whole pool tops out at 0.588, PL at 0.692).
+//
+// Input order is preserved. Expects xs to be ranked already; the fallback picks
+// by Score regardless of order.
+// keepBest decides whether a class that is entirely below the floor may still
+// contribute its single best entry. Callers pass false once the region already
+// has a survivor from the other class, so a weak self-signed pool cannot pad a
+// region that is already served.
+func applyOtherScoreFloor(xs []*cache.NodeCacheEntry, keepBest bool) []*cache.NodeCacheEntry {
+	min := currentOtherMinScore()
+	if min <= 0 || len(xs) == 0 {
+		return xs
+	}
+	kept := xs[:0]
+	for _, e := range xs {
+		if e.Score >= min {
+			kept = append(kept, e)
+		}
+	}
+	if len(kept) > 0 || !keepBest {
+		return kept
+	}
+	best := xs[0]
+	for _, e := range xs[1:] {
+		if e.Score > best.Score {
+			best = e
+		}
+	}
+	// Even the fallback has a floor: keeping a 0.06 entry advertises a region
+	// the client can never actually use. Nothing kept means the region drops
+	// out of distribution entirely, which is the honest outcome.
+	if minFallback := currentOtherFallbackMin(); minFallback > 0 && best.Score < minFallback {
+		return kept
+	}
+	return append(xs[:0], best)
+}
+
 // egressIdentity collapses nodes that resolve to the same upstream service.
 // Only the "dial a bare IP, present a shared SNI" shape is collapsed: that
 // is the CDN/Worker multi-entry pattern where hundreds of addresses are just

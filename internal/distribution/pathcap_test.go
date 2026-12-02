@@ -1,6 +1,7 @@
 package distribution
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -24,10 +25,32 @@ func pathEntry(t *testing.T, region, server string, port int) *cache.NodeCacheEn
 	return &cache.NodeCacheEntry{ProxyNode: n, Region: region, Server: server, Protocol: "vmess", Score: 0.5}
 }
 
+// disableScoreFloor pins the third-party score floor off for the duration of a
+// test. The fixtures here score 0.5, below the shipped default of 0.70, so
+// leaving the floor on would evict them and the test would measure the floor
+// instead of the cap it is about.
+func disableScoreFloor(t *testing.T) {
+	t.Helper()
+	prev := currentOtherMinScore()
+	SetOtherMinScore(0)
+	t.Cleanup(func() { SetOtherMinScore(prev) })
+}
+
+// disableSameServerDedup isolates the per-path cap tests: they reuse one host on
+// many ports to prove pathMax bounds multiplicity, but (server, region) collapsing
+// would merge those into one entry before pathMax ever sees them.
+func disableSameServerDedup(t *testing.T) {
+	t.Helper()
+	SetSameServerDedup(false)
+	t.Cleanup(func() { SetSameServerDedup(true) })
+}
+
 // One host publishes many ports. Without a per-path cap it can fill a whole
 // region's quota alone, which is how the live pool shipped 208 entries over
 // only 43 distinct paths (2026-11-18). Cap must keep at most `pathMax` per host.
 func TestPathCapKeepsRegionDiverse(t *testing.T) {
+	disableScoreFloor(t)
+	disableSameServerDedup(t)
 	var cands []*cache.NodeCacheEntry
 	for port := 10000; port < 10010; port++ {
 		cands = append(cands, pathEntry(t, "IT", "10.0.0.1", port))
@@ -50,6 +73,8 @@ func TestPathCapKeepsRegionDiverse(t *testing.T) {
 
 // pathMax <= 0 keeps the old behaviour, so the knob is safe to disable.
 func TestPathCapDisabled(t *testing.T) {
+	disableScoreFloor(t)
+	disableSameServerDedup(t)
 	var cands []*cache.NodeCacheEntry
 	for port := 10000; port < 10005; port++ {
 		cands = append(cands, pathEntry(t, "IT", "10.0.0.1", port))
@@ -57,5 +82,248 @@ func TestPathCapDisabled(t *testing.T) {
 	got := SelectRegionQuota(cands, 4, 16, 0, true, false, "short")
 	if len(got) != 5 {
 		t.Fatalf("cap disabled should keep all 5 entries, got %d", len(got))
+	}
+}
+
+// The floor exists because the count caps bound quantity, not quality: without
+// it a region whose entire non-CF pool is weak still fills its quota. Snapshot
+// 2026-11-26 had SG shipping 16/16 sub-0.85 entries (median 0.645, 373ms).
+func TestOtherScoreFloorDropsWeakEntries(t *testing.T) {
+	var cands []*cache.NodeCacheEntry
+	for i := 0; i < 6; i++ {
+		e := pathEntry(t, "SG", "10.1.0.1", 20000+i)
+		e.Score = 0.40
+		cands = append(cands, e)
+	}
+	for i := 0; i < 3; i++ {
+		e := pathEntry(t, "SG", "10.1.0.2", 21000+i)
+		e.Score = 0.90
+		cands = append(cands, e)
+	}
+	SetOtherMinScore(0.70)
+	t.Cleanup(func() { SetOtherMinScore(DefaultOtherMinScore) })
+
+	got := SelectRegionQuota(cands, 4, 16, 0, true, false, "short")
+	for _, s := range got {
+		if s.Entry.Score < 0.70 {
+			t.Errorf("entry with score %.2f passed a 0.70 floor", s.Entry.Score)
+		}
+	}
+	if len(got) == 0 {
+		t.Fatal("floor must not empty a region that has passing entries")
+	}
+}
+
+// A region whose whole pool is below the floor must still ship its single best
+// node: IT tops out at 0.588 and PL at 0.692 on the live pool, and a region
+// disappearing from every subscription is a worse outcome than one weak exit.
+func TestOtherScoreFloorKeepsBestWhenAllBelow(t *testing.T) {
+	var cands []*cache.NodeCacheEntry
+	scores := []float64{0.31, 0.58, 0.44}
+	for i, sc := range scores {
+		e := pathEntry(t, "IT", "10.2.0.1", 22000+i)
+		e.Score = sc
+		cands = append(cands, e)
+	}
+	SetOtherMinScore(0.70)
+	t.Cleanup(func() { SetOtherMinScore(DefaultOtherMinScore) })
+
+	got := SelectRegionQuota(cands, 4, 16, 0, true, false, "short")
+	if len(got) != 1 {
+		t.Fatalf("want exactly 1 fallback entry, got %d", len(got))
+	}
+	if got[0].Entry.Score != 0.58 {
+		t.Errorf("fallback must keep the best-scoring entry (0.58), got %.2f", got[0].Entry.Score)
+	}
+}
+
+// CF entries are exempt: they share one Worker, so when it degrades every CF
+// score falls together and a shared floor would evict the whole CF half.
+func TestOtherScoreFloorLeavesCFAlone(t *testing.T) {
+	var cands []*cache.NodeCacheEntry
+	for i := 0; i < 3; i++ {
+		raw := map[string]any{
+			"name":       fmt.Sprintf("CF-HK-%02d", i),
+			"type":       "vmess",
+			"server":     "10.3.0.1",
+			"port":       24000 + i,
+			"uuid":       fmt.Sprintf("00000000-0000-0000-0000-%012d", 24000+i),
+			"servername": "example.test",
+		}
+		n, err := node.New(raw)
+		if err != nil {
+			t.Fatalf("node.New: %v", err)
+		}
+		// Raw must carry the clash JSON: isCFNode reads the name out of it, not
+		// out of ProxyNode, so leaving it empty silently reclassifies these as
+		// third-party exits and the floor eats them.
+		b, _ := json.Marshal(n.ClashMap())
+		cands = append(cands, &cache.NodeCacheEntry{
+			ProxyNode: n, Raw: string(b), Region: "HK", Server: "10.3.0.1",
+			Protocol: "vmess", Score: 0.20,
+		})
+	}
+	SetOtherMinScore(0.70)
+	t.Cleanup(func() { SetOtherMinScore(DefaultOtherMinScore) })
+
+	got := SelectRegionQuota(cands, 4, 16, 0, true, false, "short")
+	if len(got) != 3 {
+		t.Fatalf("CF entries must bypass the third-party floor, got %d of 3", len(got))
+	}
+}
+
+// The keep-one fallback has its own floor. A region whose best entry is ~0 is
+// not worth advertising: EE sat at 0.061 and PL at 0.114 on 2026-11-26, and a
+// client can only ever fail against those. Such a region must drop out whole.
+func TestOtherFallbackDropsHopelessRegion(t *testing.T) {
+	SetOtherMinScore(0.70)
+	SetOtherFallbackMin(0.35)
+	t.Cleanup(func() {
+		SetOtherMinScore(DefaultOtherMinScore)
+		SetOtherFallbackMin(DefaultOtherFallbackMin)
+	})
+	e := pathEntry(t, "EE", "10.4.0.1", 30000)
+	e.Score = 0.061
+	got := SelectRegionQuota([]*cache.NodeCacheEntry{e}, 4, 16, 0, true, false, "short")
+	if len(got) != 0 {
+		t.Fatalf("region whose best entry is 0.061 must not ship, got %d", len(got))
+	}
+}
+
+// Just above the fallback bar the region keeps its single best entry.
+func TestOtherFallbackKeepsRegionAboveBar(t *testing.T) {
+	SetOtherMinScore(0.70)
+	SetOtherFallbackMin(0.35)
+	t.Cleanup(func() {
+		SetOtherMinScore(DefaultOtherMinScore)
+		SetOtherFallbackMin(DefaultOtherFallbackMin)
+	})
+	e := pathEntry(t, "DE", "10.5.0.1", 31000)
+	e.Score = 0.42
+	got := SelectRegionQuota([]*cache.NodeCacheEntry{e}, 4, 16, 0, true, false, "short")
+	if len(got) != 1 {
+		t.Fatalf("region above the fallback bar should keep 1 entry, got %d", len(got))
+	}
+}
+
+// An airport that publishes the same machine on 443 and a spare 8443 is one
+// exit, not two: the twin costs a client url-test probe and shows the subscriber
+// a duplicate region. 443 must be the survivor because it is the port every
+// client dials by default.
+func TestDedupeSameServerPrefers443(t *testing.T) {
+	disableScoreFloor(t)
+	mk := func(port int, ms int) *cache.NodeCacheEntry {
+		e := pathEntry(t, "VN", "14.225.71.128", port)
+		e.EffLatencyMs = ms
+		return e
+	}
+	fast8443 := mk(8443, 100)
+	slow443 := mk(443, 200)
+
+	got := dedupeSameServer([]*cache.NodeCacheEntry{fast8443, slow443})
+	if len(got) != 1 {
+		t.Fatalf("want 1 survivor, got %d", len(got))
+	}
+	if p, _ := entryPort(got[0]); p != 443 {
+		t.Errorf("443 must survive even when the spare port is faster, got %d", p)
+	}
+}
+
+// A multi-egress relay exposes several ports that land in different countries.
+// Those are four real exits and collapsing them would throw away coverage.
+func TestDedupeSameServerKeepsDistinctRegions(t *testing.T) {
+	disableScoreFloor(t)
+	var cands []*cache.NodeCacheEntry
+	for i, region := range []string{"SG", "JP", "US", "HK"} {
+		e := pathEntry(t, region, "ptxlv6-02.78778m.cn", 54258+i)
+		cands = append(cands, e)
+	}
+	got := dedupeSameServer(cands)
+	if len(got) != 4 {
+		t.Fatalf("four regions on one host must all survive, got %d", len(got))
+	}
+}
+
+// With no 443 in the group the faster dial wins.
+func TestDedupeSameServerFallsBackToLatency(t *testing.T) {
+	disableScoreFloor(t)
+	slow := pathEntry(t, "RU", "201.34.129.176", 8443)
+	slow.EffLatencyMs = 350
+	fast := pathEntry(t, "RU", "201.34.129.176", 9001)
+	fast.EffLatencyMs = 120
+
+	got := dedupeSameServer([]*cache.NodeCacheEntry{slow, fast})
+	if len(got) != 1 {
+		t.Fatalf("want 1 survivor, got %d", len(got))
+	}
+	if p, _ := entryPort(got[0]); p != 9001 {
+		t.Errorf("lower-latency port should win when neither is 443, got %d", p)
+	}
+}
+
+// bucketEntry builds one entry for the region-quota bucket tests. Raw must carry
+// the clash JSON because isCFNode and isSkipCert both read from it; a CF name
+// routes the entry to the CF bucket, skip-cert-verify to the self-signed one,
+// anything else to the secure bucket.
+func bucketEntry(t *testing.T, name, server string, skipCert bool, score float64) *cache.NodeCacheEntry {
+	t.Helper()
+	raw := map[string]any{
+		"name": name, "type": "vmess", "server": server, "port": 443,
+		"uuid": "00000000-0000-0000-0000-000000000001",
+	}
+	if skipCert {
+		raw["skip-cert-verify"] = true
+	}
+	n, err := node.New(raw)
+	if err != nil {
+		t.Fatalf("node.New: %v", err)
+	}
+	b, _ := json.Marshal(n.ClashMap())
+	return &cache.NodeCacheEntry{ProxyNode: n, Raw: string(b), Region: "HK", Server: server, Protocol: "vmess", Score: score}
+}
+
+// A region whose only survivor is CF must not be padded with sub-floor
+// self-signed nodes. The gate was scoped to the secure bucket alone, so a
+// region with healthy CF entries and no secure ones still shipped weak
+// skip-cert exits (2026-12-02).
+func TestSelfSignedTopupBlockedWhenCFSurvives(t *testing.T) {
+	SetOtherMinScore(0.70)
+	SetOtherFallbackMin(0.35)
+	t.Cleanup(func() {
+		SetOtherMinScore(DefaultOtherMinScore)
+		SetOtherFallbackMin(DefaultOtherFallbackMin)
+	})
+	cands := []*cache.NodeCacheEntry{
+		bucketEntry(t, "CF-HK-01", "10.6.0.1", false, 0.90),
+		bucketEntry(t, "secure-HK", "10.6.0.2", false, 0.50),
+		bucketEntry(t, "skip-HK", "10.6.0.3", true, 0.50),
+	}
+	got := SelectRegionQuota(cands, 4, 16, 0, true, false, "short")
+	var shipped []string
+	for _, s := range got {
+		shipped = append(shipped, s.Entry.Server)
+	}
+	if len(shipped) != 1 || shipped[0] != "10.6.0.1" {
+		t.Fatalf("only the CF survivor may ship when secure and self-signed are sub-floor, got %v", shipped)
+	}
+}
+
+// Under dist_selfsigned_fallback=none the self-signed bucket never ships, so it
+// cannot count as the region's survivor. Counting it stripped the secure bucket
+// of its keep-one fallback and emptied regions that had a usable secure exit.
+func TestNoneFallbackKeepsSecureKeepOne(t *testing.T) {
+	SetOtherMinScore(0.70)
+	SetOtherFallbackMin(0.35)
+	t.Cleanup(func() {
+		SetOtherMinScore(DefaultOtherMinScore)
+		SetOtherFallbackMin(DefaultOtherFallbackMin)
+	})
+	cands := []*cache.NodeCacheEntry{
+		bucketEntry(t, "secure-HK", "10.7.0.1", false, 0.50), // above fallback bar, below floor
+		bucketEntry(t, "skip-HK", "10.7.0.2", true, 0.90),    // would ship, but fallback is none
+	}
+	got := SelectRegionQuota(cands, 4, 16, 0, true, false, "none")
+	if len(got) != 1 || got[0].Entry.Server != "10.7.0.1" {
+		t.Fatalf("none mode must keep the secure fallback entry and drop self-signed, got %d entries", len(got))
 	}
 }

@@ -38,9 +38,13 @@ var DefaultConfigs = map[string]string{
 	// Grade bands. Tuned 2026-11-17 against 844 live CF nodes after the probing
 	// fix flattened the pool: S top ~0.5%, A ~2.7%, B ~32%, C ~56%.
 	"grade_s_min": "0.85",
-	"grade_a_min": "0.78",
-	"grade_b_min": "0.60",
-	"grade_c_min": "0.35",
+	// Throughput measurement (paily-core -bench) is limited to these grades.
+	// Measuring every in-use entry left 52 of 2614 rows measured, 18 of them on
+	// C-grade nodes; "all" restores the unfiltered sweep.
+	"bench_grades": "S",
+	"grade_a_min":  "0.78",
+	"grade_b_min":  "0.60",
+	"grade_c_min":  "0.35",
 	// Effective latency, kept as a display figure only:
 	//   eff = latency + jitter_weight*jitter + fail_share*fail_cost_ms
 	// 2x jitter approximates the 97.5th percentile ("delay on a bad moment");
@@ -49,6 +53,8 @@ var DefaultConfigs = map[string]string{
 	"grade_jitter_weight":             "2.0",
 	"grade_fail_cost_ms":              "3000",
 	"node_alive_check_window_minutes": "240",
+	"node_max_stale_hours":            "12",
+	"cf_account_min_alive":            "100",
 	"check_run_history_days":          "7",
 	"cleanup_interval_minutes":        "30",
 	"default_sponsor_text":            "",
@@ -112,9 +118,14 @@ var DefaultConfigs = map[string]string{
 	// this table would look editable and change nothing.
 	"check_urgent_ids": "",
 	// ── Distribution rules (editable in the UI) ─────────────────────────
-	"cf_per_worker_max":          "4",
-	"region_other_max":           "16",
-	"dist_per_path_max":          "2",
+	"cf_per_worker_max":       "4",
+	"region_other_max":        "16",
+	"dist_per_path_max":       "2",
+	"dist_other_min_score":    "0.70",
+	"dist_other_fallback_min": "0.35",
+	// Collapse the same host+region published on two ports (443 plus a spare
+	// 8443) into one exit. 0 restores dist_per_path_max as the only bound.
+	"dist_dedupe_same_server":    "1",
 	"dist_allow_paid_selfsigned": "1",
 	"dist_allow_plaintext":       "0",
 	// 1 = only ship endpoints that publish an A record (v4-only audiences).
