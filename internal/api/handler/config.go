@@ -37,6 +37,13 @@ var numericConfigRules = []struct {
 	{"node_exhausted_archive_hours", true},
 	{"node_never_alive_min_checks", true},
 	{"node_exhausted_min_checks", true},
+	// 0 disables the stale-node gate; the other two are counts, where 0 is a
+	// meaningful (if useless) threshold. All three feed integer readers that
+	// would otherwise fall back to a default on a negative or unparsable value
+	// without telling the operator.
+	{"node_max_stale_hours", true},
+	{"cf_account_min_alive", true},
+	{"cf_per_worker_max", false},
 }
 
 // validateNumericConfigs rejects unparsable, negative, or (where required)

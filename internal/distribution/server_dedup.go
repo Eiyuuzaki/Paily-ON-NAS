@@ -56,8 +56,14 @@ func dedupeKey(e *cache.NodeCacheEntry) string {
 }
 
 // preferEntry reports whether candidate should replace current as the survivor
-// of a (server, region) group: 443 wins, then lower latency, then higher score.
+// of a (server, region) group. Source priority decides first: a paid 8443 is a
+// better exit than a free 443 on the same host, and the dedupe exists to drop
+// the host's spare dial, not to trade the user down. Within one priority 443
+// wins, then lower latency, then higher score.
 func preferEntry(candidate, current *cache.NodeCacheEntry) bool {
+	if candidate.SourcePriority != current.SourcePriority {
+		return candidate.SourcePriority > current.SourcePriority
+	}
 	cp, cok := entryPort(candidate)
 	pp, pok := entryPort(current)
 	if cok && pok && cp != pp {

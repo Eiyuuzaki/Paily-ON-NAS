@@ -1,6 +1,6 @@
 # AGENTS.md — paily 后端业务规则
 
-> 作用域：paily-core-fork/ 与 src/paily-frontend/。根 AGENTS.md 的禁令同样适用，本文件只补后端业务与并发实现规则。
+> 作用域：paily-core-fork/（前端在其 ui/）。根 AGENTS.md 的禁令同样适用，本文件只补后端业务与并发实现规则。
 
 ## 4. 业务约定
 
