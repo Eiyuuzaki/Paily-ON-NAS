@@ -327,3 +327,20 @@ func TestNoneFallbackKeepsSecureKeepOne(t *testing.T) {
 		t.Fatalf("none mode must keep the secure fallback entry and drop self-signed, got %d entries", len(got))
 	}
 }
+
+// Source priority outranks the port. A paid source's spare 8443 is a better
+// exit than a free source's 443 on the same host; the dedupe exists to drop a
+// host's duplicate dial, not to trade the subscriber down. Before 2026-12-02
+// 443 won unconditionally and a priority-2 / 0.95 entry lost to priority-0 / 0.75.
+func TestDedupeSameServerSourcePriorityBeats443(t *testing.T) {
+	paid8443 := pathEntry(t, "VN", "14.225.71.128", 8443)
+	paid8443.SourcePriority = 2
+	paid8443.Score = 0.95
+	free443 := pathEntry(t, "VN", "14.225.71.128", 443)
+	free443.SourcePriority = 0
+	free443.Score = 0.75
+	got := dedupeSameServer([]*cache.NodeCacheEntry{free443, paid8443})
+	if len(got) != 1 || got[0].SourcePriority != 2 {
+		t.Fatalf("the paid entry must survive regardless of port, got %+v", got)
+	}
+}
