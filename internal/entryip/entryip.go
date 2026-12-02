@@ -31,12 +31,26 @@ import (
 )
 
 // coloRegion maps a CF edge colo to an ISO region code.
+// A colo missing from this table makes RegionForColo return "", which makes
+// overrideCFRegionFromEntryColo silently skip the node — so the label falls back
+// to GeoIP instead of the measured edge. 13.233.229.128 (BOM, Mumbai) was only
+// labelled IN by luck that way on 2026-11-26; the colo itself was right.
 var coloRegion = map[string]string{
 	"HKG": "HK", "NRT": "JP", "KIX": "JP", "ICN": "KR", "SIN": "SG",
-	"LAX": "US", "SJC": "US", "SEA": "US", "ORD": "US", "DFW": "US",
-	"IAD": "US", "EWR": "US", "ATL": "US", "MIA": "US",
-	"LHR": "GB", "FRA": "DE", "AMS": "NL", "CDG": "FR", "SYD": "AU",
 	"TPE": "TW", "KHH": "TW", "BKK": "TH", "KUL": "MY", "SGN": "VN", "MNL": "PH",
+	"HAN": "VN", "CGK": "ID", "DAC": "BD", "CMB": "LK",
+	"BOM": "IN", "DEL": "IN", "MAA": "IN", "BLR": "IN", "CCU": "IN", "HYD": "IN",
+	"LAX": "US", "SJC": "US", "SEA": "US", "ORD": "US", "DFW": "US",
+	"IAD": "US", "EWR": "US", "ATL": "US", "MIA": "US", "SLC": "US",
+	"PHX": "US", "DEN": "US", "PDX": "US", "BOS": "US", "MSP": "US",
+	"YYZ": "CA", "YVR": "CA", "YUL": "CA",
+	"LHR": "GB", "MAN": "GB", "FRA": "DE", "AMS": "NL", "CDG": "FR",
+	"MAD": "ES", "MXP": "IT", "WAW": "PL", "ARN": "SE", "HEL": "FI",
+	"VIE": "AT", "ZRH": "CH", "DUB": "IE", "BRU": "BE", "IST": "TR",
+	"SYD": "AU", "MEL": "AU", "AKL": "NZ",
+	"GRU": "BR", "GIG": "BR", "EZE": "AR", "SCL": "CL", "BOG": "CO",
+	"MEX": "MX", "JNB": "ZA", "CPT": "ZA", "LOS": "NG", "NBO": "KE",
+	"DXB": "AE", "TLV": "IL", "CAI": "EG",
 }
 
 // RegionForColo converts a colo code to a region code ("" when unknown).

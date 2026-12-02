@@ -1,0 +1,255 @@
+package entryip
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rs/zerolog/log"
+	"gorm.io/gorm"
+)
+
+// Cloudflare suffixes cf-ray with the IATA code of the colo that answered
+// (…-HKG). For a Worker entry that colo is also where the egress leaves, so the
+// suffix is the node's real exit location.
+//
+// traceColo (entryip.go) covers plain anycast entries: it dials port 443 with
+// SNI cp.cloudflare.com and reads colo= from /cdn-cgi/trace. That does NOT work
+// for the self-built relay entries, which listen on their own ports (17001,
+// 22070, 5557 …) and only forward a WebSocket upgrade for our own hostname —
+// port 443 on those hosts is closed. ProbeColos therefore speaks the node's own
+// endpoint: its port, its SNI, and the upgrade headers.
+//
+// Why this exists at all: on 2026-11-26 a batch of Asian entries was labelled
+// correctly only because a one-off script had refreshed entry_ips by hand an
+// hour earlier. Nothing kept it fresh, so the labels would have drifted back to
+// describing where each entry USED to land (2026-11-17: four of twelve mapped
+// entries had moved HKG→LAX).
+const (
+	probeConcurrency   = 8 // DB pool is 6 connections; more just queues
+	probeTimeout       = 10 * time.Second
+	probeTotalBudget   = 10 * time.Minute
+	probeUpsertTimeout = 5 * time.Second
+)
+
+// ProbeOptions configures ProbeColos.
+type ProbeOptions struct {
+	// Limit caps how many endpoints are probed in one run; 0 means no cap.
+	Limit int
+}
+
+type coloEndpoint struct {
+	IP   string
+	Port int
+	SNI  string
+	Path string
+}
+
+// ProbeColos re-measures entry_ips.colo for every alive CF endpoint and
+// returns how many rows it updated.
+//
+// Call it from a background goroutine, never from a request path: a sweep over
+// the whole pool takes minutes, and an earlier inline version inside the
+// checker's PostResults stretched one cycle to 41 minutes (2026-11-26).
+func ProbeColos(ctx context.Context, db *gorm.DB, opt ProbeOptions) (updated int, err error) {
+	// Whitelist on the CF- name prefix: only Worker entries have
+	// entry-colo == exit-region. Stamping a colo onto a plain relay would
+	// relabel it as a Cloudflare edge it is not.
+	//
+	// Every alive CF endpoint, every run — deliberately not filtered by
+	// entry_ips.measured_at. RefreshPassive rewrites that column for every entry
+	// that has traffic (558 of 2789 rows in ten minutes on 2026-11-26), so an
+	// entry we actively use always looks "fresh" and a staleness filter would
+	// never re-probe exactly the entries whose colo can drift. The ticker is the
+	// schedule; the sweep is cheap and runs off the request path.
+	q := `
+SELECT DISTINCT n.server AS ip,
+       n.port AS port,
+       coalesce(nullif(n.raw::jsonb->>'servername',''), nullif(n.raw::jsonb->>'sni','')) AS sni,
+       coalesce(nullif(n.raw::jsonb->'ws-opts'->>'path',''), '/') AS path
+FROM nodes n
+WHERE n.archived_at IS NULL
+  AND n.alive
+  AND coalesce(n.raw::jsonb->>'name','') LIKE 'CF-%'
+ORDER BY 1`
+	var args []any
+	if opt.Limit > 0 {
+		q += " LIMIT ?"
+		args = append(args, opt.Limit)
+	}
+
+	var eps []coloEndpoint
+	if err := db.WithContext(ctx).Raw(q, args...).Scan(&eps).Error; err != nil {
+		return 0, fmt.Errorf("entryip: colo probe target query: %w", err)
+	}
+	if len(eps) == 0 {
+		return 0, nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, probeTotalBudget)
+	defer cancel()
+
+	var (
+		mu      sync.Mutex
+		reasons = map[string]int{}
+		wg      sync.WaitGroup
+		sem     = make(chan struct{}, probeConcurrency)
+		okCount int
+	)
+	for _, ep := range eps {
+		if ep.SNI == "" || ep.Port <= 0 {
+			continue
+		}
+		// entry_ips is keyed by address; a hostname entry has no single colo
+		// (it follows whatever edge DNS hands the caller — our own domain
+		// resolved to SEA from the NAS while the checker's probe got LHR on
+		// 2026-11-26). Writing one would poison the table with a value that is
+		// true for exactly one resolver.
+		if net.ParseIP(ep.IP) == nil {
+			mu.Lock()
+			reasons["not-ip"]++
+			mu.Unlock()
+			continue
+		}
+		ep := ep
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			colo, err := probeEndpoint(ctx, ep)
+			if err != nil || colo == "" {
+				mu.Lock()
+				reasons[classify(err)]++
+				mu.Unlock()
+				return
+			}
+			// Only colo is ours: RefreshPassive owns rtt_ms/samples/measured_at
+			// on this row and never touches colo, so writing those columns here
+			// would just fight it.
+			uctx, ucancel := context.WithTimeout(context.WithoutCancel(ctx), probeUpsertTimeout)
+			defer ucancel()
+			if err := db.WithContext(uctx).Exec(`
+INSERT INTO entry_ips (ip, colo, rtt_ms, success_rate, samples, source, measured_at)
+VALUES (?, ?, 0, 0, 0, 'colo_probe', now())
+ON CONFLICT (ip) DO UPDATE SET colo = EXCLUDED.colo`, ep.IP, colo).Error; err != nil {
+				mu.Lock()
+				reasons["upsert"]++
+				mu.Unlock()
+				return
+			}
+			mu.Lock()
+			okCount++
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+
+	ev := log.Info().Int("targets", len(eps)).Int("updated", okCount)
+	for r, n := range reasons {
+		ev = ev.Str("skip_"+r, fmt.Sprint(n))
+	}
+	ev.Msg("entryip: colo probe finished")
+	return okCount, nil
+}
+
+func classify(err error) string {
+	if err == nil {
+		return "empty"
+	}
+	if errorsIsTimeout(err) {
+		return "timeout"
+	}
+	s := err.Error()
+	switch {
+	case strings.Contains(s, "no cf-ray"):
+		return "no-cfray"
+	case strings.Contains(s, "certificate"):
+		return "cert"
+	case strings.Contains(s, "refused"):
+		return "refused"
+	}
+	return "other"
+}
+
+func errorsIsTimeout(err error) bool {
+	if err == nil {
+		return false
+	}
+	if e, ok := err.(interface{ Timeout() bool }); ok && e.Timeout() {
+		return true
+	}
+	s := err.Error()
+	return strings.Contains(s, "deadline exceeded") || strings.Contains(s, "Client.Timeout")
+}
+
+// probeEndpoint performs the node's own WS handshake and returns the colo
+// suffix of cf-ray.
+//
+// Certificate verification stays ON: a relay that terminates TLS cannot forge
+// cf-ray for our hostname, so a decrypting middlebox cannot claim to be an edge
+// in whichever colo it likes.
+func probeEndpoint(ctx context.Context, ep coloEndpoint) (string, error) {
+	u, err := url.Parse("https://" + ep.SNI + ep.Path)
+	if err != nil {
+		return "", err
+	}
+	addr := net.JoinHostPort(ep.IP, fmt.Sprint(ep.Port))
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: probeTimeout}).DialContext(ctx, network, addr)
+		},
+		TLSClientConfig:     &tls.Config{ServerName: ep.SNI, MinVersion: tls.VersionTLS12},
+		DisableKeepAlives:   true,
+		TLSHandshakeTimeout: probeTimeout,
+	}
+	defer tr.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: tr,
+		Timeout:   probeTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return "", err
+	}
+	// Many relay entries only proxy the upgrade handshake; a bare GET would be
+	// answered locally and would never reach the edge.
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Sec-WebSocket-Version", "13")
+	req.Header.Set("Sec-WebSocket-Key", base64.StdEncoding.EncodeToString([]byte("paily-coloprobe1")))
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	// Do NOT read resp.Body here. On a 101 the transport hands back the raw
+	// connection as the body, so any read blocks until the peer sends something
+	// — which never comes. That single io.Copy hung every successful probe,
+	// stalled wg.Wait() forever and made the whole sweep report "context
+	// deadline exceeded" (2026-11-26: 96/112 "timeouts", 41-minute cycle).
+	// Headers are all we need; closing the body tears the connection down.
+	defer resp.Body.Close()
+
+	ray := resp.Header.Get("cf-ray")
+	if ray == "" {
+		return "", fmt.Errorf("no cf-ray header (status %d)", resp.StatusCode)
+	}
+	i := strings.LastIndex(ray, "-")
+	if i < 0 || i == len(ray)-1 {
+		return "", fmt.Errorf("unparsable cf-ray %q", ray)
+	}
+	return strings.ToUpper(ray[i+1:]), nil
+}

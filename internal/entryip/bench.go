@@ -138,11 +138,74 @@ func isEntryAddress(s string) bool {
 	return net.ParseIP(s) != nil
 }
 
+// benchGrades returns the node grades eligible for a throughput measurement.
+//
+// Measuring every in-use entry spread the effort far too thin: on 2026-11-27
+// only 52 of 2614 entry rows carried a reading, and 18 of those sat on C-grade
+// nodes that barely ship. Default is S only (score >= grade_s_min), which is
+// 152 entries against a BENCH_LIMIT of 40 -- one full sweep every four runs
+// instead of once per three years. "all" disables the filter.
+func benchGrades(db *gorm.DB) []string {
+	var row struct{ Value string }
+	if err := db.Raw("SELECT value FROM configs WHERE key = 'bench_grades'").Scan(&row).Error; err != nil {
+		return []string{"S"}
+	}
+	v := strings.TrimSpace(row.Value)
+	if strings.EqualFold(v, "all") {
+		return nil
+	}
+	if v == "" {
+		return []string{"S"}
+	}
+	out := make([]string, 0, 4)
+	for _, part := range strings.Split(v, ",") {
+		if g := strings.TrimSpace(strings.ToUpper(part)); g != "" {
+			out = append(out, g)
+		}
+	}
+	if len(out) == 0 {
+		return []string{"S"}
+	}
+	return out
+}
+
+// eligibleBenchEntries returns the entry addresses whose node currently carries
+// one of the eligible grades, or nil when the filter is disabled. Filtering in
+// Go keeps the existing SQL untouched, and GORM's Exec does not expand a
+// []string into an IN list anyway (same trap as checker.gateAICapabilities).
+func eligibleBenchEntries(db *gorm.DB) (map[string]bool, error) {
+	grades := benchGrades(db)
+	if len(grades) == 0 {
+		return nil, nil
+	}
+	ph := strings.TrimSuffix(strings.Repeat("?,", len(grades)), ",")
+	args := make([]any, 0, len(grades))
+	for _, g := range grades {
+		args = append(args, g)
+	}
+	var rows []string
+	q := "SELECT DISTINCT n.server FROM nodes n WHERE n.archived_at IS NULL AND n.alive" +
+		" AND n.server <> '' AND n.grade IN (" + ph + ")"
+	if err := db.Raw(q, args...).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	set := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		set[r] = true
+	}
+	return set, nil
+}
+
 // benchCandidates returns in-use entries first, then the lowest-RTT entries,
 // de-duplicated, capped at limit.
 func benchCandidates(db *gorm.DB, limit int) ([]string, error) {
 	seen := make(map[string]bool, limit)
 	ips := make([]string, 0, limit)
+	// nil means no grade filter (bench_grades=all).
+	allow, err := eligibleBenchEntries(db)
+	if err != nil {
+		return nil, err
+	}
 
 	// Ordered by least-recently-measured, then by the best score behind each
 	// entry. Score alone re-measured the same top slice every run: the fleet has
@@ -166,6 +229,9 @@ func benchCandidates(db *gorm.DB, limit int) ([]string, error) {
 		if !isEntryAddress(ip) || seen[ip] {
 			continue
 		}
+		if allow != nil && !allow[ip] {
+			continue
+		}
 		seen[ip] = true
 		ips = append(ips, ip)
 		if len(ips) >= limit {
@@ -187,6 +253,9 @@ func benchCandidates(db *gorm.DB, limit int) ([]string, error) {
 	}
 	for _, ip := range extra {
 		if !isEntryAddress(ip) || seen[ip] {
+			continue
+		}
+		if allow != nil && !allow[ip] {
 			continue
 		}
 		seen[ip] = true
