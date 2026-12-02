@@ -786,16 +786,21 @@ func groupRegionObservations(probes []regionProbeRow, regions, sources map[uuid.
 }
 
 // regionSourceRank orders exit-region evidence by how directly it observes the
-// exit. native_egress queries the exit IP itself; entry_colo is the measured
-// Cloudflare edge, which for a Worker is also where its sockets leave from;
+// exit. entry_colo outranks native_egress for the one case that matters: a
+// Cloudflare Worker runs at the edge that accepted the connection and its
+// sockets leave from that same edge, so the measured colo IS the exit, while
+// GeoIP of the egress socket is guesswork (CF's 104.x pool is reported as US by
+// every database regardless of colo). Verified 2026-11-26: node 1.162.164.53
+// answered cf-ray …-TPE while native_egress had labelled it CA. entry_colo is
+// only ever produced for CF- prefixed nodes, so nothing else is affected.
 // legacy_egress resolves a country by script without keeping the IP; inbound_mmdb
 // describes the entry and is the weakest claim of all.
 func regionSourceRank(source string) int {
 	switch source {
+	case "entry_colo":
+		return 4
 	case "native_egress":
 		return 3
-	case "entry_colo":
-		return 2
 	case "legacy_egress":
 		return 1
 	default:

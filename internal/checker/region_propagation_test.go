@@ -28,8 +28,14 @@ func TestGroupRegionObservationsMarksConflictingSiblingEvidence(t *testing.T) {
 // A weaker source must never overwrite a stronger one: on 2026-11-22 a single
 // legacy_egress round (script lookup, no egress IP) replaced three consecutive
 // native_egress rounds and relabelled a Hong Kong exit as US.
+//
+// entry_colo outranks native_egress since 2026-11-26: a Cloudflare Worker runs
+// at the edge that accepted the connection, so the measured colo IS the exit,
+// while GeoIP of the egress socket reports Cloudflare's 104.x pool as US (or
+// CA) regardless of colo. Verified on a node whose cf-ray said TPE while
+// native_egress had labelled it CA.
 func TestRegionSourceRankOrdersEvidence(t *testing.T) {
-	order := []string{"native_egress", "entry_colo", "legacy_egress", "inbound_mmdb"}
+	order := []string{"entry_colo", "native_egress", "legacy_egress", "inbound_mmdb"}
 	for i := 1; i < len(order); i++ {
 		if regionSourceRank(order[i-1]) <= regionSourceRank(order[i]) {
 			t.Fatalf("%s should outrank %s", order[i-1], order[i])
@@ -51,7 +57,8 @@ func TestShouldReplaceRegionRejectsWeakerEvidence(t *testing.T) {
 		{"legacy cannot beat native", "native_egress", "legacy_egress", false},
 		{"inbound cannot beat entry colo", "entry_colo", "inbound_mmdb", false},
 		{"legacy cannot beat entry colo", "entry_colo", "legacy_egress", false},
-		{"native beats entry colo", "entry_colo", "native_egress", true},
+		{"native cannot beat entry colo", "entry_colo", "native_egress", false},
+		{"entry colo beats native", "native_egress", "entry_colo", true},
 		{"entry colo beats legacy", "legacy_egress", "entry_colo", true},
 	}
 	for _, c := range cases {
