@@ -71,7 +71,7 @@ async function load() {
 async function saveToken() {
   const tok = tokenDraft.value.trim()
   if (tok.length < 16) {
-    window.dispatchEvent(new CustomEvent('paily-notify', { detail: '令牌至少需要 16 位' }))
+    window.dispatchEvent(new CustomEvent('paily-notify', { detail: { text: '令牌至少需要 16 位', color: 'error' } }))
     return
   }
   saving.value = true
@@ -132,7 +132,7 @@ async function copy(url: string, key: string) {
   if (!ok) {
     // Same global channel Nodes.vue uses; AdminLayout listens and shows the
     // snackbar, so this card needs no notification plumbing of its own.
-    window.dispatchEvent(new CustomEvent('paily-notify', { detail: '复制失败，请手动复制' }))
+    window.dispatchEvent(new CustomEvent('paily-notify', { detail: { text: '复制失败，请手动复制', color: 'error' } }))
     return
   }
   copiedKey.value = key

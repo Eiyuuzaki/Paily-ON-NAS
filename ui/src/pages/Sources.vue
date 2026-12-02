@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, reactive, onMounted, computed } from 'vue'
+import { ref, reactive, onMounted } from 'vue'
 import StatusTag from '../components/StatusTag.vue'
 import ExprEditor from '../components/ExprEditor.vue'
 import SourceDetailDrawer from '../components/SourceDetailDrawer.vue'
@@ -158,7 +158,11 @@ async function handleDelete(row: SourceSummary) {
     snack('已删除')
     fetchSources()
   } catch (e: unknown) {
-    snack('删除失败：' + errMsg(e))
+    // The interceptor already shows the backend's reason in the global
+    // snackbar; a second page-level toast just stacks on top of it. Log the
+    // real error and refresh so a surviving row is not left looking deleted.
+    console.warn('[Sources] delete failed', e)
+    fetchSources()
   }
 }
 

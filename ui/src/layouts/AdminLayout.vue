@@ -41,10 +41,19 @@ function onApiError(e: Event) {
 onMounted(() => window.addEventListener('paily-api-error', onApiError))
 onUnmounted(() => window.removeEventListener('paily-api-error', onApiError))
 
-// 通用成功提示（复制成功等），复用同一 snackbar
+// 通用提示（复制成功等），复用同一 snackbar。detail 可以是字符串，也可以是
+// { text, color }：失败类消息必须带 color: 'error'，否则会以成功样式显示。
 const apiOk = ref<string | null>(null)
+const apiOkColor = ref<'success' | 'error' | 'warning' | 'info'>('success')
 function onApiOk(e: Event) {
-  apiOk.value = (e as CustomEvent).detail || '已完成'
+  const d: any = (e as CustomEvent).detail
+  if (d && typeof d === 'object') {
+    apiOk.value = d.text || '已完成'
+    apiOkColor.value = d.color || 'success'
+  } else {
+    apiOk.value = d || '已完成'
+    apiOkColor.value = 'success'
+  }
   setTimeout(() => (apiOk.value = null), 2500)
 }
 onMounted(() => window.addEventListener('paily-notify', onApiOk))
@@ -193,7 +202,7 @@ const menuItems = [
       <v-btn variant="text" @click="apiError = null">关闭</v-btn>
     </template>
   </v-snackbar>
-  <v-snackbar :model-value="apiOk !== null" :timeout="2500" color="success" location="bottom" rounded="lg" @update:model-value="(v: boolean) => { if (!v) apiOk = null }">
+  <v-snackbar :model-value="apiOk !== null" :timeout="2500" :color="apiOkColor" location="bottom" rounded="lg" @update:model-value="(v: boolean) => { if (!v) apiOk = null }">
     {{ apiOk }}
   </v-snackbar>
 </template>
