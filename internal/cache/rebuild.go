@@ -255,11 +255,15 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	sourcesByNode := make(map[uuid.UUID][]model.Source)
 	sourceIDsByNode := make(map[uuid.UUID][]string)
 	priorityByNode := make(map[uuid.UUID]int)
+	originByNode := make(map[uuid.UUID]string)
 	for _, r := range joinRows {
 		sourcesByNode[r.NodeID] = append(sourcesByNode[r.NodeID], r.Source)
 		sourceIDsByNode[r.NodeID] = append(sourceIDsByNode[r.NodeID], r.Source.ID.String())
 		if r.Source.Priority > priorityByNode[r.NodeID] {
 			priorityByNode[r.NodeID] = r.Source.Priority
+		}
+		if model.OriginRank(r.Source.Origin) > model.OriginRank(originByNode[r.NodeID]) {
+			originByNode[r.NodeID] = r.Source.Origin
 		}
 	}
 
@@ -403,6 +407,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 				SpeedKbps:       dc.SpeedKbps,
 				SourceIDs:       sourceIDsByNode[n.ID],
 				SourcePriority:  priorityByNode[n.ID],
+				Origin:          originByNode[n.ID],
 				ProxyNode:       sharedProxy[n.ID],
 			}
 			entry.SponsorText = sponsorSvc.Match(ctx, nodeEnv)

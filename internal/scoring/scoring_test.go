@@ -58,3 +58,33 @@ func TestAnchorFallback(t *testing.T) {
 		t.Fatalf("zero anchors produced %v", got)
 	}
 }
+
+// The speed anchor decides whether a measured throughput helps or hurts. At the
+// old fixed 163840 kbps (20.48 MB/s) a 1.6 MB/s node earned 0.28 on the speed
+// term and fell below the 0.70 distribution floor, while a 37 KB/s node kept its
+// latency-only score and shipped. These cases pin the anchor to the pool's real
+// scale: 1 MB/s is "good", 40 KB/s must not clear the floor.
+func TestSpeedAnchorSeparatesUsableFromUnusable(t *testing.T) {
+	base := func(kbps int) float64 {
+		r := recs(330, 2, 5)
+		r[0].SpeedKbps = kbps
+		return computeScore(r, 0.7, 0.7, 0.3, 0.55, 0.3, 70, 1500, 400, curveLog)
+	}
+	unmeasured := computeScore(recs(330, 2, 5), 0.7, 0.7, 0.3, 0.55, 0.3, 70, 1500, 400, curveLog)
+	fast := base(8000)   // 1 MB/s
+	usable := base(4800) // 600 KB/s
+	dead := base(320)    // 40 KB/s
+
+	if fast < unmeasured {
+		t.Errorf("1 MB/s scored %.3f, below the latency-only score %.3f", fast, unmeasured)
+	}
+	if !(fast > usable && usable > dead) {
+		t.Errorf("anchor should order by throughput: fast=%.3f usable=%.3f dead=%.3f", fast, usable, dead)
+	}
+	if fast < 0.70 {
+		t.Errorf("1 MB/s scored %.3f, below the 0.70 distribution floor", fast)
+	}
+	if dead >= 0.70 {
+		t.Errorf("40 KB/s scored %.3f, at or above the 0.70 distribution floor", dead)
+	}
+}

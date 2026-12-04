@@ -148,6 +148,7 @@ var coloRegion = map[string]string{
 	"IAD": "US", "EWR": "US", "ATL": "US", "MIA": "US",
 	"LHR": "GB", "FRA": "DE", "AMS": "NL", "CDG": "FR", "SYD": "AU",
 	"TPE": "TW", "KHH": "TW", "BKK": "TH", "KUL": "MY", "SGN": "VN", "MNL": "PH",
+	"MFM": "MO", // Macau: the edge code is the airport IATA, not a country prefix
 }
 
 // Measured entry colo lives in the entry_ips table (filled by core's passive

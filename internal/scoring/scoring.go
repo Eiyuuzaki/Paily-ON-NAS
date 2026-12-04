@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
@@ -18,14 +19,37 @@ import (
 
 // Normalisation reference constants.
 //
-// maxSpeedKbps stays fixed (163840kbps = 20MB/s). The latency/jitter anchors are
-// configurable because the right anchor depends on how the checker measures:
-// while every sample paid a fresh tunnel handshake the pool sat at 2.0-2.6s, so
-// 3000ms was a sane anchor; once probes reuse a connection the same nodes read
-// 300-500ms, and keeping 3000ms would put nearly everything at grade A.
+// The latency/jitter anchors are configurable because the right anchor depends
+// on how the checker measures: while every sample paid a fresh tunnel handshake
+// the pool sat at 2.0-2.6s, so 3000ms was a sane anchor; once probes reuse a
+// connection the same nodes read 300-500ms, and keeping 3000ms would put nearly
+// everything at grade A.
+//
+// defaultSpeedAnchorKbps replaces a hard-coded 163840 (20.48 MB/s). Measured
+// 2026-12-04 against 14 nodes with end-to-end throughput: at that anchor a
+// 1.6 MB/s node earned only 0.28 on the speed term, so good nodes scored below
+// the 0.70 distribution floor while a 37 KB/s node kept its latency-only 0.90.
+// The anchor belongs where the pool actually lives, not an order of magnitude
+// above it.
 const (
-	maxSpeedKbps float64 = 163840
+	defaultSpeedAnchorKbps float64 = 8000 // 1 MB/s earns a full speed term
 )
+
+// speedAnchorKbps is the live anchor, refreshed from score_speed_anchor_kbps.
+// Atomic because loadParams runs on the scoring path while concurrent scorers
+// read it; the distribution package uses the same pattern for its thresholds.
+var speedAnchorKbps atomic.Uint64
+
+func init() {
+	speedAnchorKbps.Store(math.Float64bits(defaultSpeedAnchorKbps))
+}
+
+func currentSpeedAnchorKbps() float64 {
+	if v := math.Float64frombits(speedAnchorKbps.Load()); v > 0 {
+		return v
+	}
+	return defaultSpeedAnchorKbps
+}
 
 // defaultLatencyAnchorMs / defaultJitterAnchorMs are used when the config table
 // has no override. Chosen from the measured warm-connection distribution
@@ -65,6 +89,7 @@ type scoreParams struct {
 	wLatency          float64
 	wStability        float64
 	wSpeed            float64
+	speedAnchorKbps   float64
 	latencyCurveK     float64
 	jitterThresholdMs float64
 	latencyAnchorMs   float64
@@ -340,7 +365,7 @@ func computeScore(
 	// wSpeed=0.55 that silently cut every node's score by 45%.
 	score := qualityScore
 	if speed > 0 {
-		speedX := clamp01(float64(speed) / maxSpeedKbps)
+		speedX := clamp01(float64(speed) / currentSpeedAnchorKbps())
 		scoreSpeed := math.Sqrt(speedX)
 		score = qualityScore*(1.0-wSpeed) + scoreSpeed*wSpeed
 	}
@@ -373,6 +398,7 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 		wLatency:          0.7,
 		wStability:        0.3,
 		wSpeed:            0.55,
+		speedAnchorKbps:   defaultSpeedAnchorKbps,
 		latencyCurveK:     0.3,
 		jitterThresholdMs: 70,
 		latencyAnchorMs:   defaultLatencyAnchorMs,
@@ -390,6 +416,7 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 		"score_weight_latency",
 		"score_weight_stability",
 		"score_weight_speed",
+		"score_speed_anchor_kbps",
 		"score_latency_curve_k",
 		"score_jitter_linear_threshold_ms",
 		"score_max_latency_ms",
@@ -437,6 +464,8 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 				params.wStability = v
 			case "score_weight_speed":
 				params.wSpeed = v
+			case "score_speed_anchor_kbps":
+				params.speedAnchorKbps = v
 			case "score_latency_curve_k":
 				params.latencyCurveK = v
 			case "score_jitter_linear_threshold_ms":
@@ -460,6 +489,8 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 			}
 		}
 	}
+
+	speedAnchorKbps.Store(math.Float64bits(params.speedAnchorKbps))
 
 	s.mu.Lock()
 	s.params = params

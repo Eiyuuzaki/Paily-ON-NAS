@@ -67,6 +67,8 @@ Paily 主服务的配置分为两层：
 | 评分 | `score_weight_latency` | `0.7` | 延迟权重。 |
 | 评分 | `score_weight_stability` | `0.3` | 稳定性权重。 |
 | 评分 | `score_weight_speed` | `0.55` | 有测速数据时的速度混合权重。 |
+| 评分 | `score_speed_anchor_kbps` | `8000` | 拿满速度分所需的单流吞吐（kbps），1 MB/s 为满分基准。 |
+| 测活 | `check_speed_refresh_hours` | `24` | 测速结果的保鲜期；`needs_speed` 只对超过此时长的节点置真，0 表示每轮全测。 |
 | 评分 | `score_latency_curve_k` | `0.3` | 延迟曲线参数。 |
 | 评分 | `score_jitter_linear_threshold_ms` | `200` | 抖动分段阈值，单位毫秒。 |
 | 评分 | `score_max_latency_ms` | `1500` | 延迟归一化锚点；改测量路径后必须同步。 |

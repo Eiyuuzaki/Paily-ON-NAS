@@ -147,6 +147,7 @@ func (h *Handler) Distribute(
 	// them burns the quota without adding redundancy users can perceive.
 	SetPerEgressCap(configInt(h.db, "distribute_per_egress_max", DefaultPerEgressMax))
 	SetOtherMinScore(configFloat(h.db, "dist_other_min_score", DefaultOtherMinScore))
+	SetSelfBuiltMinScore(configFloat(h.db, "dist_selfbuilt_min_score", DefaultSelfBuiltMinScore))
 	SetOtherFallbackMin(configFloat(h.db, "dist_other_fallback_min", DefaultOtherFallbackMin))
 	SetSameServerDedup(configInt(h.db, "dist_dedupe_same_server", 1) != 0)
 	cfPerWorker := configInt(h.db, "cf_per_worker_max", 4)
@@ -217,6 +218,15 @@ func (h *Handler) Distribute(
 	)
 
 	gen := factory.NewGenerator()
+	// Smart balance (C/D ·智能 load-balance groups). Config-gated, default off:
+	// dist_smart_regions="HK" + dist_smart_snis="relay.example.com,dcf1-example.pages.dev".
+	smartRegions := csvSet(configString(h.db, "dist_smart_regions", ""))
+	smartSNIs := csvSet(configString(h.db, "dist_smart_snis", ""))
+	type smartPick struct {
+		name  string
+		score float64
+	}
+	smartBest := make(map[string]smartPick)
 	// Entries are emitted first so every "dialer-proxy" target exists in the
 	// output before the exits that reference it (mihomo resolves by name).
 	for i, name := range entryNames {
@@ -244,6 +254,15 @@ func (h *Handler) Distribute(
 	for i, sn := range selected {
 		unlockFlags := assembleUnlockFlags(sn.Entry, requestedUnlocks, filterMode)
 		name := withV6Tag(originPrefix(sn.Entry), sn.Entry) + " " + naming.Render(c.Request.Context(), sn.Entry, sn.SeqNo, unlockFlags, filterMode, preset, h.db)
+		// Smart balance: keep the best node per (region, account-SNI).
+		if len(smartRegions) > 0 && smartRegions[sn.Entry.Region] {
+			if sni := entrySNI(sn.Entry); sni != "" && smartSNIs[sni] {
+				key := sn.Entry.Region + "|" + sni
+				if cur, seen := smartBest[key]; !seen || sn.Entry.Score > cur.score {
+					smartBest[key] = smartPick{name: name, score: sn.Entry.Score}
+				}
+			}
+		}
 		proxy, err := proxyWithRequiredECH(proxyWithChain(sn.Entry.ProxyNode, chainPlan[i]), proofs[sn.Entry.ID])
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "ECH policy render failed"})
@@ -274,6 +293,19 @@ func (h *Handler) Distribute(
 				rg.PushWithRegion(variant, variantName, sn.Entry.Region)
 			} else {
 				gen.Push(variant, variantName)
+			}
+		}
+	}
+
+	// Register the per-(region,SNI) winners into each region's ·智能 group.
+	if sg, ok := gen.(interface {
+		PushSmart(region, name string)
+	}); ok && len(smartBest) > 0 {
+		for _, code := range sortedKeys(smartRegions) {
+			for _, sni := range sortedKeys(smartSNIs) {
+				if p, found := smartBest[code+"|"+sni]; found {
+					sg.PushSmart(code, p.name)
+				}
 			}
 		}
 	}
@@ -320,13 +352,8 @@ func (h *Handler) Distribute(
 // Returns "" when no source reports a quota (header omitted entirely —
 // a "0B / 0B" display would be noise).
 
-// originRank orders origins from most to least authoritative. A node linked to
-// several sources is labelled with the best one (e.g. a paid-airport node that
-// an aggregator also republishes is still [付费]).
-var originRank = map[string]int{
-	"self-built": 6, "paid-airport": 5, "public-airport": 4,
-	"free-list": 3, "aggregator": 2, "wild": 1,
-}
+// Origin ranking lives in model.OriginRank, shared with the cache: distribution
+// and rebuild must agree on which source is the node's best one.
 
 // originPrefixResolver loads every source origin referenced by entries in ONE
 // query and returns a per-entry labeller.
@@ -383,7 +410,7 @@ func (h *Handler) originPrefixResolver(ctx context.Context, selected []SelectedN
 			if isApex[id] {
 				return "self-built", true
 			}
-			if r := originRank[origin[id]]; r > bestRank {
+			if r := model.OriginRank(origin[id]); r > bestRank {
 				bestRank, best = r, origin[id]
 			}
 		}
@@ -398,7 +425,7 @@ func (h *Handler) originPrefixResolver(ctx context.Context, selected []SelectedN
 			if isApex[id] {
 				return "[CF]"
 			}
-			if r := originRank[origin[id]]; r > bestRank {
+			if r := model.OriginRank(origin[id]); r > bestRank {
 				bestRank, best = r, origin[id]
 			}
 		}

@@ -72,12 +72,18 @@ t = clamp(score_jitter_linear_threshold_ms / 1000, 0, 1)
 速度只取最新一条复筛记录。先按 `score_weight_latency` 与 `score_weight_stability` 合成质量分，有测速数据时再按 `score_weight_speed` 混入速度分：
 
 ```text
-speedX = clamp(speed_kbps / 163840, 0, 1)
+speedX = clamp(speed_kbps / score_speed_anchor_kbps, 0, 1)
 速度分 = sqrt(speedX)
 
 质量分 = 延迟分 × 延迟权重 + 稳定性分 × 稳定性权重
 总分 = 质量分 × (1 - 速度权重) + 速度分 × 速度权重
 ```
+
+`speed_kbps` 是单流下载吞吐（kbps）。`score_speed_anchor_kbps` 是「拿满速度分」所需的吞吐，默认 `8000`（1 MB/s）。
+
+⚠️ 这个锚点曾经是写死的 `163840`（20.48 MB/s）。2026-12-04 用 14 个节点的端到端实测回放发现：该锚点下 1.6 MB/s 的节点速度项只有 0.28，代入后**好节点也跌破 0.70 分发门槛**，而 37 KB/s 的节点却保留纯延迟分 0.90 照常分发。锚点应当落在池子的真实水平上，而不是高出它一个数量级。
+
+⚠️ 未测速时 `speed_kbps = 0`，总分等于质量分（纯延迟分）。因此**只改锚点而不开测速没有效果**，两者必须配套。
 
 默认质量权重为延迟 `0.7`、稳定性 `0.3`，速度的混合权重为 `0.55`。若上报结果中没有速度字段，表示本次未测速，速度不参与计算。最终分数保留 6 位小数。
 
