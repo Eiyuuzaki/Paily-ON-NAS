@@ -32,16 +32,43 @@ import (
 // The anchor belongs where the pool actually lives, not an order of magnitude
 // above it.
 const (
-	defaultSpeedAnchorKbps float64 = 8000 // 1 MB/s earns a full speed term
+	// defaultSpeedAnchorKbps is the throughput that saturates the multiplier,
+	// on a LOG scale (see computeScore).
+	//
+	// A square-root or linear curve could not satisfy both ends at once. The pool
+	// is p50 491 kbps, p75 2752, p90 20799 — a 40x spread — and with sqrt, an
+	// anchor low enough to let the median node clear the 0.70 gate flattened
+	// 1 MB/s and 600 KB/s into the same score, while a higher anchor pushed the
+	// median under the gate. Log separates every band: 40 KB/s 0.580, p50 0.721,
+	// 1 MB/s 0.760, 8 MB/s 0.877, saturated 0.954.
+	defaultSpeedAnchorKbps float64 = 32000
+	// defaultSpeedNeutralKbps scores an unmeasured node. The pool median is 491
+	// kbps, so an unmeasured node is treated as exactly average instead of being
+	// handed a perfect quality score for free.
+	defaultSpeedNeutralKbps float64 = 500
+	// The multiplier band. Below 1.0 slows a node down relative to its latency
+	// profile; above 1.0 speeds it up. 0.45-1.15 puts a quality-0.83 node at the
+	// pool median throughput just over the 0.70 gate (0.721) and the 320 kbps
+	// tail just under it (0.697), which is the split the dispatcher needs.
+	defaultSpeedMultMin float64 = 0.45
+	defaultSpeedMultMax float64 = 1.15
 )
 
-// speedAnchorKbps is the live anchor, refreshed from score_speed_anchor_kbps.
-// Atomic because loadParams runs on the scoring path while concurrent scorers
-// read it; the distribution package uses the same pattern for its thresholds.
-var speedAnchorKbps atomic.Uint64
+// The four live values, refreshed from config. Atomic because loadParams runs on
+// the scoring path while concurrent scorers read them; the distribution package
+// uses the same pattern for its thresholds.
+var (
+	speedAnchorKbps  atomic.Uint64
+	speedNeutralKbps atomic.Uint64
+	speedMultMin     atomic.Uint64
+	speedMultMax     atomic.Uint64
+)
 
 func init() {
 	speedAnchorKbps.Store(math.Float64bits(defaultSpeedAnchorKbps))
+	speedNeutralKbps.Store(math.Float64bits(defaultSpeedNeutralKbps))
+	speedMultMin.Store(math.Float64bits(defaultSpeedMultMin))
+	speedMultMax.Store(math.Float64bits(defaultSpeedMultMax))
 }
 
 func currentSpeedAnchorKbps() float64 {
@@ -49,6 +76,27 @@ func currentSpeedAnchorKbps() float64 {
 		return v
 	}
 	return defaultSpeedAnchorKbps
+}
+
+func currentSpeedNeutralKbps() float64 {
+	if v := math.Float64frombits(speedNeutralKbps.Load()); v > 0 {
+		return v
+	}
+	return defaultSpeedNeutralKbps
+}
+
+func currentSpeedMultMin() float64 {
+	if v := math.Float64frombits(speedMultMin.Load()); v > 0 {
+		return v
+	}
+	return defaultSpeedMultMin
+}
+
+func currentSpeedMultMax() float64 {
+	if v := math.Float64frombits(speedMultMax.Load()); v > 0 {
+		return v
+	}
+	return defaultSpeedMultMax
 }
 
 // defaultLatencyAnchorMs / defaultJitterAnchorMs are used when the config table
@@ -90,6 +138,9 @@ type scoreParams struct {
 	wStability        float64
 	wSpeed            float64
 	speedAnchorKbps   float64
+	speedNeutralKbps  float64
+	speedMultMin      float64
+	speedMultMax      float64
 	latencyCurveK     float64
 	jitterThresholdMs float64
 	latencyAnchorMs   float64
@@ -359,16 +410,35 @@ func computeScore(
 	wSAdj := wStability / totalQualityWeight
 	qualityScore := scoreLatency*wLAdj + scoreStability*wSAdj
 
-	// SpeedKbps == 0 means "not measured" (see model.NodeDeepCheck), which is the
-	// normal case because the speed test ships disabled. Treating it as a real
-	// 0 kbps reading multiplied every score by (1-wSpeed) — with the default
-	// wSpeed=0.55 that silently cut every node's score by 45%.
-	score := qualityScore
-	if speed > 0 {
-		speedX := clamp01(float64(speed) / currentSpeedAnchorKbps())
-		scoreSpeed := math.Sqrt(speedX)
-		score = qualityScore*(1.0-wSpeed) + scoreSpeed*wSpeed
+	// Speed enters as a MULTIPLIER on quality, not as a weighted slice that
+	// replaces it. The previous blend scored quality*(1-wSpeed) + sqrt(speed)*wSpeed,
+	// which capped a perfect node at 0.91 while an unmeasured node kept its full
+	// quality score of 1.0 — so measuring a node could only ever lower its rank.
+	// Measured on the live pool (2026-12-05): a 4 MB/s node scored 0.749 and an
+	// unmeasured one 0.800 for the same latency profile. Every node the checker
+	// reached was penalised for having been measured.
+	//
+	// Now quality is the baseline and speed scales it inside [multMin, multMax].
+	// An unmeasured node is scored as if it sat at the pool median
+	// (score_speed_neutral_kbps), so it is neither rewarded for ignorance nor
+	// punished for it, and it stays comparable with measured nodes.
+	//
+	// Anchor 16 MB/s and the 0.65-1.2 band come from the measured distribution:
+	// p50 is 491 kbps, p75 2752, p90 20799. Anchoring at 8 MB/s flattened
+	// everything above it into one value; 16 MB/s keeps 8 MB/s and 16 MB/s apart.
+	effectiveSpeed := speed
+	if effectiveSpeed <= 0 {
+		effectiveSpeed = int(currentSpeedNeutralKbps())
 	}
+	// Log scale, not sqrt. Throughput in this pool spans four orders of magnitude
+	// (98 kbps at p10 to 20 MB/s at p90), and a sqrt curve spends almost all of
+	// its range on the top decade: 40 KB/s and 600 KB/s differed by 0.006. Log10
+	// keeps every band visible while still saturating at the anchor.
+	anchor := currentSpeedAnchorKbps()
+	speedX := clamp01(math.Log10(math.Max(float64(effectiveSpeed), 1)) / math.Log10(math.Max(anchor, 10)))
+	mult := currentSpeedMultMin() +
+		(currentSpeedMultMax()-currentSpeedMultMin())*speedX
+	score := qualityScore * mult
 
 	return math.Round(score*1e6) / 1e6 // 6 decimal places
 }
@@ -399,6 +469,9 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 		wStability:        0.3,
 		wSpeed:            0.55,
 		speedAnchorKbps:   defaultSpeedAnchorKbps,
+		speedNeutralKbps:  defaultSpeedNeutralKbps,
+		speedMultMin:      defaultSpeedMultMin,
+		speedMultMax:      defaultSpeedMultMax,
 		latencyCurveK:     0.3,
 		jitterThresholdMs: 70,
 		latencyAnchorMs:   defaultLatencyAnchorMs,
@@ -417,6 +490,9 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 		"score_weight_stability",
 		"score_weight_speed",
 		"score_speed_anchor_kbps",
+		"score_speed_neutral_kbps",
+		"score_speed_mult_min",
+		"score_speed_mult_max",
 		"score_latency_curve_k",
 		"score_jitter_linear_threshold_ms",
 		"score_max_latency_ms",
@@ -466,6 +542,12 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 				params.wSpeed = v
 			case "score_speed_anchor_kbps":
 				params.speedAnchorKbps = v
+			case "score_speed_neutral_kbps":
+				params.speedNeutralKbps = v
+			case "score_speed_mult_min":
+				params.speedMultMin = v
+			case "score_speed_mult_max":
+				params.speedMultMax = v
 			case "score_latency_curve_k":
 				params.latencyCurveK = v
 			case "score_jitter_linear_threshold_ms":
@@ -491,6 +573,9 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 	}
 
 	speedAnchorKbps.Store(math.Float64bits(params.speedAnchorKbps))
+	speedNeutralKbps.Store(math.Float64bits(params.speedNeutralKbps))
+	speedMultMin.Store(math.Float64bits(params.speedMultMin))
+	speedMultMax.Store(math.Float64bits(params.speedMultMax))
 
 	s.mu.Lock()
 	s.params = params

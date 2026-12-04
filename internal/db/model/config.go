@@ -20,16 +20,18 @@ type FormatConfig struct {
 // DefaultConfigs lists the built-in config keys and their default values.
 // These are inserted during DB seed if not already present.
 var DefaultConfigs = map[string]string{
-	"max_distribute":                   "200",
-	"dead_latency_ms":                  "3000",
-	"fetch_dead_window_days":           "7",
-	"node_dead_window_days":            "4",
-	"fetch_history_window_days":        "7",
-	"score_decay_alpha":                "0.7",
-	"score_weight_latency":             "0.7",
-	"score_weight_stability":           "0.3",
-	"score_weight_speed":               "0.55",
-	"score_speed_anchor_kbps":          "8000",
+	"max_distribute":            "200",
+	"dead_latency_ms":           "3000",
+	"fetch_dead_window_days":    "7",
+	"node_dead_window_days":     "4",
+	"fetch_history_window_days": "7",
+	"score_decay_alpha":         "0.7",
+	"score_weight_latency":      "0.7",
+	"score_weight_stability":    "0.3",
+	"score_weight_speed":        "0.55",
+	// Throughput that saturates the speed multiplier, on a log10 scale. 32 MB/s
+	// keeps the whole pool (p10 98 kbps .. p90 20 MB/s) on a monotonic curve.
+	"score_speed_anchor_kbps":          "32000",
 	"score_latency_curve_k":            "0.3",
 	"score_jitter_linear_threshold_ms": "200",
 	// Latency/jitter normalisation anchors. Rescale these whenever the checker's
@@ -143,4 +145,9 @@ var DefaultConfigs = map[string]string{
 	"dist_selfsigned_fallback": "short",
 	"dist_smart_regions":       "",
 	"dist_smart_snis":          "",
+	// Speed multiplier band. Unmeasured nodes score at the pool median
+	// (score_speed_neutral_kbps) so they stay comparable with measured ones.
+	"score_speed_neutral_kbps": "500",
+	"score_speed_mult_min":     "0.45",
+	"score_speed_mult_max":     "1.15",
 }
