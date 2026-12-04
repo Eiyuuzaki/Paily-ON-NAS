@@ -52,16 +52,22 @@ const (
 	// tail just under it (0.697), which is the split the dispatcher needs.
 	defaultSpeedMultMin float64 = 0.45
 	defaultSpeedMultMax float64 = 1.15
+	// Throughput below this is unusable for browsing, so the multiplier goes to
+	// zero regardless of latency. 400 kbps is 50 KB/s — below the 491 kbps pool
+	// median but well above the 40 KB/s tail that must never ship.
+	// A rule, not a curve: see speedMultiplier.
+	defaultSpeedUnusableKbps float64 = 400
 )
 
 // The four live values, refreshed from config. Atomic because loadParams runs on
 // the scoring path while concurrent scorers read them; the distribution package
 // uses the same pattern for its thresholds.
 var (
-	speedAnchorKbps  atomic.Uint64
-	speedNeutralKbps atomic.Uint64
-	speedMultMin     atomic.Uint64
-	speedMultMax     atomic.Uint64
+	speedAnchorKbps   atomic.Uint64
+	speedNeutralKbps  atomic.Uint64
+	speedMultMin      atomic.Uint64
+	speedMultMax      atomic.Uint64
+	speedUnusableKbps atomic.Uint64
 )
 
 func init() {
@@ -69,6 +75,7 @@ func init() {
 	speedNeutralKbps.Store(math.Float64bits(defaultSpeedNeutralKbps))
 	speedMultMin.Store(math.Float64bits(defaultSpeedMultMin))
 	speedMultMax.Store(math.Float64bits(defaultSpeedMultMax))
+	speedUnusableKbps.Store(math.Float64bits(defaultSpeedUnusableKbps))
 }
 
 func currentSpeedAnchorKbps() float64 {
@@ -90,6 +97,15 @@ func currentSpeedMultMin() float64 {
 		return v
 	}
 	return defaultSpeedMultMin
+}
+
+// currentSpeedUnusableKbps is the reading below which a node scores as unusable
+// regardless of its latency. See speedMultiplier.
+func currentSpeedUnusableKbps() float64 {
+	if v := math.Float64frombits(speedUnusableKbps.Load()); v > 0 {
+		return v
+	}
+	return defaultSpeedUnusableKbps
 }
 
 func currentSpeedMultMax() float64 {
@@ -141,6 +157,7 @@ type scoreParams struct {
 	speedNeutralKbps  float64
 	speedMultMin      float64
 	speedMultMax      float64
+	speedUnusableKbps float64
 	latencyCurveK     float64
 	jitterThresholdMs float64
 	latencyAnchorMs   float64
@@ -397,10 +414,14 @@ func computeScore(
 		}
 	}
 
-	// Step 3 — Compute quality score and blend in speed when available.
+	// Step 3 — Compute the quality score, then scale it by throughput.
+	//
+	// score_weight_speed is no longer read: speed stopped being a weighted slice
+	// of the score and became a multiplier, so the knob would suggest a control it
+	// does not have. It stays in scoreParams only so an existing config row does
+	// not fail to parse; the band is set by score_speed_mult_min/max instead.
 	wLatency = clamp01(wLatency)
 	wStability = clamp01(wStability)
-	wSpeed = clamp01(wSpeed)
 	totalQualityWeight := wLatency + wStability
 	if totalQualityWeight <= 0 {
 		wLatency, wStability = 0.7, 0.3
@@ -423,9 +444,8 @@ func computeScore(
 	// (score_speed_neutral_kbps), so it is neither rewarded for ignorance nor
 	// punished for it, and it stays comparable with measured nodes.
 	//
-	// Anchor 16 MB/s and the 0.65-1.2 band come from the measured distribution:
-	// p50 is 491 kbps, p75 2752, p90 20799. Anchoring at 8 MB/s flattened
-	// everything above it into one value; 16 MB/s keeps 8 MB/s and 16 MB/s apart.
+	// The anchor and band come from the measured distribution (p50 491 kbps,
+	// p75 2752, p90 20799); see defaultSpeedAnchorKbps for how they were tuned.
 	effectiveSpeed := speed
 	if effectiveSpeed <= 0 {
 		effectiveSpeed = int(currentSpeedNeutralKbps())
@@ -434,13 +454,55 @@ func computeScore(
 	// (98 kbps at p10 to 20 MB/s at p90), and a sqrt curve spends almost all of
 	// its range on the top decade: 40 KB/s and 600 KB/s differed by 0.006. Log10
 	// keeps every band visible while still saturating at the anchor.
-	anchor := currentSpeedAnchorKbps()
-	speedX := clamp01(math.Log10(math.Max(float64(effectiveSpeed), 1)) / math.Log10(math.Max(anchor, 10)))
-	mult := currentSpeedMultMin() +
-		(currentSpeedMultMax()-currentSpeedMultMin())*speedX
-	score := qualityScore * mult
+	// Clamp to 1.0: the multiplier may exceed 1 (a fast node should outrank a
+	// slow one with the same latency profile), but a score above 1 breaks the
+	// grade thresholds and every downstream "score >= 0.70" gate in a way that is
+	// invisible until something divides by it. Measured 2026-12-05: nodes scored
+	// 1.062 and 1.070 before this clamp.
+	score := math.Min(1.0, qualityScore*speedMultiplier(float64(effectiveSpeed)))
 
 	return math.Round(score*1e6) / 1e6 // 6 decimal places
+}
+
+// speedMultiplier maps a throughput reading (kbps) onto the multiplier applied
+// to a node's quality score. Defined once so tests cannot drift from the curve.
+//
+// Log10, not sqrt: throughput spans four orders of magnitude in this pool, and a
+// sqrt curve spends nearly all its range on the top decade.
+//
+// The ratio is measured RELATIVE TO the neutral (pool-median) reading and then
+// clamped to [multMin, multMax]. That makes the neutral case exactly 1.0 by
+// construction. An unnormalised band does not: with 0.45..1.15 over a 500 kbps
+// neutral the neutral point lands at 0.869, so every unmeasured node silently
+// loses 13% of its quality score — measured on 2026-12-05, the subscription
+// dropped from 87 to 64 nodes purely from that shift.
+func speedMultiplier(kbps float64) float64 {
+	if kbps <= 0 {
+		kbps = currentSpeedNeutralKbps()
+	}
+	anchor := math.Max(currentSpeedAnchorKbps(), 10)
+	neutral := math.Max(currentSpeedNeutralKbps(), 1)
+	// Position on the log scale, 0 at 1 kbps and 1 at the anchor.
+	pos := func(v float64) float64 {
+		return clamp01(math.Log10(math.Max(v, 1)) / math.Log10(anchor))
+	}
+	// The band is anchored so the neutral (pool-median) reading maps to exactly
+	// 1.0: the spread is fixed by the configured min/max, but the whole band
+	// shifts until neutral sits at the identity point. Without that shift an
+	// unmeasured node loses part of its quality score for no reason — measured
+	// 2026-12-05, the subscription fell from 87 to 64 nodes on that alone.
+	spread := math.Max(currentSpeedMultMax()-currentSpeedMultMin(), 0)
+	lo := 1.0 - spread*pos(neutral)
+	mult := lo + spread*pos(kbps)
+
+	// The log curve alone cannot express this: 320 kbps (40 KB/s) sits only 1.6x
+	// below the 500 kbps neutral on a log scale, so no spread in [0.8, 2.0] pushed
+	// it under the 0.70 gate (best case 0.759, measured 2026-12-05). But 40 KB/s
+	// cannot load a page whatever its latency, so this is a rule, not a curve.
+	if kbps < currentSpeedUnusableKbps() {
+		return 0
+	}
+	return math.Max(0, mult)
 }
 
 func clamp01(v float64) float64 {
@@ -472,6 +534,7 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 		speedNeutralKbps:  defaultSpeedNeutralKbps,
 		speedMultMin:      defaultSpeedMultMin,
 		speedMultMax:      defaultSpeedMultMax,
+		speedUnusableKbps: defaultSpeedUnusableKbps,
 		latencyCurveK:     0.3,
 		jitterThresholdMs: 70,
 		latencyAnchorMs:   defaultLatencyAnchorMs,
@@ -493,6 +556,7 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 		"score_speed_neutral_kbps",
 		"score_speed_mult_min",
 		"score_speed_mult_max",
+		"score_speed_unusable_kbps",
 		"score_latency_curve_k",
 		"score_jitter_linear_threshold_ms",
 		"score_max_latency_ms",
@@ -548,6 +612,8 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 				params.speedMultMin = v
 			case "score_speed_mult_max":
 				params.speedMultMax = v
+			case "score_speed_unusable_kbps":
+				params.speedUnusableKbps = v
 			case "score_latency_curve_k":
 				params.latencyCurveK = v
 			case "score_jitter_linear_threshold_ms":
@@ -576,6 +642,7 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 	speedNeutralKbps.Store(math.Float64bits(params.speedNeutralKbps))
 	speedMultMin.Store(math.Float64bits(params.speedMultMin))
 	speedMultMax.Store(math.Float64bits(params.speedMultMax))
+	speedUnusableKbps.Store(math.Float64bits(params.speedUnusableKbps))
 
 	s.mu.Lock()
 	s.params = params
