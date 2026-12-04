@@ -155,10 +155,9 @@ var coloRegion = map[string]string{
 // refresh and by the periodic discovery scan). Read it through a small cache so
 // naming one subscription does not hit the database per node.
 var (
-	coloMu   sync.RWMutex
-	coloMap  = map[string]string{}
-	speedMap = map[string]int{}
-	coloExp  time.Time
+	coloMu  sync.RWMutex
+	coloMap = map[string]string{}
+	coloExp time.Time
 )
 
 const coloTTL = 5 * time.Minute
@@ -171,45 +170,27 @@ func refreshEntryColo(db *gorm.DB) {
 		return
 	}
 	type row struct {
-		IP             string
-		Colo           string
-		ThroughputKbps int
+		IP   string
+		Colo string
 	}
-	// Throughput rides along with colo on purpose: both describe the entry the
-	// node dials, and one query serves both. Rows with an empty colo are kept
-	// when they carry a throughput reading, otherwise a measured-but-unlabelled
-	// entry would lose its speed tag.
 	var rows []row
-	if err := db.Raw("SELECT ip, colo, throughput_kbps FROM entry_ips WHERE colo <> '' OR throughput_kbps > 0").Scan(&rows).Error; err != nil {
+	if err := db.Raw("SELECT ip, colo FROM entry_ips WHERE colo <> ''").Scan(&rows).Error; err != nil {
 		return
 	}
 	m := make(map[string]string, len(rows))
-	sp := make(map[string]int, len(rows))
 	for _, r := range rows {
 		if r.Colo != "" {
 			m[r.IP] = strings.ToUpper(r.Colo)
 		}
-		if r.ThroughputKbps > 0 {
-			sp[r.IP] = r.ThroughputKbps
-		}
 	}
 	coloMu.Lock()
 	coloMap = m
-	speedMap = sp
 	coloExp = time.Now().Add(coloTTL)
 	coloMu.Unlock()
-	// One line per refresh: the entry cache feeds both the colo and the speed
-	// tag, and a silent failure here shows up only as missing labels.
-	log.Info().Int("rows", len(rows)).Int("colo", len(m)).Int("speed", len(sp)).
+	// One line per refresh: a silent failure here shows up only as missing colo
+	// labels, which look identical to an entry that was never scanned.
+	log.Info().Int("rows", len(rows)).Int("colo", len(m)).
 		Msg("naming: entry cache refreshed")
-}
-
-// entrySpeed returns the measured single-flow throughput for an entry IP, in
-// kbit/s, or 0 when it was never measured.
-func entrySpeed(ip string) int {
-	coloMu.RLock()
-	defer coloMu.RUnlock()
-	return speedMap[ip]
 }
 
 // cfOfficialV4 are Cloudflare's published anycast ranges (GET /client/v4/ips).
@@ -258,8 +239,14 @@ func entryKind(server string) string {
 // 1 MB/s while a US West edge at 188 ms carried 18.7 MB/s over a 50 MB pull.
 // Without a visible number the two are indistinguishable in a client that
 // sorts by latency, which is exactly how the slow one keeps winning.
-func speedLabel(ip string) string {
-	kbps := entrySpeed(ip)
+//
+// The reading comes from the checker's own per-node deep check
+// (NodeCacheEntry.SpeedKbps). It used to come from entry_ips, which is keyed by
+// ENTRY IP: a domain-based node could never match it, and for an IP-based node
+// the label described the entry hop rather than the node the user dials.
+// Measured 2026-12-04: only 21 of the 92 entry IPs in the live subscription had
+// a reading, so 79% of names carried no speed tag, every domain node included.
+func speedLabel(kbps int) string {
 	if kbps <= 0 {
 		return ""
 	}
@@ -437,7 +424,7 @@ func Render(ctx context.Context, entry *cache.NodeCacheEntry, seqNo int, unlockF
 			Score:          entry.Score,
 			Seq:            seqID(region, seqNo),
 			Server:         entry.Server,
-			Speed:          speedLabel(entry.Server),
+			Speed:          speedLabel(entry.SpeedKbps),
 			EntryKind:      entryKind(entry.Server),
 			Protocol:       entry.Protocol,
 			Alive:          entry.Alive,
