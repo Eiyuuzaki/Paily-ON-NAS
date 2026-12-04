@@ -17,18 +17,9 @@ func TestExpCurveAnchorValue(t *testing.T) {
 	got := computeScore(recs(1500, 0, 5), 0.7, 0.7, 0.0, 0.55, 0.3, 70, 1500, 400, curveExp)
 	// score = exp(-1)*1.0 (all weight on latency when wStability=0), times the
 	// unmeasured speed multiplier.
-	want := math.Exp(-1) * unmeasuredMultiplier()
+	// unmeasured: the record carries no speed, so it scores at the pool median.
+	want := math.Exp(-1) * speedMultiplier(0)
 	if math.Abs(got-want) > 1e-6 {
 		t.Fatalf("at the anchor with latency-only weight: got %.6f want %.6f", got, want)
 	}
-}
-
-// unmeasuredMultiplier is the factor an unmeasured node's quality is scaled by.
-func unmeasuredMultiplier() float64 {
-	x := math.Log10(math.Max(defaultSpeedNeutralKbps, 1)) /
-		math.Log10(math.Max(defaultSpeedAnchorKbps, 10))
-	if x > 1 {
-		x = 1
-	}
-	return defaultSpeedMultMin + (defaultSpeedMultMax-defaultSpeedMultMin)*x
 }
