@@ -57,10 +57,14 @@ var DefaultConfigs = map[string]string{
 	"node_max_stale_hours":            "12",
 	"cf_account_min_alive":            "100",
 	"check_run_history_days":          "7",
-	"check_speed_refresh_hours":       "24", // throughput freshness for needs_speed; 0 = every round
-	"cleanup_interval_minutes":        "30",
-	"default_sponsor_text":            "",
-	"node_distribute_filter":          "",
+	"check_speed_refresh_hours":       "168", // throughput freshness for needs_speed; 0 = every round
+	// How many top-scoring nodes per egress_key are worth a download measurement.
+	// Distribution ships roughly one node per group, so measuring deeper than this
+	// spends bandwidth on proxies that cannot win a slot. 0 measures every node.
+	"check_speed_group_top":    "2",
+	"cleanup_interval_minutes": "30",
+	"default_sponsor_text":     "",
+	"node_distribute_filter":   "",
 	// Must stay identical to naming.defaultTemplate: the seed is what the
 	// naming package reads, and it only falls back to its own constant when
 	// this row is missing or empty.

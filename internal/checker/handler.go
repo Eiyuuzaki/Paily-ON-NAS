@@ -312,41 +312,90 @@ func (h *Handler) GetNodes(c *gin.Context) {
 		NeedsSpeed bool `json:"needs_speed"`
 	}
 
-	// Speed-refresh budget (2026-12-04). Measuring every deep survivor every
-	// round cost ~39 minutes and 17-56 GB/day for a number that barely moves
-	// between rounds. One measurement per check_speed_refresh_hours per node
-	// keeps the field usable for ranking while cutting the phase by roughly an
-	// order of magnitude (583 survivors over 12 rounds ≈ 49 per round, and each
-	// node's sample lands at a different hour of the day, which also removes the
-	// fixed-sampling-hour bias that made a single weekly bench misleading).
-	// 0 disables the filter and restores measure-everything.
-	speedRefreshHours := readConfigInt(h.db, "check_speed_refresh_hours", 24)
+	// Speed-refresh budget (2026-12-04, narrowed 2026-12-05).
+	//
+	// A throughput reading is expensive: eight seconds of download per node, and
+	// on 2026-12-04 measuring 582 nodes that shared one Worker put 4.67 GB through
+	// a single domain in 80 minutes, which Cloudflare answered with an abuse
+	// report. Two independent cuts keep that from recurring:
+	//
+	//  1. Staleness: a node measured within check_speed_refresh_hours is skipped.
+	//  2. Relevance: only nodes that can plausibly reach a subscription are
+	//     measured at all. The pool holds 1050 alive nodes but distribution ships
+	//     about 90, and the rest are redundant reverse proxies in front of the
+	//     same few Workers. Measuring all of them spends bandwidth to learn that
+	//     hop #500 is like hop #499.
+	//
+	// Relevance keeps the best check_speed_group_top nodes per egress_key (the
+	// same grouping distribution uses: Worker+region, else server) plus every node
+	// currently in the subscription. A node outside both sets is not worth a
+	// download: if it later wins a distribution slot, it gets measured then.
+	// 0 disables the staleness filter and restores measure-everything.
+	speedRefreshHours := readConfigInt(h.db, "check_speed_refresh_hours", 168)
+	groupTop := readConfigInt(h.db, "check_speed_group_top", 2)
 	speedFresh := make(map[uuid.UUID]struct{}, len(nodes))
-	if speedRefreshHours > 0 && len(nodes) > 0 {
-		cutoff := time.Now().Add(-time.Duration(speedRefreshHours) * time.Hour)
-		var freshRows []struct{ NodeID uuid.UUID }
-		if err := h.db.WithContext(c.Request.Context()).
-			Model(&model.NodeDeepCheck{}).
-			Select("node_id").
-			Where("speed_kbps > 0 AND checked_at > ?", cutoff).
-			Group("node_id").
-			Scan(&freshRows).Error; err != nil {
-			log.Warn().Err(err).Msg("checker: speed freshness lookup failed; treating all as stale")
+	speedRelevant := make(map[uuid.UUID]struct{}, len(nodes))
+	if len(nodes) > 0 {
+		if speedRefreshHours > 0 {
+			cutoff := time.Now().Add(-time.Duration(speedRefreshHours) * time.Hour)
+			var freshRows []struct{ NodeID uuid.UUID }
+			if err := h.db.WithContext(c.Request.Context()).
+				Model(&model.NodeDeepCheck{}).
+				Select("node_id").
+				Where("speed_kbps > 0 AND checked_at > ?", cutoff).
+				Group("node_id").
+				Scan(&freshRows).Error; err != nil {
+				log.Warn().Err(err).Msg("checker: speed freshness lookup failed; treating all as stale")
+			}
+			for _, r := range freshRows {
+				speedFresh[r.NodeID] = struct{}{}
+			}
 		}
-		for _, r := range freshRows {
-			speedFresh[r.NodeID] = struct{}{}
+		if groupTop > 0 {
+			// Rank inside each egress_key exactly the way distribution groups it,
+			// so the measured set is the set that can actually win a slot.
+			var topRows []struct{ ID uuid.UUID }
+			if err := h.db.WithContext(c.Request.Context()).Raw(`
+				WITH eg AS (
+				    SELECT id, score,
+				           CASE WHEN coalesce(nullif(raw::jsonb->>'servername',''),
+				                             nullif(raw::jsonb->>'sni',''), '') <> ''
+				                     AND (server ~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' OR server LIKE '%:%')
+				                THEN coalesce(nullif(raw::jsonb->>'servername',''),
+				                              nullif(raw::jsonb->>'sni',''), server) || '|' || coalesce(region,'')
+				                ELSE server
+				           END AS egress_key
+				    FROM nodes
+				    WHERE archived_at IS NULL AND alive = true AND coalesce(region,'') <> ''
+				), ranked AS (
+				    SELECT id, row_number() OVER (PARTITION BY egress_key
+				                                  ORDER BY score DESC, id) AS rn
+				    FROM eg
+				)
+				SELECT id FROM ranked WHERE rn <= ?`, groupTop).Scan(&topRows).Error; err != nil {
+				log.Warn().Err(err).Msg("checker: speed relevance lookup failed; falling back to staleness only")
+			}
+			for _, r := range topRows {
+				speedRelevant[r.ID] = struct{}{}
+			}
 		}
 	}
 
 	entries := make([]nodeEntry, 0, len(nodes))
 	for _, n := range nodes {
 		_, recentlyMeasured := speedFresh[n.ID]
+		// Relevance is only consulted when the ranking query produced a set. An
+		// empty set means the lookup failed (or the feature is off), and then
+		// staleness alone decides — a database hiccup must not silently stop all
+		// throughput measurement.
+		_, ranked := speedRelevant[n.ID]
+		relevant := groupTop <= 0 || len(speedRelevant) == 0 || ranked
 		e := nodeEntry{
 			Hash:       n.Hash,
 			Id:         n.ID,
 			Protocol:   n.Protocol,
 			Server:     n.Server,
-			NeedsSpeed: !recentlyMeasured,
+			NeedsSpeed: relevant && !recentlyMeasured,
 		}
 		if n.Raw != "" {
 			var rawMap map[string]interface{}
