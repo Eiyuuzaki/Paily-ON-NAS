@@ -639,8 +639,6 @@ WHERE n.id = d.node_id
 		// measured path. Measured entry colo wins for CF nodes.
 		h.overrideCFRegionFromEntryColo(ctx, nodeIDs, regionUpdates, regionSources)
 
-		// Apply region updates outside the transaction (best-effort).
-		h.applyRegionUpdates(ctx, regionUpdates, regionSources)
 		// A node that merely reaches chatgpt.com from an unsupported country cannot
 		// actually be used for it: OpenAI serves the landing page and refuses the
 		// account/session from there. Hong Kong is one of those regions, and it is
@@ -650,6 +648,16 @@ WHERE n.id = d.node_id
 		// ── Phase 2: batch alive decision ─────────────────────────────────
 		windowMinutes := h.readConfigInt(ctx, "node_alive_check_window_minutes", 240)
 		deadIDs := h.batchAliveDecision(ctx, nodeIDs, tag, windowMinutes)
+
+		// ── Phase 2b: apply region updates ────────────────────────────────
+		// Deliberately AFTER the alive decision. It used to run before, and its
+		// UPDATE is gated on alive = true, so a node that was dead when the round
+		// started (a fresh import, or one migrated to a new Worker) had its region
+		// write skipped, then got marked alive a moment later with no region —
+		// which distribution drops on the floor. Measured 2026-12-05: 581 of 581
+		// migrated nodes came back alive with region = '', while 471 of 477
+		// untouched nodes kept theirs, and the subscription served 99 of 1058.
+		h.applyRegionUpdates(ctx, regionUpdates, regionSources)
 
 		// ── Phase 3: async scoring ────────────────────────────────────────
 		nodesWithDeep := h.nodeIDsWithDeep(results)
@@ -982,9 +990,12 @@ func (h *Handler) applyRegionUpdates(ctx context.Context, regionUpdates map[uuid
 			log.Warn().Str("raw_server", rawServer).Msg("checker: conflicting region observations; skip sibling propagation")
 			continue
 		}
+		// No alive = true guard here: this now runs after the alive decision, so
+		// every node in the round already carries its verdict, and gating again
+		// would only drop the region of a node this same round just revived.
 		if err := h.db.WithContext(ctx).Exec(`
 			UPDATE nodes SET region = ?, region_source = ?, updated_at = NOW()
-			WHERE archived_at IS NULL AND alive = true
+			WHERE archived_at IS NULL
 			  AND COALESCE(raw::jsonb->>'server', server) = ?
 			  AND (region IS DISTINCT FROM ? OR region_source IS DISTINCT FROM ?)`, value.region, value.source, rawServer, value.region, value.source).Error; err != nil {
 			log.Warn().Err(err).Str("raw_server", rawServer).Msg("checker: region sibling update failed")
