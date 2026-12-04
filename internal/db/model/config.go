@@ -29,6 +29,7 @@ var DefaultConfigs = map[string]string{
 	"score_weight_latency":             "0.7",
 	"score_weight_stability":           "0.3",
 	"score_weight_speed":               "0.55",
+	"score_speed_anchor_kbps":          "8000",
 	"score_latency_curve_k":            "0.3",
 	"score_jitter_linear_threshold_ms": "200",
 	// Latency/jitter normalisation anchors. Rescale these whenever the checker's
@@ -56,6 +57,7 @@ var DefaultConfigs = map[string]string{
 	"node_max_stale_hours":            "12",
 	"cf_account_min_alive":            "100",
 	"check_run_history_days":          "7",
+	"check_speed_refresh_hours":       "24", // throughput freshness for needs_speed; 0 = every round
 	"cleanup_interval_minutes":        "30",
 	"default_sponsor_text":            "",
 	"node_distribute_filter":          "",
@@ -130,8 +132,11 @@ var DefaultConfigs = map[string]string{
 	// 8443) into one exit. 0 restores dist_per_path_max as the only bound.
 	"dist_dedupe_same_server":    "1",
 	"dist_allow_paid_selfsigned": "1",
+	"dist_selfbuilt_min_score":   "0.35",
 	"dist_allow_plaintext":       "0",
 	// 1 = only ship endpoints that publish an A record (v4-only audiences).
 	"dist_require_ipv4":        "0",
 	"dist_selfsigned_fallback": "short",
+	"dist_smart_regions":       "",
+	"dist_smart_snis":          "",
 }

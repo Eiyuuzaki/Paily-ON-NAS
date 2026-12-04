@@ -306,15 +306,47 @@ func (h *Handler) GetNodes(c *gin.Context) {
 		Protocol string                  `json:"protocol"`
 		Raw      *map[string]interface{} `json:"raw,omitempty"`
 		Server   string                  `json:"server"`
+		// NeedsSpeed tells the checker whether this node is worth a download
+		// measurement this round. False means a recent reading already exists,
+		// so the phase can skip it instead of re-downloading the same number.
+		NeedsSpeed bool `json:"needs_speed"`
+	}
+
+	// Speed-refresh budget (2026-12-04). Measuring every deep survivor every
+	// round cost ~39 minutes and 17-56 GB/day for a number that barely moves
+	// between rounds. One measurement per check_speed_refresh_hours per node
+	// keeps the field usable for ranking while cutting the phase by roughly an
+	// order of magnitude (583 survivors over 12 rounds ≈ 49 per round, and each
+	// node's sample lands at a different hour of the day, which also removes the
+	// fixed-sampling-hour bias that made a single weekly bench misleading).
+	// 0 disables the filter and restores measure-everything.
+	speedRefreshHours := readConfigInt(h.db, "check_speed_refresh_hours", 24)
+	speedFresh := make(map[uuid.UUID]struct{}, len(nodes))
+	if speedRefreshHours > 0 && len(nodes) > 0 {
+		cutoff := time.Now().Add(-time.Duration(speedRefreshHours) * time.Hour)
+		var freshRows []struct{ NodeID uuid.UUID }
+		if err := h.db.WithContext(c.Request.Context()).
+			Model(&model.NodeDeepCheck{}).
+			Select("node_id").
+			Where("speed_kbps > 0 AND checked_at > ?", cutoff).
+			Group("node_id").
+			Scan(&freshRows).Error; err != nil {
+			log.Warn().Err(err).Msg("checker: speed freshness lookup failed; treating all as stale")
+		}
+		for _, r := range freshRows {
+			speedFresh[r.NodeID] = struct{}{}
+		}
 	}
 
 	entries := make([]nodeEntry, 0, len(nodes))
 	for _, n := range nodes {
+		_, recentlyMeasured := speedFresh[n.ID]
 		e := nodeEntry{
-			Hash:     n.Hash,
-			Id:       n.ID,
-			Protocol: n.Protocol,
-			Server:   n.Server,
+			Hash:       n.Hash,
+			Id:         n.ID,
+			Protocol:   n.Protocol,
+			Server:     n.Server,
+			NeedsSpeed: !recentlyMeasured,
 		}
 		if n.Raw != "" {
 			var rawMap map[string]interface{}

@@ -85,9 +85,37 @@ var fallbackMin atomic.Uint64
 // DefaultOtherFallbackMin is the minimum best-score for keeping a fallback node.
 const DefaultOtherFallbackMin = 0.35
 
+// DefaultSelfBuiltMinScore is the floor for self-built (origin=self-built) exits.
+//
+// The third-party floor exists to cut tails nobody here controls. A self-built
+// exit is the opposite case: the machine is ours, and the score that gates it
+// is latency-driven while its capacity is not. Measured 2026-11-29: a self-built
+// Tokyo exit carried 4.1 MB/s (about the whole direct line) yet scored 0.407 and
+// was dropped by the 0.70 floor. A separate, lower floor keeps such an exit
+// shippable without opening the door to third-party junk.
+const DefaultSelfBuiltMinScore = 0.35
+
+var selfBuiltMinScore atomic.Uint64
+
 func init() {
 	otherMinScore.Store(math.Float64bits(DefaultOtherMinScore))
 	fallbackMin.Store(math.Float64bits(DefaultOtherFallbackMin))
+	selfBuiltMinScore.Store(math.Float64bits(DefaultSelfBuiltMinScore))
+}
+
+// SetSelfBuiltMinScore sets the self-built floor (0 disables it).
+func SetSelfBuiltMinScore(v float64) {
+	if v < 0 {
+		v = 0
+	}
+	if v > 1 {
+		v = 1
+	}
+	selfBuiltMinScore.Store(math.Float64bits(v))
+}
+
+func currentSelfBuiltMinScore() float64 {
+	return math.Float64frombits(selfBuiltMinScore.Load())
 }
 
 // SetOtherFallbackMin updates the fallback bar (0 = always keep one).
@@ -128,12 +156,17 @@ func currentOtherMinScore() float64 {
 // region that is already served.
 func applyOtherScoreFloor(xs []*cache.NodeCacheEntry, keepBest bool) []*cache.NodeCacheEntry {
 	min := currentOtherMinScore()
-	if min <= 0 || len(xs) == 0 {
+	selfMin := currentSelfBuiltMinScore()
+	if (min <= 0 && selfMin <= 0) || len(xs) == 0 {
 		return xs
 	}
 	kept := xs[:0]
 	for _, e := range xs {
-		if e.Score >= min {
+		floor := min
+		if e.Origin == "self-built" && selfMin < floor {
+			floor = selfMin
+		}
+		if e.Score >= floor {
 			kept = append(kept, e)
 		}
 	}

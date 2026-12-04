@@ -47,3 +47,14 @@ type SourceFetchHistory struct {
 	NodeCount int       `gorm:"not null;default:0"`
 	FetchedAt time.Time `gorm:"not null"`
 }
+
+// originRankTable orders source origins from most to least authoritative. A node
+// published by several sources is attributed to its best one, so a paid-airport
+// node republished by an aggregator stays "paid-airport".
+var originRankTable = map[string]int{
+	"self-built": 6, "paid-airport": 5, "public-airport": 4,
+	"free-list": 3, "aggregator": 2, "wild": 1,
+}
+
+// OriginRank returns the authority rank of origin; unknown values rank 0.
+func OriginRank(origin string) int { return originRankTable[origin] }

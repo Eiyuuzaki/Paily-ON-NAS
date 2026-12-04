@@ -37,6 +37,12 @@ type NodeCacheEntry struct {
 	// 0=公益, 1=机场/付费, 2=最高
 	SourcePriority int
 
+	// Origin is the most authoritative origin among this node's sources
+	// (model.OriginRank decides; empty when the node has no source row).
+	// Distribution needs it BEFORE selection: self-built exits get their own
+	// quality floor instead of the third-party one.
+	Origin string
+
 	// Sponsor text (filled by sponsor step in Rebuild)
 	SponsorText string
 

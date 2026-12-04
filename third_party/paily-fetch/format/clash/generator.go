@@ -20,6 +20,10 @@ import (
 type Generator struct {
 	items       []map[string]any
 	regionNames map[string][]string
+	// smartGroups maps a region to the member names that belong to its
+	// "·智能" load-balance group (one member per CF account). Kept separate
+	// from regionNames so those nodes still appear in the normal region group.
+	smartGroups map[string][]string
 }
 
 var _ format.FormatGenerator = (*Generator)(nil)
@@ -52,6 +56,19 @@ func (g *Generator) PushWithRegion(n *node.ProxyNode, name, region string) {
 	if name != "" {
 		g.regionNames[region] = append(g.regionNames[region], name)
 	}
+}
+
+// PushSmart registers a pushed node name as a member of its region's "·智能"
+// load-balance group. One member per CF account, so the group splits
+// connections ~1:1 across accounts and their daily Workers quotas.
+func (g *Generator) PushSmart(region, name string) {
+	if region == "" || name == "" {
+		return
+	}
+	if g.smartGroups == nil {
+		g.smartGroups = make(map[string][]string)
+	}
+	g.smartGroups[region] = append(g.smartGroups[region], name)
 }
 
 // regionFlag converts a two-letter ISO country code to its flag emoji.
@@ -155,6 +172,40 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 		}
 		// template groups first (Paily Connect / 自动选择 等核心组), then region groups
 		doc["proxy-groups"] = append(groups, regionGroups...)
+	}
+
+	// Smart balance groups: one per configured region, holding exactly the
+	// per-account members registered via PushSmart. A load-balance group
+	// (consistent-hashing) splits connections across the two CF accounts ~1:1,
+	// so their daily quotas drain together with no client-side choice. Emitted
+	// only when a region has >=2 members, so a single-account region degrades
+	// to no group.
+	if len(g.smartGroups) > 0 {
+		if groups, ok := doc["proxy-groups"].([]any); ok {
+			codes := make([]string, 0, len(g.smartGroups))
+			for code := range g.smartGroups {
+				codes = append(codes, code)
+			}
+			sort.Strings(codes)
+			for _, code := range codes {
+				members := g.smartGroups[code]
+				if len(members) < 2 {
+					continue
+				}
+				ms := append([]string(nil), members...)
+				sort.Strings(ms)
+				groups = append(groups, map[string]any{
+					"name":     regionFlag(code) + " " + code + "·智能",
+					"type":     "load-balance",
+					"strategy": "consistent-hashing",
+					"url":      "https://cp.cloudflare.com/generate_204",
+					"interval": 300,
+					"lazy":     true,
+					"proxies":  ms,
+				})
+			}
+			doc["proxy-groups"] = groups
+		}
 	}
 
 	data, err := yaml.Marshal(doc)
