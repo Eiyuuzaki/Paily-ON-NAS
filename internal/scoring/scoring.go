@@ -361,7 +361,20 @@ func computeScore(
 
 	// Step 1 — EWMA accumulators.
 	var sumW, sumLatency, sumJitter float64
-	var speed = records[0].SpeedKbps
+	// The throughput reading comes from the newest record that HAS one, not from
+	// records[0]. A measurement happens once per check_speed_refresh_hours while
+	// latency is checked every cycle, so the newest record is almost always a
+	// latency-only row with speed 0. Reading records[0] therefore discarded the
+	// measurement on the very next round: measured 2026-12-05, 255 of 271 nodes
+	// with a sub-400 kbps reading carried 0 in their latest row, so the unusable
+	// floor never applied and they kept shipping.
+	speed := 0
+	for _, r := range records {
+		if r.SpeedKbps > 0 {
+			speed = r.SpeedKbps
+			break
+		}
+	}
 
 	for i, r := range records {
 		latency := r.AvgLatencyMs
