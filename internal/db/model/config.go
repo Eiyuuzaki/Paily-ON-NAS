@@ -20,7 +20,7 @@ type FormatConfig struct {
 // DefaultConfigs lists the built-in config keys and their default values.
 // These are inserted during DB seed if not already present.
 var DefaultConfigs = map[string]string{
-	"max_distribute":            "200",
+	"dist_max_nodes":            "200",
 	"dead_latency_ms":           "3000",
 	"fetch_dead_window_days":    "7",
 	"node_dead_window_days":     "4",
@@ -74,11 +74,11 @@ var DefaultConfigs = map[string]string{
 	// Must stay identical to naming.defaultTemplate: the seed is what the
 	// naming package reads, and it only falls back to its own constant when
 	// this row is missing or empty.
-	"node_name_template":      `(unlock_flags != "" ? "[" + unlock_flags + "] " : "") + node.grade + (node.speed != "" ? " " + node.speed + (node.entry_kind == "relay" ? " R" : "") : "") + " · " + (node.entry_region == "" || node.entry_region == node.region ? node.region_flag + node.region : node.entry_region + "→" + node.region) + " " + node.seq + (node.sponsor != "" ? " [" + node.sponsor + "]" : "")`,
-	"filename_clash":          "Paily Connect.yaml",
-	"filename_singbox":        "Paily Connect.json",
-	"filename_base64":         "Paily Connect.txt",
-	"profile_update_interval": "24",
+	"node_name_template":           `(unlock_flags != "" ? "[" + unlock_flags + "] " : "") + node.grade + (node.speed != "" ? " " + node.speed + (node.entry_kind == "relay" ? " R" : "") : "") + " · " + (node.entry_region == "" || node.entry_region == node.region ? node.region_flag + node.region : node.entry_region + "→" + node.region) + " " + node.seq + (node.sponsor != "" ? " [" + node.sponsor + "]" : "")`,
+	"filename_clash":               "Paily Connect.yaml",
+	"filename_singbox":             "Paily Connect.json",
+	"filename_base64":              "Paily Connect.txt",
+	"dist_profile_update_interval": "24",
 	// ── Pool hygiene ────────────────────────────────────────────────────
 	// Ingress gate (internal/node.gateIncoming): free sources republish the
 	// same dead endpoints every round, so new entries are capped per
@@ -133,9 +133,9 @@ var DefaultConfigs = map[string]string{
 	// this table would look editable and change nothing.
 	"check_urgent_ids": "",
 	// ── Distribution rules (editable in the UI) ─────────────────────────
-	"cf_per_worker_max": "4",
-	"region_other_max":  "16",
-	"dist_per_path_max": "2",
+	"cf_per_worker_max":     "4",
+	"dist_region_other_max": "16",
+	"dist_per_path_max":     "2",
 	// A node the checker probed and found unable to complete a request is
 	// dropped from distribution regardless of score. Unverified nodes stay:
 	// absence of a verdict is not evidence of failure.
