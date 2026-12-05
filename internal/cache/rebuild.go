@@ -436,7 +436,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 			entry.SponsorText = sponsorSvc.Match(ctx, nodeEnv)
 			entry.ChainEntryOnly = chainEntryOnly
 			entry.TrustTier = n.TrustTier
-			entry.PathChecked, entry.PathVerified = parsePathVerdict(dc.Metadata)
+			entry.PathChecked, entry.PathVerified = ParsePathVerdict(dc.Metadata)
 
 			entries[n.ID] = entry
 			region := n.Region
@@ -598,14 +598,14 @@ func chainEntryCandidate(n *model.Node, raw map[string]any) bool {
 	return false
 }
 
-// parsePathVerdict reads the data-path verdict the checker stored in a deep
+// ParsePathVerdict reads the data-path verdict the checker stored in a deep
 // check's metadata.
 //
 // Checked is false when the key is absent, which happens for nodes the
 // path-verification phase has not reached yet. Distribution must keep those:
 // no evidence is not evidence of failure, the same rule the staleness gate
 // follows for nodes that were never probed.
-func parsePathVerdict(metadata string) (checked, ok bool) {
+func ParsePathVerdict(metadata string) (checked, ok bool) {
 	if metadata == "" || metadata == "{}" {
 		return false, false
 	}
