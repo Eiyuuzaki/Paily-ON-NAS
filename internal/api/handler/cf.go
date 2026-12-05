@@ -12,6 +12,7 @@ import (
 	neturl "net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -650,10 +651,22 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 	todayUTC := time.Now().UTC().Format("2006-01-02T00:00:00Z")
 	// Variables, not string interpolation: accountTag comes back from the CF API and
 	// must never be able to change the shape of the query text.
+	//
+	// Two datasets, because a fleet can be served by either runtime and they are
+	// counted separately. A Pages project's Functions do NOT appear in
+	// workersInvocationsAdaptive: measured 2026-12-05, the dcf1 Pages project was
+	// serving 7,260 requests that day while the Workers query returned zero, so
+	// the quota read as 0/100000 for an account that was plainly busy. Reading
+	// only one dataset under-reports the fleet and, in the other direction, an
+	// account near its limit could look idle.
 	const gqlQuery = `query($tag: String!, $from: Time!) {
 	  viewer {
 	    accounts(filter: {accountTag: $tag}) {
-	      workersInvocationsAdaptive(limit: 24, filter: {datetime_geq: $from}) {
+	      workersInvocationsAdaptive(limit: 48, filter: {datetime_geq: $from}) {
+	        dimensions { datetimeHour }
+	        sum { requests }
+	      }
+	      pagesFunctionsInvocationsAdaptiveGroups(limit: 48, filter: {datetime_geq: $from}) {
 	        dimensions { datetimeHour }
 	        sum { requests }
 	      }
@@ -696,6 +709,14 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 							Requests int64 `json:"requests"`
 						} `json:"sum"`
 					} `json:"workersInvocationsAdaptive"`
+					PagesFunctionsInvocationsAdaptiveGroups []struct {
+						Dimensions struct {
+							DatetimeHour string `json:"datetimeHour"`
+						} `json:"dimensions"`
+						Sum struct {
+							Requests int64 `json:"requests"`
+						} `json:"sum"`
+					} `json:"pagesFunctionsInvocationsAdaptiveGroups"`
 				} `json:"accounts"`
 			} `json:"viewer"`
 		} `json:"data"`
@@ -717,11 +738,25 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 	if len(gresp2.Data.Viewer.Accounts) == 0 {
 		return nil, errors.New("CF GraphQL returned no account data")
 	}
-	hourly := []gin.H{}
-	total := int64(0)
+	// Merge the two datasets per hour: the fleet can mix Workers and Pages, and a
+	// single day's quota is the sum of what both runtimes served.
+	perHour := map[string]int64{}
 	for _, u := range gresp2.Data.Viewer.Accounts[0].WorkersInvocationsAdaptive {
-		hourly = append(hourly, gin.H{"hour": u.Dimensions.DatetimeHour, "requests": u.Sum.Requests})
-		total += u.Sum.Requests
+		perHour[u.Dimensions.DatetimeHour] += u.Sum.Requests
+	}
+	for _, u := range gresp2.Data.Viewer.Accounts[0].PagesFunctionsInvocationsAdaptiveGroups {
+		perHour[u.Dimensions.DatetimeHour] += u.Sum.Requests
+	}
+	hours := make([]string, 0, len(perHour))
+	for h := range perHour {
+		hours = append(hours, h)
+	}
+	sort.Strings(hours)
+	hourly := make([]gin.H, 0, len(hours))
+	total := int64(0)
+	for _, h := range hours {
+		hourly = append(hourly, gin.H{"hour": h, "requests": perHour[h]})
+		total += perHour[h]
 	}
 	payload := gin.H{
 		"total_today": total,
