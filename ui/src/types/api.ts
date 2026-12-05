@@ -87,6 +87,20 @@ export interface NodeSummary {
     sources?: SourceSummary[]
 }
 
+/** 分数构成：分数 = quality × speed_multiplier */
+export interface ScoreBreakdown {
+  quality?: number
+  latency_score?: number
+  stability_score?: number
+  weighted_latency_ms?: number
+  weighted_jitter_ms?: number
+  /** 使用的速度读数；0 表示没有测量值 */
+  speed_kbps?: number
+  /** 倍率：1.0 中性，0 表示不可用 */
+  speed_multiplier?: number
+  score?: number
+}
+
 export interface DeepCheckRecord {
     id: number
     avg_latency_ms: number
@@ -116,6 +130,7 @@ export interface NodeDetail extends NodeSummary {
     sources?: SourceSummary[]
     created_at: string
     updated_at: string
+  score_breakdown?: ScoreBreakdown
 }
 
 export interface NodeListResponse {

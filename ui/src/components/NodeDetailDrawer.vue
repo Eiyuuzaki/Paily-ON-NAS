@@ -214,6 +214,48 @@ const deepHeaders = [
                   height="10"
                   rounded
                 />
+                <!-- 分数构成：解释这个分数是怎么来的，而不是只给一个数字。
+                     分数 = quality（延迟+稳定性）× speed_multiplier（速度倍率）。
+                     低速节点被压分时，这里能直接看出是速度拉下来的。 -->
+                <div v-if="detail.score_breakdown" class="mt-2">
+                  <v-sheet class="pa-2 rounded" color="surface-variant">
+                    <div class="d-flex flex-wrap ga-4 text-caption">
+                      <div>
+                        <span class="text-disabled">质量</span>
+                        <span class="ml-1">{{ (detail.score_breakdown.quality ?? 0).toFixed(3) }}</span>
+                      </div>
+                      <div>
+                        <span class="text-disabled">× 速度倍率</span>
+                        <span
+                          class="ml-1"
+                          :class="(detail.score_breakdown.speed_multiplier ?? 1) < 1 ? 'text-error' : 'text-success'"
+                        >{{ (detail.score_breakdown.speed_multiplier ?? 1).toFixed(3) }}</span>
+                      </div>
+                      <div>
+                        <span class="text-disabled">实测速度</span>
+                        <span class="ml-1">{{
+                          detail.score_breakdown.speed_kbps
+                            ? (detail.score_breakdown.speed_kbps / 1024).toFixed(1) + ' MB/s'
+                            : '未测速（按中位值计）'
+                        }}</span>
+                      </div>
+                    </div>
+                    <div class="d-flex flex-wrap ga-4 text-caption mt-1">
+                      <div>
+                        <span class="text-disabled">延迟分</span>
+                        <span class="ml-1">{{ (detail.score_breakdown.latency_score ?? 0).toFixed(3) }}</span>
+                      </div>
+                      <div>
+                        <span class="text-disabled">稳定性</span>
+                        <span class="ml-1">{{ (detail.score_breakdown.stability_score ?? 0).toFixed(3) }}</span>
+                      </div>
+                      <div>
+                        <span class="text-disabled">加权延迟</span>
+                        <span class="ml-1">{{ (detail.score_breakdown.weighted_latency_ms ?? 0).toFixed(0) }} ms</span>
+                      </div>
+                    </div>
+                  </v-sheet>
+                </div>
               </v-col>
               <v-col cols="6" class="mt-2">
                 <div class="text-caption text-disabled">创建时间</div>

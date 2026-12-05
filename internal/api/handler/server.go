@@ -11,6 +11,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/distribution"
 	fetcherPkg "github.com/Eiyuuzaki/paily-on-nas/internal/fetcher"
 	nodePkg "github.com/Eiyuuzaki/paily-on-nas/internal/node"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/scoring"
 	sourcePkg "github.com/Eiyuuzaki/paily-on-nas/internal/source"
 	sponsorPkg "github.com/Eiyuuzaki/paily-on-nas/internal/sponsor"
 	"github.com/gin-gonic/gin"
@@ -52,7 +53,7 @@ func New(
 		auth:         auth.NewHandler(adminPassword, jwtSecret),
 		sources:      &SourceHandler{svc: sourceSvc, cache: aliveCache},
 		fetcher:      fetcherHandler,
-		nodes:        &NodeHandler{svc: nodeSvc, db: db, cache: aliveCache},
+		nodes:        &NodeHandler{svc: nodeSvc, db: db, cache: aliveCache, scorer: scoring.NewService(db)},
 		checker:      checkerHandler,
 		sponsor:      &SponsorHandler{svc: sponsorSvc},
 		filter:       &FilterHandler{db: db},

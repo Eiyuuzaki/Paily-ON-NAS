@@ -486,7 +486,27 @@ type NodeDetail struct {
 	Server       string              `json:"server"`
 	Sources      *[]SourceSummary    `json:"sources,omitempty"`
 	TagScores    *map[string]float64 `json:"tag_scores,omitempty"`
-	UpdatedAt    *time.Time          `json:"updated_at,omitempty"`
+	// ScoreBreakdown How the stored score was formed. A score alone cannot distinguish a
+	// fast distant node from a slow nearby one, and those deserve different
+	// treatment.
+	ScoreBreakdown *ScoreBreakdown `json:"score_breakdown,omitempty"`
+	UpdatedAt      *time.Time      `json:"updated_at,omitempty"`
+}
+
+// ScoreBreakdown defines model for ScoreBreakdown.
+type ScoreBreakdown struct {
+	LatencyScore *float64 `json:"latency_score,omitempty"`
+	Quality      *float64 `json:"quality,omitempty"`
+	Score        *float64 `json:"score,omitempty"`
+
+	// SpeedKbps Reading used; 0 means none available
+	SpeedKbps *int `json:"speed_kbps,omitempty"`
+
+	// SpeedMultiplier Scales quality: 1.0 neutral, 0 unusable
+	SpeedMultiplier   *float64 `json:"speed_multiplier,omitempty"`
+	StabilityScore    *float64 `json:"stability_score,omitempty"`
+	WeightedJitterMs  *float64 `json:"weighted_jitter_ms,omitempty"`
+	WeightedLatencyMs *float64 `json:"weighted_latency_ms,omitempty"`
 }
 
 // NodeListResponse defines model for NodeListResponse.

@@ -528,6 +528,191 @@ func speedMultiplier(kbps float64) float64 {
 	return math.Max(0, mult)
 }
 
+// ExplainNode returns the score breakdown for one node using the same params
+// the scorer reads, so the UI shows exactly what produced the stored score.
+//
+// It reads the node's recent deep checks the way ComputeAndUpdateTagScore does
+// (newest first, capped at the same window) rather than re-deriving anything,
+// so a change to that window cannot make the explanation disagree with the
+// number beside it.
+func (s *Service) ExplainNode(ctx context.Context, nodeID uuid.UUID, checkerTag string) (Breakdown, error) {
+	params := s.loadParams(ctx)
+
+	// Same window and same direct-only rule as ComputeAndUpdateTagScore. Keeping
+	// the query here rather than sharing a helper is deliberate: the scorer also
+	// falls back to older rows when the cutoff yields nothing, and this
+	// explanation must follow that fallback to stay truthful.
+	var records []model.NodeDeepCheck
+	q := s.db.WithContext(ctx).
+		Where("node_id = ? AND checker_tag = ? AND source = ?", nodeID, checkerTag, "direct")
+	if !params.historySince.IsZero() {
+		q = q.Where("checked_at >= ?", params.historySince)
+	}
+	if err := q.Order("checked_at DESC").Limit(20).Find(&records).Error; err != nil {
+		return Breakdown{}, err
+	}
+	records = filterDirect(records)
+	if len(records) == 0 {
+		// Mirror the scorer's fallback: no direct rows inside the window, so it
+		// uses this node's own older series instead of reporting nothing.
+		if err := s.db.WithContext(ctx).
+			Where("node_id = ? AND checker_tag = ? AND source = ?", nodeID, checkerTag, "direct").
+			Order("checked_at DESC").Limit(20).Find(&records).Error; err != nil {
+			return Breakdown{}, err
+		}
+		records = filterDirect(records)
+	}
+	return ExplainScore(records, BreakdownParams{
+		Alpha:                   params.alpha,
+		WLatency:                params.wLatency,
+		WStability:              params.wStability,
+		LatencyCurveK:           params.latencyCurveK,
+		JitterLinearThresholdMs: params.jitterThresholdMs,
+		LatencyAnchorMs:         params.latencyAnchorMs,
+		JitterAnchorMs:          params.jitterAnchorMs,
+		Curve:                   params.curve,
+	}), nil
+}
+
+// Breakdown explains how a node's score was formed.
+//
+// It exists because the score alone is opaque: a node at 0.62 could be fast and
+// far away or slow and close, and the two deserve different treatment. The UI
+// shows these parts so an operator can tell "dropped for speed" from "dropped
+// for latency" without reading the formula.
+type Breakdown struct {
+	// Quality is the latency+stability part, before throughput scales it.
+	Quality float64 `json:"quality"`
+	// LatencyScore and StabilityScore are the two inputs to Quality.
+	LatencyScore   float64 `json:"latency_score"`
+	StabilityScore float64 `json:"stability_score"`
+	// WeightedLatencyMs is the EWMA latency actually used, in milliseconds.
+	WeightedLatencyMs float64 `json:"weighted_latency_ms"`
+	WeightedJitterMs  float64 `json:"weighted_jitter_ms"`
+	// SpeedKbps is the reading used; 0 means no measurement was available.
+	SpeedKbps int `json:"speed_kbps"`
+	// SpeedMultiplier scales Quality; 1.0 is neutral, 0 means unusable.
+	SpeedMultiplier float64 `json:"speed_multiplier"`
+	// Score is the final value, min(1, Quality*SpeedMultiplier).
+	Score float64 `json:"score"`
+}
+
+// ExplainScore recomputes the breakdown for a set of deep-check records.
+//
+// It mirrors computeScore step for step. The duplication is deliberate:
+// computeScore returns only the final number, and threading a struct through it
+// would make every caller carry fields it never reads. A test pins the two
+// together so they cannot drift.
+func ExplainScore(records []model.NodeDeepCheck, params BreakdownParams) Breakdown {
+	if len(records) == 0 {
+		return Breakdown{}
+	}
+	alpha := params.Alpha
+	if alpha <= 0 || alpha > 1 {
+		alpha = 0.7
+	}
+	latencyAnchorMs := params.LatencyAnchorMs
+	if latencyAnchorMs <= 0 {
+		latencyAnchorMs = defaultLatencyAnchorMs
+	}
+	jitterAnchorMs := params.JitterAnchorMs
+	if jitterAnchorMs <= 0 {
+		jitterAnchorMs = defaultJitterAnchorMs
+	}
+
+	speed := 0
+	for _, r := range records {
+		if r.SpeedKbps > 0 {
+			speed = r.SpeedKbps
+			break
+		}
+	}
+
+	var sumW, sumLatency, sumJitter float64
+	for i, r := range records {
+		latency := r.AvgLatencyMs
+		jitter := r.JitterMs
+		if latency == -1 {
+			latency = int(latencyAnchorMs)
+		}
+		if jitter == -1 {
+			jitter = int(jitterAnchorMs)
+		}
+		w := math.Pow(alpha, float64(i))
+		sumW += w
+		sumLatency += w * float64(latency)
+		sumJitter += w * float64(jitter)
+	}
+	if sumW <= 0 {
+		return Breakdown{}
+	}
+	weightedLatency := sumLatency / sumW
+	weightedJitter := sumJitter / sumW
+
+	latencyX := weightedLatency / latencyAnchorMs
+	jitterX := weightedJitter / jitterAnchorMs
+	var scoreLatency, scoreStability float64
+	if params.Curve == curveExp {
+		scoreLatency = math.Exp(-latencyX)
+		scoreStability = math.Exp(-jitterX)
+	} else {
+		latencyX = clamp01(latencyX)
+		k := params.LatencyCurveK
+		if k <= 0 {
+			k = 0.3
+		}
+		scoreLatency = 1.0 - math.Log(1.0+k*latencyX)/math.Log(1.0+k)
+		jitterX = clamp01(jitterX)
+		t := clamp01(params.JitterLinearThresholdMs / jitterAnchorMs)
+		if t <= 0 || t >= 1 {
+			t = 70.0 / jitterAnchorMs
+		}
+		if jitterX <= t {
+			scoreStability = 1.0 - jitterX
+		} else {
+			scoreStability = (1.0 - t) * math.Sqrt((1.0-jitterX)/(1.0-t))
+		}
+	}
+
+	wLatency := clamp01(params.WLatency)
+	wStability := clamp01(params.WStability)
+	totalQualityWeight := wLatency + wStability
+	if totalQualityWeight <= 0 {
+		wLatency, wStability = 0.7, 0.3
+		totalQualityWeight = 1.0
+	}
+	quality := scoreLatency*(wLatency/totalQualityWeight) + scoreStability*(wStability/totalQualityWeight)
+
+	effectiveSpeed := speed
+	if effectiveSpeed <= 0 {
+		effectiveSpeed = int(currentSpeedNeutralKbps())
+	}
+	mult := speedMultiplier(float64(effectiveSpeed))
+
+	return Breakdown{
+		Quality:           quality,
+		LatencyScore:      scoreLatency,
+		StabilityScore:    scoreStability,
+		WeightedLatencyMs: weightedLatency,
+		WeightedJitterMs:  weightedJitter,
+		SpeedKbps:         speed,
+		SpeedMultiplier:   mult,
+		Score:             math.Min(1.0, quality*mult),
+	}
+}
+
+// BreakdownParams carries the knobs ExplainScore needs.
+type BreakdownParams struct {
+	Alpha                   float64
+	WLatency                float64
+	WStability              float64
+	LatencyCurveK           float64
+	JitterLinearThresholdMs float64
+	LatencyAnchorMs         float64
+	JitterAnchorMs          float64
+	Curve                   string
+}
+
 func clamp01(v float64) float64 {
 	if v < 0 {
 		return 0

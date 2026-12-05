@@ -173,6 +173,25 @@ components:
           type: array
           items: { $ref: "#/components/schemas/SourceSummary" }
 
+    ScoreBreakdown:
+      type: object
+      description: >-
+        How the stored score was formed. A score alone cannot distinguish a fast
+        distant node from a slow nearby one, and those deserve different
+        treatment.
+      properties:
+        quality: { type: number, format: double, description: "Latency+stability part, before throughput scales it" }
+        latency_score: { type: number, format: double }
+        stability_score: { type: number, format: double }
+        weighted_latency_ms: { type: number, format: double, description: "EWMA latency actually used" }
+        weighted_jitter_ms: { type: number, format: double }
+        speed_kbps: { type: integer, description: "Reading used; 0 means none available" }
+        speed_multiplier:
+          type: number
+          format: double
+          description: "Scales quality: 1.0 neutral, 0 unusable"
+        score: { type: number, format: double }
+
     DeepCheckRecord:
       type: object
       required:
@@ -222,6 +241,8 @@ components:
               type: object
               additionalProperties:
                 $ref: "#/components/schemas/DeepCheckRecord"
+            score_breakdown:
+              $ref: "#/components/schemas/ScoreBreakdown"
             created_at: { type: string, format: date-time }
             updated_at: { type: string, format: date-time }
 
