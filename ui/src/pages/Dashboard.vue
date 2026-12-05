@@ -382,56 +382,6 @@ onMounted(() => {
             </div>
           </div>
         </div>
-      <v-card rounded="xl" class="obs-card">
-        <div class="card-head">
-          <span class="md3-title-medium">通路验证覆盖率</span>
-        </div>
-        <div class="card-body">
-          <v-alert v-if="coverageError" type="error" variant="tonal" density="compact" class="mb-2">
-            覆盖率加载失败：{{ coverageError }}
-          </v-alert>
-          <template v-if="coverage">
-            <div class="d-flex flex-wrap ga-6">
-              <div>
-                <div class="text-caption text-disabled">已验证</div>
-                <div class="md3-headline-small">{{ coverage.verified }}</div>
-                <div class="text-caption text-disabled">共 {{ coverage.alive }} 存活</div>
-              </div>
-              <div>
-                <div class="text-caption text-disabled">未验证</div>
-                <div class="md3-headline-small" :class="coverage.unverified > 0 ? 'text-warning' : ''">
-                  {{ coverage.unverified }}
-                </div>
-                <div class="text-caption text-disabled">无证据仍在分发</div>
-              </div>
-              <div>
-                <div class="text-caption text-disabled">通路失败</div>
-                <div class="md3-headline-small" :class="coverage.failed > 0 ? 'text-error' : ''">
-                  {{ coverage.failed }}
-                </div>
-                <div class="text-caption text-disabled">已从订阅剔除</div>
-              </div>
-              <div>
-                <div class="text-caption text-disabled">强制补测门槛</div>
-                <div class="md3-headline-small">{{ coverage.unverified_min_score_pct }}%</div>
-                <div class="text-caption text-disabled">未验证且分数高于此值会被塞进下一轮</div>
-              </div>
-            </div>
-            <v-progress-linear
-              class="mt-4"
-              :model-value="coverage.alive ? Math.round(coverage.verified / coverage.alive * 100) : 0"
-              height="8"
-              rounded
-              color="primary"
-            />
-            <div class="text-caption text-disabled mt-1">
-              覆盖率 {{ coverage.alive ? Math.round(coverage.verified / coverage.alive * 100) : 0 }}%
-              · 24 小时内测过 {{ coverage.checked_last_24h }} 个
-            </div>
-          </template>
-          <div v-else class="obs-empty">加载中…</div>
-        </div>
-      </v-card>
 
       </v-card>
     </div>
@@ -637,6 +587,56 @@ onMounted(() => {
     </v-card>
         <!-- 可观测性：失败原因分布 + 池子健康趋势（数据来自 checker 每轮结果） -->
     <div class="obs-grid">
+      <v-card rounded="xl" class="obs-card">
+        <div class="card-head">
+          <span class="md3-title-medium">通路验证覆盖率</span>
+        </div>
+        <div class="card-body">
+          <v-alert v-if="coverageError" type="error" variant="tonal" density="compact" class="mb-2">
+            覆盖率加载失败：{{ coverageError }}
+          </v-alert>
+          <template v-if="coverage">
+            <div class="d-flex flex-wrap ga-6">
+              <div>
+                <div class="text-caption text-disabled">已验证</div>
+                <div class="md3-headline-small">{{ coverage.verified }}</div>
+                <div class="text-caption text-disabled">共 {{ coverage.alive }} 存活</div>
+              </div>
+              <div>
+                <div class="text-caption text-disabled">未验证</div>
+                <div class="md3-headline-small" :class="coverage.unverified > 0 ? 'text-warning' : ''">
+                  {{ coverage.unverified }}
+                </div>
+                <div class="text-caption text-disabled">无证据仍在分发</div>
+              </div>
+              <div>
+                <div class="text-caption text-disabled">通路失败</div>
+                <div class="md3-headline-small" :class="coverage.failed > 0 ? 'text-error' : ''">
+                  {{ coverage.failed }}
+                </div>
+                <div class="text-caption text-disabled">已从订阅剔除</div>
+              </div>
+              <div>
+                <div class="text-caption text-disabled">强制补测门槛</div>
+                <div class="md3-headline-small">{{ coverage.unverified_min_score_pct }}%</div>
+                <div class="text-caption text-disabled">未验证且分数高于此值会被塞进下一轮</div>
+              </div>
+            </div>
+            <v-progress-linear
+              class="mt-4"
+              :model-value="coverage.alive ? Math.round(coverage.verified / coverage.alive * 100) : 0"
+              height="8"
+              rounded
+              color="primary"
+            />
+            <div class="text-caption text-disabled mt-1">
+              覆盖率 {{ coverage.alive ? Math.round(coverage.verified / coverage.alive * 100) : 0 }}%
+              · 24 小时内测过 {{ coverage.checked_last_24h }} 个
+            </div>
+          </template>
+          <div v-else class="obs-empty">加载中…</div>
+        </div>
+      </v-card>
       <v-card rounded="xl" class="obs-card">
         <div class="card-head">
           <span class="md3-title-medium">失败原因分布</span>
