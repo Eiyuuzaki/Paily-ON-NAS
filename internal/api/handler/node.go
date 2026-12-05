@@ -14,6 +14,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	nodePkg "github.com/Eiyuuzaki/paily-on-nas/internal/node"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/paging"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/scoring"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	openapi_types "github.com/oapi-codegen/runtime/types"
@@ -24,6 +25,9 @@ import (
 type NodeHandler struct {
 	svc *nodePkg.Service
 	db  *gorm.DB
+	// scorer explains a node's score. Optional: when it is nil the detail simply
+	// omits the breakdown rather than failing the whole request.
+	scorer *scoring.Service
 	// cache is the distribution snapshot. Deleting a node must invalidate it,
 	// otherwise the removed node keeps being served until something else
 	// triggers a rebuild.
@@ -165,7 +169,15 @@ func (h *NodeHandler) Get(c *gin.Context, id openapi_types.UUID) {
 		latestDeepByTag[deepByTagRows[i].CheckerTag] = &deepByTagRows[i]
 	}
 
-	c.JSON(http.StatusOK, nodeToDetail(node, sources, latestDeep, latestInitial[nodeID], tagScores, latestDeepByTag))
+	detail := nodeToDetail(node, sources, latestDeep, latestInitial[nodeID], tagScores, latestDeepByTag)
+	// Attach the score breakdown so the UI can explain the number instead of just
+	// showing it. Best effort: a failure here must not hide the node itself.
+	if h.scorer != nil {
+		if b, err := h.scorer.ExplainNode(c.Request.Context(), nodeID, "local"); err == nil {
+			detail.ScoreBreakdown = breakdownToAPI(b)
+		}
+	}
+	c.JSON(http.StatusOK, detail)
 }
 
 // Delete handles DELETE /api/v1/nodes/:id.
@@ -182,6 +194,27 @@ func (h *NodeHandler) Delete(c *gin.Context, id openapi_types.UUID) {
 		h.cache.TriggerRebuild(c.Request.Context())
 	}
 	response.NoContent(c)
+}
+
+// breakdownToAPI converts a scoring breakdown into its API shape.
+//
+// Pointer fields mirror the generated schema, which marks every member optional
+// so a partial explanation degrades to "field absent" instead of a zero that
+// reads like a real measurement.
+func breakdownToAPI(b scoring.Breakdown) *api.ScoreBreakdown {
+	q, ls, ss := b.Quality, b.LatencyScore, b.StabilityScore
+	wl, wj := b.WeightedLatencyMs, b.WeightedJitterMs
+	sp, mult, sc := b.SpeedKbps, b.SpeedMultiplier, b.Score
+	return &api.ScoreBreakdown{
+		Quality:           &q,
+		LatencyScore:      &ls,
+		StabilityScore:    &ss,
+		WeightedLatencyMs: &wl,
+		WeightedJitterMs:  &wj,
+		SpeedKbps:         &sp,
+		SpeedMultiplier:   &mult,
+		Score:             &sc,
+	}
 }
 
 func nodeToSummary(n *model.Node, latestInitial *model.NodeInitialCheck, latestDeep *model.NodeDeepCheck, sources []model.Source) api.NodeSummary {
