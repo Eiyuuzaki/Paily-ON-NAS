@@ -576,6 +576,10 @@ func main() {
 	// GET /api/v1/observability/paths?hours=168 (read-only; never drives distribution).
 	pathQualityHandler := handler.NewPathQualityHandler(database)
 	engine.GET("/api/v1/observability/paths", pathQualityHandler.Get)
+	// How much of the alive pool carries a data-path verdict, and whether an
+	// unverified node is still allowed through. Answers "why is this node still
+	// shipping without proof" without a SQL session.
+	engine.GET("/api/v1/observability/path-coverage", pathQualityHandler.Coverage)
 
 	// GET /api/v1/observability/health-trend?hours=48
 	engine.GET("/api/v1/observability/health-trend", func(c *gin.Context) {
