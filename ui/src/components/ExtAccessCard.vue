@@ -15,6 +15,9 @@ const info = ref<ExtAccessInfo | null>(null)
 const showToken = ref(false)
 const tokenDraft = ref('')
 const hostDraft = ref('')
+// 域名保存失败的提示。之前 catch 里只有 console.warn，
+// 后端返回 400 用户完全看不到，随便填什么都像保存成功了。
+const hostError = ref('')
 const saving = ref(false)
 const testing = ref(false)
 const testResult = ref<ExtTestResult | null>(null)
@@ -45,7 +48,9 @@ const linkRows = computed(() => {
   const q = tok ? `?token=${encodeURIComponent(tok)}` : ''
   // || not ??: an emptied public_host is '', which ?? passes through and turns
   // into https:///clash - a URL with no host.
-  const base = mode.value === 'lan' ? lanBase.value : `https://${info.value?.public_host || 'sub.lencf.dpdns.org'}`
+  // 不再回退到写死的域名：那一个被封后会拼出死链，而这里本该反映用户的配置。
+  const host = (info.value?.public_host || '').trim()
+  const base = mode.value === 'lan' || !host ? lanBase.value : `https://${host.split('://').pop()}`
   return [
     { key: 'clash', label: 'Clash', url: `${base}/clash${q}` },
     { key: 'singbox', label: 'Sing-box', url: `${base}/singbox${q}` },
@@ -100,10 +105,15 @@ async function doRotate() {
 
 async function saveHost() {
   saving.value = true
+  hostError.value = ''
   try {
     await setExtHost(hostDraft.value.trim())
     await load()
-  } catch (e) {
+  } catch (e: any) {
+    // 后端会说明到底哪里不对（缺少点号、带了端口、是 IP 等），
+    // 把它显示出来，否则用户只会觉得点了没反应。
+    hostError.value =
+      e?.response?.data?.error || e?.response?.data?.message || e?.message || '保存失败'
     console.warn('[ExtAccessCard] saveHost', e)
   } finally {
     saving.value = false
@@ -190,7 +200,9 @@ onMounted(load)
             v-model="hostDraft"
             label="公网域名"
             density="comfortable"
-            hide-details
+            :error-messages="hostError"
+            :hint="'只填域名，例如 sub.example.com；不要带 https://、路径或端口'"
+            persistent-hint
           />
         </v-col>
       </v-row>

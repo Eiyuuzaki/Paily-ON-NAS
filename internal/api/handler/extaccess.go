@@ -3,9 +3,11 @@ package handler
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -97,7 +99,14 @@ func (m *SubscribeTokenManager) Set(tok string) error {
 // defaultPublicHost is the fallback when no host has been configured yet.
 // It is only for "never set"; a failed read must not silently land here, or the
 // panel shows a real-looking domain the deployment does not actually answer on.
-const defaultPublicHost = "sub.lencf.dpdns.org"
+// defaultPublicHost is the value shown when no host is configured.
+//
+// It used to be sub.lencf.dpdns.org, which Cloudflare blocked; the dashboard
+// kept building public links against it because the frontend read a hardcoded
+// copy rather than this endpoint. Both now follow the configured value, and the
+// fallback is empty so the UI can say "not configured" instead of handing out a
+// link that cannot work.
+const defaultPublicHost = ""
 
 // publicHost returns the configured public host.
 //
@@ -191,6 +200,68 @@ func (h *ExtAccessHandler) RotateToken(c *gin.Context) {
 	response.OK(c, gin.H{"token": tok})
 }
 
+// normalizePublicHost validates and canonicalises an operator-supplied host.
+//
+// The old check rejected only empty strings and whitespace, so "asdf" and "111"
+// were stored happily. That is not a cosmetic problem: the value is pasted into
+// every subscription URL the dashboard hands out, so a typo produces links that
+// look valid and fail on the client. Validation here is the last point where a
+// wrong value is still cheap to reject.
+//
+// It deliberately does not require https, a path, or a resolvable name: a host
+// may legitimately be an internal name or a not-yet-deployed domain. It rejects
+// only what can never be a hostname.
+func normalizePublicHost(raw string) (string, error) {
+	host := strings.TrimSpace(raw)
+	// Operators paste full URLs; strip the scheme rather than reject the input.
+	host = strings.TrimPrefix(host, "https://")
+	host = strings.TrimPrefix(host, "http://")
+	host = strings.TrimSuffix(host, "/")
+	if host == "" {
+		return "", errors.New("host is required")
+	}
+	if len(host) > 253 {
+		return "", errors.New("host is longer than 253 characters")
+	}
+	if strings.ContainsAny(host, " /\\?#@") {
+		return "", errors.New("host must be a bare domain, without path, query or credentials")
+	}
+	// A port would end up inside the subscription URL and break it, because the
+	// generated links already carry their own scheme.
+	if strings.Contains(host, ":") {
+		return "", errors.New("host must not include a port")
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return "", errors.New("host must contain a dot, e.g. sub.example.com")
+	}
+	for _, label := range labels {
+		if label == "" {
+			return "", errors.New("host has an empty label")
+		}
+		if len(label) > 63 {
+			return "", errors.New("host label is longer than 63 characters")
+		}
+		if strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return "", errors.New("host label must not start or end with a hyphen")
+		}
+		for _, r := range label {
+			switch {
+			case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-':
+			default:
+				return "", errors.New("host may contain only letters, digits, hyphens and dots")
+			}
+		}
+	}
+	// A TLD that is all digits is an IP address, which cannot carry a TLS
+	// certificate for a subscription URL.
+	tld := labels[len(labels)-1]
+	if _, err := strconv.Atoi(tld); err == nil {
+		return "", errors.New("host must be a domain name, not an IP address")
+	}
+	return strings.ToLower(host), nil
+}
+
 type extSetHostReq struct {
 	PublicHost string `json:"public_host"`
 }
@@ -202,10 +273,9 @@ func (h *ExtAccessHandler) SetHost(c *gin.Context) {
 		response.BadRequest(c, "invalid body")
 		return
 	}
-	host := strings.TrimPrefix(strings.TrimSpace(req.PublicHost), "https://")
-	host = strings.TrimSuffix(host, "/")
-	if host == "" || strings.ContainsAny(host, " /\\") {
-		response.BadRequest(c, "invalid host")
+	host, err := normalizePublicHost(req.PublicHost)
+	if err != nil {
+		response.BadRequest(c, err.Error())
 		return
 	}
 	if err := h.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",

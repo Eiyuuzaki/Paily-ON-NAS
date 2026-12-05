@@ -359,7 +359,9 @@ func (h *CFHandler) Summary(c *gin.Context) {
 	h.db.WithContext(c).Raw(
 		"SELECT count(*) FROM node_initial_checks ic JOIN nodes n ON n.id = ic.node_id " +
 			"WHERE ic.checked_at > (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') " +
-			"AND (n.server LIKE '%lencf%' OR n.raw LIKE '%CF-HKG%' OR n.raw LIKE '%CF-LHR%' OR n.raw LIKE '%dcf1%')").Scan(&probes)
+			// lencf.dpdns.org 已于 2026-12-05 因 CF abuse 封禁，库里对应节点为 0；
+			// 保留它只会让这个特征永远匹配不到，把判断拖慢。
+			"AND (n.raw LIKE '%CF-HKG%' OR n.raw LIKE '%CF-LHR%' OR n.raw LIKE '%dcf1%')").Scan(&probes)
 
 	// 3. quota reset = next UTC midnight
 	now := time.Now().UTC()
@@ -381,7 +383,8 @@ func (h *CFHandler) Summary(c *gin.Context) {
 	var regions []regionRow
 	h.db.WithContext(c).Raw(
 		"SELECT CASE WHEN region IS NULL OR region = '' THEN '其他' ELSE region END AS region, COUNT(*) AS cnt FROM nodes " +
-			"WHERE alive = true AND archived_at IS NULL AND (raw LIKE '%lencf%' OR raw LIKE '%dcf1%') " +
+			// 同上：lencf 已封禁且无节点，按它筛只会白扫一遍。
+			"WHERE alive = true AND archived_at IS NULL AND raw LIKE '%dcf1%' " +
 			"GROUP BY region ORDER BY cnt DESC LIMIT 8").Scan(&regions)
 
 	response.OK(c, gin.H{
