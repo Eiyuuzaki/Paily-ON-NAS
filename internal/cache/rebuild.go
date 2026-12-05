@@ -211,15 +211,33 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	var deepRows []deepRow
 	for _, batch := range chunkUUIDs(nodeIDs, batchSize) {
 		var batchRows []deepRow
+		// Two separate latest-row lookups, because the two fields have different
+		// cadences. Streaming results are refreshed every deep round; a throughput
+		// reading is taken once per check_speed_refresh_hours. Taking one row by
+		// MAX(checked_at) therefore always returned speed_kbps = 0 — the newest
+		// round is a latency-only one — and the speed tag vanished from every name.
+		// Measured 2026-12-05: 478 alive nodes carried a reading, but only 5 of the
+		// 120 distributed nodes showed one in their name.
 		if err := db.WithContext(ctx).Raw(`
-			SELECT node_id, checker_tag, streaming_result, speed_kbps
-			FROM node_deep_checks dc
-			WHERE node_id IN ?
-			  AND checked_at = (
-				SELECT MAX(dc2.checked_at) FROM node_deep_checks dc2
-				WHERE dc2.node_id = dc.node_id AND dc2.checker_tag = dc.checker_tag
+			WITH latest AS (
+				SELECT DISTINCT ON (node_id, checker_tag)
+				       node_id, checker_tag, streaming_result
+				FROM node_deep_checks
+				WHERE node_id IN ?
+				ORDER BY node_id, checker_tag, checked_at DESC
+			), latest_speed AS (
+				SELECT DISTINCT ON (node_id, checker_tag)
+				       node_id, checker_tag, speed_kbps
+				FROM node_deep_checks
+				WHERE node_id IN ? AND speed_kbps > 0
+				ORDER BY node_id, checker_tag, checked_at DESC
 			)
-		`, batch).Scan(&batchRows).Error; err != nil {
+			SELECT l.node_id, l.checker_tag, l.streaming_result,
+			       COALESCE(s.speed_kbps, 0) AS speed_kbps
+			FROM latest l
+			LEFT JOIN latest_speed s
+			       ON s.node_id = l.node_id AND s.checker_tag = l.checker_tag
+		`, batch, batch).Scan(&batchRows).Error; err != nil {
 			log.Warn().Err(err).Int("batch_size", len(batch)).Msg("cache rebuild: failed to query latest deep checks")
 			continue
 		}
