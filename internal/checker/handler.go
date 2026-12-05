@@ -18,6 +18,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/checkqueue"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/entryip"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/naming"
 	nodePkg "github.com/Eiyuuzaki/paily-on-nas/internal/node"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/scoring"
 	sourcePkg "github.com/Eiyuuzaki/paily-on-nas/internal/source"
@@ -919,14 +920,14 @@ func (h *Handler) overrideCFRegionFromEntryColo(ctx context.Context, ids []uuid.
 		return
 	}
 	type row struct {
-		ID   uuid.UUID
-		Name string
-		Colo string
+		ID     uuid.UUID
+		Server string
+		Colo   string
 	}
 	var rows []row
 	if err := h.db.WithContext(ctx).Raw(`
 SELECT n.id,
-       coalesce(n.raw::jsonb->>'name','') AS name,
+       coalesce(n.raw::jsonb->>'server', n.server) AS server,
        coalesce(e.colo,'') AS colo
 FROM nodes n
 LEFT JOIN entry_ips e ON e.ip = n.server
@@ -934,7 +935,22 @@ WHERE n.id IN ?`, ids).Scan(&rows).Error; err != nil {
 		return
 	}
 	for _, r := range rows {
-		if !strings.HasPrefix(r.Name, "CF-") || r.Colo == "" {
+		// Gate on the dial target being a Cloudflare anycast address, not on the
+		// node's name prefix.
+		//
+		// The rule only holds for anycast: a Worker on a CF edge accepts the
+		// connection and its sockets leave from that same edge, so the measured
+		// colo IS the exit. A third-party relay forwards to Cloudflare from its
+		// own host, so its entry colo describes the hop it landed on, not where
+		// traffic finally leaves.
+		//
+		// The name-prefix test missed exactly that case. Measured 2026-12-05:
+		// Altare-SG-NRT-XHTTP dials 43.206.13.49 (AWS Tokyo, a preferred-entry IP
+		// swapped in for throughput) and lands on colo NRT, so it was labelled JP
+		// — while its real egress was 172.241.7.161 with cf-ray colo SIN. The
+		// prefix check passed only because a sibling node on the same server,
+		// CF-TG3-NRT-07, carries a CF- name and shared its verdict here.
+		if r.Colo == "" || !naming.IsCFAnycast(r.Server) {
 			continue
 		}
 		region := entryip.RegionForColo(r.Colo)
@@ -1042,6 +1058,16 @@ func (h *Handler) applyRegionUpdates(ctx context.Context, regionUpdates map[uuid
 		// No alive = true guard here: this now runs after the alive decision, so
 		// every node in the round already carries its verdict, and gating again
 		// would only drop the region of a node this same round just revived.
+		//
+		// entry_colo must not be inherited by a relay sibling. The colo was measured
+		// on an anycast dial target, where edge == exit; a relay sharing the same raw
+		// server forwards from its own host, so copying the verdict hands it a region
+		// it never demonstrated (2026-12-05: Altare-SG-NRT-XHTTP inherited JP from
+		// CF-TG3-NRT-07 while its real egress was 172.241.7.161 / colo SIN). Such a
+		// sibling keeps whatever native_egress measured for it.
+		if value.source == "entry_colo" && !naming.IsCFAnycast(rawServer) {
+			continue
+		}
 		if err := h.db.WithContext(ctx).Exec(`
 			UPDATE nodes SET region = ?, region_source = ?, updated_at = NOW()
 			WHERE archived_at IS NULL

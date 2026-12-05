@@ -205,6 +205,27 @@ var cfOfficialV4 = mustCIDRs(
 	"104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
 )
 
+// IsCFAnycast reports whether server is one of Cloudflare's published anycast
+// addresses.
+//
+// Callers use this to decide whether a measured edge colo can stand in for the
+// exit region: that substitution is only valid for anycast, where the edge that
+// accepted the connection is also the edge traffic leaves from. A third-party
+// relay forwards to Cloudflare from its own host, so its entry colo describes
+// the hop it reached rather than the final exit.
+func IsCFAnycast(server string) bool {
+	a := net.ParseIP(strings.TrimSpace(server))
+	if a == nil {
+		return false
+	}
+	for _, n := range cfOfficialV4 {
+		if n.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
 func mustCIDRs(cidrs ...string) []*net.IPNet {
 	out := make([]*net.IPNet, 0, len(cidrs))
 	for _, c := range cidrs {
