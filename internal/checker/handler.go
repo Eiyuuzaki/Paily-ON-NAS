@@ -165,6 +165,19 @@ func (h *Handler) GetNodes(c *gin.Context) {
 	if exploreSlots < 0 {
 		exploreSlots = 0
 	}
+	// Force high-score nodes with no data-path verdict into the probe set.
+	//
+	// Sampling cannot cover them: a large egress group only ever probes its
+	// first few members, so a node deep in the group can stay unverified for
+	// days while distribution ships it. Measured 2026-12-05: 243 of 736 alive
+	// nodes had no verdict, and the 21 that reached a subscription all scored
+	// 0.73-1.00 — the high band is exactly where an unverified node is most
+	// likely to be shipped, and where a silent failure costs the most.
+	//
+	// 70 rather than the 0.35 distribution floor: the measured worst offender
+	// sat at 0.734, and forcing the whole 0.35+ band would add 229 nodes to
+	// every round. 0 disables the rule and restores pure sampling.
+	unverifiedMinScorePct := readConfigInt(h.db, "check_unverified_min_score_pct", 70)
 	// A round is either the scheduled rotation or the operator queue, never a mix.
 	//
 	// Adding queued ids to the rotation looked convenient and measured badly
@@ -228,6 +241,26 @@ func (h *Handler) GetNodes(c *gin.Context) {
 		        FROM nodes
 		        WHERE archived_at IS NULL AND alive = true AND coalesce(region, '') <> ''
 		    ) region_ranked WHERE rtotal <= 3 OR rgn <= 1
+		    UNION
+		    -- Every node that could reach a subscription but carries no data-path
+		    -- verdict yet. Sampling alone cannot cover them: a large egress group
+		    -- only ever probes its first few members, so a node deep in the group
+		    -- can stay unverified for days while distribution keeps shipping it.
+		    -- Measured 2026-12-05: 243 of 736 alive nodes had no verdict, and 21 of
+		    -- the 100 distributed nodes were among them — one of which (CF-TG3-NRT-07)
+		    -- had been dead since 04:58 while holding score 1.000.
+		    --
+		    -- The set is bounded by distribution's own eligibility rules so this
+		    -- cannot grow into a full sweep: only nodes that could actually be
+		    -- shipped are forced in.
+		    SELECT n.id FROM nodes n
+		    WHERE n.archived_at IS NULL AND n.alive = true
+		      AND coalesce(n.region, '') <> ''
+		      AND NOT EXISTS (
+		          SELECT 1 FROM node_deep_checks d
+		          WHERE d.node_id = n.id AND d.metadata::jsonb ? 'path_ok'
+		      )
+		      AND n.score * 100 >= ?
 		), dead_stats AS (
 		    SELECT n.id,
 		           n.cf_account_id,
@@ -291,7 +324,7 @@ func (h *Handler) GetNodes(c *gin.Context) {
 		       -- initial phase. Two rules for one decision is how that happened.
 		       (n.alive = false AND n.id IN (SELECT id FROM dead_due))
 		       OR (n.alive = true AND n.id IN (SELECT id FROM reps))
-		  )`, repMinGroup, repPerServer, exploreSlots, proofRounds, proofHours).Scan(&nodes).Error; err != nil {
+		  )`, repMinGroup, repPerServer, exploreSlots, unverifiedMinScorePct, proofRounds, proofHours).Scan(&nodes).Error; err != nil {
 		response.InternalError(c, "failed to query nodes")
 		return
 	}
