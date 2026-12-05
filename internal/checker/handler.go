@@ -257,8 +257,13 @@ func (h *Handler) GetNodes(c *gin.Context) {
 		    WHERE n.archived_at IS NULL AND n.alive = true
 		      AND coalesce(n.region, '') <> ''
 		      AND NOT EXISTS (
+		          -- jsonb_exists() rather than the single-character jsonb
+		          -- containment operator: this query is passed through GORM's
+		          -- positional binder, which rewrites every literal question mark
+		          -- into a placeholder and shifted the parameters, making the
+		          -- whole statement fail with a 500.
 		          SELECT 1 FROM node_deep_checks d
-		          WHERE d.node_id = n.id AND d.metadata::jsonb ? 'path_ok'
+		          WHERE d.node_id = n.id AND jsonb_exists(d.metadata::jsonb, 'path_ok')
 		      )
 		      AND n.score * 100 >= ?
 		), dead_stats AS (
