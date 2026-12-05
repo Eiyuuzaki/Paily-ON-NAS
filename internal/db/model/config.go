@@ -158,7 +158,7 @@ var DefaultConfigs = map[string]string{
 	"dist_smart_snis":          "",
 	// Speed multiplier band. Unmeasured nodes score at the pool median
 	// (score_speed_neutral_kbps) so they stay comparable with measured ones.
-	"score_speed_neutral_kbps":  "500",
+	"score_speed_neutral_kbps":  "1500",
 	"score_speed_mult_min":      "0.45",
 	"score_speed_mult_max":      "1.15",
 	"score_speed_unusable_kbps": "400", // below this the speed multiplier is zero

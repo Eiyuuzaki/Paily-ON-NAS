@@ -42,10 +42,20 @@ const (
 	// median under the gate. Log separates every band: 40 KB/s 0.580, p50 0.721,
 	// 1 MB/s 0.760, 8 MB/s 0.877, saturated 0.954.
 	defaultSpeedAnchorKbps float64 = 32000
-	// defaultSpeedNeutralKbps scores an unmeasured node. The pool median is 491
-	// kbps, so an unmeasured node is treated as exactly average instead of being
-	// handed a perfect quality score for free.
-	defaultSpeedNeutralKbps float64 = 500
+	// defaultSpeedNeutralKbps is the throughput that maps to a 1.0 multiplier:
+	// "average", neither rewarded nor punished.
+	//
+	// Raised from 500 (the pool median) to 1500 on 2026-12-06. The median was the
+	// wrong anchor for a usable threshold: because the band is normalised so that
+	// neutral sits at exactly 1.0, half the pool sat at or above the identity
+	// point, and 741 kbps — about 90 KB/s, which cannot play video — scored a 1.027
+	// multiplier, i.e. a reward. Measured on the live pool, 22 nodes under
+	// 1.5 MB/s carried 0.70+ scores and took subscription slots from faster ones.
+	//
+	// At 1500 those same nodes drop to 0.952 while 8 MB/s keeps 1.113, so speed
+	// finally separates them instead of shifting every node by the same amount.
+	// The 400 kbps hard zero below is unchanged: that rule handles "unusable".
+	defaultSpeedNeutralKbps float64 = 1500
 	// The multiplier band. Below 1.0 slows a node down relative to its latency
 	// profile; above 1.0 speeds it up. 0.45-1.15 puts a quality-0.83 node at the
 	// pool median throughput just over the 0.70 gate (0.721) and the 320 kbps
