@@ -65,12 +65,19 @@ const copiedKey = ref<string | null>(null)
 
 const extToken = ref('')
 const linkMode = ref<'lan' | 'public'>('lan')
-const PUBLIC_HOST = 'https://sub.relay.example.com'
+// 公网域名来自 extaccess 配置（界面「公网域名」输入框），不再写死：
+// 写死的那一份在域名被封后就成了死链，而界面上明明可以改。
+const publicHost = ref('')
 
 // 订阅链接带访问 token：无 token 的链接在开启鉴权后是 401 死链
 const subscriptions = computed(() => {
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''
-  const base = linkMode.value === 'public' ? PUBLIC_HOST : `${window.location.protocol}//${window.location.hostname}:21380`
+  // 公网模式用后端配置的域名；没配就退回局域网地址，避免拼出死链
+  const configured = publicHost.value.trim()
+  const lanBase = `${window.location.protocol}//${window.location.hostname}:21380`
+  const base = linkMode.value === 'public' && configured
+    ? `https://${configured.split('://').pop()}`
+    : lanBase
   return [
     { key: 'clash', label: 'Clash', url: `${base}/clash${q}`, desc: 'Clash / Mihomo YAML', icon: 'mdi-shield-half-full' },
     { key: 'singbox', label: 'Sing-box', url: `${base}/singbox${q}`, desc: 'Sing-box JSON', icon: 'mdi-cube-outline' },
@@ -81,7 +88,11 @@ const subscriptions = computed(() => {
 async function loadExtToken() {
   try {
     const res: any = await getExtAccess()
-    extToken.value = (res.data?.data ?? res.data)?.token ?? ''
+    const info = res.data?.data ?? res.data
+    extToken.value = info?.token ?? ''
+    // 同一份响应里已经带了 public_host，之前只取了 token，公网链接便一直
+    // 用硬编码域名——界面上改了「公网域名」这里也不会变。
+    publicHost.value = info?.public_host ?? ''
   } catch (e) {
     console.warn('[Dashboard] extaccess token', e)
   }
@@ -587,7 +598,7 @@ onMounted(() => {
     </v-card>
         <!-- 可观测性：失败原因分布 + 池子健康趋势（数据来自 checker 每轮结果） -->
     <div class="obs-grid">
-      <v-card rounded="xl" class="obs-card">
+      <v-card rounded="xl" flat class="bg-surface-container-low">
         <div class="card-head">
           <span class="md3-title-medium">通路验证覆盖率</span>
         </div>
@@ -637,7 +648,7 @@ onMounted(() => {
           <div v-else class="obs-empty">加载中…</div>
         </div>
       </v-card>
-      <v-card rounded="xl" class="obs-card">
+      <v-card rounded="xl" flat class="bg-surface-container-low">
         <div class="card-head">
           <span class="md3-title-medium">失败原因分布</span>
           <v-spacer />
@@ -671,7 +682,7 @@ onMounted(() => {
           <div v-else class="obs-empty">暂无失败记录，测活轮次跑完自动出现</div>
         </div>
       </v-card>
-      <v-card rounded="xl" class="obs-card">
+      <v-card rounded="xl" flat class="bg-surface-container-low">
         <div class="card-head">
           <span class="md3-title-medium">池子健康趋势</span>
 </div>
