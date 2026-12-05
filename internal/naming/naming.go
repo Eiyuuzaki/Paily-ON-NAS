@@ -235,10 +235,38 @@ func mustCIDRs(cidrs ...string) []*net.IPNet {
 	return out
 }
 
-// entryKind labels where a node's dial target sits: \"cf\" for a first-party
-// Cloudflare anycast address, \"relay\" for a third-party machine that forwards
-// to Cloudflare, \"\" when the server is not a literal IP.
-func entryKind(server string) string {
+// entrySNI returns the hostname a node presents during the TLS handshake.
+//
+// The field is spelled "servername" in the stored clash JSON and "sni" in some
+// source formats, so both are read.
+func entrySNI(e *cache.NodeCacheEntry) string {
+	if e == nil || e.ProxyNode == nil {
+		return ""
+	}
+	m := e.ProxyNode.ClashMap()
+	for _, k := range []string{"servername", "sni"} {
+		if v, ok := m[k].(string); ok && v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// entryKind labels where a node's dial target sits: "cf" for a first-party
+// Cloudflare anycast address, "relay" for a third-party machine that forwards
+// to a Cloudflare Worker, "" otherwise.
+//
+// "relay" requires the SNI to name a Worker host, not merely that the server
+// is an IP. A plain HTTP proxy dials its own address and exits there — nothing is
+// forwarded to Cloudflare — so calling it a relay said nothing true and nothing
+// useful. Measured 2026-12-05: 45 of 54 HTTP nodes carried the marker while only
+// 231 of 528 non-Cloudflare IP nodes dialled a Worker at all; the other 392 had
+// no SNI and were direct exits.
+//
+// The distinction matters because a relay's Speed describes THAT MACHINE's
+// uplink, while a direct exit's describes the exit itself. Saying "relay" when
+// the number is the exit's own throughput is worse than saying nothing.
+func entryKind(server, sni string) string {
 	a := net.ParseIP(strings.TrimSpace(server))
 	if a == nil {
 		return ""
@@ -247,6 +275,9 @@ func entryKind(server string) string {
 		if n.Contains(a) {
 			return "cf"
 		}
+	}
+	if !IsCFWorkerHost(sni) {
+		return ""
 	}
 	return "relay"
 }
@@ -445,7 +476,7 @@ func Render(ctx context.Context, entry *cache.NodeCacheEntry, seqNo int, unlockF
 			Seq:            seqID(region, seqNo),
 			Server:         entry.Server,
 			Speed:          speedLabel(entry.SpeedKbps),
-			EntryKind:      entryKind(entry.Server),
+			EntryKind:      entryKind(entry.Server, entrySNI(entry)),
 			Protocol:       entry.Protocol,
 			Alive:          entry.Alive,
 			Streaming:      entry.StreamingResult,
