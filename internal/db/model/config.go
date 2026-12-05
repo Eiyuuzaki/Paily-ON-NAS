@@ -70,7 +70,7 @@ var DefaultConfigs = map[string]string{
 	// Must stay identical to naming.defaultTemplate: the seed is what the
 	// naming package reads, and it only falls back to its own constant when
 	// this row is missing or empty.
-	"node_name_template":      `(unlock_flags != "" ? "[" + unlock_flags + "] " : "") + node.grade + (node.speed != "" ? " " + node.speed + (node.entry_kind == "relay" ? "R" : "") : "") + " · " + (node.entry_region == "" || node.entry_region == node.region ? node.region_flag + node.region : node.entry_region + "→" + node.region) + " " + node.seq + (node.sponsor != "" ? " [" + node.sponsor + "]" : "")`,
+	"node_name_template":      `(unlock_flags != "" ? "[" + unlock_flags + "] " : "") + node.grade + (node.speed != "" ? " " + node.speed + (node.entry_kind == "relay" ? " R" : "") : "") + " · " + (node.entry_region == "" || node.entry_region == node.region ? node.region_flag + node.region : node.entry_region + "→" + node.region) + " " + node.seq + (node.sponsor != "" ? " [" + node.sponsor + "]" : "")`,
 	"filename_clash":          "Paily Connect.yaml",
 	"filename_singbox":        "Paily Connect.json",
 	"filename_base64":         "Paily Connect.txt",
