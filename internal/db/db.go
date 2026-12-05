@@ -18,12 +18,22 @@ import (
 
 // Init opens the database connection and runs AutoMigrate for all models.
 func Init(cfg *config.Config) (*gorm.DB, error) {
+	// Reject an unknown type instead of falling through to sqlite.
+	//
+	// The production binary is built with CGO_ENABLED=0, which compiles
+	// go-sqlite3 into a stub: every call returns "requires cgo to work". A
+	// mistyped database.type ("postgresql", "pg", an empty value) therefore used
+	// to surface as a sqlite error from the first query, pointing the operator at
+	// a driver the deployment never uses. Naming the accepted values here turns
+	// that into one actionable line at startup.
 	var dialector gorm.Dialector
 	switch cfg.Database.Type {
 	case "postgres":
 		dialector = postgres.Open(cfg.Database.DSN)
-	default: // "sqlite"
+	case "sqlite":
 		dialector = sqlite.Open(cfg.Database.DSN)
+	default:
+		return nil, fmt.Errorf("unsupported database.type %q: use \"postgres\" or \"sqlite\"", cfg.Database.Type)
 	}
 
 	db, err := gorm.Open(dialector, &gorm.Config{
@@ -93,6 +103,8 @@ func connectionPoolSettings(cfg *config.Config) (maxOpenConns, maxIdleConns int,
 			connMaxLifetime = 30 * time.Minute
 		}
 	default: // sqlite
+		// Reached only after Init validated the type; kept as a fallback so this
+		// helper stays total rather than panicking on an unexpected value.
 		if maxOpenConns <= 0 {
 			maxOpenConns = 1
 		}

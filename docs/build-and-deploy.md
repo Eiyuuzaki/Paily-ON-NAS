@@ -50,6 +50,11 @@ cp config.example.yaml config.yaml
 > `database.type: sqlite`，启动会报
 > `go-sqlite3 requires cgo to work. This is a stub`。
 >
+> 2026-12-06 起 `database.type` 只接受 `postgres` / `sqlite` 两个值，
+> 其他值（含拼错的 `postgresql`、`pg`、空串）在启动时直接报
+> `unsupported database.type "...": use "postgres" or "sqlite"`。
+> 在此之前，未知值会静默落到 sqlite 分支，于是报错指向一个生产根本不用的驱动。
+>
 > 建议数据库放在 NVMe、至少 2 核 4G 的机器上。
 
 ---
