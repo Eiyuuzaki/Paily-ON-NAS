@@ -1,0 +1,153 @@
+package checker
+
+// probeSetQuery selects the nodes one check round should probe.
+//
+// Extracted from GetNodes, which had grown to 1,344 lines. The SQL is moved
+// verbatim: this is a pure relocation, and the placeholder order below must
+// keep matching the argument list at the call site.
+//
+// IMPORTANT: never write a bare question mark inside this string — not as a
+// JSONB operator, not in a comment. GORM's positional binder rewrites every
+// literal question mark into a placeholder, which shifted the arguments and
+// made /api/v1/check/nodes return 500 (2026-12-05). Use jsonb_exists()
+// instead of the containment operator.
+const probeSetQuery = `
+		WITH eg AS (
+		    -- Egress identity groups nodes that share one Cloudflare Worker.
+		    -- A CF entry pool publishes hundreds of entry IPs that all dial the
+		    -- same Worker (measured 2026-11-21: 325 alive CF nodes, 321 distinct
+		    -- servers, 2 distinct servernames). Partitioning those by the entry
+		    -- IP treats 321 copies of one backend as independent evidence, so
+		    -- every entry was probed every round. Grouping by servername+region
+		    -- collapses them to a handful of representatives (325 -> 12) while
+		    -- leaving every non-CF node on its own server key, unchanged.
+		    -- Decoded via jsonb->>'name', never a substring test on raw: the entry
+		    -- swap re-serialises the JSON with spaces (see egressIdentity).
+		    SELECT id, server, region, last_direct_check_at, score,
+		           CASE
+		               -- Judge by "has a real SNI and the dial target is an IP", never by
+		               -- the node's name prefix: one Worker is published under several
+		               -- naming schemes (CF-US-58, HKG-013, ...), and keying on 'CF-%'
+		               -- left 149 of 439 entries as their own egress key, so all of them
+		               -- were probed every round. Measured 2026-11-22: all 439 carry
+		               -- servername=lencf.dpdns.org across distinct entry IPs, i.e. one
+		               -- Worker and one quota. Matches distribution.egressIdentity(),
+		               -- which has always used the SNI+IP test.
+		               WHEN coalesce(nullif(raw::jsonb->>'servername',''),
+		                             nullif(raw::jsonb->>'sni',''), '') <> ''
+		                    AND (server ~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' OR server LIKE '%:%')
+		               THEN coalesce(nullif(raw::jsonb->>'servername',''),
+		                             nullif(raw::jsonb->>'sni',''),
+		                             server) || '|' || coalesce(region,'')
+		               ELSE server
+		           END AS egress_key
+		    FROM nodes
+		    WHERE archived_at IS NULL AND alive = true
+		), ranked AS (
+		    SELECT id, egress_key,
+		           row_number() OVER (PARTITION BY egress_key
+		               ORDER BY last_direct_check_at NULLS FIRST,
+		                        hashtext(id::text || floor(extract(epoch from now()) / 7200)::text)) AS rn,
+		           count(*) OVER (PARTITION BY egress_key) AS total
+		    FROM eg
+		), reps AS (
+		    SELECT id FROM ranked WHERE total <= ? OR rn <= ?
+		    UNION
+		    SELECT id FROM ranked WHERE rn <= ? * 5
+		    UNION
+		    SELECT id FROM (
+		        SELECT id,
+		            row_number() OVER (PARTITION BY region ORDER BY score DESC, hashtext(id::text || floor(extract(epoch from now()) / 7200)::text)) AS rgn,
+		            count(*) OVER (PARTITION BY region) AS rtotal
+		        FROM nodes
+		        WHERE archived_at IS NULL AND alive = true AND coalesce(region, '') <> ''
+		    ) region_ranked WHERE rtotal <= 3 OR rgn <= 1
+		    UNION
+		    -- Every node that could reach a subscription but carries no data-path
+		    -- verdict yet. Sampling alone cannot cover them: a large egress group
+		    -- only ever probes its first few members, so a node deep in the group
+		    -- can stay unverified for days while distribution keeps shipping it.
+		    -- Measured 2026-12-05: 243 of 736 alive nodes had no verdict, and 21 of
+		    -- the 100 distributed nodes were among them — one of which (CF-TG3-NRT-07)
+		    -- had been dead since 04:58 while holding score 1.000.
+		    --
+		    -- The set is bounded by distribution's own eligibility rules so this
+		    -- cannot grow into a full sweep: only nodes that could actually be
+		    -- shipped are forced in.
+		    SELECT n.id FROM nodes n
+		    WHERE n.archived_at IS NULL AND n.alive = true
+		      AND coalesce(n.region, '') <> ''
+		      AND NOT EXISTS (
+		          -- jsonb_exists() rather than the single-character jsonb
+		          -- containment operator: this query is passed through GORM's
+		          -- positional binder, which rewrites every literal question mark
+		          -- into a placeholder and shifted the parameters, making the
+		          -- whole statement fail with a 500.
+		          SELECT 1 FROM node_deep_checks d
+		          WHERE d.node_id = n.id AND jsonb_exists(d.metadata::jsonb, 'path_ok')
+		      )
+		      AND n.score * 100 >= ?
+		), dead_stats AS (
+		    SELECT n.id,
+		           n.cf_account_id,
+		           n.created_at,
+		           count(c.*) AS checks,
+		           max(c.checked_at) FILTER (WHERE c.latency_ms >= 0) AS last_ok
+		    FROM nodes n
+		    LEFT JOIN node_initial_checks c ON c.node_id = n.id
+		    WHERE n.archived_at IS NULL AND n.alive = false
+		    GROUP BY n.id
+		), dead_due AS (
+		    -- Rotation: the longer a node has gone without a successful check, the
+		    -- less often it is worth a probe slot. This replaces the previous
+		    -- "retest every recently-failed node, capped at N" rule, which still
+		    -- spent a full probe per dead node per round until the 7-day archive
+		    -- window closed. A quota-exhausted CF fleet would burn ~84 rounds each
+		    -- that way; at the 12-slot tier it costs one probe per day instead.
+		    SELECT id FROM dead_stats
+		    -- Probation only for entries that are actually new. Without the age
+		    -- bound the clause below never expires and every long-dead node with
+		    -- few samples is probed every round forever.
+		    WHERE (checks < ? AND created_at > now() - make_interval(hours => ?))
+		       -- An account whose quota just reset is retested in full, once.
+		       -- Recovery must not depend on the rotation tier: a fleet that sat
+		       -- out an outage has no recent success to schedule on, so waiting
+		       -- for its turn would stretch recovery across many hours.
+		       OR EXISTS (SELECT 1 FROM configs r WHERE r.key = 'cf_retest_ids'
+		                  AND strpos(',' || r.value || ',',
+		                             ',' || dead_stats.cf_account_id::text || ',') > 0)
+		       OR mod(floor(extract(epoch from now()) / 7200)::int,
+		              CASE
+		                  WHEN last_ok IS NULL OR now() - last_ok > interval '24 hours' THEN 12
+		                  WHEN now() - last_ok > interval '6 hours' THEN 4
+		                  WHEN now() - last_ok > interval '2 hours' THEN 2
+		                  ELSE 1
+		              END) = 0
+		)
+		SELECT * FROM nodes n
+		WHERE n.archived_at IS NULL
+		  AND (n.cf_account_id IS NULL OR NOT EXISTS (
+		      -- Skip accounts that have spent their Workers daily quota. Probing
+		      -- them records failures for a node whose only problem is its owner's
+		      -- traffic, and rotation keys on time since last success, so those
+		      -- recorded failures would keep the fleet out for hours after the
+		      -- quota reset. Leaving the node unprobed keeps its state untouched
+		      -- and costs nothing while the account cannot serve anyway.
+		      --
+		      -- The set is read as a plain list, never by casting the usage JSON:
+		      -- configs contains blank values and Postgres may evaluate a cast on
+		      -- rows this query would not have selected, which turned a blank
+		      -- config into a failed node query on 2026-11-21.
+		      SELECT 1 FROM configs q
+		      WHERE q.key = 'cf_exhausted_ids'
+		        AND strpos(',' || q.value || ',', ',' || n.cf_account_id::text || ',') > 0
+		  ))
+		  AND (
+		       -- One rule for dead nodes, in dead_due. A second "fewer than
+		       -- proofRounds checks" test used to sit here and, being unbounded by
+		       -- age, re-probed every long-dead node every round: measured
+		       -- 2026-11-22, 220 nodes never escaped it and dominated the
+		       -- initial phase. Two rules for one decision is how that happened.
+		       (n.alive = false AND n.id IN (SELECT id FROM dead_due))
+		       OR (n.alive = true AND n.id IN (SELECT id FROM reps))
+		  )`
