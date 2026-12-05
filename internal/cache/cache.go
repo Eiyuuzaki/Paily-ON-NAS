@@ -58,6 +58,17 @@ type NodeCacheEntry struct {
 	// TrustTier surfaces infrastructure authorization to distribution.
 	// T0 entries are excluded from subscription output but still checked.
 	TrustTier string
+
+	// PathVerified is true when the checker's data-path probe completed a real
+	// request through this node.
+	//
+	// Latency alone cannot distinguish a working node from one whose WebSocket
+	// upgrade is rejected: measured 2026-12-05, a node held score 1.000 with
+	// 78 ms while every request failed with "unexpected status: 404 Not Found".
+	// PathChecked separates "never probed" (keep, no evidence yet) from
+	// "probed and failed" (drop).
+	PathChecked  bool
+	PathVerified bool
 }
 
 // tagSubCache is the alive-node view for a single checker tag.
