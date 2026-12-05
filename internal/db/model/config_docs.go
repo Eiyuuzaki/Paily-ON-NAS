@@ -85,7 +85,7 @@ var ConfigDocs = map[string]string{
 	"score_speed_anchor_kbps":          "速度倍率的上锚点(kbps)。达到该速度即拿满倍率上限",
 	"score_speed_mult_max":             "速度倍率上限。1.15 意味着快节点最多加成 15%",
 	"score_speed_mult_min":             "速度倍率下限。0.45 意味着慢节点最多被打 45 折",
-	"score_speed_neutral_kbps":         "速度倍率的中性点(kbps)。该速度对应倍率 1.0, 低于则降权",
+	"score_speed_neutral_kbps":         "速度倍率的中性点(kbps)。该速度对应倍率 1.0, 低于则降权。2026-12-06 从 500(池中位数)提到 1500: 中位数当锚点时一半节点在 1.0 以上, 741kbps(约90KB/s,看不了视频)竟拿 1.027 的奖励倍率; 实测 22 个低于 1.5MB/s 的节点拿 0.70+ 分并挤占订阅位。1500 时它们降到 0.952 而 8MB/s 保持 1.113",
 	"score_speed_unusable_kbps":        "低于该速度(kbps)视为不可用, 倍率降到下限",
 	"score_weight_latency":             "延迟在总分里的权重",
 	"score_weight_speed":               "速度在总分里的权重",
