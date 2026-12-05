@@ -154,7 +154,7 @@ func (h *Handler) Distribute(
 	if params.Preset != nil && params.Preset.Valid() {
 		preset = string(*params.Preset)
 	}
-	maxDistribute := configInt(h.db, "max_distribute", 200)
+	maxDistribute := configInt(h.db, "dist_max_nodes", 200)
 	priorityRatio := configFloat(h.db, "priority_ratio", 0.6)
 	_ = priorityRatio // region-quota selection no longer uses the global priority ratio
 	// Cap how many nodes may share one egress (same Worker behind many entry
@@ -167,7 +167,7 @@ func (h *Handler) Distribute(
 	SetOtherFallbackMin(configFloat(h.db, "dist_other_fallback_min", DefaultOtherFallbackMin))
 	SetSameServerDedup(configInt(h.db, "dist_dedupe_same_server", 1) != 0)
 	cfPerWorker := configInt(h.db, "cf_per_worker_max", 4)
-	otherMax := configInt(h.db, "region_other_max", 16)
+	otherMax := configInt(h.db, "dist_region_other_max", 16)
 
 	// Worker circuit breaker (2026-11-18): CF nodes inherit the breaker state of
 	// their Worker SNI (see internal/workerhealth). An aggregate Worker failure is
@@ -350,7 +350,7 @@ func (h *Handler) Distribute(
 	if ui := h.subscriptionUserinfo(); ui != "" {
 		c.Header("Subscription-Userinfo", ui)
 		c.Header("Profile-Update-Interval",
-			strconv.Itoa(configInt(h.db, "profile_update_interval", 24)))
+			strconv.Itoa(configInt(h.db, "dist_profile_update_interval", 24)))
 	}
 	c.Data(http.StatusOK, contentType, output)
 }

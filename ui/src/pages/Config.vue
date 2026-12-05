@@ -6,7 +6,7 @@ import type { ConfigMap } from '../types/api'
 
 // Keys with friendly labels; all others rendered generically
 const KEY_LABELS: Record<string, string> = {
-  max_distribute: '最大分发节点数',
+  dist_max_nodes: '最大分发节点数',
   dead_latency_ms: '初筛 dead 延迟阈值 (ms)',
   fetch_dead_window_days: '来源拉取 dead 判断窗口（天）',
   node_dead_window_days: '节点全 dead 判断窗口（天）',
@@ -50,7 +50,7 @@ const KEY_LABELS: Record<string, string> = {
   node_exhausted_archive_hours: '曾成功过、此后持续失败多少小时后归档',
   node_exhausted_min_checks: '归档前至少被测过的次数',
   cf_per_worker_max: '每地区·每个 CF Worker 最多入口数',
-  region_other_max: '每地区·非 CF 节点上限',
+  dist_region_other_max: '每地区·非 CF 节点上限',
   dist_allow_paid_selfsigned: '允许付费/最高来源使用自签证书',
   dist_allow_plaintext: '允许明文 HTTP/SOCKS 代理（危险）',
   dist_selfsigned_fallback: '自签兜底策略',
@@ -65,8 +65,8 @@ const KEY_LABELS: Record<string, string> = {
   ingress_max_per_endpoint: '入池·同一端点最大新节点数',
   ingress_zero_yield_quota: '入池·零产出协议配额',
   node_never_alive_retention_days: '从未存活节点保留天数（0=不归档）',
-  profile_update_interval: '订阅 profile 更新间隔（小时）',
-  distribute_per_egress_max: '同一出口最多分发数（旧参数，已由每 Worker 配额取代）',
+  dist_profile_update_interval: '订阅 profile 更新间隔（小时）',
+  distribute_per_egress_max: '同一出口最多分发数（仍然生效：selector.go capByEgress 按出口聚合后截断）',
 }
 
 const loading = ref(false)
@@ -78,14 +78,14 @@ const localConfig = reactive<ConfigMap>({})
 const search = ref('')
 
 const EXPR_KEYS = ['node_name_template', 'node_distribute_filter']
-const DIST_KEYS = ['cf_per_worker_max', 'region_other_max', 'dist_allow_paid_selfsigned', 'dist_allow_plaintext', 'dist_selfsigned_fallback', 'dist_require_ipv4']
+const DIST_KEYS = ['cf_per_worker_max', 'dist_region_other_max', 'dist_allow_paid_selfsigned', 'dist_allow_plaintext', 'dist_selfsigned_fallback', 'dist_require_ipv4']
 // Internal/technical keys that should not appear as editable fields.
 // grade_*_ms / priority_ratio / *_check_history_days are inert: the grade band is
 // cut from the score (scoring/grade.go) so nothing reads the millisecond edges,
 // priority_ratio is read and immediately discarded, and the two history keys were
 // superseded by check_run_history_days. grade_*_min is the opposite case: it is
 // what actually decides the band, so it must stay visible.
-const HIDE_KEYS = ['distribute_per_egress_max', 'cf_module', 'grade_s_ms', 'grade_a_ms', 'grade_b_ms', 'grade_c_ms', 'priority_ratio', 'initial_check_history_days', 'deep_check_history_days']
+const HIDE_KEYS = ['cf_module', 'grade_s_ms', 'grade_a_ms', 'grade_b_ms', 'grade_c_ms', 'priority_ratio', 'initial_check_history_days', 'deep_check_history_days']
 const HIDE_PREFIX = ['cf_usage_']
 const FALLBACK_OPTS = [
   { title: '不足即补（推荐）', value: 'short' },
@@ -100,7 +100,7 @@ function setDistBool(k: string, v: boolean) {
 function confirmPlaintext() { localConfig['dist_allow_plaintext'] = '1'; showPlainWarn.value = false }
 
 const DEFAULTS: Record<string, string> = {
-  max_distribute: '200',
+  dist_max_nodes: '200',
   dead_latency_ms: '3000',
   fetch_dead_window_days: '7',
   node_dead_window_days: '4',
@@ -127,7 +127,7 @@ const DEFAULTS: Record<string, string> = {
   node_alive_check_window_minutes: '240',
   check_run_history_days: '7',
   cf_per_worker_max: '4',
-  region_other_max: '16',
+  dist_region_other_max: '16',
   dist_allow_paid_selfsigned: '1',
   dist_allow_plaintext: '0',
   dist_selfsigned_fallback: 'short',
@@ -235,7 +235,7 @@ onMounted(loadConfig)
           <v-text-field v-model="localConfig['cf_per_worker_max']" type="number" variant="filled" hide-details :label="KEY_LABELS['cf_per_worker_max']" />
         </v-col>
         <v-col cols="12" sm="6">
-          <v-text-field v-model="localConfig['region_other_max']" type="number" variant="filled" hide-details :label="KEY_LABELS['region_other_max']" />
+          <v-text-field v-model="localConfig['dist_region_other_max']" type="number" variant="filled" hide-details :label="KEY_LABELS['dist_region_other_max']" />
         </v-col>
       </v-row>
       <v-divider class="my-3" />

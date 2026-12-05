@@ -20,7 +20,7 @@ func TestValidateNumericConfigs(t *testing.T) {
 		{"negative window rejected", "fetch_history_window_days", "-1", true},
 		{"zero window allowed (disables)", "node_never_alive_retention_days", "0", false},
 		{"negative hours rejected", "node_exhausted_archive_hours", "-2", true},
-		{"untracked key untouched", "max_distribute", "-1", false},
+		{"untracked key untouched", "dist_max_nodes", "-1", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

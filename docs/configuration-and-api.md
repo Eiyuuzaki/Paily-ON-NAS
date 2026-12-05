@@ -44,16 +44,16 @@ Paily 主服务的配置分为两层：
 
 | 分类 | 键 | 默认值 | 说明 |
 | --- | --- | ---: | --- |
-| 分发 | `max_distribute` | `200` | 单次订阅最多输出的节点数。 |
+| 分发 | `dist_max_nodes` | `200` | 单次订阅最多输出的节点数。 |
 | 分发 | `node_distribute_filter` | 空 | 命中表达式的节点不进入分发缓存。 |
 | 分发 | `cf_per_worker_max` | `4` | 每地区、每个 CF Worker 最多出的入口数。 |
-| 分发 | `region_other_max` | `16` | 每地区非 CF 安全节点上限。 |
+| 分发 | `dist_region_other_max` | `16` | 每地区非 CF 安全节点上限。 |
 | 分发 | `dist_per_path_max` | `2` | 同一路径最多出的节点数，防一台机器用多端口刷满配额。 |
 | 分发 | `dist_allow_paid_selfsigned` | `1` | 允许付费/最高来源使用自签证书。 |
 | 分发 | `dist_selfsigned_fallback` | `short` | 自签兜底：`short` 补满 / `empty` 仅空地区 / `none` 不用。 |
 | 分发 | `dist_allow_plaintext` | `0` | 允许明文 HTTP/SOCKS 进订阅（危险，默认关）。 |
 | 分发 | `dist_require_ipv4` | `0` | 只出有 A 记录的端点（面向纯 v4 客户端）。 |
-| 分发 | `distribute_per_egress_max` | — | **旧参数**，已被 `cf_per_worker_max` + `dist_per_path_max` 取代，界面隐藏。 |
+| 分发 | `distribute_per_egress_max` | `16` | 同一出口最多分发几个节点。**仍然生效**：`selector.go` 的 `capByEgress()` 在 `SelectWithPreset` 里按出口聚合后截断。此前本文与界面都标它已废弃，是错的（2026-12-05 核实代码调用链后更正）。与 `dist_per_path_max` 是两个维度：前者按出口，后者按 (服务器,路径)。 |
 | 分发 | `priority_ratio` | — | **旧参数**，读取后即丢弃，不再影响选点，界面隐藏。 |
 | 分发 | `ech_enabled` | `1` | 允许按节点实测证据添加 ECH。`0` 只停用自动添加，保留源节点自带配置。 |
 | 分发 | `ech_checker_tag` | `local` | 未指定订阅 `tag` 时，采用此测点的 ECH 对照证据；指定 `tag` 时使用对应测点。仅使用同节点、同配置、近 3 小时的最新实测结果。 |
@@ -84,7 +84,7 @@ Paily 主服务的配置分为两层：
 | 历史 | `fetch_history_window_days` | `7` | 抓取历史基础保留天数。 |
 | 历史 | `check_run_history_days` | `7` | 测活历史基础保留天数。 |
 | 历史 | `cleanup_interval_minutes` | `30` | 清理间隔，单位分钟。 |
-| 历史 | `profile_update_interval` | `24` | 节点画像重建间隔，单位小时。 |
+| 历史 | `dist_profile_update_interval` | `24` | 节点画像重建间隔，单位小时。 |
 | 池子 | `ingress_max_per_endpoint` | `3` | 同一 `server:port` 最多准入的新节点数。 |
 | 池子 | `ingress_zero_yield_quota` | `20` | 零产出协议（ss/ssr/hysteria2/socks5/tuic/anytls/wireguard）各自的池内上限。 |
 | 分发 | `dist_cf_port_variants` | `8443` | 自建 Worker 额外渲染的 TLS 端口（逗号分隔，空=关闭）。端口是平台属性，零探测成本。 |

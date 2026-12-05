@@ -46,6 +46,12 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 		return nil, fmt.Errorf("auto migrate: %w", err)
 	}
 
+	// Move retired keys before seeding: the seed only inserts missing keys, so a
+	// renamed key would otherwise take its default while the operator's tuned
+	// value stayed behind under the old name, unread.
+	if err := migrateRenamedConfigs(db); err != nil {
+		return nil, fmt.Errorf("migrate renamed configs: %w", err)
+	}
 	if err := seedConfigs(db); err != nil {
 		return nil, fmt.Errorf("seed configs: %w", err)
 	}
@@ -119,6 +125,47 @@ func autoMigrate(db *gorm.DB) error {
 		&model.NodeTimeHealth{},
 		&model.CFAccount{},
 	)
+}
+
+// renamedConfigs maps retired config keys to their current spelling.
+//
+// Three keys predated the prefix convention (max_distribute, region_other_max,
+// profile_update_interval) and read as unrelated settings next to the dist_*
+// family they actually belong to. Renaming them in the seed alone would strand
+// the value an operator had already tuned, because seedConfigs only inserts
+// keys that are missing — the new key would take the default while the old row
+// kept the real value and silently stopped being read.
+//
+// The migration below copies an existing old value to the new key and then
+// deletes the old row, so exactly one source of truth remains.
+var renamedConfigs = map[string]string{
+	"max_distribute":          "dist_max_nodes",
+	"region_other_max":        "dist_region_other_max",
+	"profile_update_interval": "dist_profile_update_interval",
+}
+
+// migrateRenamedConfigs moves values from retired keys to their new names.
+// Safe to run on every startup: a missing old key is a no-op.
+func migrateRenamedConfigs(db *gorm.DB) error {
+	for oldKey, newKey := range renamedConfigs {
+		var oldRow model.Config
+		if err := db.Where(model.Config{Key: oldKey}).First(&oldRow).Error; err != nil {
+			continue // no old row: nothing to move
+		}
+		// Only copy when the new key is absent, so a value already written under
+		// the new name is never overwritten by a stale legacy row.
+		var newRow model.Config
+		if err := db.Where(model.Config{Key: newKey}).First(&newRow).Error; err != nil {
+			if err := db.Create(&model.Config{Key: newKey, Value: oldRow.Value, UpdatedAt: time.Now()}).Error; err != nil {
+				return fmt.Errorf("migrate config %q -> %q: %w", oldKey, newKey, err)
+			}
+		}
+		if err := db.Where(model.Config{Key: oldKey}).Delete(&model.Config{}).Error; err != nil {
+			return fmt.Errorf("drop retired config %q: %w", oldKey, err)
+		}
+		log.Info().Str("old", oldKey).Str("new", newKey).Msg("db: migrated renamed config key")
+	}
+	return nil
 }
 
 // seedConfigs inserts default config keys if they do not already exist.

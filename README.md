@@ -111,7 +111,7 @@
 
 | 维度 | 规则 |
 | --- | --- |
-| 地区配额 | 每个地区：**CF 每 Worker ≤ 4 个**（`cf_per_worker_max`）+ **非 CF ≤ 16 个**（`region_other_max`） |
+| 地区配额 | 每个地区：**CF 每 Worker ≤ 4 个**（`cf_per_worker_max`）+ **非 CF ≤ 16 个**（`dist_region_other_max`） |
 | 来源优先 | 付费机场 / 最高来源 > 公益机场 > 免费一手 / 聚合 |
 | 安全 | 明文 HTTP/SOCKS 永不进；自签节点仅在安全节点不足时按来源策略补齐（付费/最高来源可自签） |
 | 地区 | 无地区 / UN 的节点不进（保证每条都有国旗地区） |
@@ -119,7 +119,7 @@
 
 > 旧的 `?preset=` 地区策略已被上面的「分区分源配额」取代，参数仍接受但不再改变选点；`?tag=` 仍可按测活视角过滤。
 >
-> 以上规则均可在 Web 管理界面「配置」页实时调整（无需重启）：`cf_per_worker_max` / `region_other_max` / `dist_allow_paid_selfsigned` / `dist_selfsigned_fallback` / `dist_allow_plaintext`。明文代理默认关闭，开启会弹二次确认警告。
+> 以上规则均可在 Web 管理界面「配置」页实时调整（无需重启）：`cf_per_worker_max` / `dist_region_other_max` / `dist_allow_paid_selfsigned` / `dist_selfsigned_fallback` / `dist_allow_plaintext`。明文代理默认关闭，开启会弹二次确认警告。
 
 ---
 
