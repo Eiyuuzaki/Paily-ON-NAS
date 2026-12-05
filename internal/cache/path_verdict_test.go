@@ -26,9 +26,9 @@ func TestParsePathVerdict(t *testing.T) {
 		{"null value is unverified", `{"path_ok":null}`, false, false},
 	}
 	for _, c := range cases {
-		checked, ok := parsePathVerdict(c.metadata)
+		checked, ok := ParsePathVerdict(c.metadata)
 		if checked != c.wantChecked || ok != c.wantOK {
-			t.Errorf("%s: parsePathVerdict(%q) = (%v, %v), want (%v, %v)",
+			t.Errorf("%s: ParsePathVerdict(%q) = (%v, %v), want (%v, %v)",
 				c.name, c.metadata, checked, ok, c.wantChecked, c.wantOK)
 		}
 	}
