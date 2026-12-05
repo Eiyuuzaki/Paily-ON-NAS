@@ -154,6 +154,7 @@ const headers = [
   { title: '区域', key: 'region', minWidth: 80 },
   { title: '延迟', key: 'latency', minWidth: 140, sortable: false },
   { title: '分数', key: 'score', minWidth: 170 },
+  { title: '通路', key: 'path', minWidth: 90, sortable: false },
   { title: '状态', key: 'alive', minWidth: 90 },
   { title: '操作', key: 'actions', minWidth: 170, sortable: false, align: 'end' as const },
 ]
@@ -363,6 +364,18 @@ onMounted(async () => {
             </div>
             <span v-if="item.latest_latency_ms == null && item.latest_avg_latency_ms == null" class="text-disabled">—</span>
           </div>
+        </template>
+
+        <template #item.path="{ item }">
+          <v-chip
+            v-if="item.path_checked"
+            size="small"
+            :color="item.path_verified ? 'success' : 'error'"
+            variant="tonal"
+          >
+            {{ item.path_verified ? '通' : '断' }}
+          </v-chip>
+          <span v-else class="text-disabled text-caption">未测</span>
         </template>
 
         <template #item.score="{ item }">

@@ -156,6 +156,19 @@ components:
         latest_latency_ms: { type: integer }
         latest_avg_latency_ms: { type: integer }
         latest_jitter_ms: { type: integer }
+        path_checked:
+          type: boolean
+          description: >-
+            True when a data-path probe has run for this node. False means never
+            probed, which is NOT a failure: absence of evidence is not evidence
+            of failure, so such a node stays distributable.
+        path_verified:
+          type: boolean
+          description: >-
+            True when the probe completed a real request through the node. Only
+            meaningful when path_checked is true; a node with
+            path_checked=true and path_verified=false is dropped from
+            distribution because its transport works but the data path does not.
         sources:
           type: array
           items: { $ref: "#/components/schemas/SourceSummary" }

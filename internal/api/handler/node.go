@@ -203,6 +203,19 @@ func nodeToSummary(n *model.Node, latestInitial *model.NodeInitialCheck, latestD
 	if latestDeep != nil {
 		s.LatestAvgLatencyMs = &latestDeep.AvgLatencyMs
 		s.LatestJitterMs = &latestDeep.JitterMs
+		// Expose the data-path verdict so the UI can show why a node that looks
+		// healthy (low latency, high score) is missing from the subscription.
+		//
+		// The two booleans stay separate on purpose: checked=false means never
+		// probed and the node is still distributable, while checked=true with
+		// verified=false means the transport answers but no real request
+		// completes — that node is dropped. Collapsing them into one field
+		// would make "not yet probed" look like a failure.
+		checked, verified := cache.ParsePathVerdict(latestDeep.Metadata)
+		if checked {
+			s.PathChecked = &checked
+			s.PathVerified = &verified
+		}
 	}
 	if len(sources) > 0 {
 		sums := make([]api.SourceSummary, len(sources))

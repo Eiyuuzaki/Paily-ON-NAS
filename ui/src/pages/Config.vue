@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted } from 'vue'
 import ExprEditor from '../components/ExprEditor.vue'
-import { getConfig, updateConfig } from '../api/config'
+import { getConfig, getConfigDocs, updateConfig } from '../api/config'
 import type { ConfigMap } from '../types/api'
 
 // Keys with friendly labels; all others rendered generically
@@ -143,7 +143,12 @@ function showSnack(text: string, color = 'success') {
 async function loadConfig() {
   loading.value = true
   try {
-    const res = await getConfig()
+    // 说明与值并行加载：说明失败不应挡住配置页本身。
+    const [res, docs] = await Promise.all([
+      getConfig(),
+      getConfigDocs().catch(() => ({ data: {} })),
+    ])
+    configDocs.value = docs.data ?? {}
     const data = res.data
     serverKeys.value = Object.keys(data)
     Object.assign(localConfig, data)
@@ -188,6 +193,13 @@ async function saveConfig() {
   } finally {
     saving.value = false
   }
+}
+
+// 每个配置项的说明来自后端 configs.description（ConfigDocs 在启动时写入），
+// 让页面能回答「这个数字为什么是这个值」，而不只是显示它。
+const configDocs = ref<Record<string, string>>({})
+function docOf(key: string): string {
+  return configDocs.value[key] ?? ''
 }
 
 const normalKeys = computed(() =>
@@ -266,7 +278,7 @@ onMounted(loadConfig)
               v-if="!RATIO_KEYS.includes(key)"
               v-model="localConfig[key]"
               :label="KEY_LABELS[key] ?? key"
-              :hint="key"
+              :hint="docOf(key) || key"
               persistent-hint
               density="comfortable"
               class="mb-2"

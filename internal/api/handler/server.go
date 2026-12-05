@@ -94,6 +94,9 @@ func (s *Server) CheckPostResults(c *gin.Context) { s.checker.PostResults(c) }
 func (s *Server) ConfigGet(c *gin.Context)    { s.config.Get(c) }
 func (s *Server) ConfigUpdate(c *gin.Context) { s.config.Update(c) }
 
+// ConfigDocs serves the per-key explanations behind GET /api/v1/config/docs.
+func (s *Server) ConfigDocs(c *gin.Context) { s.config.Docs(c) }
+
 // ── Fetch ─────────────────────────────────────────────────────────────────────
 
 func (s *Server) FetchGetSources(c *gin.Context)  { s.fetcher.GetSources(c) }

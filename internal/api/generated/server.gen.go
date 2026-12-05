@@ -513,6 +513,17 @@ type NodeSummary struct {
 	Protocol           string             `json:"protocol"`
 	Region             string             `json:"region"`
 
+	// PathChecked True when a data-path probe has run for this node. False means never
+	// probed, which is NOT a failure: absence of evidence is not evidence of
+	// failure, so such a node stays distributable.
+	PathChecked *bool `json:"path_checked,omitempty"`
+
+	// PathVerified True when the probe completed a real request through the node. Only
+	// meaningful when path_checked is true; a node with path_checked=true and
+	// path_verified=false is dropped from distribution because its transport
+	// works but the data path does not.
+	PathVerified *bool `json:"path_verified,omitempty"`
+
 	// RegionSource Evidence source for region: native_egress, legacy_egress, inbound_mmdb, checker_unspecified, unknown
 	RegionSource *string          `json:"region_source,omitempty"`
 	Score        float64          `json:"score"`
