@@ -2,29 +2,34 @@ package naming
 
 import "testing"
 
-// The edge-colo substitution is only valid for Cloudflare anycast dial targets.
+// The edge-colo substitution is only valid when a Worker terminates the request.
 //
-// A relay forwards to Cloudflare from its own host, so the colo it lands on
-// describes the hop it reached, not where traffic leaves. Gating that rule on a
-// "CF-" name prefix let a relay inherit a sibling's verdict: on 2026-12-05
-// Altare-SG-NRT-XHTTP dials 43.206.13.49 (AWS Tokyo, a preferred-entry IP) and
-// was labelled JP, while its measured egress was 172.241.7.161 with colo SIN.
-func TestIsCFAnycastRejectsRelayEntries(t *testing.T) {
+// A Worker runs at the edge that accepted the connection and its sockets leave
+// from that same edge, so the measured entry colo IS the exit. A node whose SNI
+// is an ordinary domain merely transits Cloudflare and exits elsewhere, so its
+// entry colo describes a hop rather than the exit.
+//
+// Measured 2026-12-05: Altare-SG-NRT-XHTTP dials an AWS Tokyo preferred-entry IP
+// and lands on colo NRT, so it was labelled JP, while its real egress was
+// 172.241.7.161 with cf-ray colo SIN.
+func TestIsCFWorkerHost(t *testing.T) {
 	cases := []struct {
-		name   string
-		server string
-		want   bool
+		name string
+		sni  string
+		want bool
 	}{
-		{"cloudflare anycast v4", "104.18.0.106", true},
-		{"cloudflare anycast v4 second pool", "172.66.136.1", true},
-		{"aws tokyo relay entry", "43.206.13.49", false},
-		{"relay host", "47.84.59.83", false},
-		{"hostname is not anycast", "myapp-g9bt.go.altare.global", false},
+		{"pages project", "dcf1-example.pages.dev", true},
+		{"pages preview alias", "4de3650e.dcf1-example.pages.dev", true},
+		{"workers script", "dcf1.example.workers.dev", true},
+		{"uppercase is normalised", "DCF1.example.PAGES.DEV", true},
+		{"custom domain transit", "myapp-g9bt.go.altare.global", false},
+		{"cloudflare apex", "www.cloudflare.com", false},
 		{"empty", "", false},
+		{"lookalike suffix", "evil-pages.dev.attacker.com", false},
 	}
 	for _, c := range cases {
-		if got := IsCFAnycast(c.server); got != c.want {
-			t.Errorf("%s: IsCFAnycast(%q) = %v, want %v", c.name, c.server, got, c.want)
+		if got := IsCFWorkerHost(c.sni); got != c.want {
+			t.Errorf("%s: IsCFWorkerHost(%q) = %v, want %v", c.name, c.sni, got, c.want)
 		}
 	}
 }

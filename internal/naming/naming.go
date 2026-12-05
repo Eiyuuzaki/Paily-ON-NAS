@@ -205,25 +205,24 @@ var cfOfficialV4 = mustCIDRs(
 	"104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
 )
 
-// IsCFAnycast reports whether server is one of Cloudflare's published anycast
-// addresses.
+// IsCFWorkerHost reports whether sni names a Cloudflare-hosted Worker or Pages
+// project.
 //
 // Callers use this to decide whether a measured edge colo can stand in for the
-// exit region: that substitution is only valid for anycast, where the edge that
-// accepted the connection is also the edge traffic leaves from. A third-party
-// relay forwards to Cloudflare from its own host, so its entry colo describes
-// the hop it reached rather than the final exit.
-func IsCFAnycast(server string) bool {
-	a := net.ParseIP(strings.TrimSpace(server))
-	if a == nil {
+// exit region. The substitution is valid only when a Worker terminates the
+// request: it runs at the edge that accepted the connection and its own sockets
+// leave from that same edge, so the entry colo IS the exit.
+//
+// A node whose SNI is an ordinary domain that merely transits Cloudflare does
+// not qualify — its traffic is forwarded on and leaves from somewhere else
+// (2026-12-05: an Altare node dialling an AWS Tokyo preferred-entry IP measured
+// colo NRT but exited via 172.241.7.161 / colo SIN).
+func IsCFWorkerHost(sni string) bool {
+	h := strings.ToLower(strings.TrimSpace(sni))
+	if h == "" {
 		return false
 	}
-	for _, n := range cfOfficialV4 {
-		if n.Contains(a) {
-			return true
-		}
-	}
-	return false
+	return strings.HasSuffix(h, ".workers.dev") || strings.HasSuffix(h, ".pages.dev")
 }
 
 func mustCIDRs(cidrs ...string) []*net.IPNet {

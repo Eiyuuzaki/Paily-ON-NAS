@@ -920,14 +920,14 @@ func (h *Handler) overrideCFRegionFromEntryColo(ctx context.Context, ids []uuid.
 		return
 	}
 	type row struct {
-		ID     uuid.UUID
-		Server string
-		Colo   string
+		ID   uuid.UUID
+		SNI  string
+		Colo string
 	}
 	var rows []row
 	if err := h.db.WithContext(ctx).Raw(`
 SELECT n.id,
-       coalesce(n.raw::jsonb->>'server', n.server) AS server,
+       coalesce(n.raw::jsonb->>'servername', n.raw::jsonb->>'sni', '') AS sni,
        coalesce(e.colo,'') AS colo
 FROM nodes n
 LEFT JOIN entry_ips e ON e.ip = n.server
@@ -935,22 +935,25 @@ WHERE n.id IN ?`, ids).Scan(&rows).Error; err != nil {
 		return
 	}
 	for _, r := range rows {
-		// Gate on the dial target being a Cloudflare anycast address, not on the
-		// node's name prefix.
+		// Gate on the SNI naming a Cloudflare-hosted Worker, not on the node's
+		// name prefix.
 		//
-		// The rule only holds for anycast: a Worker on a CF edge accepts the
-		// connection and its sockets leave from that same edge, so the measured
-		// colo IS the exit. A third-party relay forwards to Cloudflare from its
-		// own host, so its entry colo describes the hop it landed on, not where
-		// traffic finally leaves.
+		// The substitution is valid when the request is terminated by a Worker:
+		// the Worker runs at the edge that accepted the connection and its own
+		// sockets leave from that same edge, so the measured entry colo IS the
+		// exit. That holds even when the dial target is a third-party box — the
+		// CF-TG* relays dial AWS/other hosts with servername=*.pages.dev and their
+		// colo verdicts match their real exits (measured 2026-12-05: 262 such
+		// nodes on entry_colo, spot-checked HKG→HK).
 		//
-		// The name-prefix test missed exactly that case. Measured 2026-12-05:
-		// Altare-SG-NRT-XHTTP dials 43.206.13.49 (AWS Tokyo, a preferred-entry IP
-		// swapped in for throughput) and lands on colo NRT, so it was labelled JP
-		// — while its real egress was 172.241.7.161 with cf-ray colo SIN. The
-		// prefix check passed only because a sibling node on the same server,
-		// CF-TG3-NRT-07, carries a CF- name and shared its verdict here.
-		if r.Colo == "" || !naming.IsCFAnycast(r.Server) {
+		// It does NOT hold for a node whose SNI is an ordinary domain that merely
+		// transits Cloudflare. Measured 2026-12-05: Altare-SG-NRT-XHTTP dials
+		// 43.206.13.49 (AWS Tokyo, a preferred-entry IP swapped in for throughput)
+		// and lands on colo NRT, so it was labelled JP — while its real egress was
+		// 172.241.7.161 with cf-ray colo SIN. The old name-prefix test let it
+		// through because a sibling on the same server, CF-TG3-NRT-07, has a CF-
+		// name.
+		if r.Colo == "" || !naming.IsCFWorkerHost(r.SNI) {
 			continue
 		}
 		region := entryip.RegionForColo(r.Colo)
@@ -960,6 +963,29 @@ WHERE n.id IN ?`, ids).Scan(&rows).Error; err != nil {
 		regionUpdates[r.ID] = region
 		regionSources[r.ID] = "entry_colo"
 	}
+}
+
+// siblingIsWorkerHost reports whether any alive node dialling rawServer carries
+// an SNI that names a Cloudflare-hosted Worker.
+//
+// Siblings on one raw server can disagree about the SNI: a preferred-entry swap
+// rewrites the dial target but keeps the original servername, so a Worker node
+// and a plain-domain node may share an IP. Only the Worker ones justify an
+// entry_colo verdict, so propagation has to ask per sibling rather than per
+// server.
+func siblingIsWorkerHost(ctx context.Context, db *gorm.DB, rawServer string) bool {
+	var snis []string
+	if err := db.WithContext(ctx).Model(&model.Node{}).
+		Where("archived_at IS NULL AND alive = true AND COALESCE(raw::jsonb->>'server', server) = ?", rawServer).
+		Pluck("COALESCE(raw::jsonb->>'servername', raw::jsonb->>'sni', '')", &snis).Error; err != nil {
+		return false
+	}
+	for _, s := range snis {
+		if naming.IsCFWorkerHost(s) {
+			return true
+		}
+	}
+	return false
 }
 
 // unsupportedAIRegions are countries OpenAI does not serve. Reaching chatgpt.com
@@ -1059,13 +1085,14 @@ func (h *Handler) applyRegionUpdates(ctx context.Context, regionUpdates map[uuid
 		// every node in the round already carries its verdict, and gating again
 		// would only drop the region of a node this same round just revived.
 		//
-		// entry_colo must not be inherited by a relay sibling. The colo was measured
-		// on an anycast dial target, where edge == exit; a relay sharing the same raw
-		// server forwards from its own host, so copying the verdict hands it a region
-		// it never demonstrated (2026-12-05: Altare-SG-NRT-XHTTP inherited JP from
-		// CF-TG3-NRT-07 while its real egress was 172.241.7.161 / colo SIN). Such a
-		// sibling keeps whatever native_egress measured for it.
-		if value.source == "entry_colo" && !naming.IsCFAnycast(rawServer) {
+		// entry_colo must not be inherited by a sibling that does not itself dial a
+		// Cloudflare-hosted Worker. The colo was measured where a Worker terminated
+		// the request, and only there does edge == exit; a sibling whose SNI is an
+		// ordinary domain forwards on and exits elsewhere (2026-12-05:
+		// Altare-SG-NRT-XHTTP inherited JP from CF-TG3-NRT-07 while its real egress
+		// was 172.241.7.161 / colo SIN). Such a sibling keeps whatever
+		// native_egress measured for it.
+		if value.source == "entry_colo" && !siblingIsWorkerHost(ctx, h.db, rawServer) {
 			continue
 		}
 		if err := h.db.WithContext(ctx).Exec(`
