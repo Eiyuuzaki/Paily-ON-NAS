@@ -144,6 +144,28 @@ func (h *ConfigHandler) Get(c *gin.Context) {
 	c.JSON(http.StatusOK, cm)
 }
 
+// Docs handles GET /api/v1/config/docs — returns each key's explanation.
+//
+// It is a separate endpoint because GET /api/v1/config is a flat
+// map[string]string that the UI binds straight into form fields; widening the
+// value type would break that binding for every key. Keeping the notes beside
+// the values lets the config page show why a number is what it is without
+// changing the shape operators already edit.
+func (h *ConfigHandler) Docs(c *gin.Context) {
+	var rows []model.Config
+	if err := h.db.Select("key", "description").Find(&rows).Error; err != nil {
+		response.InternalError(c, "failed to get config docs")
+		return
+	}
+	out := make(map[string]string, len(rows))
+	for _, r := range rows {
+		if r.Description != "" {
+			out[r.Key] = r.Description
+		}
+	}
+	c.JSON(http.StatusOK, out)
+}
+
 // Update handles PUT /api/v1/config — upserts each key/value pair and returns
 // the full updated config map.
 func (h *ConfigHandler) Update(c *gin.Context) {

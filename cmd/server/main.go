@@ -396,6 +396,9 @@ func main() {
 	// global auth middleware sees these paths (see the switch above).
 	engine.POST("/api/v1/check/urgent", checkerHandler.UrgentEnqueue)
 	engine.GET("/api/v1/check/pending", checkerHandler.UrgentPending)
+	// Config notes: the config page shows why each value is what it is. Separate
+	// from GET /api/v1/config, whose flat string map the UI binds into fields.
+	engine.GET("/api/v1/config/docs", srv.ConfigDocs)
 	api.RegisterHandlers(engine, srv)
 
 	// Health probe — always returns 200, no auth required.

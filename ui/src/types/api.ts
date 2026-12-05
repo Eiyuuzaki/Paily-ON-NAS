@@ -79,6 +79,11 @@ export interface NodeSummary {
     latest_latency_ms?: number
     latest_avg_latency_ms?: number
     latest_jitter_ms?: number
+    /** 数据通路是否探测过。false=从未探测，不等于失败，节点仍可分发 */
+    path_checked?: boolean
+    /** 通路是否真的通。仅在 path_checked=true 时有意义；
+     * checked=true 且 verified=false 的节点会被分发剔除 */
+    path_verified?: boolean
     sources?: SourceSummary[]
 }
 
