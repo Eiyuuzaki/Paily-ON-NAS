@@ -55,6 +55,11 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 	if err := seedConfigs(db); err != nil {
 		return nil, fmt.Errorf("seed configs: %w", err)
 	}
+	// Notes live in code (model.ConfigDocs) and are copied into the description
+	// column here, so a fresh deployment keeps every explanation.
+	if err := syncConfigDocs(db); err != nil {
+		return nil, fmt.Errorf("sync config docs: %w", err)
+	}
 
 	if err := createIndexes(db); err != nil {
 		return nil, fmt.Errorf("create indexes: %w", err)
@@ -164,6 +169,23 @@ func migrateRenamedConfigs(db *gorm.DB) error {
 			return fmt.Errorf("drop retired config %q: %w", oldKey, err)
 		}
 		log.Info().Str("old", oldKey).Str("new", newKey).Msg("db: migrated renamed config key")
+	}
+	return nil
+}
+
+// syncConfigDocs writes model.ConfigDocs into configs.description.
+//
+// The notes live in code so a fresh deployment keeps them: seeding inserts the
+// defaults, and without this pass every explanation would vanish on the first
+// run against an empty database. Only the description column is touched, so an
+// operator-tuned value is never overwritten.
+func syncConfigDocs(db *gorm.DB) error {
+	for key, doc := range model.ConfigDocs {
+		if err := db.Model(&model.Config{}).
+			Where(model.Config{Key: key}).
+			Update("description", doc).Error; err != nil {
+			return fmt.Errorf("sync config doc %q: %w", key, err)
+		}
 	}
 	return nil
 }
