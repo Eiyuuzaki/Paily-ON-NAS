@@ -207,6 +207,10 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 		CheckerTag      string    `gorm:"column:checker_tag"`
 		StreamingResult string    `gorm:"column:streaming_result"`
 		SpeedKbps       int       `gorm:"column:speed_kbps"`
+		// Metadata carries path_ok from the checker's data-path verification.
+		// The JSON is read as text and probed for the one key distribution
+		// needs; the column holds unrelated keys too.
+		Metadata string `gorm:"column:metadata"`
 	}
 	var deepRows []deepRow
 	for _, batch := range chunkUUIDs(nodeIDs, batchSize) {
@@ -221,7 +225,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 		if err := db.WithContext(ctx).Raw(`
 			WITH latest AS (
 				SELECT DISTINCT ON (node_id, checker_tag)
-				       node_id, checker_tag, streaming_result
+				       node_id, checker_tag, streaming_result, metadata
 				FROM node_deep_checks
 				WHERE node_id IN ?
 				ORDER BY node_id, checker_tag, checked_at DESC
@@ -233,6 +237,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 				ORDER BY node_id, checker_tag, checked_at DESC
 			)
 			SELECT l.node_id, l.checker_tag, l.streaming_result,
+			       COALESCE(l.metadata, '{}') AS metadata,
 			       COALESCE(s.speed_kbps, 0) AS speed_kbps
 			FROM latest l
 			LEFT JOIN latest_speed s
@@ -431,6 +436,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 			entry.SponsorText = sponsorSvc.Match(ctx, nodeEnv)
 			entry.ChainEntryOnly = chainEntryOnly
 			entry.TrustTier = n.TrustTier
+			entry.PathChecked, entry.PathVerified = parsePathVerdict(dc.Metadata)
 
 			entries[n.ID] = entry
 			region := n.Region
@@ -590,4 +596,24 @@ func chainEntryCandidate(n *model.Node, raw map[string]any) bool {
 		}
 	}
 	return false
+}
+
+// parsePathVerdict reads the data-path verdict the checker stored in a deep
+// check's metadata.
+//
+// Checked is false when the key is absent, which happens for nodes the
+// path-verification phase has not reached yet. Distribution must keep those:
+// no evidence is not evidence of failure, the same rule the staleness gate
+// follows for nodes that were never probed.
+func parsePathVerdict(metadata string) (checked, ok bool) {
+	if metadata == "" || metadata == "{}" {
+		return false, false
+	}
+	var m struct {
+		PathOK *bool `json:"path_ok"`
+	}
+	if err := json.Unmarshal([]byte(metadata), &m); err != nil || m.PathOK == nil {
+		return false, false
+	}
+	return true, *m.PathOK
 }

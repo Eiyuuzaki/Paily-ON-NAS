@@ -129,9 +129,13 @@ var DefaultConfigs = map[string]string{
 	// this table would look editable and change nothing.
 	"check_urgent_ids": "",
 	// ── Distribution rules (editable in the UI) ─────────────────────────
-	"cf_per_worker_max":       "4",
-	"region_other_max":        "16",
-	"dist_per_path_max":       "2",
+	"cf_per_worker_max": "4",
+	"region_other_max":  "16",
+	"dist_per_path_max": "2",
+	// A node the checker probed and found unable to complete a request is
+	// dropped from distribution regardless of score. Unverified nodes stay:
+	// absence of a verdict is not evidence of failure.
+	"dist_require_path_ok":    "1",
 	"dist_other_min_score":    "0.70",
 	"dist_other_fallback_min": "0.35",
 	// Collapse the same host+region published on two ports (443 plus a spare

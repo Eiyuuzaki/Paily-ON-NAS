@@ -71,6 +71,10 @@ func (h *Handler) Distribute(
 		filterMode = string(*params.FilterMode)
 	}
 
+	// Path verification gate. On by default: a node that cannot complete a
+	// request is useless to a client no matter how good its latency looks.
+	pathFilterEnabled := configInt(h.db, "dist_require_path_ok", 1) != 0
+
 	// Time-of-day alive rates for the current UTC hour (pre-aggregated by cleanup).
 	timeHealth := h.loadTimeHealth(context.Background())
 	var candidates []*cache.NodeCacheEntry
@@ -99,6 +103,18 @@ func (h *Handler) Distribute(
 					continue
 				}
 			}
+		}
+		// Data-path filter: a node the checker probed and found unable to
+		// complete a request is not an exit, whatever its score says.
+		//
+		// Latency probing stops at the transport, so a node whose WebSocket
+		// upgrade is rejected still reports a healthy latency and keeps the
+		// score an earlier round gave it — measured 2026-12-05, one held score
+		// 1.000 with 78 ms while every request failed with "unexpected status:
+		// 404 Not Found". Unverified nodes are kept: absence of a verdict is not
+		// evidence of failure.
+		if pathFilterEnabled && e.PathChecked && !e.PathVerified {
+			continue
 		}
 		// Time-of-day filter: nodes with poor survival at this hour drop out.
 		// No row in node_time_health = no data = keep (never punish new nodes).
