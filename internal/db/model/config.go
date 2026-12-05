@@ -63,10 +63,14 @@ var DefaultConfigs = map[string]string{
 	// How many top-scoring nodes per egress_key are worth a download measurement.
 	// Distribution ships roughly one node per group, so measuring deeper than this
 	// spends bandwidth on proxies that cannot win a slot. 0 measures every node.
-	"check_speed_group_top":    "2",
-	"cleanup_interval_minutes": "30",
-	"default_sponsor_text":     "",
-	"node_distribute_filter":   "",
+	"check_speed_group_top": "2",
+	// Force distributable nodes with no data-path verdict into the probe set, so a
+	// sampled-out node cannot sit unverified in a subscription. Score floor as a
+	// percentage; 0 disables the rule.
+	"check_unverified_min_score_pct": "70",
+	"cleanup_interval_minutes":       "30",
+	"default_sponsor_text":           "",
+	"node_distribute_filter":         "",
 	// Must stay identical to naming.defaultTemplate: the seed is what the
 	// naming package reads, and it only falls back to its own constant when
 	// this row is missing or empty.
