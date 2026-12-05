@@ -5,8 +5,10 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
@@ -67,6 +69,113 @@ type pathQualityItem struct {
 	latencies              []int                          `json:"-"`
 	latencyTotal           int64                          `json:"-"`
 	jitterTotal            int64                          `json:"-"`
+}
+
+// coverageConfigInt reads an integer config value, falling back to def.
+//
+// The observability handlers live in this package but the checker owns the
+// config readers, so this is a local copy rather than an import cycle.
+func coverageConfigInt(db *gorm.DB, key string, def int) int {
+	var raw string
+	if err := db.Raw("SELECT value FROM configs WHERE key = ?", key).Scan(&raw).Error; err != nil {
+		return def
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil {
+		return def
+	}
+	return v
+}
+
+// Coverage reports how much of the alive pool carries a data-path verdict.
+//
+// The number that matters is not "how many did this round probe" but "how many
+// distributable nodes are still unproven". Sampling cannot cover a large egress
+// group in one round, so a node can stay unverified for days while distribution
+// keeps shipping it — measured 2026-12-05, 243 of 736 alive nodes had no verdict
+// and 21 of the 100 distributed ones were among them.
+//
+// It also reports the gate that decides whether an unverified node is still
+// allowed through (check_unverified_min_score_pct), so the page can say why a
+// particular node is or is not being forced into the next round.
+type coverageResponse struct {
+	Alive           int64 `json:"alive"`
+	Verified        int64 `json:"verified"`
+	Failed          int64 `json:"failed"`
+	Unverified      int64 `json:"unverified"`
+	UnverifiedHigh  int64 `json:"unverified_high"`
+	UnverifiedScore int   `json:"unverified_min_score_pct"`
+	CheckedLast24h  int64 `json:"checked_last_24h"`
+	Distributable   int64 `json:"distributable"`
+	// RecentRounds exposes the last few probe-set sizes so the page can show
+	// whether coverage is climbing or stuck.
+	RecentRounds []coverageRound `json:"recent_rounds"`
+}
+
+type coverageRound struct {
+	RunID       string `json:"run_id"`
+	Nodes       int    `json:"nodes"`
+	CompletedAt string `json:"completed_at"`
+}
+
+// Coverage handles GET /api/v1/observability/path-coverage.
+func (h *PathQualityHandler) Coverage(c *gin.Context) {
+	var resp coverageResponse
+
+	// One pass over the alive pool, joining each node to its newest deep check.
+	const q = `
+WITH latest AS (
+    SELECT DISTINCT ON (node_id) node_id, metadata, checked_at
+    FROM node_deep_checks
+    ORDER BY node_id, checked_at DESC
+)
+SELECT
+    count(*) AS alive,
+    count(*) FILTER (WHERE jsonb_exists(l.metadata::jsonb, 'path_ok')) AS verified,
+    count(*) FILTER (WHERE l.metadata::jsonb->>'path_ok' = 'false') AS failed,
+    count(*) FILTER (WHERE NOT jsonb_exists(l.metadata::jsonb, 'path_ok')) AS unverified,
+    count(*) FILTER (WHERE NOT jsonb_exists(l.metadata::jsonb, 'path_ok')
+        AND n.score * 100 >= ?) AS unverified_high,
+    count(*) FILTER (WHERE l.checked_at > now() - interval '24 hours') AS checked_last_24h,
+    count(*) FILTER (WHERE n.score * 100 >= 35 AND coalesce(n.region, '') <> '') AS distributable
+FROM nodes n
+LEFT JOIN latest l ON l.node_id = n.id
+WHERE n.alive AND n.archived_at IS NULL`
+
+	minScore := coverageConfigInt(h.db, "check_unverified_min_score_pct", 70)
+	// Scan into a flat row, not coverageResponse: GORM treats a struct field that
+	// is a slice as a has-many association and fails with "define a valid foreign
+	// key" before the query even runs.
+	var row struct {
+		Alive          int64 `gorm:"column:alive"`
+		Verified       int64 `gorm:"column:verified"`
+		Failed         int64 `gorm:"column:failed"`
+		Unverified     int64 `gorm:"column:unverified"`
+		UnverifiedHigh int64 `gorm:"column:unverified_high"`
+		CheckedLast24h int64 `gorm:"column:checked_last_24h"`
+		Distributable  int64 `gorm:"column:distributable"`
+	}
+	if err := h.db.WithContext(c.Request.Context()).Raw(q, minScore).Scan(&row).Error; err != nil {
+		response.InternalError(c, "failed to compute path coverage")
+		return
+	}
+	resp.Alive = row.Alive
+	resp.Verified = row.Verified
+	resp.Failed = row.Failed
+	resp.Unverified = row.Unverified
+	resp.UnverifiedHigh = row.UnverifiedHigh
+	resp.CheckedLast24h = row.CheckedLast24h
+	resp.Distributable = row.Distributable
+	resp.UnverifiedScore = minScore
+
+	var rounds []coverageRound
+	if err := h.db.WithContext(c.Request.Context()).Raw(`
+SELECT id::text AS run_id, node_count AS nodes, completed_at::text AS completed_at
+FROM checker_runs ORDER BY completed_at DESC LIMIT 6`).Scan(&rounds).Error; err == nil {
+		resp.RecentRounds = rounds
+	}
+
+	c.JSON(http.StatusOK, resp)
 }
 
 // PathQuality returns latest-per-node path observations from the selected window.

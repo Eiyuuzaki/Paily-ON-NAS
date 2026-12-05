@@ -50,3 +50,28 @@ export const REASON_LABELS: Record<string, string> = {
   other: '其他',
   unknown: '未知(历史)',
 }
+
+/** 通路验证覆盖率。核心指标不是「本轮探测了多少」，
+ *  而是「还有多少可分发节点没有证据」——抽样一轮盖不完一个大出口组，
+ *  节点可能连续多天未验证却仍在分发。 */
+export interface CoverageRound {
+  run_id: string
+  nodes: number
+  completed_at: string
+}
+export interface PathCoverage {
+  alive: number
+  verified: number
+  failed: number
+  unverified: number
+  /** 未验证但分数够高，会被强制塞进下一轮探测 */
+  unverified_high: number
+  unverified_min_score_pct: number
+  checked_last_24h: number
+  distributable: number
+  recent_rounds: CoverageRound[]
+}
+
+export function getPathCoverage() {
+  return request.get<PathCoverage>('/api/v1/observability/path-coverage')
+}
