@@ -5,9 +5,12 @@ import "time"
 // Config is the KV store for runtime-configurable system settings.
 // GORM will pluralise "Config" to "configs" as the table name.
 type Config struct {
-	Key       string `gorm:"primaryKey"`
-	Value     string `gorm:"not null"`
-	UpdatedAt time.Time
+	Key   string `gorm:"primaryKey"`
+	Value string `gorm:"not null"`
+	// Description explains the key and, where it matters, why the default is the
+	// number it is. Populated from ConfigDocs on startup.
+	Description string
+	UpdatedAt   time.Time
 }
 
 // FormatConfig stores per-format generator configuration as opaque JSON.
