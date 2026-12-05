@@ -1003,6 +1003,24 @@ WHERE n.id IN ?`, ids).Scan(&rows).Error; err != nil {
 	}
 }
 
+// shouldPropagateToSiblings reports whether a region observation may be written
+// to every node sharing the raw dial target.
+//
+// entry_colo is the one source that must not be inherited freely. It is measured
+// where a Cloudflare Worker terminated the request, and only there does the edge
+// equal the exit; a sibling whose SNI is an ordinary domain forwards on and
+// leaves from somewhere else entirely.
+//
+// Measured 2026-12-05: Altare-SG-NRT-XHTTP shares 43.206.13.49 with CF-TG3-NRT-07,
+// inherited its JP verdict, and showed JP in the subscription while its real
+// egress was 172.241.7.161 with cf-ray colo SIN.
+func shouldPropagateToSiblings(source string, siblingDialsWorker bool) bool {
+	if source != "entry_colo" {
+		return true
+	}
+	return siblingDialsWorker
+}
+
 // siblingIsWorkerHost reports whether any alive node dialling rawServer carries
 // an SNI that names a Cloudflare-hosted Worker.
 //
@@ -1130,7 +1148,7 @@ func (h *Handler) applyRegionUpdates(ctx context.Context, regionUpdates map[uuid
 		// Altare-SG-NRT-XHTTP inherited JP from CF-TG3-NRT-07 while its real egress
 		// was 172.241.7.161 / colo SIN). Such a sibling keeps whatever
 		// native_egress measured for it.
-		if value.source == "entry_colo" && !siblingIsWorkerHost(ctx, h.db, rawServer) {
+		if !shouldPropagateToSiblings(value.source, siblingIsWorkerHost(ctx, h.db, rawServer)) {
 			continue
 		}
 		if err := h.db.WithContext(ctx).Exec(`

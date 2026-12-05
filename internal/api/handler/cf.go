@@ -561,6 +561,34 @@ func (h *CFHandler) SelfCheck(c *gin.Context) {
 // Reads the account's Analytics token file, resolves its CF accountTag,
 // queries workersInvocationsAdaptive for today (UTC) totals and hourly
 // distribution. Cached for 5 minutes to avoid hammering the CF API.
+// usageHour is one hour of request counts from a Cloudflare usage dataset.
+type usageHour struct {
+	Hour     string
+	Requests int64
+}
+
+// mergeHourlyRequests sums the Workers and Pages Functions request counts per
+// hour.
+//
+// Both datasets must be read: a Pages-only deployment reports every request
+// through pagesFunctionsInvocationsAdaptiveGroups while
+// workersInvocationsAdaptive stays empty, so querying just one under-reported
+// the fleet — measured 2026-12-05, an account serving a subscription through
+// Pages showed 0 of its 100k daily requests.
+//
+// Keying by hour rather than summing totals keeps the UI chart correct when the
+// two datasets cover overlapping but different hour buckets.
+func mergeHourlyRequests(workers, pages []usageHour) map[string]int64 {
+	perHour := make(map[string]int64, len(workers)+len(pages))
+	for _, u := range workers {
+		perHour[u.Hour] += u.Requests
+	}
+	for _, u := range pages {
+		perHour[u.Hour] += u.Requests
+	}
+	return perHour
+}
+
 func (h *CFHandler) AccountUsage(c *gin.Context) {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -740,13 +768,16 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 	}
 	// Merge the two datasets per hour: the fleet can mix Workers and Pages, and a
 	// single day's quota is the sum of what both runtimes served.
-	perHour := map[string]int64{}
-	for _, u := range gresp2.Data.Viewer.Accounts[0].WorkersInvocationsAdaptive {
-		perHour[u.Dimensions.DatetimeHour] += u.Sum.Requests
+	acct := gresp2.Data.Viewer.Accounts[0]
+	workers := make([]usageHour, 0, len(acct.WorkersInvocationsAdaptive))
+	for _, u := range acct.WorkersInvocationsAdaptive {
+		workers = append(workers, usageHour{Hour: u.Dimensions.DatetimeHour, Requests: u.Sum.Requests})
 	}
-	for _, u := range gresp2.Data.Viewer.Accounts[0].PagesFunctionsInvocationsAdaptiveGroups {
-		perHour[u.Dimensions.DatetimeHour] += u.Sum.Requests
+	pages := make([]usageHour, 0, len(acct.PagesFunctionsInvocationsAdaptiveGroups))
+	for _, u := range acct.PagesFunctionsInvocationsAdaptiveGroups {
+		pages = append(pages, usageHour{Hour: u.Dimensions.DatetimeHour, Requests: u.Sum.Requests})
 	}
+	perHour := mergeHourlyRequests(workers, pages)
 	hours := make([]string, 0, len(perHour))
 	for h := range perHour {
 		hours = append(hours, h)
