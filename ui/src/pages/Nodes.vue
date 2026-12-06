@@ -163,17 +163,24 @@ const scoreColor = (s: number) => (s >= 0.6 ? 'success' : s >= 0.3 ? 'warning' :
 
 const pageOptions = [20, 50, 100]
 
-async function getShareUri(id: string): Promise<string> {
+async function getShareUri(id: string): Promise<string | null> {
   try {
     const res = await getNode(id)
     const raw = (res.data as unknown as Record<string, unknown>).raw
     return rawToShareUri(raw as string | Record<string, unknown>)
-  } catch { return '' }
+  } catch (e) {
+    // The caller reads an empty link as "protocol not supported", which sent
+    // people looking at the node when the request itself had failed.
+    console.warn('[Nodes] share link: node detail failed', e)
+    window.dispatchEvent(new CustomEvent('paily-notify', { detail: { text: '获取节点详情失败', color: 'error' } }))
+    return null
+  }
 }
 
 async function copyShare(item: { id: string }) {
   // 列表接口不含 raw，按需拉详情
   const uri = await getShareUri(item.id)
+  if (uri === null) return
   if (!uri) { alert('仅支持 vless/trojan 节点导出'); return }
   // http 内网非 secure context 无 navigator.clipboard，降级 execCommand
   if (navigator.clipboard && window.isSecureContext) {

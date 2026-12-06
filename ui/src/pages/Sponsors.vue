@@ -114,8 +114,11 @@ async function handlePreview() {
   try {
     const res = await previewFilter({ expr: form.filter_expr, target: 'node' })
     previewNodes.value = res.data.nodes ?? []
-  } catch {
+  } catch (e) {
+    // An empty list on its own reads as no match; say that the request failed.
+    console.warn('[Sponsors] preview failed', e)
     previewNodes.value = []
+    notify('预览失败', 'error')
   } finally {
     previewLoading.value = false
   }

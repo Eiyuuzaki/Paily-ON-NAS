@@ -145,8 +145,10 @@ async function handleIgnoreDead(row: SourceSummary, val: boolean) {
   try {
     await ignoreDeadSource(row.id, val)
     row.ignore_dead = val
-  } catch {
+  } catch (e) {
     row.ignore_dead = !val
+    console.warn('[Sources] ignore-dead failed', e)
+    snack('修改失败')
   }
 }
 

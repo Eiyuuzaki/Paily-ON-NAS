@@ -186,8 +186,9 @@ async function changePriority(val: number) {
   try {
     await updateSource(props.sourceId, { priority: val })
     notify(`优先级改为 ${val}`)
-  } catch {
+  } catch (e: unknown) {
     detail.value.priority = prev
+    notify('保存失败：' + errMsg(e), 'error')
   }
 }
 
