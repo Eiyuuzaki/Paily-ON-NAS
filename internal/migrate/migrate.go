@@ -25,14 +25,22 @@ func Run(srcPath, dstDSN string) error {
 	if err != nil {
 		return fmt.Errorf("open source sqlite %q: %w", srcPath, err)
 	}
-
+	if sqlDB, err := srcDB.DB(); err != nil {
+		return fmt.Errorf("source sqlite pool: %w", err)
+	} else {
+		defer sqlDB.Close()
+	}
 	dstDB, err := gorm.Open(postgres.Open(dstDSN), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
 	if err != nil {
 		return fmt.Errorf("open target postgres: %w", err)
 	}
-
+	if sqlDB, err := dstDB.DB(); err != nil {
+		return fmt.Errorf("target postgres pool: %w", err)
+	} else {
+		defer sqlDB.Close()
+	}
 	// Ensure target schema exists before writing.
 	if err := dstDB.AutoMigrate(
 		&model.Source{},
