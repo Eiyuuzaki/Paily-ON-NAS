@@ -493,11 +493,14 @@ func (h *CFHandler) SetToken(c *gin.Context) {
 		return
 	}
 	note := acc.Note
-	if note != "" {
-		note += " | "
+	// 记录 has_token 标记（不写 token 本体）。标记已在时就不再追加：
+	// 原先每保存一次 token，note 就被拉长一截。
+	if !strings.Contains(note, "has_token=") {
+		if note != "" {
+			note += " | "
+		}
+		note += "has_token=true"
 	}
-	// 记录 has_token 标记（不写 token 本体）
-	note += "has_token=true"
 	if err := h.db.WithContext(c).Model(&acc).Update("note", note).Error; err != nil {
 		response.InternalError(c, err.Error())
 		return
