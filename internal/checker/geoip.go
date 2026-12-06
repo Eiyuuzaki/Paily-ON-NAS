@@ -55,7 +55,7 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 			ips = append(ips, n.Server)
 			continue
 		}
-		addrs, err := net.LookupHost(n.Server)
+		addrs, err := net.DefaultResolver.LookupHost(ctx, n.Server)
 		if err != nil || len(addrs) == 0 {
 			continue
 		}
