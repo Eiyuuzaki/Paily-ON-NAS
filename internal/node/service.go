@@ -126,24 +126,31 @@ func (s *Service) Get(ctx context.Context, id uuid.UUID) (*model.Node, []model.S
 	}
 
 	var sources []model.Source
-	s.db.WithContext(ctx).
+	if err := s.db.WithContext(ctx).
 		Joins("JOIN node_sources ON node_sources.source_id = sources.id").
 		Where("node_sources.node_id = ?", id).
-		Find(&sources)
+		Find(&sources).Error; err != nil {
+		return nil, nil, err
+	}
 	return &node, sources, nil
 }
 
-// Delete removes a node, all its source mappings, and all associated check history.
+// Delete removes a node, all its source mappings, and all associated check
+// history, in one transaction. Run as five loose statements, a failure
+// halfway left a node without its history or history without its node, and
+// only the last statement ever reported an error.
 func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
-	var node model.Node
-	if err := s.db.WithContext(ctx).Where("id = ?", id).First(&node).Error; err != nil {
-		return err
-	}
-	s.db.WithContext(ctx).Delete(&model.NodeSource{}, "node_id = ?", id)
-	s.db.WithContext(ctx).Delete(&model.NodeInitialCheck{}, "node_id = ?", id)
-	s.db.WithContext(ctx).Delete(&model.NodeDeepCheck{}, "node_id = ?", id)
-	s.db.WithContext(ctx).Delete(&model.NodeTagScore{}, "node_id = ?", id)
-	return s.db.WithContext(ctx).Delete(&model.Node{}, "id = ?", id).Error
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("id = ?", id).First(&model.Node{}).Error; err != nil {
+			return err
+		}
+		for _, m := range []any{&model.NodeSource{}, &model.NodeInitialCheck{}, &model.NodeDeepCheck{}, &model.NodeTagScore{}} {
+			if err := tx.Delete(m, "node_id = ?", id).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Delete(&model.Node{}, "id = ?", id).Error
+	})
 }
 
 // splitCSV splits a comma-separated string, trimming whitespace.
