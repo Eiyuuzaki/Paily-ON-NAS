@@ -149,6 +149,11 @@ var coloRegion = map[string]string{
 	"LHR": "GB", "FRA": "DE", "AMS": "NL", "CDG": "FR", "SYD": "AU",
 	"TPE": "TW", "KHH": "TW", "BKK": "TH", "KUL": "MY", "SGN": "VN", "MNL": "PH",
 	"MFM": "MO", // Macau: the edge code is the airport IATA, not a country prefix
+	// Second-tier US edges, observed landing entries on 2026-12-06. An unmapped
+	// colo yields no region at all, and a node with no region is dropped by the
+	// distributor, so every edge the sweep can actually reach needs an entry here.
+	"PDX": "US", "CMH": "US", "PHX": "US", "SLC": "US", "SAN": "US", "DEN": "US",
+	"BOM": "IN", // Mumbai
 }
 
 // Measured entry colo lives in the entry_ips table (filled by core's passive
