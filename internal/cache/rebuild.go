@@ -565,7 +565,7 @@ func chainEntryCandidate(n *model.Node, raw map[string]any) bool {
 	if raw == nil {
 		return false
 	}
-	for _, k := range []string{"uuid", "username", "password", "password", "auth"} {
+	for _, k := range []string{"uuid", "username", "password", "auth"} {
 		if v, ok := raw[k]; ok {
 			if s, ok := v.(string); ok && s != "" {
 				return true
