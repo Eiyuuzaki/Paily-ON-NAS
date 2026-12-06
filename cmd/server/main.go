@@ -48,6 +48,21 @@ import (
 	_ "github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/format/singbox"
 )
 
+// splitList parses a comma-separated environment value, dropping blanks.
+func splitList(v string) []string {
+	if v == "" {
+		return nil
+	}
+	parts := strings.Split(v, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // envIntOr reads an integer environment override, falling back to def.
 func envIntOr(key string, def int) int {
 	if v := os.Getenv(key); v != "" {
@@ -96,7 +111,13 @@ func main() {
 		if err != nil {
 			log.Fatal().Err(err).Msg("failed to init database")
 		}
+		// Two candidate sources, both proven on this line:
+		//   · the learned /24 table accumulated by earlier scans (naming)
+		//   · the .0/.1 expansion of the 16 CF /16s, taken from the user's own
+		//     weekly_optimize.py, which returned 613 HKG landers from 8192 probes on
+		//     2026-12-06 — against 46 from 3000 uniformly-sampled addresses.
 		cands := naming.ColoCandidates()
+		cands = append(cands, entryip.PrefixCandidates()...)
 		// Extra candidates from an external scanner (2026-11-23).
 		//
 		// Measured against XIU2/CloudflareSpeedTest on the same yardstick: its
@@ -122,14 +143,23 @@ func main() {
 		var inUse []string
 		database.Raw(`SELECT DISTINCT server FROM nodes
 			WHERE archived_at IS NULL AND (raw::jsonb->>'name') LIKE 'CF-%'`).Scan(&inUse)
-		limit := envIntOr("IPSCAN_LIMIT", 320)
+		// 2000 rather than 320: the .0/.1 expansion alone is 8192 addresses, and at
+		// 320/run a full cover takes 26 weeks. 2000 covers it in ~5 runs.
+		limit := envIntOr("IPSCAN_LIMIT", 2000)
 		conc := envIntOr("IPSCAN_CONCURRENCY", 16)
+		// TargetColos empty means HKG only. Include western edges explicitly, and
+		// remember MaxRTTMs then has to rise with them: a HKG lander answers in
+		// 50-80 ms while LAX/SJC/SEA answer in 900-1600 ms, so a 250 ms ceiling
+		// silently drops every western address.
 		found, probed, err := entryip.Discover(context.Background(), database, entryip.ScanOptions{
-			Candidates:  cands,
-			Pinned:      inUse,
-			Limit:       limit,
-			Concurrency: conc,
-			MaxRTTMs:    envIntOr("IPSCAN_MAX_RTT_MS", 250),
+			Candidates:      cands,
+			Pinned:          inUse,
+			Limit:           limit,
+			Concurrency:     conc,
+			MaxRTTMs:        envIntOr("IPSCAN_MAX_RTT_MS", 250),
+			TargetColos:     splitList(os.Getenv("IPSCAN_TARGET_COLOS")),
+			StabilityRounds: envIntOr("IPSCAN_STABILITY_ROUNDS", 0),
+			VerifyLimit:     envIntOr("IPSCAN_VERIFY_LIMIT", 30),
 		})
 		if err != nil {
 			log.Fatal().Err(err).Msg("ipscan failed")

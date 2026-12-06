@@ -43,6 +43,7 @@ var coloRegion = map[string]string{
 	"LAX": "US", "SJC": "US", "SEA": "US", "ORD": "US", "DFW": "US",
 	"IAD": "US", "EWR": "US", "ATL": "US", "MIA": "US", "SLC": "US",
 	"PHX": "US", "DEN": "US", "PDX": "US", "BOS": "US", "MSP": "US",
+	"CMH": "US", "SAN": "US", // Columbus, San Diego (observed landing entries 2026-12-06)
 	"YYZ": "CA", "YVR": "CA", "YUL": "CA",
 	"LHR": "GB", "MAN": "GB", "FRA": "DE", "AMS": "NL", "CDG": "FR",
 	"MAD": "ES", "MXP": "IT", "WAW": "PL", "ARN": "SE", "HEL": "FI",
@@ -121,7 +122,20 @@ type ScanOptions struct {
 	Limit       int
 	Concurrency int
 	MaxRTTMs    int
+	// TargetColos is the set of edges worth keeping, e.g. HKG, or HKG,LAX,SJC,SEA.
+	// Empty means HKG.
+	TargetColos []string
+	// StabilityRounds is how many serial re-probes a survivor gets, each checked
+	// for its colo. Zero means defaultStabilityRounds.
+	StabilityRounds int
+	// VerifyLimit caps how many survivors get the serial stability pass; the sweep
+	// can find hundreds and each round costs a full trace.
+	VerifyLimit int
 }
+
+// defaultStabilityRounds is how many times a colo survivor is re-probed. The
+// share of rounds that held the colo is recorded, not enforced; see verifyStable.
+const defaultStabilityRounds = 10
 
 // Discover probes candidate /24s, keeps the ones that answer quickly and land on
 // a Cloudflare colo, and stores them. Returns how many HKG landers were seen.
@@ -146,7 +160,8 @@ func Discover(ctx context.Context, db *gorm.DB, opt ScanOptions) (found int, pro
 	var mu sync.Mutex
 	now := time.Now()
 	stats := map[string]int{}
-	// HKG landers seen in this sweep, re-measured serially once the storm is over.
+	target := targetColoSet(opt.TargetColos)
+	// Landers on a target colo, re-measured serially once the storm is over.
 	var survivors []string
 
 	all := make([]string, 0, len(cands)+len(opt.Pinned))
@@ -178,7 +193,7 @@ func Discover(ctx context.Context, db *gorm.DB, opt ScanOptions) (found int, pro
 			}
 			mu.Lock()
 			stats[colo]++
-			if colo == "HKG" {
+			if target[colo] {
 				found++
 				survivors = append(survivors, ip)
 			}
@@ -203,41 +218,82 @@ SET colo = EXCLUDED.colo,
 	// the HKG survivors serially and keep the median: serial is also the only
 	// honest way to time them, since concurrent probes depress the numbers they
 	// are supposed to compare.
-	verifySurvivors(ctx, db, survivors, 30)
+	verifyStable(ctx, db, survivors, opt)
 
 	log.Info().Interface("colos", stats).Int("found_hkg", found).Int("probed", probed).Msg("entryip: discovery done")
 	return found, probed, nil
 }
 
-// verifySurvivors re-measures up to limit candidates serially, three times each,
-// and stores the median. Serial on purpose: concurrent dials compete for the same
-// uplink, which flattens the very differences this is meant to expose.
-func verifySurvivors(ctx context.Context, db *gorm.DB, cands []string, limit int) {
+// verifyStable re-probes each colo survivor serially and records how many rounds
+// kept their colo. It drops nothing: every survivor keeps its row and gets its
+// latency written, and success_rate carries the share of rounds held. That
+// share is read by no selection today, and RefreshPassive overwrites it for
+// in-use entries, so treat it as observation data, not a gate.
+//
+// One trace is not evidence. The same address answers from different edges as BGP
+// moves: measured 2026-11-26, 103.21.244.x bounced between HKG, LAX and SJC across
+// rounds (2-3 hits out of 8-12) while 104.25/104.21/172.66 answered HKG every
+// time. Ranking by a single round's median latency therefore picks the flapping
+// segment every time — 103.21.244.204 was the fastest single measurement of the
+// whole sweep at 45.3 ms and held its colo only 2/8. Re-checked six days later the
+// same split reproduced exactly (stable set 12/12, flapping set 3/12), so this is
+// a property of the segment, not of one afternoon.
+//
+// Serial on purpose: concurrent dials compete for the same uplink, which flattens
+// the very differences this is meant to expose. Rounds are spaced for the same
+// reason — back-to-back probes reuse one path and agree with themselves.
+func verifyStable(ctx context.Context, db *gorm.DB, cands []string, opt ScanOptions) {
 	if len(cands) == 0 {
 		return
 	}
-	sort.Slice(cands, func(i, j int) bool { return cands[i] < cands[j] })
-	if limit > 0 && len(cands) > limit {
-		cands = cands[:limit]
+	rounds := opt.StabilityRounds
+	if rounds <= 0 {
+		rounds = defaultStabilityRounds
+	}
+	target := targetColoSet(opt.TargetColos)
+	sort.Strings(cands)
+	if opt.VerifyLimit > 0 && len(cands) > opt.VerifyLimit {
+		cands = cands[:opt.VerifyLimit]
 	}
 	for _, ip := range cands {
-		runs := make([]int, 0, 3)
-		for i := 0; i < 3; i++ {
-			rtt, ok := tcpRTT(ctx, ip, 5000)
-			if ok {
-				runs = append(runs, int(rtt))
+		hits := 0
+		for i := 0; i < rounds; i++ {
+			if colo, ok := traceColo(ctx, ip); ok && target[colo] {
+				hits++
 			}
+			time.Sleep(300 * time.Millisecond)
 		}
-		// Two of three attempts must succeed before the address is trusted.
-		if len(runs) < 2 {
+		// Latency is measured once, after the colo rounds, and with the bare TCP
+		// handshake the column is defined as — measurable once per round doubles the
+		// cost for no extra information (the median of eight handshakes on one path
+		// says the same thing as one).
+		rtt, ok := tcpRTT(ctx, ip, 5000)
+		if !ok {
+			// Never completed a handshake; leave the row alone rather than record 0 ms.
 			continue
 		}
-		sort.Ints(runs)
-		median := runs[len(runs)/2]
+		// A flapping address keeps its row — it is still a real measurement — but is
+		// stamped with the share of rounds it held, so nothing downstream can mistake
+		// it for a solid entry.
 		_ = db.WithContext(ctx).Exec(
-			"UPDATE entry_ips SET scan_rtt_ms = ?, measured_at = now() WHERE ip = ?",
-			median, ip).Error
+			"UPDATE entry_ips SET scan_rtt_ms = ?, success_rate = ?, samples = ?, measured_at = now() WHERE ip = ?",
+			int(rtt), float64(hits)/float64(rounds), rounds, ip).Error
 	}
+}
+
+// targetColoSet turns the wanted colos into a lookup set. An empty list means HKG,
+// the edge this line reaches fastest.
+func targetColoSet(colos []string) map[string]bool {
+	out := make(map[string]bool, len(colos))
+	for _, c := range colos {
+		if c = strings.ToUpper(strings.TrimSpace(c)); c != "" {
+			out[c] = true
+		}
+	}
+	if len(out) == 0 {
+		out["HKG"] = true
+	}
+	return out
 }
 
 func hashPair(s string, day int) uint32 {
@@ -255,12 +311,14 @@ func representativeIP(cidr string) string {
 	// A plain IP is used as-is (in-use entry addresses).
 	if !strings.Contains(cidr, "/") {
 		if a := net.ParseIP(cidr); a != nil {
-			// A /24's network and broadcast addresses are not usable hosts. They
-			// still answer a trace, so a sweep will happily rank them, but they are
-			// systematically slower than their neighbours (measured 1.15 s median
-			// against 0.14-0.25 s for real hosts on 2026-11-21) and should never
-			// become an entry address.
-			if v4 := a.To4(); v4 != nil && (v4[3] == 0 || v4[3] == 255) {
+			// .255 is the broadcast address and never becomes an entry. .0 IS probed:
+			// Cloudflare's anycast does not reserve it, and a 2026-12-06 sweep of
+			// 8192 .0/.1 addresses returned 613 HKG landers of which 306 were .0.
+			// It is often slower than its neighbour (1.15 s median against 0.14-0.25 s
+			// on 2026-11-21), so it usually loses on latency — but "usually" is not
+			// "always", and the colo of .0 and .1 of one /24 need not agree. Filter by
+			// measurement, not by address arithmetic.
+			if v4 := a.To4(); v4 != nil && v4[3] == 255 {
 				return ""
 			}
 			return a.String()
