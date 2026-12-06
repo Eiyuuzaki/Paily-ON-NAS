@@ -29,6 +29,9 @@ var (
 const (
 	familyTTL     = time.Hour
 	familyTimeout = 3 * time.Second
+	// familyMaxEntries is when expired hosts are swept out. Hosts come and go
+	// with the pool, and without a sweep the map only ever grew.
+	familyMaxEntries = 4096
 )
 
 // hasIPv4 reports whether a domain server publishes an A record.
@@ -58,6 +61,13 @@ func hasIPv4(parent context.Context, host string) bool {
 	}
 
 	familyMu.Lock()
+	if len(familyCache) >= familyMaxEntries {
+		for h, e := range familyCache {
+			if time.Since(e.checked) >= familyTTL {
+				delete(familyCache, h)
+			}
+		}
+	}
 	familyCache[host] = familyEntry{hasV4: has, checked: time.Now()}
 	familyMu.Unlock()
 	return has
