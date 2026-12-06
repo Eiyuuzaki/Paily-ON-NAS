@@ -344,3 +344,69 @@ func TestDedupeSameServerSourcePriorityBeats443(t *testing.T) {
 		t.Fatalf("the paid entry must survive regardless of port, got %+v", got)
 	}
 }
+
+// TestRankPickBreaksScoreTieOnQuality guards the 2026-12-06 finding: score
+// clamps at 1.0, so 59 of 851 alive nodes tie there while spanning 44-279 ms and
+// 7-512 Mbps. The old tiebreak was the IP string, which put
+// 121.166.130.112 (90 ms / 8 Mbps) ahead of 43.133.86.248 (71 ms / 25 Mbps)
+// purely because "121" < "43" — a selection decided by address arithmetic.
+func TestRankPickBreaksScoreTieOnQuality(t *testing.T) {
+	fast := pathEntry(t, "KR", "43.133.86.248", 443)
+	fast.Score, fast.EffLatencyMs, fast.SpeedKbps = 1.0, 71, 25000
+
+	slow := pathEntry(t, "KR", "121.166.130.112", 443)
+	slow.Score, slow.EffLatencyMs, slow.SpeedKbps = 1.0, 90, 8000
+
+	xs := []*cache.NodeCacheEntry{slow, fast}
+	rankPick(xs)
+	if xs[0].Server != "43.133.86.248" {
+		t.Fatalf("tie must break on latency, got first=%s", xs[0].Server)
+	}
+}
+
+// TestRankPickTieUsesSpeedWhenLatencyEqual: equal latency, higher throughput wins.
+func TestRankPickTieUsesSpeedWhenLatencyEqual(t *testing.T) {
+	slowNet := pathEntry(t, "KR", "1.1.1.1", 443)
+	slowNet.Score, slowNet.EffLatencyMs, slowNet.SpeedKbps = 1.0, 90, 8000
+
+	fastNet := pathEntry(t, "KR", "9.9.9.9", 443)
+	fastNet.Score, fastNet.EffLatencyMs, fastNet.SpeedKbps = 1.0, 90, 25000
+
+	xs := []*cache.NodeCacheEntry{slowNet, fastNet}
+	rankPick(xs)
+	if xs[0].Server != "9.9.9.9" {
+		t.Fatalf("equal latency must rank by throughput, got first=%s", xs[0].Server)
+	}
+}
+
+// TestRankPickScoreStillDominates: the tiebreak must not override a score
+// difference, even when the worse-scoring node has the better raw metrics.
+func TestRankPickScoreStillDominates(t *testing.T) {
+	better := pathEntry(t, "KR", "9.9.9.9", 443)
+	better.Score, better.EffLatencyMs = 0.95, 500
+
+	worse := pathEntry(t, "KR", "1.1.1.1", 443)
+	worse.Score, worse.EffLatencyMs = 0.80, 50
+
+	xs := []*cache.NodeCacheEntry{worse, better}
+	rankPick(xs)
+	if xs[0].Server != "9.9.9.9" {
+		t.Fatalf("score must dominate the tiebreak, got first=%s", xs[0].Server)
+	}
+}
+
+// TestRankDisplaySharesTiebreak: rankDisplay is the other sort and must not
+// reintroduce the IP-string ordering.
+func TestRankDisplaySharesTiebreak(t *testing.T) {
+	fast := pathEntry(t, "KR", "43.133.86.248", 443)
+	fast.Score, fast.EffLatencyMs, fast.SpeedKbps = 1.0, 71, 25000
+
+	slow := pathEntry(t, "KR", "121.166.130.112", 443)
+	slow.Score, slow.EffLatencyMs, slow.SpeedKbps = 1.0, 90, 8000
+
+	xs := []*cache.NodeCacheEntry{slow, fast}
+	rankDisplay(xs)
+	if xs[0].Server != "43.133.86.248" {
+		t.Fatalf("rankDisplay must use the same tiebreak, got first=%s", xs[0].Server)
+	}
+}

@@ -53,8 +53,27 @@ func rankPick(xs []*cache.NodeCacheEntry) {
 		if xs[i].Score != xs[j].Score {
 			return xs[i].Score > xs[j].Score
 		}
-		return xs[i].Server < xs[j].Server
+		return betterTie(xs[i], xs[j])
 	})
+}
+
+// betterTie reports whether a ranks before b when their scores are equal.
+//
+// Score clamps at 1.0, so it stops ranking inside the top group. Measured
+// 2026-12-06: 59 of 851 alive nodes tie at exactly 1.000 while spanning
+// 44-279 ms and 7-512 Mbps. Falling through to the IP string then puts
+// 121.166.130.112 (90 ms / 8 Mbps) ahead of 43.133.86.248 (71 ms / 25 Mbps)
+// because "121" < "43" — a selection decided by address arithmetic instead of
+// quality. Break the tie on the two metrics the score aggregates, and only then
+// on the address (kept last so the order stays deterministic).
+func betterTie(a, b *cache.NodeCacheEntry) bool {
+	if a.EffLatencyMs != b.EffLatencyMs {
+		return a.EffLatencyMs < b.EffLatencyMs
+	}
+	if a.SpeedKbps != b.SpeedKbps {
+		return a.SpeedKbps > b.SpeedKbps
+	}
+	return a.Server < b.Server
 }
 
 func rankDisplay(xs []*cache.NodeCacheEntry) {
@@ -65,7 +84,7 @@ func rankDisplay(xs []*cache.NodeCacheEntry) {
 		if xs[i].SourcePriority != xs[j].SourcePriority {
 			return xs[i].SourcePriority > xs[j].SourcePriority
 		}
-		return xs[i].Server < xs[j].Server
+		return betterTie(xs[i], xs[j])
 	})
 }
 
