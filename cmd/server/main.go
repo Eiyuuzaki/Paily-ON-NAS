@@ -370,7 +370,10 @@ func main() {
 	// Config notes: the config page shows why each value is what it is. Separate
 	// from GET /api/v1/config, whose flat string map the UI binds into fields.
 	engine.GET("/api/v1/config/docs", srv.ConfigDocs)
-	api.RegisterHandlers(engine, srv)
+	// A rejected parameter is answered the way the panel reads failures.
+	api.RegisterHandlersWithOptions(engine, srv, api.GinServerOptions{
+		ErrorHandler: handler.BindingError,
+	})
 
 	// Health probe — always returns 200, no auth required.
 	engine.GET("/health", func(c *gin.Context) {
