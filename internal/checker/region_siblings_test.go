@@ -1,0 +1,40 @@
+package checker
+
+import (
+	"testing"
+
+	"github.com/Eiyuuzaki/paily-on-nas/internal/naming"
+	"github.com/google/uuid"
+)
+
+// One raw server, two siblings: a Worker node and a plain-domain node sharing
+// the entry IP. This is the 2026-12-05 layout in which the plain node inherited
+// its neighbour's entry colo and showed a region it never demonstrated.
+func TestSiblingsEligibleKeepsOnlyWorkerDiallersForEntryColo(t *testing.T) {
+	worker, plain := uuid.New(), uuid.New()
+	rows := []siblingSNI{
+		{ID: worker, SNI: "edge.pages.dev"},
+		{ID: plain, SNI: "relay.example.com"},
+	}
+
+	if got := siblingsEligible("entry_colo", rows); len(got) != 1 || got[0] != worker {
+		t.Fatalf("entry_colo must reach the Worker sibling only, got %v", got)
+	}
+	if got := siblingsEligible("native_egress", rows); len(got) != 2 {
+		t.Fatalf("exit-measured evidence reaches every sibling, got %v", got)
+	}
+}
+
+// The gate has to agree with naming.IsCFWorkerHost, which lowercases and trims:
+// a stored SNI in another case or with padding is still a Worker host.
+func TestSiblingsEligibleAgreesWithIsCFWorkerHost(t *testing.T) {
+	id := uuid.New()
+	snis := []string{"Team.Sub.Workers.Dev", "  edge.pages.dev  ", "workers.dev", "notworkers.dev", "pages.dev.example.com", ""}
+	for _, sni := range snis {
+		rows := []siblingSNI{{ID: id, SNI: sni}}
+		got := len(siblingsEligible("entry_colo", rows)) == 1
+		if want := naming.IsCFWorkerHost(sni); got != want {
+			t.Errorf("sni %q: eligible = %v, IsCFWorkerHost = %v", sni, got, want)
+		}
+	}
+}

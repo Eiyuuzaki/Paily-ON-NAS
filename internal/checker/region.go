@@ -21,7 +21,6 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/naming"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
-	"gorm.io/gorm"
 )
 
 type regionProbeRow struct {
@@ -149,7 +148,8 @@ WHERE n.id IN ?`, ids).Scan(&rows).Error; err != nil {
 }
 
 // shouldPropagateToSiblings reports whether a region observation may be written
-// to every node sharing the raw dial target.
+// to one node sharing the raw dial target, given whether that node itself dials
+// a Cloudflare-hosted Worker.
 //
 // entry_colo is the one source that must not be inherited freely. It is measured
 // where a Cloudflare Worker terminated the request, and only there does the edge
@@ -166,27 +166,42 @@ func shouldPropagateToSiblings(source string, siblingDialsWorker bool) bool {
 	return siblingDialsWorker
 }
 
-// siblingIsWorkerHost reports whether any alive node dialling rawServer carries
-// an SNI that names a Cloudflare-hosted Worker.
-//
-// Siblings on one raw server can disagree about the SNI: a preferred-entry swap
-// rewrites the dial target but keeps the original servername, so a Worker node
-// and a plain-domain node may share an IP. Only the Worker ones justify an
-// entry_colo verdict, so propagation has to ask per sibling rather than per
-// server.
-func siblingIsWorkerHost(ctx context.Context, db *gorm.DB, rawServer string) bool {
-	var snis []string
-	if err := db.WithContext(ctx).Model(&model.Node{}).
-		Where("archived_at IS NULL AND alive = true AND COALESCE(raw::jsonb->>'server', server) = ?", rawServer).
-		Pluck("COALESCE(raw::jsonb->>'servername', raw::jsonb->>'sni', '')", &snis).Error; err != nil {
-		return false
-	}
-	for _, s := range snis {
-		if naming.IsCFWorkerHost(s) {
-			return true
+// siblingSNI is one unarchived node on a shared raw dial target, with the
+// hostname it presents in the TLS handshake.
+type siblingSNI struct {
+	ID  uuid.UUID `gorm:"column:id"`
+	SNI string    `gorm:"column:sni"`
+}
+
+// siblingsEligible keeps the siblings that may inherit a region observed on
+// their raw server. Only entry_colo is conditional, and it is conditional per
+// sibling: the verdict describes the exit of a node only when that node itself
+// dials a Cloudflare-hosted Worker. Every other source is exit-measured and
+// reaches the whole server.
+func siblingsEligible(source string, rows []siblingSNI) []uuid.UUID {
+	keep := make([]uuid.UUID, 0, len(rows))
+	for _, r := range rows {
+		if shouldPropagateToSiblings(source, naming.IsCFWorkerHost(r.SNI)) {
+			keep = append(keep, r.ID)
 		}
 	}
-	return false
+	return keep
+}
+
+// siblingSNIs lists every unarchived node dialling rawServer with its SNI.
+//
+// No alive guard, for the same reason as the UPDATE that consumes the list:
+// this runs after the alive decision, and gating again would only drop the
+// region of a node this same round just revived. The predicate stays in
+// naming.IsCFWorkerHost rather than being restated in SQL, so the two cannot
+// drift apart.
+func (h *Handler) siblingSNIs(ctx context.Context, rawServer string) ([]siblingSNI, error) {
+	var rows []siblingSNI
+	err := h.db.WithContext(ctx).Model(&model.Node{}).
+		Select("id, COALESCE(raw::jsonb->>'servername', raw::jsonb->>'sni', '') AS sni").
+		Where("archived_at IS NULL AND COALESCE(raw::jsonb->>'server', server) = ?", rawServer).
+		Scan(&rows).Error
+	return rows, err
 }
 
 // unsupportedAIRegions are countries OpenAI does not serve. Reaching chatgpt.com
@@ -293,14 +308,37 @@ func (h *Handler) applyRegionUpdates(ctx context.Context, regionUpdates map[uuid
 		// Altare-SG-NRT-XHTTP inherited JP from CF-TG3-NRT-07 while its real egress
 		// was 172.241.7.161 / colo SIN). Such a sibling keeps whatever
 		// native_egress measured for it.
-		if !shouldPropagateToSiblings(value.source, siblingIsWorkerHost(ctx, h.db, rawServer)) {
-			continue
-		}
-		if err := h.db.WithContext(ctx).Exec(`
+		// The gate is per sibling, not per server: the UPDATE below is limited to
+		// the siblings that pass shouldPropagateToSiblings for their OWN SNI.
+		// Asking once per server ("does any sibling dial a Worker?") passed the
+		// plain-domain sibling through whenever it shared the IP with a Worker
+		// node, which is exactly the 2026-12-05 layout above.
+		query := `
 			UPDATE nodes SET region = ?, region_source = ?, updated_at = NOW()
 			WHERE archived_at IS NULL
-			  AND COALESCE(raw::jsonb->>'server', server) = ?
-			  AND (region IS DISTINCT FROM ? OR region_source IS DISTINCT FROM ?)`, value.region, value.source, rawServer, value.region, value.source).Error; err != nil {
+			  AND COALESCE(raw::jsonb->>'server', server) = ?`
+		args := []any{value.region, value.source, rawServer}
+		if value.source == "entry_colo" {
+			siblings, err := h.siblingSNIs(ctx, rawServer)
+			if err != nil {
+				log.Warn().Err(err).Str("raw_server", rawServer).Msg("checker: sibling SNI lookup failed; entry_colo not propagated")
+				continue
+			}
+			keep := siblingsEligible(value.source, siblings)
+			if len(keep) == 0 {
+				continue
+			}
+			// GORM's Exec does not expand a slice into an IN list; build the
+			// placeholders explicitly (the trap gateAICapabilities documents).
+			query += ` AND id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(keep)), ",") + `)`
+			for _, id := range keep {
+				args = append(args, id)
+			}
+		}
+		query += `
+			  AND (region IS DISTINCT FROM ? OR region_source IS DISTINCT FROM ?)`
+		args = append(args, value.region, value.source)
+		if err := h.db.WithContext(ctx).Exec(query, args...).Error; err != nil {
 			log.Warn().Err(err).Str("raw_server", rawServer).Msg("checker: region sibling update failed")
 		}
 	}
