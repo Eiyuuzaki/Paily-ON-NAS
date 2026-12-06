@@ -75,7 +75,11 @@ func (s *Service) List(ctx context.Context, f NodeListFilter) ([]model.Node, int
 		q = q.Where("score <= ?", float64(*f.MaxScore))
 	}
 	if len(f.HasStreaming) > 0 {
-		ids := streamingNodeIDs(s.db, f.HasStreaming)
+		ids, err := streamingNodeIDs(ctx, s.db, f.HasStreaming)
+		if err != nil {
+			// An error here used to read as no matching node.
+			return nil, 0, err
+		}
 		if len(ids) == 0 {
 			return nil, 0, nil // no nodes match, short-circuit
 		}
@@ -219,7 +223,7 @@ func (s *Service) GetLatestDeepCheck(ctx context.Context, nodeID uuid.UUID) (*mo
 // streamingNodeIDs returns node UUIDs whose latest deep check has ALL of the
 // requested streaming services set to true. Runs as a separate query and filters
 // in Go memory so the logic is database-agnostic (SQLite + PostgreSQL both work).
-func streamingNodeIDs(db *gorm.DB, services []string) []uuid.UUID {
+func streamingNodeIDs(ctx context.Context, db *gorm.DB, services []string) ([]uuid.UUID, error) {
 	type row struct {
 		NodeID          uuid.UUID
 		StreamingResult string
@@ -227,10 +231,12 @@ func streamingNodeIDs(db *gorm.DB, services []string) []uuid.UUID {
 	// Fetch the single most-recent streaming_result for every node that has had
 	// a deep check. Correlated MAX subquery is supported on both SQLite and PgSQL.
 	var rows []row
-	db.Table("node_deep_checks dc1").
+	if err := db.WithContext(ctx).Table("node_deep_checks dc1").
 		Select("dc1.node_id, dc1.streaming_result").
 		Where("dc1.checked_at = (SELECT MAX(dc2.checked_at) FROM node_deep_checks dc2 WHERE dc2.node_id = dc1.node_id)").
-		Scan(&rows)
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
 
 	var ids []uuid.UUID
 	for _, r := range rows {
@@ -249,5 +255,5 @@ func streamingNodeIDs(db *gorm.DB, services []string) []uuid.UUID {
 			ids = append(ids, r.NodeID)
 		}
 	}
-	return ids
+	return ids, nil
 }
