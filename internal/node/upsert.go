@@ -143,12 +143,14 @@ func (u *UpsertService) UpsertFromFetchResult(
 			var existing model.Node
 			if err := tx.Where("hash = ?", p.hash).First(&existing).Error; err == nil {
 				// Exists: refresh raw content and ensure mapping.
-				tx.Model(&existing).Updates(map[string]interface{}{
+				if err := tx.Model(&existing).Updates(map[string]interface{}{
 					"raw":        string(p.rawJSON),
 					"port":       p.port,
 					"server":     p.server, // identity is stable, address is not: refresh the dial target
 					"updated_at": time.Now(),
-				})
+				}).Error; err != nil {
+					return fmt.Errorf("refresh existing node: %w", err)
+				}
 				nodeID = existing.ID
 			} else {
 				// New node: insert.
@@ -171,8 +173,12 @@ func (u *UpsertService) UpsertFromFetchResult(
 				nodeID = n.ID
 			}
 			// Ensure source → node mapping (idempotent).
-			tx.Clauses(clause.OnConflict{DoNothing: true}).
-				Create(&model.NodeSource{NodeID: nodeID, SourceID: sourceID})
+			// A failed write used to end the closure with nil, so the transaction
+			// committed as if the refresh and the mapping had both happened.
+			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).
+				Create(&model.NodeSource{NodeID: nodeID, SourceID: sourceID}).Error; err != nil {
+				return fmt.Errorf("ensure source mapping: %w", err)
+			}
 			return nil
 		})
 		if err != nil {
@@ -226,19 +232,33 @@ func removeSourceMappings(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) 
 	for _, m := range mappings {
 		// Only proceed with deeper cleanup if the node has become truly orphaned.
 		var count int64
-		db.WithContext(ctx).Model(&model.NodeSource{}).Where("node_id = ?", m.NodeID).Count(&count)
+		if err := db.WithContext(ctx).Model(&model.NodeSource{}).Where("node_id = ?", m.NodeID).Count(&count).Error; err != nil {
+			// A failed count reads as zero. Acting on that would delete the check
+			// history of nodes that other sources still reference.
+			return fmt.Errorf("count node sources: %w", err)
+		}
 		if count > 0 {
 			continue // node still referenced by another source, skip
 		}
-		// Clean up all check history before deleting the node.
-		db.WithContext(ctx).Delete(&model.NodeInitialCheck{}, "node_id = ?", m.NodeID)
-		db.WithContext(ctx).Delete(&model.NodeDeepCheck{}, "node_id = ?", m.NodeID)
-		db.WithContext(ctx).Delete(&model.NodeTagScore{}, "node_id = ?", m.NodeID)
+		// Clean up all check history before deleting the node. A failed delete
+		// stops here: the node then stays, instead of going away and leaving its
+		// history behind for good.
+		if err := db.WithContext(ctx).Delete(&model.NodeInitialCheck{}, "node_id = ?", m.NodeID).Error; err != nil {
+			return fmt.Errorf("delete initial checks: %w", err)
+		}
+		if err := db.WithContext(ctx).Delete(&model.NodeDeepCheck{}, "node_id = ?", m.NodeID).Error; err != nil {
+			return fmt.Errorf("delete deep checks: %w", err)
+		}
+		if err := db.WithContext(ctx).Delete(&model.NodeTagScore{}, "node_id = ?", m.NodeID).Error; err != nil {
+			return fmt.Errorf("delete tag scores: %w", err)
+		}
 		// Atomic guard: only delete the node if it is still orphaned.
-		db.WithContext(ctx).Exec(
+		if err := db.WithContext(ctx).Exec(
 			"DELETE FROM nodes WHERE id = ? AND NOT EXISTS (SELECT 1 FROM node_sources WHERE node_id = ?)",
 			m.NodeID, m.NodeID,
-		)
+		).Error; err != nil {
+			return fmt.Errorf("delete orphaned node: %w", err)
+		}
 	}
 	return nil
 }
