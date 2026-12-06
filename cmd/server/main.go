@@ -261,7 +261,9 @@ func main() {
 	go func() {
 		time.Sleep(5 * time.Second)
 		if n, err := scoringSvc.RecomputeZeroScores(context.Background()); err != nil {
-			log.Warn().Err(err).Msg("scoring: zero-score repair failed")
+			log.Warn().Err(err).Msg("scoring: startup rescore failed")
+		} else if scoring.RescoreAllOnStart() {
+			log.Info().Int("nodes", n).Msg("scoring: full rescore done (RESCORE_ALL_ON_START) — unset it and restart to return to normal")
 		} else {
 			log.Info().Int("nodes", n).Msg("scoring: repaired zero scores")
 		}

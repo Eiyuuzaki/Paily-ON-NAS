@@ -5,6 +5,7 @@ package scoring
 import (
 	"context"
 	"math"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -237,10 +238,24 @@ WHERE n.id <> ? AND n.server = ?
 func (s *Service) RecomputeZeroScores(ctx context.Context) (int, error) {
 	type row struct{ NodeID uuid.UUID }
 	var rows []row
-	err := s.db.WithContext(ctx).Raw(`
+	// Default: only nodes that have no usable score yet.
+	query := `
 SELECT n.id AS node_id FROM nodes n
 WHERE n.archived_at IS NULL AND n.alive AND (n.score <= 0 OR n.grade = '')
-  AND EXISTS (SELECT 1 FROM node_deep_checks d WHERE d.node_id = n.id)`).Scan(&rows).Error
+  AND EXISTS (SELECT 1 FROM node_deep_checks d WHERE d.node_id = n.id)`
+	if RescoreAllOnStart() {
+		// Widened: every alive node that has history. Needed when the scoring
+		// FORMULA changes, because a stored score is only rewritten for the nodes
+		// the checker deep-checks that cycle — without this, old and new scores
+		// would mix for days while the checker works through the pool, and the
+		// ranking would be a blend of two formulas. Reads only node_deep_checks:
+		// no network, no Worker quota.
+		query = `
+SELECT n.id AS node_id FROM nodes n
+WHERE n.archived_at IS NULL AND n.alive
+  AND EXISTS (SELECT 1 FROM node_deep_checks d WHERE d.node_id = n.id)`
+	}
+	err := s.db.WithContext(ctx).Raw(query).Scan(&rows).Error
 	if err != nil {
 		return 0, err
 	}
@@ -252,6 +267,15 @@ WHERE n.archived_at IS NULL AND n.alive AND (n.score <= 0 OR n.grade = '')
 		n++
 	}
 	return n, nil
+}
+
+// RescoreAllOnStart reports whether a startup rescore should cover every alive
+// node with deep-check history rather than only the unscored ones. Set
+// RESCORE_ALL_ON_START=1 for one start after changing the scoring formula; leave
+// it unset otherwise so ordinary restarts stay cheap.
+func RescoreAllOnStart() bool {
+	v := strings.TrimSpace(os.Getenv("RESCORE_ALL_ON_START"))
+	return v == "1" || strings.EqualFold(v, "true")
 }
 
 // ComputeAndUpdateTagScore computes the EWMA score for a specific checker tag,
