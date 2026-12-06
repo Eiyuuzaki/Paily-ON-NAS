@@ -201,17 +201,26 @@ func (h *SearchHandler) SourceGetNodes(c *gin.Context, id openapi_types.UUID, pa
 	}
 
 	sourceID := uuid.UUID(id)
+	// Retired nodes stay in the table only so their hash keeps blocking
+	// re-ingestion. Counting or listing them here would disagree with NodeSearch,
+	// which excludes them for that reason.
 	var total int64
-	h.db.WithContext(c.Request.Context()).
+	if err := h.db.WithContext(c.Request.Context()).
 		Model(&model.Node{}).
 		Joins("JOIN node_sources ON node_sources.node_id = nodes.id").
 		Where("node_sources.source_id = ?", sourceID).
-		Count(&total)
+		Where("archived_at IS NULL").
+		Count(&total).Error; err != nil {
+		log.Warn().Err(err).Msg("search: source node count failed")
+		response.InternalError(c, "failed to count source nodes")
+		return
+	}
 
 	var nodes []model.Node
 	if err := h.db.WithContext(c.Request.Context()).
 		Joins("JOIN node_sources ON node_sources.node_id = nodes.id").
 		Where("node_sources.source_id = ?", sourceID).
+		Where("archived_at IS NULL").
 		Offset((page - 1) * limit).Limit(limit).
 		Find(&nodes).Error; err != nil {
 		response.InternalError(c, "failed to query nodes")
