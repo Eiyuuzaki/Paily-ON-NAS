@@ -42,6 +42,7 @@ var ConfigDocs = map[string]string{
 	"dist_smart_snis":                  "智能分组按 SNI 聚合的域名列表(逗号分隔)",
 	"distribute_per_egress_max":        "同一出口最多分发几个节点",
 	"ech_enabled":                      "1=对符合条件的节点启用 ECH",
+	"extaccess_public_host":            "订阅的公网域名(在「外网访问」里修改)",
 	"fetch_dead_window_days":           "抓取时回溯死节点的时间窗(天)",
 	"fetch_history_window_days":        "抓取历史保留天数",
 	"filename_base64":                  "base64 格式订阅下载时的文件名",
