@@ -113,6 +113,11 @@ func (c *AliveCache) TriggerRebuild(_ context.Context) {
 	}
 }
 
+// rebuildTimeout bounds one rebuild. Without a deadline a rebuild stuck on a
+// query never returns, and because the loop is serial it also swallows every
+// rebuild requested after it. A healthy rebuild takes about a minute.
+const rebuildTimeout = 10 * time.Minute
+
 // rebuildLoop drains the debounce channel and calls Rebuild sequentially.
 func (c *AliveCache) rebuildLoop() {
 	for range c.rebuildCh {
@@ -132,7 +137,10 @@ func (c *AliveCache) rebuildLoop() {
 				break deferDrain
 			}
 		}
-		if err := Rebuild(context.Background(), c.db, c.cfg, c); err != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), rebuildTimeout)
+		err := Rebuild(ctx, c.db, c.cfg, c)
+		cancel()
+		if err != nil {
 			log.Warn().Err(err).Msg("cache: rebuild failed")
 		} else {
 			// One line per rebuild: the only way to tell an ingest-triggered
