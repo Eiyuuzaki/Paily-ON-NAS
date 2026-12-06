@@ -423,6 +423,16 @@ func (h *CFHandler) Summary(c *gin.Context) {
 	})
 }
 
+// selfCheckProxy is the proxy the proxied self-check path dials through.
+// It defaults to the Docker bridge address and the mixed port of the local
+// mihomo; a deployment that runs either elsewhere sets CF_SELFCHECK_PROXY.
+func selfCheckProxy() string {
+	if v := strings.TrimSpace(os.Getenv("CF_SELFCHECK_PROXY")); v != "" {
+		return v
+	}
+	return "http://172.17.0.1:7890"
+}
+
 // cfTokenDir is where per-account Cloudflare Analytics tokens live.
 // It is overridable so the container path matches the Compose bind mount: a
 // hardcoded host path silently wrote into the container's ephemeral layer and
@@ -535,12 +545,17 @@ func (h *CFHandler) SelfCheck(c *gin.Context) {
 	}
 	do := func(name, url string, useProxy bool) checkResult {
 		res := checkResult{Name: name}
-		req, _ := http.NewRequestWithContext(c.Request.Context(), "GET", url, nil)
+		req, err := http.NewRequestWithContext(c.Request.Context(), "GET", url, nil)
+		if err != nil {
+			// A nil request would panic inside the client below.
+			return checkResult{Name: name, Detail: err.Error()}
+		}
 		start := time.Now()
 		var resp *http.Response
-		var err error
 		if useProxy {
-			proxyURL, perr := neturl.Parse("http://172.17.0.1:7890")
+			// The Docker bridge address and the mixed port of the local mihomo;
+			// a deployment that runs either elsewhere sets CF_SELFCHECK_PROXY.
+			proxyURL, perr := neturl.Parse(selfCheckProxy())
 			if perr == nil {
 				tr := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
 				resp, err = (&http.Client{Timeout: 8 * time.Second, Transport: tr}).Do(req)
