@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -76,13 +77,13 @@ func (h *FilterHandler) Preview(c *gin.Context) {
 }
 
 // previewNodes loads all nodes and returns up to max that match expr.
-func previewNodes(ctx interface{ Done() <-chan struct{} }, db *gorm.DB, expression string, max int) ([]model.Node, error) {
+func previewNodes(ctx context.Context, db *gorm.DB, expression string, max int) ([]model.Node, error) {
 	// Load all nodes with their latest streaming results and source IDs.
 	//
 	// 只取过滤器会用到的列。nodes.raw 存的是完整 clash proxy 配置（每行
 	// 最宽可达数百字节），而 preview 从不读它，SELECT * 会白白多传一份。
 	var nodes []model.Node
-	if err := db.Select(
+	if err := db.WithContext(ctx).Select(
 		"id, server, protocol, password, hash, region, alive, score",
 	).Where("archived_at IS NULL").Find(&nodes).Error; err != nil {
 		return nil, err
@@ -102,7 +103,7 @@ func previewNodes(ctx interface{ Done() <-chan struct{} }, db *gorm.DB, expressi
 	streamMap := make(map[string]string)
 	if len(nodes) > 0 {
 		var rows []streamRow
-		if err := db.Model(&model.NodeDeepCheck{}).
+		if err := db.WithContext(ctx).Model(&model.NodeDeepCheck{}).
 			Select("dc.node_id, dc.streaming_result").
 			Joins(`INNER JOIN (
 				SELECT node_id, MAX(id) AS mid
@@ -127,7 +128,7 @@ func previewNodes(ctx interface{ Done() <-chan struct{} }, db *gorm.DB, expressi
 	sourceMap := make(map[string][]string)
 	if len(nodes) > 0 {
 		var mappings []model.NodeSource
-		if err := db.Select("node_id, source_id").Find(&mappings).Error; err != nil {
+		if err := db.WithContext(ctx).Select("node_id, source_id").Find(&mappings).Error; err != nil {
 			return nil, fmt.Errorf("load node sources: %w", err)
 		}
 		for _, m := range mappings {
@@ -145,7 +146,7 @@ func previewNodes(ctx interface{ Done() <-chan struct{} }, db *gorm.DB, expressi
 			LatencyMs int       `gorm:"column:latency_ms"`
 		}
 		var rows []latRow
-		if err := db.Model(&model.NodeInitialCheck{}).
+		if err := db.WithContext(ctx).Model(&model.NodeInitialCheck{}).
 			Select("ic.node_id, ic.latency_ms").
 			Joins(`INNER JOIN (
 				SELECT node_id, MAX(id) AS mid
@@ -197,9 +198,9 @@ func previewNodes(ctx interface{ Done() <-chan struct{} }, db *gorm.DB, expressi
 }
 
 // previewSources loads all sources and returns up to max that match expr.
-func previewSources(_ interface{ Done() <-chan struct{} }, db *gorm.DB, expression string, max int) ([]model.Source, error) {
+func previewSources(ctx context.Context, db *gorm.DB, expression string, max int) ([]model.Source, error) {
 	var sources []model.Source
-	if err := db.Find(&sources).Error; err != nil {
+	if err := db.WithContext(ctx).Find(&sources).Error; err != nil {
 		return nil, err
 	}
 
