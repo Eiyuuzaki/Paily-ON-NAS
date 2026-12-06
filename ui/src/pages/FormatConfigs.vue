@@ -7,11 +7,15 @@ import ExtAccessCard from '../components/ExtAccessCard.vue'
 import { copyText } from '../utils/clipboard'
 
 // 未注入 VITE_API_BASE 时按当前访问地址推导，显示完整链接而不是相对路径
-const BASE =
-  (import.meta.env.VITE_API_BASE as string) ||
-  (typeof window !== 'undefined'
-    ? `${window.location.protocol}//${window.location.hostname}:21380`
-    : '')
+// The port comes from the core, which reports the one it actually listens on.
+const lanPort = ref(21380)
+const BASE = computed(
+  () =>
+    (import.meta.env.VITE_API_BASE as string) ||
+    (typeof window !== 'undefined'
+      ? `${window.location.protocol}//${window.location.hostname}:${lanPort.value}`
+      : ''),
+)
 
 const formats: FormatName[] = ['clash', 'singbox', 'base64']
 const extToken = ref('')
@@ -19,16 +23,17 @@ const extToken = ref('')
 const subUrls = computed<Record<FormatName, string>>(() => {
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''
   return {
-    clash: `${BASE}/clash${q}`,
-    singbox: `${BASE}/singbox${q}`,
-    base64: `${BASE}/base64${q}`,
+    clash: `${BASE.value}/clash${q}`,
+    singbox: `${BASE.value}/singbox${q}`,
+    base64: `${BASE.value}/base64${q}`,
   }
 })
 
 async function loadExtToken() {
   try {
-    const res: any = await getExtAccess()
-    extToken.value = (res.data?.data ?? res.data)?.token ?? ''
+    const info = (await getExtAccess()).data
+    extToken.value = info.token ?? ''
+    lanPort.value = info.lan_port ?? lanPort.value
   } catch (e) {
     console.warn('[FormatConfigs] extaccess token', e)
   }

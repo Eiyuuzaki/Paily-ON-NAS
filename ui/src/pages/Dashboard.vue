@@ -68,13 +68,15 @@ const linkMode = ref<'lan' | 'public'>('lan')
 // 公网域名来自 extaccess 配置（界面「公网域名」输入框），不再写死：
 // 写死的那一份在域名被封后就成了死链，而界面上明明可以改。
 const publicHost = ref('')
+// The core reports the LAN port it listens on; it was a literal here.
+const lanPort = ref(21380)
 
 // 订阅链接带访问 token：无 token 的链接在开启鉴权后是 401 死链
 const subscriptions = computed(() => {
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''
   // 公网模式用后端配置的域名；没配就退回局域网地址，避免拼出死链
   const configured = publicHost.value.trim()
-  const lanBase = `${window.location.protocol}//${window.location.hostname}:21380`
+  const lanBase = `${window.location.protocol}//${window.location.hostname}:${lanPort.value}`
   const base = linkMode.value === 'public' && configured
     ? `https://${configured.split('://').pop()}`
     : lanBase
@@ -87,12 +89,12 @@ const subscriptions = computed(() => {
 
 async function loadExtToken() {
   try {
-    const res: any = await getExtAccess()
-    const info = res.data?.data ?? res.data
+    const info = (await getExtAccess()).data
     extToken.value = info?.token ?? ''
     // 同一份响应里已经带了 public_host，之前只取了 token，公网链接便一直
     // 用硬编码域名——界面上改了「公网域名」这里也不会变。
-    publicHost.value = info?.public_host ?? ''
+    publicHost.value = info.public_host ?? ''
+    lanPort.value = info.lan_port ?? lanPort.value
   } catch (e) {
     console.warn('[Dashboard] extaccess token', e)
   }

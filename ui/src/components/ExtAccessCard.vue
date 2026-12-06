@@ -60,8 +60,7 @@ const linkRows = computed(() => {
 
 async function load() {
   try {
-    const res: any = await getExtAccess()
-    info.value = res.data?.data ?? res.data
+    info.value = (await getExtAccess()).data
     tokenDraft.value = info.value?.token ?? ''
     hostDraft.value = info.value?.public_host ?? ''
     loadError.value = ''
@@ -124,8 +123,7 @@ async function runTest() {
   testing.value = true
   testError.value = ''
   try {
-    const res: any = await testExtAccess()
-    testResult.value = res.data?.data ?? res.data
+    testResult.value = (await testExtAccess()).data
   } catch (e) {
     testError.value = errText(e)
     console.warn('[ExtAccessCard] test', e)
