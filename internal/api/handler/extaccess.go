@@ -101,7 +101,7 @@ func (m *SubscribeTokenManager) Set(tok string) error {
 // panel shows a real-looking domain the deployment does not actually answer on.
 // defaultPublicHost is the value shown when no host is configured.
 //
-// It used to be sub.relay.example.com, which Cloudflare blocked; the dashboard
+// It used to be a fixed domain, which Cloudflare blocked; the dashboard
 // kept building public links against it because the frontend read a hardcoded
 // copy rather than this endpoint. Both now follow the configured value, and the
 // fallback is empty so the UI can say "not configured" instead of handing out a

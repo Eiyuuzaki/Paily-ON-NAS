@@ -131,7 +131,7 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 	var cfs []cfRow
 	// Scope: the cohort must be "served by a backend the project operates", not
 	// "named CF-". The name-prefix test split one Worker across aliases: measured
-	// 2026-11-23, relay.example.com had 456 self-built nodes but only 35 matched
+	// 2026-11-23, one self-built Worker had 456 nodes but only 35 matched
 	// CF-%, because 149 of them are named HKG-*. Those sat outside the breaker
 	// while still being distributed, so an open Worker kept shipping them.
 	//

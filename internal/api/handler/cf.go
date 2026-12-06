@@ -372,7 +372,7 @@ func (h *CFHandler) Summary(c *gin.Context) {
 	if err := h.db.WithContext(c).Raw(
 		"SELECT count(*) FROM node_initial_checks ic JOIN nodes n ON n.id = ic.node_id " +
 			"WHERE ic.checked_at > (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') " +
-			// relay.example.com 已于 2026-12-05 因 CF abuse 封禁，库里对应节点为 0；
+			// 旧的自建域名已于 2026-12-05 因 CF abuse 封禁，库里对应节点为 0；
 			// 保留它只会让这个特征永远匹配不到，把判断拖慢。
 			"AND (n.raw LIKE '%CF-HKG%' OR n.raw LIKE '%CF-LHR%' OR n.raw LIKE '%dcf1%')").Scan(&probes).Error; err != nil {
 		// A failed count would otherwise be reported as a quiet day: zero probes.
@@ -404,7 +404,7 @@ func (h *CFHandler) Summary(c *gin.Context) {
 	var regions []regionRow
 	if err := h.db.WithContext(c).Raw(
 		"SELECT CASE WHEN region IS NULL OR region = '' THEN '其他' ELSE region END AS region, COUNT(*) AS cnt FROM nodes " +
-			// 同上：relay 已封禁且无节点，按它筛只会白扫一遍。
+			// 同上：旧域名已封禁且无节点，按它筛只会白扫一遍。
 			"WHERE alive = true AND archived_at IS NULL AND raw LIKE '%dcf1%' " +
 			"GROUP BY region ORDER BY cnt DESC LIMIT 8").Scan(&regions).Error; err != nil {
 		log.Warn().Err(err).Msg("cf summary: egress region query failed")

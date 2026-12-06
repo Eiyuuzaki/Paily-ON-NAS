@@ -42,7 +42,7 @@ var ConfigDocs = map[string]string{
 	"dist_selfbuilt_min_score":         "自建节点的分发分数线。比第三方低: 自建链路可控, 值得放宽",
 	"dist_selfsigned_fallback":         "自签节点不足时的补法: short=补满到地区上限, empty=只补空白地区, none=不补",
 	"dist_smart_regions":               "启用智能负载均衡的地区列表(逗号分隔)",
-	"dist_smart_snis":                  "智能分组按 SNI 聚合的域名列表。relay.example.com 已于 2026-12-05 因 CF abuse 封禁移除, 库里对应节点为 0",
+	"dist_smart_snis":                  "智能分组按 SNI 聚合的域名列表(逗号分隔)。只填自建 Worker 的域名, 已封禁或已下线的域名不要再留在列表里",
 	"distribute_per_egress_max":        "同一出口最多分发几个节点。注意: 这个键仍然生效(selector.go capByEgress 真的调用), 之前文档和 UI 标它已废弃是错的。默认 16",
 	"ech_enabled":                      "1=对满足条件的节点启用 ECH(Encrypted Client Hello)。需要该节点有新鲜的 A/B 证据",
 	"fetch_dead_window_days":           "抓取时回溯死节点的时间窗(天)",
