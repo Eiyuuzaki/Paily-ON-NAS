@@ -326,7 +326,13 @@ func (h *CFHandler) CheckAccount(c *gin.Context) {
 func (h *CFHandler) Summary(c *gin.Context) {
 	// 1. accounts
 	var accounts []model.CFAccount
-	h.db.WithContext(c).Order("created_at ASC").Find(&accounts)
+	if err := h.db.WithContext(c).Order("created_at ASC").Find(&accounts).Error; err != nil {
+		// An empty account list is what an undeployed module looks like. A
+		// database fault must not be able to put that picture on the panel.
+		log.Warn().Err(err).Msg("cf summary: account query failed")
+		response.InternalError(c, "failed to query accounts")
+		return
+	}
 
 	type accInfo struct {
 		model.CFAccount
@@ -342,10 +348,17 @@ func (h *CFHandler) Summary(c *gin.Context) {
 			domain = strings.TrimSuffix(domain, "/")
 			type cnt struct{ Alive, Total int }
 			var cc cnt
-			h.db.WithContext(c).Raw(
+			// ESCAPE: an underscore in the host is a wildcard to LIKE, so without it
+			// the count included every node whose host differed by one character.
+			pattern := cfhealth.LikePattern(domain)
+			if err := h.db.WithContext(c).Raw(
 				"SELECT count(*) FILTER (WHERE alive) AS alive, count(*) AS total FROM nodes "+
-					"WHERE archived_at IS NULL AND (server LIKE ? OR raw LIKE ?)",
-				"%"+domain+"%", "%"+domain+"%").Scan(&cc)
+					`WHERE archived_at IS NULL AND (server LIKE ? ESCAPE '\' OR raw LIKE ? ESCAPE '\')`,
+				pattern, pattern).Scan(&cc).Error; err != nil {
+				log.Warn().Err(err).Str("worker_host", domain).Msg("cf summary: account node count failed")
+				response.InternalError(c, "failed to count account nodes")
+				return
+			}
 			info.NodeAlive = cc.Alive
 			info.NodeTotal = cc.Total
 			cfAlive += cc.Alive
@@ -356,13 +369,17 @@ func (h *CFHandler) Summary(c *gin.Context) {
 
 	// 2. today (UTC) probe burn on CF nodes
 	var probes int64
-	h.db.WithContext(c).Raw(
+	if err := h.db.WithContext(c).Raw(
 		"SELECT count(*) FROM node_initial_checks ic JOIN nodes n ON n.id = ic.node_id " +
 			"WHERE ic.checked_at > (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') " +
 			// relay.example.com 已于 2026-12-05 因 CF abuse 封禁，库里对应节点为 0；
 			// 保留它只会让这个特征永远匹配不到，把判断拖慢。
-			"AND (n.raw LIKE '%CF-HKG%' OR n.raw LIKE '%CF-LHR%' OR n.raw LIKE '%dcf1%')").Scan(&probes)
-
+			"AND (n.raw LIKE '%CF-HKG%' OR n.raw LIKE '%CF-LHR%' OR n.raw LIKE '%dcf1%')").Scan(&probes).Error; err != nil {
+		// A failed count would otherwise be reported as a quiet day: zero probes.
+		log.Warn().Err(err).Msg("cf summary: probe count failed")
+		response.InternalError(c, "failed to count probes")
+		return
+	}
 	// 3. quota reset = next UTC midnight
 	now := time.Now().UTC()
 	reset := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
@@ -373,20 +390,27 @@ func (h *CFHandler) Summary(c *gin.Context) {
 
 	// 4. ech toggle
 	var ech string
-	h.db.WithContext(c).Raw("SELECT value FROM configs WHERE key = 'ech_enabled'").Scan(&ech)
-
+	if err := h.db.WithContext(c).Raw("SELECT value FROM configs WHERE key = 'ech_enabled'").Scan(&ech).Error; err != nil {
+		// A failed read would otherwise report the toggle as off.
+		log.Warn().Err(err).Msg("cf summary: ech toggle read failed")
+		response.InternalError(c, "failed to read ech toggle")
+		return
+	}
 	// CF 节点的出口地区分布（alive 且带 CF 特征的节点，按 region 统计）
 	type regionRow struct {
 		Region string `json:"region"`
 		Cnt    int64  `json:"cnt"`
 	}
 	var regions []regionRow
-	h.db.WithContext(c).Raw(
+	if err := h.db.WithContext(c).Raw(
 		"SELECT CASE WHEN region IS NULL OR region = '' THEN '其他' ELSE region END AS region, COUNT(*) AS cnt FROM nodes " +
 			// 同上：relay 已封禁且无节点，按它筛只会白扫一遍。
 			"WHERE alive = true AND archived_at IS NULL AND raw LIKE '%dcf1%' " +
-			"GROUP BY region ORDER BY cnt DESC LIMIT 8").Scan(&regions)
-
+			"GROUP BY region ORDER BY cnt DESC LIMIT 8").Scan(&regions).Error; err != nil {
+		log.Warn().Err(err).Msg("cf summary: egress region query failed")
+		response.InternalError(c, "failed to aggregate egress regions")
+		return
+	}
 	response.OK(c, gin.H{
 		"accounts":          infos,
 		"cf_alive":          cfAlive,

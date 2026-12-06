@@ -63,6 +63,27 @@ func HostOf(workerURL string) string {
 	return s
 }
 
+// LikePattern turns a host into a LIKE pattern that matches it literally
+// inside a larger string. It must be used with ESCAPE '\'.
+//
+// Hostnames may contain an underscore and a mistyped URL may contain a percent
+// sign, and LIKE reads both as wildcards: an account host with an underscore
+// then matched every node whose host differed from it by one character, and the
+// account's alive and total counts were wrong with nothing to show for it.
+func LikePattern(host string) string {
+	var b strings.Builder
+	b.WriteByte('%')
+	for _, r := range host {
+		switch r {
+		case '\\', '%', '_':
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	b.WriteByte('%')
+	return b.String()
+}
+
 // Compute derives health from the node pool of one account.
 //
 // Matching mirrors the panel summary (server OR raw): a node built from a domain
@@ -90,10 +111,10 @@ func ComputeAccount(db *gorm.DB, accountID uuid.UUID, workerURL string) (health 
 	if host == "" {
 		return "", 0, 0, fmt.Errorf("cfhealth: worker_url has no host")
 	}
-	pattern := "%" + host + "%"
+	pattern := LikePattern(host)
 
 	if err = db.Model(&model.Node{}).
-		Where("archived_at IS NULL AND (server LIKE ? OR raw LIKE ?)", pattern, pattern).
+		Where(`archived_at IS NULL AND (server LIKE ? ESCAPE '\' OR raw LIKE ? ESCAPE '\')`, pattern, pattern).
 		Count(&total).Error; err != nil {
 		return "", 0, 0, err
 	}
@@ -101,7 +122,7 @@ func ComputeAccount(db *gorm.DB, accountID uuid.UUID, workerURL string) (health 
 		return Unknown, 0, 0, nil
 	}
 	if err = db.Model(&model.Node{}).
-		Where("archived_at IS NULL AND alive = true AND (server LIKE ? OR raw LIKE ?)", pattern, pattern).
+		Where(`archived_at IS NULL AND alive = true AND (server LIKE ? ESCAPE '\' OR raw LIKE ? ESCAPE '\')`, pattern, pattern).
 		Count(&alive).Error; err != nil {
 		return "", 0, 0, err
 	}
