@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 )
 
@@ -203,7 +204,11 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 			return fmt.Errorf("workerhealth: upsert %s: %w", row.SNI, err)
 		}
 		reason := fmt.Sprintf("cf_med=%dms air_med=%dms cf_n=%d air_n=%d kind=%s", cfMed, airMed, row.N, airN, kind)
-		db.WithContext(ctx).Create(&model.WorkerHealthHistory{WorkerID: row.SNI, FromState: string(state), ToState: string(next), Reason: reason, CfN: row.N, CfMedEff: cfMed, AirN: airN, CreatedAt: now})
+		if err := db.WithContext(ctx).Create(&model.WorkerHealthHistory{WorkerID: row.SNI, FromState: string(state), ToState: string(next), Reason: reason, CfN: row.N, CfMedEff: cfMed, AirN: airN, CreatedAt: now}).Error; err != nil {
+			// The state row above is already saved, so a lost history row must not
+			// fail the transition. It must not pass unmentioned either.
+			log.Warn().Err(err).Str("worker", row.SNI).Msg("workerhealth: transition history not recorded")
+		}
 	}
 	return nil
 }
