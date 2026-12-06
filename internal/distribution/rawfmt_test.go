@@ -12,8 +12,8 @@ func TestIsCFNodeOnRewrittenRaw(t *testing.T) {
 		t.Fatalf("isCFNode=false for rewritten raw")
 	}
 	e := &cache.NodeCacheEntry{Raw: raw, Server: "108.162.198.89", Region: "US", Protocol: "vless"}
-	if got := egressIdentity(e); got != "srv:108.162.198.89" {
-		t.Logf("identity (ProxyNode nil in test) = %s", got)
+	if got, want := egressIdentity(e), "srv:108.162.198.89"; got != want {
+		t.Fatalf("identity = %q, want %q", got, want)
 	}
 	if isSkipCert(e) {
 		t.Fatalf("skipcert should be false")
