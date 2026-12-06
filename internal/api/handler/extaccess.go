@@ -304,6 +304,18 @@ func (h *ExtAccessHandler) Test(c *gin.Context) {
 	// a panic that the recovery middleware reported as a 500 with a panic stack.
 	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodGet,
 		"https://"+host+"/clash?token="+url.QueryEscape(tok), nil)
+	if err != nil {
+		// A nil req here means the URL could not be built (host with control
+		// characters reachable only via direct configs writes): report it the
+		// same way a failed probe reports, instead of panicking client.Do(nil).
+		response.OK(c, gin.H{
+			"ok":         false,
+			"http_code":  0,
+			"latency_ms": time.Since(start).Milliseconds(),
+			"error":      err.Error(),
+		})
+		return
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		response.OK(c, gin.H{
