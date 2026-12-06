@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	openapi_types "github.com/oapi-codegen/runtime/types"
+	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 )
 
@@ -55,7 +56,14 @@ func (h *SearchHandler) NodeSearch(c *gin.Context) {
 	}
 
 	// Build source ID, streaming and latency maps in one pass.
-	streamMap, sourceMap, latencyMap := loadNodeMaps(c.Request.Context(), h.db)
+	streamMap, sourceMap, latencyMap, err := loadNodeMaps(c.Request.Context(), h.db)
+	if err != nil {
+		// Empty maps would make every Latency/Streaming/SourceIDs expression
+		// match nothing, which the caller could not tell from an empty result.
+		log.Warn().Err(err).Msg("search: failed to load node filter maps")
+		response.InternalError(c, "failed to load node filter data")
+		return
+	}
 
 	var matched []model.Node
 	if req.Expr == nil || *req.Expr == "" {
@@ -230,7 +238,9 @@ func (h *SearchHandler) SourceGetNodes(c *gin.Context, id openapi_types.UUID, pa
 }
 
 // loadNodeMaps returns streaming, source ID and initial-latency maps keyed by node UUID string.
-func loadNodeMaps(_ interface{ Done() <-chan struct{} }, db *gorm.DB) (streamMap map[string]string, sourceMap map[string][]string, latencyMap map[string]int) {
+// A non-nil error means the maps are unusable: filters must not run against
+// partial ones, which would look like "no matching nodes".
+func loadNodeMaps(_ interface{ Done() <-chan struct{} }, db *gorm.DB) (streamMap map[string]string, sourceMap map[string][]string, latencyMap map[string]int, err error) {
 	streamMap = make(map[string]string)
 	sourceMap = make(map[string][]string)
 	latencyMap = make(map[string]int)
@@ -240,10 +250,12 @@ func loadNodeMaps(_ interface{ Done() <-chan struct{} }, db *gorm.DB) (streamMap
 		StreamingResult string    `gorm:"column:streaming_result"`
 	}
 	var rows []streamRow
-	db.Model(&model.NodeDeepCheck{}).
+	if err := db.Model(&model.NodeDeepCheck{}).
 		Select("node_id, streaming_result").
 		Where("checked_at = (SELECT MAX(dc2.checked_at) FROM node_deep_checks dc2 WHERE dc2.node_id = node_deep_checks.node_id)").
-		Scan(&rows)
+		Scan(&rows).Error; err != nil {
+		return nil, nil, nil, err
+	}
 	for _, r := range rows {
 		streamMap[r.NodeID.String()] = r.StreamingResult
 	}
@@ -253,23 +265,25 @@ func loadNodeMaps(_ interface{ Done() <-chan struct{} }, db *gorm.DB) (streamMap
 		LatencyMs int       `gorm:"column:latency_ms"`
 	}
 	var latRows []latRow
-	db.Model(&model.NodeInitialCheck{}).
+	if err := db.Model(&model.NodeInitialCheck{}).
 		Select("node_id, latency_ms").
 		Where("checked_at = (SELECT MAX(ic2.checked_at) FROM node_initial_checks ic2 WHERE ic2.node_id = node_initial_checks.node_id)").
-		Scan(&latRows)
+		Scan(&latRows).Error; err != nil {
+		return nil, nil, nil, err
+	}
 	for _, r := range latRows {
 		latencyMap[r.NodeID.String()] = r.LatencyMs
 	}
 
 	var mappings []model.NodeSource
 	if err := db.Find(&mappings).Error; err != nil {
-		return
+		return nil, nil, nil, err
 	}
 	for _, m := range mappings {
 		nid := m.NodeID.String()
 		sourceMap[nid] = append(sourceMap[nid], m.SourceID.String())
 	}
-	return
+	return streamMap, sourceMap, latencyMap, nil
 }
 
 // pageBounds returns the slice range for a page, clamped so it can never go
