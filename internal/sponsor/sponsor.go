@@ -69,6 +69,14 @@ func (s *Service) List(ctx context.Context, page, limit int) ([]model.Sponsor, i
 	if err := s.db.WithContext(ctx).Model(&model.Sponsor{}).Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
+	// Callers normalise the page, but a guard here costs nothing: page 0 used
+	// to produce a negative OFFSET, which PostgreSQL and SQLite both reject.
+	if page < 1 {
+		page = 1
+	}
+	if limit < 1 {
+		limit = 20
+	}
 	offset := (page - 1) * limit
 	var rows []model.Sponsor
 	if err := s.db.WithContext(ctx).Order("priority asc").Offset(offset).Limit(limit).Find(&rows).Error; err != nil {
