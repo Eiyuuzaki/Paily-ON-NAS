@@ -480,11 +480,15 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, in
 	backlog := 0
 	if backlogSoft > 0 {
 		var pending int
-		u.db.WithContext(ctx).Raw(
+		if err := u.db.WithContext(ctx).Raw(
 			"SELECT count(*) FROM node_sources ns JOIN nodes n ON n.id = ns.node_id"+
 				" WHERE ns.source_id = ? AND n.archived_at IS NULL"+
 				" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c WHERE c.node_id = n.id)",
-			sourceID).Scan(&pending)
+			sourceID).Scan(&pending).Error; err != nil {
+			// A failed count reads as no backlog, which lifts the throttle for
+			// this source; say so instead of passing in silence.
+			log.Warn().Err(err).Msg("node upsert: backlog query failed; backlog throttle skipped")
+		}
 		backlog = pending
 	}
 	dynamicCap := 0
@@ -512,7 +516,11 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, in
 	}
 	if err := u.db.WithContext(ctx).Model(&model.Node{}).
 		Select("hash, archived_at IS NOT NULL AS is_archived").
-		Where("hash IN ?", hashes).Scan(&rows).Error; err == nil {
+		Where("hash IN ?", hashes).Scan(&rows).Error; err != nil {
+		// Without this answer every incoming node looks new, and refreshes can
+		// then be dropped by the new-node quota.
+		log.Warn().Err(err).Msg("node upsert: existing-hash lookup failed; refreshes may be quota-limited")
+	} else {
 		for _, r := range rows {
 			if r.IsArchived {
 				retired[r.Hash] = struct{}{}
@@ -528,8 +536,13 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, in
 		Port   int
 		N      int
 	}
-	u.db.WithContext(ctx).Model(&model.Node{}).
-		Select("server, port, count(*) as n").Group("server, port").Scan(&epRows)
+	// Retired nodes are not current pressure: counting them let dead entries
+	// hold endpoint slots against live nodes for good.
+	if err := u.db.WithContext(ctx).Model(&model.Node{}).
+		Where("archived_at IS NULL").
+		Select("server, port, count(*) as n").Group("server, port").Scan(&epRows).Error; err != nil {
+		log.Warn().Err(err).Msg("node upsert: endpoint pressure query failed; the endpoint cap sees an empty pool")
+	}
 	epCount := make(map[string]int, len(epRows))
 	for _, r := range epRows {
 		epCount[endpointKey(r.Server, r.Port)] = r.N
@@ -538,8 +551,11 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, in
 		Protocol string
 		N        int
 	}
-	u.db.WithContext(ctx).Model(&model.Node{}).
-		Select("protocol, count(*) as n").Group("protocol").Scan(&protoRows)
+	if err := u.db.WithContext(ctx).Model(&model.Node{}).
+		Where("archived_at IS NULL").
+		Select("protocol, count(*) as n").Group("protocol").Scan(&protoRows).Error; err != nil {
+		log.Warn().Err(err).Msg("node upsert: protocol pressure query failed; the protocol cap sees an empty pool")
+	}
 	protoCount := make(map[string]int, len(protoRows))
 	for _, r := range protoRows {
 		protoCount[r.Protocol] = r.N
