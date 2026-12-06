@@ -3,6 +3,7 @@ package cache
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"sort"
 	"strconv"
@@ -114,42 +115,21 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 		CheckerTag string    `gorm:"column:checker_tag"`
 	}
 	var latestRuns []runRow
-	db.WithContext(ctx).Raw(`
+	// A failed read would silently drop every tag that only exists through its
+	// runs, and a missing tag is an empty cache further down, not an error.
+	if err := db.WithContext(ctx).Raw(`
 		SELECT id, checker_tag
 		FROM checker_runs cr
 		WHERE completed_at = (
 			SELECT MAX(cr2.completed_at) FROM checker_runs cr2
 			WHERE cr2.checker_tag = cr.checker_tag
 		)
-	`).Scan(&latestRuns)
-
+	`).Scan(&latestRuns).Error; err != nil {
+		return fmt.Errorf("latest checker runs: %w", err)
+	}
 	latestRunByTag := make(map[string]uuid.UUID, len(latestRuns))
-	runIDs := make([]uuid.UUID, 0, len(latestRuns))
 	for _, r := range latestRuns {
 		latestRunByTag[r.CheckerTag] = r.ID
-		runIDs = append(runIDs, r.ID)
-	}
-
-	// A3. Alive (node_id, checker_tag) pairs from those latest runs.
-	//     latency_ms != -1 means reachable.
-	type aliveRow struct {
-		NodeID     uuid.UUID `gorm:"column:node_id"`
-		CheckerTag string    `gorm:"column:checker_tag"`
-	}
-	aliveInLatestRun := make(map[string]map[uuid.UUID]bool) // tag → nodeID → true
-	if len(runIDs) > 0 {
-		var aliveRows []aliveRow
-		db.WithContext(ctx).Raw(`
-			SELECT DISTINCT node_id, checker_tag
-			FROM node_initial_checks
-			WHERE check_run_id IN ? AND latency_ms != -1
-		`, runIDs).Scan(&aliveRows)
-		for _, r := range aliveRows {
-			if aliveInLatestRun[r.CheckerTag] == nil {
-				aliveInLatestRun[r.CheckerTag] = make(map[uuid.UUID]bool)
-			}
-			aliveInLatestRun[r.CheckerTag][r.NodeID] = true
-		}
 	}
 
 	// A4. All node_tag_scores rows – used for per-tag scores in cache entries.
@@ -350,8 +330,6 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 
 	newTags := make(map[string]*tagSubCache, len(tagSet)+1)
 	for tag := range tagSet {
-		liveSet := aliveInLatestRun[tag] // nil if this tag has no run data yet
-
 		entries := make(map[uuid.UUID]*NodeCacheEntry)
 		byRegion := make(map[string][]*NodeCacheEntry)
 
@@ -365,7 +343,6 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 			// CF-JP-02/03 vanished from the JP group at 16:36 while alive).
 			// A1 already filtered alive=true; a failed latest check flips
 			// nodes.alive=false at post time, so dead nodes still exit here.
-			_ = liveSet
 
 			if n.CFAccountID != nil {
 				if _, quotaOut := exhaustedAccounts[*n.CFAccountID]; quotaOut {
