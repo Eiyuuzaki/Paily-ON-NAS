@@ -76,7 +76,7 @@ func (h *Handler) Distribute(
 	pathFilterEnabled := configInt(h.db, "dist_require_path_ok", 1) != 0
 
 	// Time-of-day alive rates for the current UTC hour (pre-aggregated by cleanup).
-	timeHealth := h.loadTimeHealth(context.Background())
+	timeHealth := h.loadTimeHealth(c.Request.Context())
 	var candidates []*cache.NodeCacheEntry
 	for _, e := range all {
 		// Entry-only nodes are relays, not exits: emitting them as standalone
@@ -363,7 +363,7 @@ func (h *Handler) Distribute(
 	if filename := configString(h.db, "filename_"+string(formatName), ""); filename != "" {
 		c.Header("Content-Disposition", contentDisposition(filename))
 	}
-	if ui := h.subscriptionUserinfo(); ui != "" {
+	if ui := h.subscriptionUserinfo(c.Request.Context()); ui != "" {
 		c.Header("Subscription-Userinfo", ui)
 		c.Header("Profile-Update-Interval",
 			strconv.Itoa(configInt(h.db, "dist_profile_update_interval", 24)))
@@ -421,8 +421,12 @@ func (h *Handler) originPrefixResolver(ctx context.Context, selected []SelectedN
 			Identifier string
 			Origin     string
 		}
-		h.db.WithContext(ctx).Table("sources").
-			Select("id, identifier, origin").Where("id IN ?", ids).Scan(&rows)
+		// A failed lookup only costs the origin prefix and the self-built test,
+		// which both fall back to their defaults; it must not pass unmentioned.
+		if err := h.db.WithContext(ctx).Table("sources").
+			Select("id, identifier, origin").Where("id IN ?", ids).Scan(&rows).Error; err != nil {
+			log.Warn().Err(err).Msg("distribution: source origin query failed; prefixes fall back")
+		}
 		for _, r := range rows {
 			origin[r.ID] = r.Origin
 			if r.Identifier == "cf-apex-sub" {
@@ -487,21 +491,23 @@ func (h *Handler) originPrefixResolver(ctx context.Context, selected []SelectedN
 	return prefix, isWorkerEntry
 }
 
-func (h *Handler) subscriptionUserinfo() string {
+func (h *Handler) subscriptionUserinfo(ctx context.Context) string {
 	var agg struct {
 		Upload   int64
 		Download int64
 		Total    int64
 		Expire   *int64
 	}
-	h.db.Raw(`
+	if err := h.db.WithContext(ctx).Raw(`
 		SELECT COALESCE(SUM(upload), 0)   AS upload,
 		       COALESCE(SUM(download), 0) AS download,
 		       COALESCE(SUM(total), 0)    AS total,
 		       MIN(CASE WHEN expire > 0 THEN expire END) AS expire
 		FROM sources
 		WHERE status = 'active' AND total > 0
-	`).Scan(&agg)
+	`).Scan(&agg).Error; err != nil {
+		log.Warn().Err(err).Msg("distribution: subscription-userinfo query failed; header omitted")
+	}
 	if agg.Total <= 0 {
 		return ""
 	}
@@ -710,6 +716,7 @@ func (h *Handler) loadTimeHealth(ctx context.Context) map[uuid.UUID]hourlyHealth
 	if err := h.db.WithContext(ctx).Table("node_time_health").
 		Select("node_id, alive_count, total_count").Where("hour = ?", hour).
 		Scan(&rows).Error; err != nil {
+		log.Warn().Err(err).Msg("distribution: time-health query failed; hourly filter skipped")
 		return nil
 	}
 	if len(rows) == 0 {
