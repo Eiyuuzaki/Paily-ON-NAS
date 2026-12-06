@@ -38,9 +38,14 @@ async function activate() {
 }
 
 async function deactivate() {
-  await deactivateCF()
-  activated.value = false
-  notify("已停用 CF 模块")
+  try {
+    await deactivateCF()
+    activated.value = false
+    notify("已停用 CF 模块")
+  } catch (e: unknown) {
+    // A rejected promise here was left unhandled: nothing on screen changed.
+    notify("停用失败：" + errMsg(e), "error")
+  }
 }
 
 function errMsg(e: unknown): string {
@@ -142,7 +147,10 @@ async function loadSummary() {
   try {
     const res = await getCFSummary()
     summary.value = res.data
-  } catch { /* keep old */ }
+  } catch (e) {
+    // The previous numbers stay on screen; say that they are no longer fresh.
+    console.warn('[CFPanel] summary failed', e)
+  }
 }
 
 // 表格用完整账号记录，统计字段（node_alive / node_total）按 id 从 summary 合并。
@@ -187,17 +195,21 @@ const qrDataUrl = ref('')
 // subscription link (Dashboard, FormatConfigs, ExtAccessCard) append it; this
 // one did not, which made the QR code a dead link.
 const extToken = ref('')
+// The core reports the port it listens on. A literal here was wrong as soon
+// as a deployment moved the port.
+const lanPort = ref(21380)
 const subUrl = computed(() => {
   const host = window.location.hostname
   const proto = window.location.protocol
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''
-  return `${proto}//${host}:21380/clash${q}`
+  return `${proto}//${host}:${lanPort.value}/clash${q}`
 })
 
 async function loadExtToken() {
   try {
-    const res: any = await getExtAccess()
-    extToken.value = (res.data?.data ?? res.data)?.token ?? ''
+    const info = (await getExtAccess()).data
+    extToken.value = info.token ?? ''
+    lanPort.value = info.lan_port ?? lanPort.value
   } catch (e) {
     console.warn('[CFPanel] extaccess token', e)
   }
@@ -208,7 +220,12 @@ async function openQr() {
   try {
     const QR = (await import('qrcode')).default
     qrDataUrl.value = await QR.toDataURL(subUrl.value, { width: 260, margin: 2 })
-  } catch { qrDataUrl.value = '' }
+  } catch (e) {
+    qrDataUrl.value = ''
+    // A client-side failure the global interceptor never sees.
+    console.warn('[CFPanel] qr failed', e)
+    notify('二维码生成失败，请改用下方链接', 'error')
+  }
 }
 
 // ── 每号用量 ──
@@ -219,7 +236,10 @@ async function loadUsages() {
     try {
       const res = await getAccountUsage(a.id)
       usageMap.value[a.id] = (res.data as any)?.total_today ?? 0
-    } catch { usageMap.value[a.id] = -1 }
+    } catch (e) {
+      usageMap.value[a.id] = -1
+      console.warn('[CFPanel] usage failed', a.id, e)
+    }
   }
 }
 
