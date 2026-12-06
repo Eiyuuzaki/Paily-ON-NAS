@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strconv"
+	"strings"
 )
 
 // Hash returns a stable, content-based identifier for a proxy node.
@@ -89,6 +91,14 @@ func clashPort(clash map[string]any) int {
 		return int(v)
 	case int64:
 		return int(v)
+	case string:
+		// Sources disagree on whether port is a number or a numeric string.
+		// A string used to fall through to 0 and emptied the hash.
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return 0
+		}
+		return n
 	default:
 		return 0
 	}

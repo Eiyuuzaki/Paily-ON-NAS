@@ -24,14 +24,18 @@ type ProxyNode struct {
 func New(raw map[string]any) (*ProxyNode, error) {
 	name, ok := raw["name"].(string)
 	if !ok || name == "" {
-		raw["name"] = "node"
+		name = "node"
 	}
 	ptype, ok := raw["type"].(string)
 	if !ok || ptype == "" {
 		return nil, errors.New("proxy map missing or empty \"type\" field")
 	}
 
+	// The placeholder belongs to the copy only. Writing it into the caller's
+	// map leaked into whatever else reads that map, and leaving the struct's
+	// name empty made Name() disagree with the rendered map.
 	copied := maps.Clone(raw)
+	copied["name"] = name
 
 	return &ProxyNode{
 		name:  name,

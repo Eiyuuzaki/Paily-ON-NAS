@@ -122,7 +122,10 @@ func setTLSParams(q url.Values, clash map[string]any, sniKey string) {
 		q.Set("fp", fp)
 	}
 	if alpn := lStringSlice(clash, "alpn"); len(alpn) > 0 {
-		q.Set("alpn", url.QueryEscape(strings.Join(alpn, ",")))
+		// url.Values.Encode escapes the value itself. Escaping here as well
+		// shipped h2%252Chttp%252F1.1, which a reader decodes once into a list
+		// no server offers.
+		q.Set("alpn", strings.Join(alpn, ","))
 	}
 	if lBool(clash, "skip-cert-verify") {
 		q.Set("allowInsecure", "1")
