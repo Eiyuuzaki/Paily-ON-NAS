@@ -206,6 +206,11 @@ func (h *Handler) Distribute(
 	fallback := configString(h.db, "dist_selfsigned_fallback", "short")
 	pathMax := configInt(h.db, "dist_per_path_max", 2)
 	selected := SelectRegionQuota(candidates, cfPerWorker, otherMax, pathMax, allowPaid, allowPlain, fallback)
+	if maxDistribute > 0 && len(selected) > maxDistribute {
+		log.Info().Int("before", len(selected)).Int("max", maxDistribute).
+			Msg("distribution: dist_max_nodes cap applied")
+		selected = capTotalNodes(selected, maxDistribute)
+	}
 	log.Debug().Int("max", maxDistribute).Int("selected", len(selected)).Msg("distribution: region-quota selection")
 
 	log.Debug().
