@@ -155,6 +155,8 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 			Joins("JOIN sources s ON s.id = ns.source_id").
 			Where("ns.node_id = ?", nodeID).
 			Pluck("ns.source_id", &sourceIDs).Error; err != nil {
+			// Silent here meant the bytes of that proxy vanished from every source.
+			log.Warn().Err(err).Str("node_id", nodeID.String()).Msg("traffic reporter: source lookup failed")
 			continue
 		}
 
@@ -168,6 +170,7 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 				Where("id IN ?", sourceIDs).
 				Order("priority DESC").
 				Find(&sources).Error; err != nil {
+				log.Warn().Err(err).Str("node_id", nodeID.String()).Msg("traffic reporter: source priority lookup failed")
 				continue
 			}
 			if len(sources) > 0 {
@@ -205,14 +208,15 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 		// latter is the airport subscription-userinfo ledger, while this is
 		// mihomo bytes through this host. Mixing them would double-count.
 
-		// 覆写快照。
-		if err := r.db.WithContext(ctx).
-			Where("source_id = ?", sid).
-			Delete(&model.SourceTrafficStat{}).Error; err != nil {
-			log.Warn().Err(err).Str("source_id", sid.String()).Msg("traffic reporter: failed to delete old stat")
-			continue
-		}
-		if err := r.db.WithContext(ctx).Create(stats).Error; err != nil {
+		// 覆写快照。Delete and Create go together: done separately, a failed
+		// Create left the source with no row at all until the next poll.
+		if err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Where("source_id = ?", sid).
+				Delete(&model.SourceTrafficStat{}).Error; err != nil {
+				return err
+			}
+			return tx.Create(stats).Error
+		}); err != nil {
 			log.Warn().Err(err).Str("source_id", sid.String()).Msg("traffic reporter: failed to store stat")
 			continue
 		}
