@@ -11,7 +11,6 @@ package model
 // syncConfigDocs copies these into configs.description on startup, so the
 // notes are also queryable from SQL.
 var ConfigDocs = map[string]string{
-	"bench_grades":                     "参与入口测速的等级白名单(逗号分隔)。只有这些等级的入口会跑吞吐测量, 因为测速成本高",
 	"cf_account_min_alive":             "账号存活节点低于该值时的处理门槛",
 	"cf_exhausted_ids":                 "已耗尽每日额度的 CF 账号 id 列表(逗号分隔, 系统维护)。列出的账号其节点跳过探测, 因为失败只因主人流量用完",
 	"cf_module":                        "CF 账号模块的元数据(仓库地址等, 系统维护)",
