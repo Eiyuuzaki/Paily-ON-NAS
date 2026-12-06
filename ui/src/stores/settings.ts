@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 
-const THEME_KEY = 'paily_theme'
+export const THEME_KEY = 'paily_theme'
 
 export const useSettingsStore = defineStore('settings', {
   state: (): { theme: 'light' | 'dark' } => ({
