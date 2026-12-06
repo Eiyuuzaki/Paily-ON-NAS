@@ -2,6 +2,8 @@ package source
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -31,6 +33,10 @@ func (s *Service) Create(ctx context.Context, typ, identifier, info, content str
 		Where("type = ? AND content = ?", typ, content).
 		First(&existing).Error; err == nil {
 		return &existing, true, nil
+	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+		// Any other error used to be read as "not there yet" and went on to
+		// insert a second source with the same content.
+		return nil, false, fmt.Errorf("source lookup: %w", err)
 	}
 
 	now := time.Now()
