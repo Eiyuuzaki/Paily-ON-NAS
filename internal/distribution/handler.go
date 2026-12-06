@@ -267,9 +267,22 @@ func (h *Handler) Distribute(
 	rg, hasRegion := gen.(interface {
 		PushWithRegion(n *node.ProxyNode, name, region string)
 	})
+	rendered := 0
 	for i, sn := range selected {
+		proxy, err := proxyWithRequiredECH(proxyWithChain(sn.Entry.ProxyNode, chainPlan[i]), proofs[sn.Entry.ID])
+		if err != nil {
+			// A node whose ECH config cannot be rendered stays broken until its row
+			// changes, so it failed the request on every poll, and one such node took
+			// the whole subscription down for every client. Skip it, say so, keep
+			// going. If nothing renders at all the response is still an error, so
+			// clients keep their last good list instead of receiving an empty one.
+			log.Warn().Err(err).Str("node_id", sn.Entry.ID.String()).Msg("distribution: ECH policy render failed; node skipped")
+			continue
+		}
+		rendered++
 		unlockFlags := assembleUnlockFlags(sn.Entry, requestedUnlocks, filterMode)
 		name := withV6Tag(originPrefix(sn.Entry), sn.Entry) + " " + naming.Render(c.Request.Context(), sn.Entry, sn.SeqNo, unlockFlags, filterMode, preset, h.db)
+
 		// Smart balance: keep the best node per (region, account-SNI).
 		if len(smartRegions) > 0 && smartRegions[sn.Entry.Region] {
 			if sni := entrySNI(sn.Entry); sni != "" && smartSNIs[sni] {
@@ -278,12 +291,6 @@ func (h *Handler) Distribute(
 					smartBest[key] = smartPick{name: name, score: sn.Entry.Score}
 				}
 			}
-		}
-		proxy, err := proxyWithRequiredECH(proxyWithChain(sn.Entry.ProxyNode, chainPlan[i]), proofs[sn.Entry.ID])
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "ECH policy render failed"})
-			log.Error().Err(err).Msg("distribution: ECH policy render failed")
-			return
 		}
 		if hasRegion {
 			rg.PushWithRegion(proxy, name, sn.Entry.Region)
@@ -311,6 +318,10 @@ func (h *Handler) Distribute(
 				gen.Push(variant, variantName)
 			}
 		}
+	}
+	if rendered == 0 && len(selected) > 0 {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ECH policy render failed for every selected node"})
+		return
 	}
 
 	// Register the per-(region,SNI) winners into each region's ·智能 group.
