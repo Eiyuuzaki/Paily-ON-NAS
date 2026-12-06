@@ -235,7 +235,7 @@ MIHOMO_API_SECRET=你的mihomo密钥
 
 | 表 | 内容 | 特点 |
 | --- | --- | --- |
-| `source_traffic_stats` | mihomo 计数器的**最新快照** | 每轮被覆写，等于「自 mihomo 启动以来」 |
+| `source_traffic_stats` | mihomo 计数器的**最新快照** | 每轮被覆写，等于「最近一个轮询周期」的增量 |
 | `source_traffic_daily` | 按本地日期聚合的**增量** | 只增不改，四个查询范围都读它 |
 
 每轮轮询计算 `增量 = 本轮计数器 - 上轮计数器`，累加到当天的行上。

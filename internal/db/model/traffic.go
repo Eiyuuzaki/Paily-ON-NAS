@@ -14,15 +14,15 @@ import (
 // aggregating by source_id via the node_sources join table.
 //
 // 这张表只存「最新一次快照」，每轮轮询会 Delete + Create 覆写。
-// 它的 Upload/Download 是 mihomo 的累计计数器值，含义是「自 mihomo 启动
-// 以来该来源用了多少」，会随 mihomo 重启归零。
+// 它的 Upload/Download 是最近一个轮询周期的增量：本轮 mihomo 计数器 - 上轮。
+// 不是自 mihomo 启动以来的累计值；mihomo 重启导致计数器回退的那一轮不入库。
 //
 // 需要按时间范围统计时请查 SourceTrafficDaily。
 type SourceTrafficStat struct {
 	ID         uint      `gorm:"primaryKey;autoIncrement"`
 	SourceID   uuid.UUID `gorm:"type:uuid;not null;index"`
-	Upload     int64     `gorm:"not null;default:0"` // 累计上传字节
-	Download   int64     `gorm:"not null;default:0"` // 累计下载字节
+	Upload     int64     `gorm:"not null;default:0"` // 最近一个轮询周期的上传字节
+	Download   int64     `gorm:"not null;default:0"` // 最近一个轮询周期的下载字节
 	RecordedAt time.Time `gorm:"not null"`
 }
 
@@ -32,7 +32,7 @@ type SourceTrafficStat struct {
 // 这样即使 mihomo 重启导致计数器归零，历史数据也不会丢。
 //
 // 与 SourceTrafficStat 的区别：
-//   - SourceTrafficStat：一张最新快照，会被覆写，等于「自 mihomo 启动以来」
+//   - SourceTrafficStat：一张最新快照，会被覆写，等于「最近一个轮询周期的增量」
 //   - SourceTrafficDaily：按天累加的历史，可以回答「今天/本周/本月/累计」
 type SourceTrafficDaily struct {
 	ID       uint      `gorm:"primaryKey;autoIncrement"`

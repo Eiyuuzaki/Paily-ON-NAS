@@ -61,16 +61,24 @@ type Reporter struct {
 	db         *gorm.DB
 	interval   time.Duration
 	httpClient *http.Client
+
+	// lastCounters holds the previous poll's upload/download per proxy key.
+	// mihomo counts bytes since its own start, so a stored period is the
+	// difference between two polls, never the counter itself. The map is
+	// rebuilt on every poll and holds only the proxies seen in the latest one,
+	// so a churning proxy set cannot grow it without bound.
+	lastCounters map[string][2]int64
 }
 
 // New creates a traffic Reporter.
 func New(mihomoURL, secret string, db *gorm.DB) *Reporter {
 	return &Reporter{
-		mihomoURL:  strings.TrimRight(mihomoURL, "/"),
-		secret:     secret,
-		db:         db,
-		interval:   10 * time.Minute,
-		httpClient: &http.Client{Timeout: 30 * time.Second},
+		mihomoURL:    strings.TrimRight(mihomoURL, "/"),
+		secret:       secret,
+		db:           db,
+		interval:     10 * time.Minute,
+		httpClient:   &http.Client{Timeout: 30 * time.Second},
+		lastCounters: make(map[string][2]int64),
 	}
 }
 
@@ -118,20 +126,26 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 	// Aggregate traffic by source.
 	trafficBySource := make(map[uuid.UUID]*model.SourceTrafficStat)
 
+	// next is the baseline for the next poll; it replaces lastCounters below.
+	next := make(map[string][2]int64, len(proxies))
 	for _, proxy := range proxies {
 		if !individualProxyTypes[proxy.Type] {
 			continue // skip proxy groups
 		}
-		if proxy.Upload+proxy.Download == 0 {
-			continue
-		}
 
 		key := fmt.Sprintf("%s:%d:%s", proxy.Server, proxy.Port, proxy.Type)
+		// Baseline for the next poll, recorded before any filtering so a proxy
+		// whose node row is missing, or that moved nothing, still has one.
+		last, seen := r.lastCounters[key]
+		next[key] = [2]int64{proxy.Upload, proxy.Download}
+		up, down, ok := periodBytes(seen, last, proxy)
+		if !ok {
+			continue
+		}
 		nodeID, ok := nodeMap[key]
 		if !ok {
 			continue
 		}
-
 		// Get source IDs for this node, prefer highest priority.
 		var sourceIDs []uuid.UUID
 		var sources []model.Source
@@ -170,10 +184,12 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 					Download: 0,
 				}
 			}
-			trafficBySource[sid].Upload += proxy.Upload
-			trafficBySource[sid].Download += proxy.Download
+			// Period value: delta between polls, not mihomo's cumulative counter.
+			trafficBySource[sid].Upload += up
+			trafficBySource[sid].Download += down
 		}
 	}
+	r.lastCounters = next
 
 	if len(trafficBySource) == 0 {
 		log.Debug().Msg("traffic reporter: no traffic to store")
@@ -208,6 +224,25 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 	log.Info().
 		Int("sources", len(trafficBySource)).
 		Msg("traffic reporter: stats stored")
+}
+
+// periodBytes returns how much a proxy moved since the previous poll.
+//
+// mihomo counts bytes since its own start, so a period is the difference
+// between two polls. ok is false when no period can be derived: the proxy was
+// first seen now (this poll only sets its baseline), its counter went
+// backwards (mihomo restarted, and the bytes since the restart are not a
+// period), or it moved nothing. A restart that already exceeds the old
+// counter cannot be told apart and over-counts once.
+func periodBytes(seen bool, last [2]int64, proxy mihomoProxy) (up, down int64, ok bool) {
+	if !seen {
+		return 0, 0, false
+	}
+	up, down = proxy.Upload-last[0], proxy.Download-last[1]
+	if up < 0 || down < 0 || up+down == 0 {
+		return 0, 0, false
+	}
+	return up, down, true
 }
 
 // fetchProxies queries the mihomo /proxies endpoint.
