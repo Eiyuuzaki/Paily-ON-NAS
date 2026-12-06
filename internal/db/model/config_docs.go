@@ -1,97 +1,110 @@
 package model
 
-// ConfigDocs explains what each config key means and, where it matters, why the
-// default is the number it is.
+// ConfigDocs is the one-line help shown under each setting on the runtime
+// configuration page. syncConfigDocs copies it into configs.description on
+// startup, so the text is also queryable from SQL.
 //
-// The reason lives in code rather than only in the database because a fresh
-// deployment seeds the defaults and would otherwise lose every note: an
-// operator reading 70 for check_unverified_min_score_pct would have no hint
-// that it was measured against real subscriptions.
-//
-// syncConfigDocs copies these into configs.description on startup, so the
-// notes are also queryable from SQL.
+// Keep each entry to one line: the page has room for what a key does, not for
+// how it was tuned. Why a default is the number it is lives in the comment
+// under the table.
 var ConfigDocs = map[string]string{
 	"cf_account_min_alive":             "账号存活节点低于该值时的处理门槛",
-	"cf_exhausted_ids":                 "已耗尽每日额度的 CF 账号 id 列表(逗号分隔, 系统维护)。列出的账号其节点跳过探测, 因为失败只因主人流量用完",
-	"cf_module":                        "CF 账号模块的元数据(仓库地址等, 系统维护)",
-	"cf_per_worker_max":                "同一个 Cloudflare Worker 最多分发几个入口。Worker 共享一份每日额度, 多个入口只增加冗余不增加吞吐",
-	"cf_retest_ids":                    "刚离开耗尽名单的账号, 下一轮全量重测一次(系统维护)",
-	"check_dead_probation_hours":       "新节点死后的观察期(小时)。期内失败会重测, 避免刚入库的节点被误判",
-	"check_rep_min_group":              "组内节点数不超过该值时全部探测。超过则只测代表, 这是抽样导致覆盖缺口的根源",
+	"cf_exhausted_ids":                 "额度已耗尽的 CF 账号 id(逗号分隔, 系统维护)",
+	"cf_module":                        "CF 账号模块元数据(系统维护)",
+	"cf_per_worker_max":                "同一个 Worker 最多分发几个入口",
+	"cf_retest_ids":                    "刚离开耗尽名单、待全量重测的账号(系统维护)",
+	"check_dead_probation_hours":       "新节点死后的观察期(小时), 期内失败会重测",
+	"check_rep_min_group":              "组内节点数不超过该值时全部探测, 超过则抽样",
 	"check_rep_per_server":             "每个 egress 组每轮探测的代表数",
 	"check_run_history_days":           "检查运行历史保留天数",
-	"check_speed_group_top":            "每个 egress 组只对分数最高的几个测速, 控制测速开销",
-	"check_speed_refresh_hours":        "测速新鲜度(小时)。168=7天: 测速成本高(每节点 4-10 次拨号), 而速度读数变化慢",
-	"check_unverified_min_score_pct":   "无 path 判定时强制纳入探测集的分数门槛(百分比)。70 是实测选的: 2026-12-05 订阅里未验证节点最低 0.734, 用分发门槛 0.35 会强制 229 个(+45% 探测量)不划算。0=关闭",
+	"check_speed_group_top":            "每个 egress 组只对分数最高的几个节点测速",
+	"check_speed_refresh_hours":        "测速有效期(小时)",
+	"check_unverified_min_score_pct":   "无通路判定的节点纳入探测的最低分(百分比), 0=关闭",
 	"check_urgent_ids":                 "按需测活队列(系统维护, 勿手改)",
-	"cleanup_interval_minutes":         "清理任务间隔(分钟)。负责归档死节点、压缩历史",
-	"dead_latency_ms":                  "超过该延迟(ms)直接判定为死节点, 不再进入深检",
-	"default_sponsor_text":             "未匹配到 sponsor 时的默认文案(空=不加标记)",
+	"cleanup_interval_minutes":         "清理任务间隔(分钟)",
+	"dead_latency_ms":                  "超过该延迟(ms)直接判死, 不进深检",
+	"default_sponsor_text":             "未匹配到 sponsor 时的默认文案(空=不加)",
 	"dist_allow_paid_selfsigned":       "1=允许分发付费源的自签证书节点",
-	"dist_allow_plaintext":             "1=允许分发无 TLS 的明文节点。默认 0: 明文节点在中间人面前无保护",
-	"dist_cf_port_variants":            "自建 Worker 的端口冗余(逗号分隔, 如 8443; 空=关闭)。一个入口多给一个可拨端口, 不加探测成本",
-	"dist_dedupe_same_server":          "1=同一 server 只保留一个节点, 避免客户端出现重复条目(mihomo 会直接报错)",
-	"dist_max_nodes":                   "单次订阅最多输出多少个节点。原名 max_distribute, 2026-12-05 统一前缀",
+	"dist_allow_plaintext":             "1=允许分发无 TLS 的明文节点",
+	"dist_cf_port_variants":            "自建 Worker 的备用端口(逗号分隔, 空=关闭)",
+	"dist_dedupe_same_server":          "1=同一 server 只保留一个节点",
+	"dist_max_nodes":                   "单次订阅最多输出的节点数",
 	"dist_other_fallback_min":          "第三方节点不足时的兜底分数线",
-	"dist_other_min_score":             "第三方(非自建)节点的分发分数线",
-	"dist_per_path_max":                "同一 (服务器, 路径) 组合最多分发几个。与 distribute_per_egress_max 是两个维度",
-	"dist_profile_update_interval":     "订阅 profile 建议的客户端更新间隔(小时)。原名 profile_update_interval",
-	"dist_region_other_max":            "每个地区非 CF 节点的分发上限。原名 region_other_max",
-	"dist_require_ipv4":                "1=只分发有 IPv4 的节点(纯 v6 节点在多数客户端不可用)",
-	"dist_require_path_ok":             "1=剔除数据通路已验证失败的节点。延迟探测止于传输层, VLESS/WS 的 WS 升级被拒时仍报健康延迟(2026-12-05 CF-TG3-NRT-07 score1.000/78ms 但每次请求 404)。未验证的节点保留: 无证据不等于失败",
-	"dist_selfbuilt_min_score":         "自建节点的分发分数线。比第三方低: 自建链路可控, 值得放宽",
-	"dist_selfsigned_fallback":         "自签节点不足时的补法: short=补满到地区上限, empty=只补空白地区, none=不补",
+	"dist_other_min_score":             "第三方节点的分发分数线",
+	"dist_per_path_max":                "同一 (服务器, 路径) 最多分发几个节点",
+	"dist_profile_update_interval":     "订阅建议的客户端更新间隔(小时)",
+	"dist_region_other_max":            "每个地区非 CF 节点的分发上限",
+	"dist_require_ipv4":                "1=只分发有 IPv4 的节点",
+	"dist_require_path_ok":             "1=剔除数据通路已验证失败的节点, 未验证的保留",
+	"dist_selfbuilt_min_score":         "自建节点的分发分数线",
+	"dist_selfsigned_fallback":         "自签节点不足时的补法: short=补满, empty=只补空白地区, none=不补",
 	"dist_smart_regions":               "启用智能负载均衡的地区列表(逗号分隔)",
-	"dist_smart_snis":                  "智能分组按 SNI 聚合的域名列表(逗号分隔)。只填自建 Worker 的域名, 已封禁或已下线的域名不要再留在列表里",
-	"distribute_per_egress_max":        "同一出口最多分发几个节点。注意: 这个键仍然生效(selector.go capByEgress 真的调用), 之前文档和 UI 标它已废弃是错的。默认 16",
-	"ech_enabled":                      "1=对满足条件的节点启用 ECH(Encrypted Client Hello)。需要该节点有新鲜的 A/B 证据",
+	"dist_smart_snis":                  "智能分组按 SNI 聚合的域名列表(逗号分隔)",
+	"distribute_per_egress_max":        "同一出口最多分发几个节点",
+	"ech_enabled":                      "1=对符合条件的节点启用 ECH",
 	"fetch_dead_window_days":           "抓取时回溯死节点的时间窗(天)",
 	"fetch_history_window_days":        "抓取历史保留天数",
 	"filename_base64":                  "base64 格式订阅下载时的文件名",
 	"filename_clash":                   "clash 格式订阅下载时的文件名",
 	"filename_singbox":                 "singbox 格式订阅下载时的文件名",
-	"grade_a_min":                      "A 级最低分。等级由分数切出, 毫秒阈值(grade_*_ms)已失效",
+	"grade_a_min":                      "A 级最低分",
 	"grade_b_min":                      "B 级最低分",
 	"grade_c_min":                      "C 级最低分",
 	"grade_fail_cost_ms":               "一次失败折算成多少毫秒延迟, 计入有效延迟",
 	"grade_jitter_weight":              "抖动在有效延迟里的权重倍数",
 	"grade_s_min":                      "S 级最低分",
-	"ingress_backlog_hard":             "入库积压硬阈值: 超过则暂停该源",
+	"ingress_backlog_hard":             "入库积压硬阈值, 超过则暂停该源",
 	"ingress_backlog_hard_cap":         "硬阈值下每轮最多放行几个新节点",
-	"ingress_backlog_soft":             "入库积压软阈值: 超过则限流",
+	"ingress_backlog_soft":             "入库积压软阈值, 超过则限流",
 	"ingress_backlog_soft_cap":         "软阈值下每轮最多放行几个新节点",
 	"ingress_max_new_per_source":       "单个源每轮最多入库几个新节点",
 	"ingress_max_per_endpoint":         "同一端点(server)每轮最多入库几个新节点",
-	"ingress_zero_yield_quota":         "零产出协议的配额: 连续这么多轮无存活节点则降低优先级",
-	"node_alive_check_window_minutes":  "判定存活的时间窗(分钟)。窗内无检查记录则不改状态: 沉默不是死亡的证据",
+	"ingress_zero_yield_quota":         "连续这么多轮无存活节点则降低该协议优先级",
+	"node_alive_check_window_minutes":  "判定存活的时间窗(分钟)",
 	"node_dead_retention_days":         "死节点保留天数, 超过则归档",
 	"node_dead_window_days":            "判定死节点的观察窗口(天)",
-	"node_distribute_filter":           "分发过滤表达式(govaluate 语法)。返回 true 的节点不进订阅",
-	"node_exhausted_archive_hours":     "CF 账号额度耗尽后, 其节点多久归档(小时)",
-	"node_exhausted_min_checks":        "额度耗尽节点归档前至少要被测几次, 防止误归档",
-	"node_max_stale_hours":             "超过该小时数未探测的节点不再分发。12h 是实测选的: 2026-11-25 有 61/256 个节点超 12h 未测, 其中两个仍带 S 级 0.86 分却已连不上 Worker。0=关闭",
-	"node_name_template":               "节点命名模板(govaluate 表达式)。可用变量见 naming.NodeView",
+	"node_distribute_filter":           "分发过滤表达式(govaluate 语法), 返回 true 的节点不进订阅",
+	"node_exhausted_archive_hours":     "CF 账号额度耗尽后其节点多久归档(小时)",
+	"node_exhausted_min_checks":        "额度耗尽节点归档前至少要被测几次",
+	"node_max_stale_hours":             "超过该小时数未探测的节点不再分发, 0=关闭",
+	"node_name_template":               "节点命名模板(govaluate 表达式)",
 	"node_never_alive_min_checks":      "从未存活节点归档前至少要被测几次(0=不按次数)",
 	"node_never_alive_retention_days":  "从未存活节点保留天数(0=不归档)",
-	"priority_ratio":                   "高优先级源的分发占比。注意: 当前代码读取后立即丢弃, 区域配额选择不再使用它",
-	"score_curve":                      "延迟→分数的曲线形状: exp=指数衰减, linear=线性",
-	"score_decay_alpha":                "EWMA 衰减系数。0.7 表示新观测占 70% 权重, 越接近 1 越跟手也越抖",
-	"score_history_since":              "评分历史重算的起始时间点。改评分算法后从这里重放",
-	"score_jitter_linear_threshold_ms": "线性曲线下, 抖动超过该值(ms)才开始扣分",
-	"score_latency_curve_k":            "延迟曲线的陡峭度。越大则延迟稍高就掉分越快",
-	"score_max_jitter_ms":              "抖动扣分的上限(ms)。超过即按最高扣分算, 不再线性增长",
-	"score_max_latency_ms":             "延迟扣分的上限(ms)。超过即视为最差, 分数不再下降",
-	"score_speed_anchor_kbps":          "速度倍率的上锚点(kbps)。达到该速度即拿满倍率上限",
-	"score_speed_mult_max":             "速度倍率上限。1.15 意味着快节点最多加成 15%",
-	"score_speed_mult_min":             "速度倍率下限。0.45 意味着慢节点最多被打 45 折",
-	"score_speed_neutral_kbps":         "速度倍率的中性点(kbps)。该速度对应倍率 1.0, 低于则降权。2026-12-06 从 500(池中位数)提到 1500: 中位数当锚点时一半节点在 1.0 以上, 741kbps(约90KB/s,看不了视频)竟拿 1.027 的奖励倍率; 实测 22 个低于 1.5MB/s 的节点拿 0.70+ 分并挤占订阅位。1500 时它们降到 0.952 而 8MB/s 保持 1.113",
+	"priority_ratio":                   "高优先级源的分发占比(当前未生效)",
+	"score_curve":                      "延迟到分数的曲线: exp=指数衰减, linear=线性",
+	"score_decay_alpha":                "EWMA 衰减系数, 越大越看重新观测",
+	"score_history_since":              "评分历史重算的起始时间",
+	"score_jitter_linear_threshold_ms": "线性曲线下抖动超过该值(ms)才开始扣分",
+	"score_latency_curve_k":            "延迟曲线的陡峭度, 越大则延迟稍高就掉分越快",
+	"score_max_jitter_ms":              "抖动扣分的上限(ms)",
+	"score_max_latency_ms":             "延迟扣分的上限(ms)",
+	"score_speed_anchor_kbps":          "速度倍率的上锚点(kbps), 达到即拿满倍率上限",
+	"score_speed_mult_max":             "速度倍率上限",
+	"score_speed_mult_min":             "速度倍率下限",
+	"score_speed_neutral_kbps":         "速度倍率的中性点(kbps), 该速度对应倍率 1.0",
 	"score_speed_unusable_kbps":        "低于该速度(kbps)视为不可用, 倍率降到下限",
-	"score_speed_gate_kbps":            "吞吐门控阈值(kbps)。低于此值额外乘惩罚系数, 防止低延迟的慢节点挤进高分。0=关闭(回滚开关)。2026-12-06 实测 872 节点: 加门控后 S 级从 169 降到 101, S 级吞吐中位数从 10.2 升到 51.1 Mbps, 最低从 0.5 升到 8.5 Mbps。取 8000 是为了让 1MB/s 的节点仍能过 0.70 分发线",
-	"score_speed_gate_penalty":         "门控惩罚系数。0.75 表示低于门控阈值的节点倍率打 75 折",
+	"score_speed_gate_kbps":            "速度门控阈值(kbps), 低于此值倍率额外打折, 0=关闭",
+	"score_speed_gate_penalty":         "门控折扣系数, 0.75 即打 75 折",
 	"score_weight_latency":             "延迟在总分里的权重",
 	"score_weight_speed":               "速度在总分里的权重",
 	"score_weight_stability":           "稳定性(抖动+失败)在总分里的权重",
-	"subscribe_token":                  "订阅访问令牌。客户端订阅 URL 的 token 参数, 泄露等于泄露整个订阅",
-	"warp_config":                      "WARP 出站配置(JSON)。用于给节点套一层 WARP 出口",
+	"subscribe_token":                  "订阅访问令牌, 泄露等于泄露整个订阅",
+	"warp_config":                      "WARP 出站配置(JSON)",
 	"warp_enabled":                     "1=启用 WARP 出站",
 }
+
+// Why some defaults are what they are. The numbers were measured on one
+// deployment and are kept so the next retune starts from evidence.
+//
+//   - check_unverified_min_score_pct=70: on 2026-12-05 the lowest score among
+//     unverified nodes in the subscription was 0.734. The 0.35 distribution
+//     floor would have forced 229 more nodes into probing, +45% for nothing.
+//   - node_max_stale_hours=12: on 2026-11-25, 61 of 256 nodes were older than
+//     12 h. Two of them still carried an S grade at 0.86 while no longer
+//     reaching the Worker.
+//   - score_speed_neutral_kbps=1500, up from 500: with the pool median as the
+//     anchor, half the pool sat above 1.0 and a 741 kbps node earned a 1.027
+//     bonus. 22 nodes under 1.5 MB/s scored 0.70 or more and took slots.
+//   - score_speed_gate_kbps=8000: on 2026-12-06, over 872 alive nodes, the gate
+//     took grade S from 169 to 101 nodes while its throughput median rose from
+//     10.2 to 51.1 Mbps. 8000 keeps a 1 MB/s node above the 0.70 floor.
