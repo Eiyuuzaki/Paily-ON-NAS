@@ -208,6 +208,15 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 		}
 	}
 
+	// Every group above is appended to the template's list. A template without
+	// one used to drop them all without a word, and the output then held proxies
+	// that no group referenced, which clients show as an empty selection.
+	if len(g.items) > 0 {
+		if out, ok := doc["proxy-groups"].([]any); !ok || len(out) == 0 {
+			return nil, fmt.Errorf("clash generator: template has no usable proxy-groups, so its %d proxies would be unreachable", len(g.items))
+		}
+	}
+
 	data, err := yaml.Marshal(doc)
 	if err != nil {
 		return nil, fmt.Errorf("clash generator: yaml.Marshal template: %w", err)
