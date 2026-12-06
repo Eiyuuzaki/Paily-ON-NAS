@@ -167,12 +167,18 @@ func migrateRenamedConfigs(db *gorm.DB) error {
 	for oldKey, newKey := range renamedConfigs {
 		var oldRow model.Config
 		if err := db.Where(model.Config{Key: oldKey}).First(&oldRow).Error; err != nil {
-			continue // no old row: nothing to move
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				continue // no old row: nothing to move
+			}
+			return fmt.Errorf("read retired config %q: %w", oldKey, err)
 		}
 		// Only copy when the new key is absent, so a value already written under
 		// the new name is never overwritten by a stale legacy row.
 		var newRow model.Config
 		if err := db.Where(model.Config{Key: newKey}).First(&newRow).Error; err != nil {
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("read renamed config %q: %w", newKey, err)
+			}
 			if err := db.Create(&model.Config{Key: newKey, Value: oldRow.Value, UpdatedAt: time.Now()}).Error; err != nil {
 				return fmt.Errorf("migrate config %q -> %q: %w", oldKey, newKey, err)
 			}
@@ -306,14 +312,17 @@ func SeedFormatConfig(db *gorm.DB, formatName string, defaultCfg []byte) {
 	var row model.FormatConfig
 	err := db.Where(model.FormatConfig{FormatName: formatName}).First(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		db.Create(&model.FormatConfig{
+		if err := db.Create(&model.FormatConfig{
 			FormatName: formatName,
 			Config:     string(defaultCfg),
 			UpdatedAt:  now,
-		})
+		}).Error; err != nil {
+			log.Warn().Err(err).Str("format", formatName).Msg("db: failed to seed format config")
+		}
 		return
 	}
 	if err != nil {
+		log.Warn().Err(err).Str("format", formatName).Msg("db: format config lookup failed")
 		return
 	}
 
@@ -322,7 +331,9 @@ func SeedFormatConfig(db *gorm.DB, formatName string, defaultCfg []byte) {
 	if isEmptyFormatConfig(row.Config) && !isEmptyFormatConfig(string(defaultCfg)) {
 		row.Config = string(defaultCfg)
 		row.UpdatedAt = now
-		db.Save(&row)
+		if err := db.Save(&row).Error; err != nil {
+			log.Warn().Err(err).Str("format", formatName).Msg("db: failed to upgrade default format config")
+		}
 	}
 }
 
