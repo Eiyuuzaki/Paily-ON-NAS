@@ -158,4 +158,11 @@ var DefaultConfigs = map[string]string{
 	"score_speed_mult_min":      "0.45",
 	"score_speed_mult_max":      "1.15",
 	"score_speed_unusable_kbps": "400", // below this the speed multiplier is zero
+	// Below the gate the band is scaled down so a slow node cannot ride low
+	// latency into the top grade. 0 disables it, which is also the rollback.
+	// Measured 2026-12-06 on 872 alive nodes: S held 169 nodes with throughput
+	// p50 10.2 Mbps and minimum 0.5; with the gate S is 101, p50 51.1, min 8.5.
+	// 8000 kbps keeps a 1 MB/s node above the 0.70 distribution floor.
+	"score_speed_gate_kbps":    "8000",
+	"score_speed_gate_penalty": "0.75",
 }

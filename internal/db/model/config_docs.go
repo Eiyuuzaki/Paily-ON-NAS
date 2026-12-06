@@ -86,6 +86,8 @@ var ConfigDocs = map[string]string{
 	"score_speed_mult_min":             "速度倍率下限。0.45 意味着慢节点最多被打 45 折",
 	"score_speed_neutral_kbps":         "速度倍率的中性点(kbps)。该速度对应倍率 1.0, 低于则降权。2026-12-06 从 500(池中位数)提到 1500: 中位数当锚点时一半节点在 1.0 以上, 741kbps(约90KB/s,看不了视频)竟拿 1.027 的奖励倍率; 实测 22 个低于 1.5MB/s 的节点拿 0.70+ 分并挤占订阅位。1500 时它们降到 0.952 而 8MB/s 保持 1.113",
 	"score_speed_unusable_kbps":        "低于该速度(kbps)视为不可用, 倍率降到下限",
+	"score_speed_gate_kbps":            "吞吐门控阈值(kbps)。低于此值额外乘惩罚系数, 防止低延迟的慢节点挤进高分。0=关闭(回滚开关)。2026-12-06 实测 872 节点: 加门控后 S 级从 169 降到 101, S 级吞吐中位数从 10.2 升到 51.1 Mbps, 最低从 0.5 升到 8.5 Mbps。取 8000 是为了让 1MB/s 的节点仍能过 0.70 分发线",
+	"score_speed_gate_penalty":         "门控惩罚系数。0.75 表示低于门控阈值的节点倍率打 75 折",
 	"score_weight_latency":             "延迟在总分里的权重",
 	"score_weight_speed":               "速度在总分里的权重",
 	"score_weight_stability":           "稳定性(抖动+失败)在总分里的权重",

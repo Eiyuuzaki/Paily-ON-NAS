@@ -68,6 +68,22 @@ const (
 	// median but well above the 40 KB/s tail that must never ship.
 	// A rule, not a curve: see speedMultiplier.
 	defaultSpeedUnusableKbps float64 = 400
+	// Throughput below this earns an extra penalty multiplier on top of the band.
+	// The band alone cannot express it: quality is a weighted sum of latency and
+	// jitter, so a 4.4 Mbps node at 45 ms can outrank a 512 Mbps node at 120 ms.
+	// Measured 2026-12-06 across 872 alive nodes — S (score>=0.85) held 169 nodes
+	// whose throughput p50 was 10.2 Mbps and whose minimum was 0.5. With this gate
+	// S falls to 101, p50 rises to 51.1 Mbps and the minimum to 8.5, with no other
+	// parameter or grade threshold changed.
+	//
+	// 8000 kbps is deliberately the pool's "usable" line: a node at 1 MB/s must
+	// keep clearing the 0.70 distribution floor (TestSpeedAnchorSeparatesUsable…
+	// pins that), so the gate sits just below it. A higher gate demoted 1 MB/s
+	// nodes below the floor and would have changed what the dispatcher ships.
+	// A rule, not a curve: see speedMultiplier. 0 disables the gate.
+	defaultSpeedGateKbps float64 = 8000
+	// defaultSpeedGatePenalty multiplies the band when kbps < defaultSpeedGateKbps.
+	defaultSpeedGatePenalty float64 = 0.75
 )
 
 // The four live values, refreshed from config. Atomic because loadParams runs on
@@ -79,6 +95,8 @@ var (
 	speedMultMin      atomic.Uint64
 	speedMultMax      atomic.Uint64
 	speedUnusableKbps atomic.Uint64
+	speedGateKbps     atomic.Uint64
+	speedGatePenalty  atomic.Uint64
 )
 
 func init() {
@@ -87,6 +105,8 @@ func init() {
 	speedMultMin.Store(math.Float64bits(defaultSpeedMultMin))
 	speedMultMax.Store(math.Float64bits(defaultSpeedMultMax))
 	speedUnusableKbps.Store(math.Float64bits(defaultSpeedUnusableKbps))
+	speedGateKbps.Store(math.Float64bits(defaultSpeedGateKbps))
+	speedGatePenalty.Store(math.Float64bits(defaultSpeedGatePenalty))
 }
 
 func currentSpeedAnchorKbps() float64 {
@@ -117,6 +137,20 @@ func currentSpeedUnusableKbps() float64 {
 		return v
 	}
 	return defaultSpeedUnusableKbps
+}
+
+// currentSpeedGateKbps is the throughput below which the gate penalty applies.
+// Zero disables the gate, which is also the rollback switch.
+func currentSpeedGateKbps() float64 {
+	return math.Float64frombits(speedGateKbps.Load())
+}
+
+// currentSpeedGatePenalty is the multiplier applied under the gate.
+func currentSpeedGatePenalty() float64 {
+	if v := math.Float64frombits(speedGatePenalty.Load()); v > 0 {
+		return v
+	}
+	return defaultSpeedGatePenalty
 }
 
 func currentSpeedMultMax() float64 {
@@ -169,6 +203,8 @@ type scoreParams struct {
 	speedMultMin      float64
 	speedMultMax      float64
 	speedUnusableKbps float64
+	speedGateKbps     float64
+	speedGatePenalty  float64
 	latencyCurveK     float64
 	jitterThresholdMs float64
 	latencyAnchorMs   float64
@@ -493,10 +529,10 @@ func computeScore(
 	//
 	// The anchor and band come from the measured distribution (p50 491 kbps,
 	// p75 2752, p90 20799); see defaultSpeedAnchorKbps for how they were tuned.
-	effectiveSpeed := speed
-	if effectiveSpeed <= 0 {
-		effectiveSpeed = int(currentSpeedNeutralKbps())
-	}
+	// Pass the raw reading, not a neutral substitute: speedMultiplier treats 0 as
+	// "never measured" (scores at the pool median, gate skipped) and a positive
+	// reading as evidence. Substituting neutral here erased that distinction, so
+	// every unmeasured node would have taken the gate penalty below.
 	// Log scale, not sqrt. Throughput in this pool spans four orders of magnitude
 	// (98 kbps at p10 to 20 MB/s at p90), and a sqrt curve spends almost all of
 	// its range on the top decade: 40 KB/s and 600 KB/s differed by 0.006. Log10
@@ -506,7 +542,7 @@ func computeScore(
 	// grade thresholds and every downstream "score >= 0.70" gate in a way that is
 	// invisible until something divides by it. Measured 2026-12-05: nodes scored
 	// 1.062 and 1.070 before this clamp.
-	score := math.Min(1.0, qualityScore*speedMultiplier(float64(effectiveSpeed)))
+	score := math.Min(1.0, qualityScore*speedMultiplier(float64(speed)))
 
 	return math.Round(score*1e6) / 1e6 // 6 decimal places
 }
@@ -524,7 +560,13 @@ func computeScore(
 // loses 13% of its quality score — measured on 2026-12-05, the subscription
 // dropped from 87 to 64 nodes purely from that shift.
 func speedMultiplier(kbps float64) float64 {
-	if kbps <= 0 {
+	// A reading of 0 means "never measured", not "measured as zero". Those nodes
+	// are scored at the pool median so that being unmeasured neither rewards nor
+	// punishes them; the gate below must therefore skip them, or it would silently
+	// turn "not yet measured" into a penalty. Measured 2026-12-05: making the
+	// neutral point non-neutral on its own moved the subscription from 87 to 64.
+	measured := kbps > 0
+	if !measured {
 		kbps = currentSpeedNeutralKbps()
 	}
 	anchor := math.Max(currentSpeedAnchorKbps(), 10)
@@ -548,6 +590,15 @@ func speedMultiplier(kbps float64) float64 {
 	// cannot load a page whatever its latency, so this is a rule, not a curve.
 	if kbps < currentSpeedUnusableKbps() {
 		return 0
+	}
+
+	// The band is monotonic in throughput, but it only multiplies quality — and
+	// quality is carried by latency and jitter, which are not bounded by the
+	// band. A 4.4 Mbps node at 45 ms therefore reached score 1.000 on 2026-12-06
+	// alongside a 512 Mbps node. Below the gate, scale the band down so a slow
+	// node cannot ride low latency into the top band. See defaultSpeedGateKbps.
+	if gate := currentSpeedGateKbps(); gate > 0 && measured && kbps < gate {
+		mult *= currentSpeedGatePenalty()
 	}
 	return math.Max(0, mult)
 }
@@ -707,11 +758,9 @@ func ExplainScore(records []model.NodeDeepCheck, params BreakdownParams) Breakdo
 	}
 	quality := scoreLatency*(wLatency/totalQualityWeight) + scoreStability*(wStability/totalQualityWeight)
 
-	effectiveSpeed := speed
-	if effectiveSpeed <= 0 {
-		effectiveSpeed = int(currentSpeedNeutralKbps())
-	}
-	mult := speedMultiplier(float64(effectiveSpeed))
+	// Raw reading: 0 means never measured. See computeScore for why this is not
+	// pre-substituted with the neutral point.
+	mult := speedMultiplier(float64(speed))
 
 	return Breakdown{
 		Quality:           quality,
@@ -767,6 +816,8 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 		speedMultMin:      defaultSpeedMultMin,
 		speedMultMax:      defaultSpeedMultMax,
 		speedUnusableKbps: defaultSpeedUnusableKbps,
+		speedGateKbps:     defaultSpeedGateKbps,
+		speedGatePenalty:  defaultSpeedGatePenalty,
 		latencyCurveK:     0.3,
 		jitterThresholdMs: 70,
 		latencyAnchorMs:   defaultLatencyAnchorMs,
@@ -789,6 +840,8 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 		"score_speed_mult_min",
 		"score_speed_mult_max",
 		"score_speed_unusable_kbps",
+		"score_speed_gate_kbps",
+		"score_speed_gate_penalty",
 		"score_latency_curve_k",
 		"score_jitter_linear_threshold_ms",
 		"score_max_latency_ms",
@@ -846,6 +899,10 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 				params.speedMultMax = v
 			case "score_speed_unusable_kbps":
 				params.speedUnusableKbps = v
+			case "score_speed_gate_kbps":
+				params.speedGateKbps = v
+			case "score_speed_gate_penalty":
+				params.speedGatePenalty = v
 			case "score_latency_curve_k":
 				params.latencyCurveK = v
 			case "score_jitter_linear_threshold_ms":
@@ -875,6 +932,10 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 	speedMultMin.Store(math.Float64bits(params.speedMultMin))
 	speedMultMax.Store(math.Float64bits(params.speedMultMax))
 	speedUnusableKbps.Store(math.Float64bits(params.speedUnusableKbps))
+	// Stored unguarded: 0 is a meaningful value here (gate disabled), so the
+	// getter must not fall back to the default when it sees it.
+	speedGateKbps.Store(math.Float64bits(params.speedGateKbps))
+	speedGatePenalty.Store(math.Float64bits(params.speedGatePenalty))
 
 	s.mu.Lock()
 	s.params = params
