@@ -235,7 +235,7 @@ const deepHeaders = [
                         <span class="text-disabled">实测速度</span>
                         <span class="ml-1">{{
                           detail.score_breakdown.speed_kbps
-                            ? (detail.score_breakdown.speed_kbps / 1024).toFixed(1) + ' MB/s'
+                            ? (detail.score_breakdown.speed_kbps / 8000).toFixed(1) + ' MB/s'
                             : '未测速（按中位值计）'
                         }}</span>
                       </div>

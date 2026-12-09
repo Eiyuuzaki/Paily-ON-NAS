@@ -84,6 +84,15 @@ const (
 	defaultSpeedGateKbps float64 = 8000
 	// defaultSpeedGatePenalty multiplies the band when kbps < defaultSpeedGateKbps.
 	defaultSpeedGatePenalty float64 = 0.75
+	// defaultUnmeasuredScoreCap keeps a node with NO throughput reading out of the
+	// top grade. "Not measured" is not "measured fast": on 2026-12-07 the pool held
+	// 11 alive nodes graded S (score >= 0.85) that had never produced a single speed
+	// reading, two of which were shipping in the subscription with no speed label.
+	// They rank on latency and jitter alone, which is a legitimate ordering but not
+	// evidence of a usable link. Capped just below the default S threshold (0.85);
+	// they still ship (>= 0.70) and still outrank measured-slow nodes.
+	// 0 disables the cap.
+	defaultUnmeasuredScoreCap float64 = 0.84
 )
 
 // The four live values, refreshed from config. Atomic because loadParams runs on
@@ -97,6 +106,7 @@ var (
 	speedUnusableKbps atomic.Uint64
 	speedGateKbps     atomic.Uint64
 	speedGatePenalty  atomic.Uint64
+	unmeasuredCapVal  atomic.Uint64
 )
 
 func init() {
@@ -107,6 +117,7 @@ func init() {
 	speedUnusableKbps.Store(math.Float64bits(defaultSpeedUnusableKbps))
 	speedGateKbps.Store(math.Float64bits(defaultSpeedGateKbps))
 	speedGatePenalty.Store(math.Float64bits(defaultSpeedGatePenalty))
+	unmeasuredCapVal.Store(math.Float64bits(defaultUnmeasuredScoreCap))
 }
 
 func currentSpeedAnchorKbps() float64 {
@@ -143,6 +154,12 @@ func currentSpeedUnusableKbps() float64 {
 // Zero disables the gate, which is also the rollback switch.
 func currentSpeedGateKbps() float64 {
 	return math.Float64frombits(speedGateKbps.Load())
+}
+
+// currentUnmeasuredScoreCap is the ceiling applied to a node whose speed reading
+// is absent. Zero means the cap is off.
+func currentUnmeasuredScoreCap() float64 {
+	return math.Float64frombits(unmeasuredCapVal.Load())
 }
 
 // currentSpeedGatePenalty is the multiplier applied under the gate.
@@ -205,6 +222,7 @@ type scoreParams struct {
 	speedUnusableKbps float64
 	speedGateKbps     float64
 	speedGatePenalty  float64
+	unmeasuredCap     float64
 	latencyCurveK     float64
 	jitterThresholdMs float64
 	latencyAnchorMs   float64
@@ -312,6 +330,35 @@ WHERE n.archived_at IS NULL AND n.alive
 func RescoreAllOnStart() bool {
 	v := strings.TrimSpace(os.Getenv("RESCORE_ALL_ON_START"))
 	return v == "1" || strings.EqualFold(v, "true")
+}
+
+// RecomputeUnmeasuredCappedScores repairs stored scores above the active
+// unmeasured ceiling when the node has no positive direct speed reading.
+// Each node is recalculated under its actual checker tags.
+func (s *Service) RecomputeUnmeasuredCappedScores(ctx context.Context) (int, error) {
+	// Refresh the DB-backed setting before deciding whether any rows need repair.
+	s.loadParams(ctx)
+	cap := currentUnmeasuredScoreCap()
+	if cap <= 0 {
+		return 0, nil
+	}
+	type row struct {
+		NodeID     uuid.UUID `gorm:"column:node_id"`
+		CheckerTag string    `gorm:"column:checker_tag"`
+	}
+	var rows []row
+	err := s.db.WithContext(ctx).Raw("SELECT DISTINCT d.node_id, d.checker_tag FROM node_deep_checks d JOIN nodes n ON n.id = d.node_id WHERE n.archived_at IS NULL AND n.alive AND n.score > ? AND d.source = 'direct' AND NOT EXISTS (SELECT 1 FROM node_deep_checks measured WHERE measured.node_id = d.node_id AND measured.source = 'direct' AND measured.speed_kbps > 0)", cap).Scan(&rows).Error
+	if err != nil {
+		return 0, err
+	}
+	updated := 0
+	for _, r := range rows {
+		if err := s.ComputeAndUpdateTagScore(ctx, r.NodeID, r.CheckerTag); err != nil {
+			return updated, err
+		}
+		updated++
+	}
+	return updated, nil
 }
 
 // ComputeAndUpdateTagScore computes the EWMA score for a specific checker tag,
@@ -543,6 +590,10 @@ func computeScore(
 	// invisible until something divides by it. Measured 2026-12-05: nodes scored
 	// 1.062 and 1.070 before this clamp.
 	score := math.Min(1.0, qualityScore*speedMultiplier(float64(speed)))
+	// No throughput evidence cannot be top grade: see defaultUnmeasuredScoreCap.
+	if cap := currentUnmeasuredScoreCap(); cap > 0 && speed <= 0 {
+		score = math.Min(score, cap)
+	}
 
 	return math.Round(score*1e6) / 1e6 // 6 decimal places
 }
@@ -762,6 +813,13 @@ func ExplainScore(records []model.NodeDeepCheck, params BreakdownParams) Breakdo
 	// pre-substituted with the neutral point.
 	mult := speedMultiplier(float64(speed))
 
+	score := math.Min(1.0, quality*mult)
+	// Mirror computeScore exactly: the explanation must not disagree with the
+	// number stored for the same node.
+	if cap := currentUnmeasuredScoreCap(); cap > 0 && speed <= 0 {
+		score = math.Min(score, cap)
+	}
+
 	return Breakdown{
 		Quality:           quality,
 		LatencyScore:      scoreLatency,
@@ -770,7 +828,7 @@ func ExplainScore(records []model.NodeDeepCheck, params BreakdownParams) Breakdo
 		WeightedJitterMs:  weightedJitter,
 		SpeedKbps:         speed,
 		SpeedMultiplier:   mult,
-		Score:             math.Min(1.0, quality*mult),
+		Score:             score,
 	}
 }
 
@@ -818,6 +876,7 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 		speedUnusableKbps: defaultSpeedUnusableKbps,
 		speedGateKbps:     defaultSpeedGateKbps,
 		speedGatePenalty:  defaultSpeedGatePenalty,
+		unmeasuredCap:     defaultUnmeasuredScoreCap,
 		latencyCurveK:     0.3,
 		jitterThresholdMs: 70,
 		latencyAnchorMs:   defaultLatencyAnchorMs,
@@ -842,6 +901,7 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 		"score_speed_unusable_kbps",
 		"score_speed_gate_kbps",
 		"score_speed_gate_penalty",
+		"score_unmeasured_max",
 		"score_latency_curve_k",
 		"score_jitter_linear_threshold_ms",
 		"score_max_latency_ms",
@@ -903,6 +963,8 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 				params.speedGateKbps = v
 			case "score_speed_gate_penalty":
 				params.speedGatePenalty = v
+			case "score_unmeasured_max":
+				params.unmeasuredCap = v
 			case "score_latency_curve_k":
 				params.latencyCurveK = v
 			case "score_jitter_linear_threshold_ms":
@@ -936,6 +998,7 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 	// getter must not fall back to the default when it sees it.
 	speedGateKbps.Store(math.Float64bits(params.speedGateKbps))
 	speedGatePenalty.Store(math.Float64bits(params.speedGatePenalty))
+	unmeasuredCapVal.Store(math.Float64bits(params.unmeasuredCap))
 
 	s.mu.Lock()
 	s.params = params

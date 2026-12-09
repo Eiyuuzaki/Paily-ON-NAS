@@ -34,3 +34,39 @@ func TestValidateNumericConfigs(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateUnmeasuredScoreCap(t *testing.T) {
+	cases := []struct {
+		name    string
+		cap     string
+		grade   string
+		wantErr bool
+	}{
+		{name: "disabled", cap: "0", grade: "0.85"},
+		{name: "disabled with invalid grade", cap: "0", grade: "NaN", wantErr: true},
+		{name: "valid", cap: "0.84", grade: "0.85"},
+		{name: "negative", cap: "-0.1", grade: "0.85", wantErr: true},
+		{name: "above one", cap: "1.1", grade: "0.85", wantErr: true},
+		{name: "nan", cap: "NaN", grade: "0.85", wantErr: true},
+		{name: "infinity", cap: "+Inf", grade: "0.85", wantErr: true},
+		{name: "reaches s threshold", cap: "0.85", grade: "0.85", wantErr: true},
+		{name: "grade below cap", cap: "0.84", grade: "0.80", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateUnmeasuredScoreCap(tc.cap, tc.grade)
+			if tc.wantErr && err == nil {
+				t.Fatalf("cap=%q grade=%q must be rejected", tc.cap, tc.grade)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("cap=%q grade=%q must be accepted: %v", tc.cap, tc.grade, err)
+			}
+		})
+	}
+}
+
+func TestValidateScoringConfigIgnoresUnrelatedChanges(t *testing.T) {
+	if err := validateScoringConfig(nil, map[string]string{"dist_max_nodes": "100"}); err != nil {
+		t.Fatalf("unrelated config change must not require scoring rows: %v", err)
+	}
+}

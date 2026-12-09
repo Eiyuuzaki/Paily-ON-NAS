@@ -306,11 +306,14 @@ func speedLabel(kbps int) string {
 	if kbps <= 0 {
 		return ""
 	}
-	mbps := float64(kbps) / 8000
-	if mbps >= 10 {
-		return fmt.Sprintf("%.0fM", mbps)
+	// 8000 kbps = 1 MB/s (8 bits per byte). This is a BYTE rate, not a bit rate:
+	// the tag reads "47M" for 47 MB/s, which is ~376 Mbps. The variable used to be
+	// named mbps, which invited exactly the opposite reading.
+	mbs := float64(kbps) / 8000
+	if mbs >= 10 {
+		return fmt.Sprintf("%.0fM", mbs)
 	}
-	return fmt.Sprintf("%.1fM", mbps)
+	return fmt.Sprintf("%.1fM", mbs)
 }
 
 // entryColo returns the measured colo for an entry IP, if known.

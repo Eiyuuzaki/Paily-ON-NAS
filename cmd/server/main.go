@@ -267,6 +267,11 @@ func main() {
 		} else {
 			log.Info().Int("nodes", n).Msg("scoring: repaired zero scores")
 		}
+		if n, err := scoringSvc.RecomputeUnmeasuredCappedScores(context.Background()); err != nil {
+			log.Warn().Err(err).Msg("scoring: unmeasured-cap rescore failed")
+		} else if n > 0 {
+			log.Info().Int("tag_scores", n).Msg("scoring: repaired scores above unmeasured cap")
+		}
 	}()
 
 	// ── HTTP engine ──────────────────────────────────────────────────────────

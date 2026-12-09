@@ -588,7 +588,7 @@ func assembleOutput(nodes []*cache.NodeCacheEntry) []SelectedNode {
 	var out []SelectedNode
 	for _, r := range regions {
 		pool := regionMap[r]
-		sort.Slice(pool, func(i, j int) bool { return pool[i].Score > pool[j].Score })
+		sort.SliceStable(pool, func(i, j int) bool { return pool[i].Score > pool[j].Score })
 		for seq, e := range pool {
 			seqNo := seq + 1
 			out = append(out, SelectedNode{
@@ -601,8 +601,10 @@ func assembleOutput(nodes []*cache.NodeCacheEntry) []SelectedNode {
 	return out
 }
 
-// assembleOutputPriority sorts collected nodes by priority first (high→low),
-// then region order, then score desc. SeqNo is per-region.
+// assembleOutputPriority orders the selected nodes for display: regions in naming
+// order, and inside each region strictly by score desc. SeqNo is per-region and
+// therefore a true quality rank (see the sort comment below for why priority no
+// longer participates).
 func assembleOutputPriority(nodes []*cache.NodeCacheEntry) []SelectedNode {
 	regionMap := make(map[string][]*cache.NodeCacheEntry)
 	for _, e := range nodes {
@@ -620,11 +622,17 @@ func assembleOutputPriority(nodes []*cache.NodeCacheEntry) []SelectedNode {
 	var out []SelectedNode
 	for _, r := range regions {
 		pool := regionMap[r]
-		// Sort by priority desc, then score desc.
-		sort.Slice(pool, func(i, j int) bool {
-			if pool[i].SourcePriority != pool[j].SourcePriority {
-				return pool[i].SourcePriority > pool[j].SourcePriority
-			}
+		// Score desc only: the sequence number must read as "best first".
+		// Priority used to sort first here, which made a priority-2 node scoring
+		// 0.760 (grade B) take JP 09 while a priority-0 node scoring 0.960
+		// (grade S) took JP 10 — the number contradicted the quality it appeared
+		// to rank (measured 2026-12-07). Priority still decides WHICH nodes ship
+		// (SelectWithPreset splits the quota by tier) and the origin prefix
+		// ([自建]/[付费]/[一手]) already shows where a node comes from, so ordering
+		// by it here repeated the label and misled the reader. SliceStable keeps
+		// equal scores in a deterministic order across rebuilds (sort.Slice does
+		// not, so ties drifted between subscriptions).
+		sort.SliceStable(pool, func(i, j int) bool {
 			return pool[i].Score > pool[j].Score
 		})
 		for seq, e := range pool {

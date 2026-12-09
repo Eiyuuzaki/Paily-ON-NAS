@@ -2,6 +2,7 @@ package handler
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -67,6 +68,53 @@ func validateNumericConfigs(incoming map[string]string) error {
 		}
 	}
 	return nil
+}
+
+// validateUnmeasuredScoreCap ensures the configured ceiling is finite, in [0,1],
+// and below the effective S-grade threshold. 0 explicitly disables the cap.
+func validateUnmeasuredScoreCap(capRaw, gradeRaw string) error {
+	cap, err := strconv.ParseFloat(strings.TrimSpace(capRaw), 64)
+	if err != nil || math.IsNaN(cap) || math.IsInf(cap, 0) || cap < 0 || cap > 1 {
+		return fmt.Errorf("config %q must be finite and between 0 and 1", "score_unmeasured_max")
+	}
+	grade, err := strconv.ParseFloat(strings.TrimSpace(gradeRaw), 64)
+	if err != nil || math.IsNaN(grade) || math.IsInf(grade, 0) || grade <= 0 || grade > 1 {
+		return fmt.Errorf("config %q must be finite and in (0,1]", "grade_s_min")
+	}
+	if cap >= grade {
+		return fmt.Errorf("config %q (%g) must be below grade_s_min (%g)", "score_unmeasured_max", cap, grade)
+	}
+	return nil
+}
+
+// validateScoringConfig checks the effective cap and grade threshold when either
+// setting changes, keeping separate PUT requests from creating an invalid pair.
+func validateScoringConfig(db *gorm.DB, incoming map[string]string) error {
+	_, capChanged := incoming["score_unmeasured_max"]
+	_, gradeChanged := incoming["grade_s_min"]
+	if !capChanged && !gradeChanged {
+		return nil
+	}
+	read := func(key string, fallback string) (string, error) {
+		if value, ok := incoming[key]; ok {
+			return value, nil
+		}
+		var row model.Config
+		err := db.Where("key = ?", key).First(&row).Error
+		if err != nil {
+			return fallback, nil
+		}
+		return row.Value, nil
+	}
+	capRaw, err := read("score_unmeasured_max", model.DefaultConfigs["score_unmeasured_max"])
+	if err != nil {
+		return err
+	}
+	gradeRaw, err := read("grade_s_min", model.DefaultConfigs["grade_s_min"])
+	if err != nil {
+		return err
+	}
+	return validateUnmeasuredScoreCap(capRaw, gradeRaw)
 }
 
 // windowConstraints lists pairs where the history (cleanup) window must be >=
@@ -181,6 +229,10 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 	now := time.Now()
 	txErr := h.db.WithContext(c).Transaction(func(tx *gorm.DB) error {
 		if err := validateNumericConfigs(req); err != nil {
+			validationErr = err
+			return err
+		}
+		if err := validateScoringConfig(tx, req); err != nil {
 			validationErr = err
 			return err
 		}

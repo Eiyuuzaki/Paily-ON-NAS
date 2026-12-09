@@ -7,6 +7,10 @@
 - 来源优先级：0=公益 / 1=机场 / 2=最高；机场自动识别仅在 subscription-userinfo 头存在时触发
 - ServiceBearer 能建不能删（DELETE 需 AdminJWT）
 - type=node 源：content 就是节点清单（外部爬虫对接标准姿势）
+- **非 CF 自建源必须同步加一条 `sponsors`**（12-07）：前端「自建出口」页 = `ui/src/pages/Sponsors.vue`，
+  **读 sponsors 表（不是 sources）**；`filter_expr` 匹配节点、`text` 作为节点名后缀
+  （`defaultTemplate` 末尾 `+ " ["+node.sponsor+"]"`）。只把 `sources.origin` 设为 self-built
+  **不会产生任何名字标识**，用户认不出哪些是自己的。CF 系自建（cf-tg*/cf-entry-*/cf-hkg-*/cf-grp-*）除外。
 - **热表禁相关子查询**：WHERE ts=(SELECT MAX...) 按行重算 5.9s → GROUP BY MAX + JOIN 150ms（39 倍）
 - 计数器存**增量**不存累计（源头重启归零不失真）
 - **共享度高的源必须按唯一节点去重**；样本 <30 不下结论

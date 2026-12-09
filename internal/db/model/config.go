@@ -165,4 +165,9 @@ var DefaultConfigs = map[string]string{
 	// 8000 kbps keeps a 1 MB/s node above the 0.70 distribution floor.
 	"score_speed_gate_kbps":    "8000",
 	"score_speed_gate_penalty": "0.75",
+	// Ceiling for nodes with no throughput reading at all. Without it a node that
+	// was never speed-tested ranks on latency and jitter alone and can reach grade
+	// S: measured 2026-12-07, 11 alive nodes were S with zero speed records and two
+	// of them shipped with no speed label. 0.84 sits just under the default S edge.
+	"score_unmeasured_max": "0.84",
 }

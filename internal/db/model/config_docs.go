@@ -86,6 +86,7 @@ var ConfigDocs = map[string]string{
 	"score_speed_unusable_kbps":        "低于该速度(kbps)视为不可用, 倍率降到下限",
 	"score_speed_gate_kbps":            "速度门控阈值(kbps), 低于此值倍率额外打折, 0=关闭",
 	"score_speed_gate_penalty":         "门控折扣系数, 0.75 即打 75 折",
+	"score_unmeasured_max":             "未测速节点的分数上限。0.84 略低于 S 级阈值, 表示「没有速度证据就不进最高档」: 2026-12-07 实测 11 个从未测速的节点拿到 S 级, 其中 2 个还带着空的速度标签进了订阅。0=关闭",
 	"score_weight_latency":             "延迟在总分里的权重",
 	"score_weight_speed":               "速度在总分里的权重",
 	"score_weight_stability":           "稳定性(抖动+失败)在总分里的权重",

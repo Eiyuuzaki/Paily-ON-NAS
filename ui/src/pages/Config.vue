@@ -27,7 +27,7 @@ const KEY_LABELS: Record<string, string> = {
   min_check_samples: 'node dead 触发最少初筛数',
   cleanup_interval_minutes: '历史清理周期（分钟）',
   default_sponsor_text: '默认出口标识（无匹配时追加）',
-  node_name_template: '节点命名模板（expr-lang）',
+  node_name_template: '节点命名模板（expr-lang；speed 标签里的 M 表示 MB/s，如 47M = 47 MB/s ≈ 376 Mbps）',
   fetch_interval_minutes: '抓取间隔（分钟）',
   filename_clash: 'Clash 配置文件名',
   filename_singbox: 'Sing-box 配置文件名',
