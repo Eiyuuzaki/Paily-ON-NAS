@@ -198,6 +198,7 @@ type Service struct {
 	db *gorm.DB
 
 	mu             sync.RWMutex
+	refreshMu      sync.Mutex
 	params         scoreParams
 	paramsExpireAt time.Time
 }
@@ -365,6 +366,8 @@ func (s *Service) RecomputeUnmeasuredCappedScores(ctx context.Context) (int, err
 // existing scores when a scoring threshold changes. It only reads stored direct
 // checks; no network probe or synthetic checker tag is created.
 func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[string]struct{}) (int, error) {
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
 	_, capChanged := changed["score_unmeasured_max"]
 	_, gradeChanged := changed["grade_s_min"]
 	if !capChanged && !gradeChanged {

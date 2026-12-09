@@ -220,7 +220,9 @@ func refreshRuntimeConfig(ctx context.Context, changed map[string]struct{}, scor
 	hasCache := hasConfigKey(changed, cacheRefreshKeys)
 	if hasScoring && scorer != nil {
 		go func(keys map[string]struct{}) {
-			n, err := scorer.RefreshAfterConfigChange(ctx, keys)
+			refreshCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+			defer cancel()
+			n, err := scorer.RefreshAfterConfigChange(refreshCtx, keys)
 			if err != nil {
 				log.Error().Err(err).Int("updated", n).Msg("config: scoring refresh failed")
 				return
@@ -288,27 +290,24 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 		response.BadRequest(c, "invalid request body")
 		return
 	}
-	// Snapshot existing values so unchanged PUTs do not trigger expensive refreshes.
 	previous := make(map[string]string, len(req))
-	for key := range req {
-		var row model.Config
-		err := h.db.Select("value").Where("key = ?", key).First(&row).Error
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			continue
-		}
-		if err != nil {
-			response.InternalError(c, "failed to read existing config")
-			return
-		}
-		previous[key] = row.Value
-	}
-
 	// Validate and write inside one transaction: a half-applied batch would
 	// leave the cleanup window shorter than the dead-evaluation window, and the
 	// cleanup goroutine would then delete records the dead logic still needs.
 	var validationErr error
 	now := time.Now()
 	txErr := h.db.WithContext(c).Transaction(func(tx *gorm.DB) error {
+		for key := range req {
+			var row model.Config
+			err := tx.Select("value").Where("key = ?", key).First(&row).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("read existing config %q: %w", key, err)
+			}
+			previous[key] = row.Value
+		}
 		if err := validateNumericConfigs(req); err != nil {
 			validationErr = err
 			return err
