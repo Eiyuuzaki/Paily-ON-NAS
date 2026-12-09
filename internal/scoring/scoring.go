@@ -197,10 +197,12 @@ const (
 type Service struct {
 	db *gorm.DB
 
-	mu             sync.RWMutex
-	refreshMu      sync.Mutex
-	params         scoreParams
-	paramsExpireAt time.Time
+	mu                sync.RWMutex
+	refreshMu         sync.Mutex
+	refreshGeneration atomic.Uint64
+	scoreMu           sync.Mutex
+	params            scoreParams
+	paramsExpireAt    time.Time
 }
 
 // scoreParams mirrors the configurable scoring tunables.
@@ -366,8 +368,14 @@ func (s *Service) RecomputeUnmeasuredCappedScores(ctx context.Context) (int, err
 // existing scores when a scoring threshold changes. It only reads stored direct
 // checks; no network probe or synthetic checker tag is created.
 func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[string]struct{}) (int, error) {
+	generation := s.refreshGeneration.Add(1)
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
+	if generation != s.refreshGeneration.Load() {
+		return 0, nil
+	}
+	s.scoreMu.Lock()
+	defer s.scoreMu.Unlock()
 	_, capChanged := changed["score_unmeasured_max"]
 	_, gradeChanged := changed["grade_s_min"]
 	if !capChanged && !gradeChanged {
@@ -400,7 +408,7 @@ WHERE n.archived_at IS NULL AND n.alive AND d.source = 'direct'`
 	}
 	updated := 0
 	for _, row := range rows {
-		if err := s.ComputeAndUpdateTagScore(ctx, row.NodeID, row.CheckerTag); err != nil {
+		if err := s.computeAndUpdateTagScore(ctx, row.NodeID, row.CheckerTag); err != nil {
 			return updated, err
 		}
 		updated++
@@ -412,6 +420,12 @@ WHERE n.archived_at IS NULL AND n.alive AND d.source = 'direct'`
 // UPSERTs node_tag_scores, then updates nodes.score with the AVG across all
 // tags that have at least one deep check recorded.
 func (s *Service) ComputeAndUpdateTagScore(ctx context.Context, nodeID uuid.UUID, checkerTag string) error {
+	s.scoreMu.Lock()
+	defer s.scoreMu.Unlock()
+	return s.computeAndUpdateTagScore(ctx, nodeID, checkerTag)
+}
+
+func (s *Service) computeAndUpdateTagScore(ctx context.Context, nodeID uuid.UUID, checkerTag string) error {
 	params := s.loadParams(ctx)
 
 	// Fetch the last 20 deep checks for this node+tag, newest first.
