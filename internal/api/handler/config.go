@@ -215,6 +215,28 @@ func hasConfigKey(keys map[string]struct{}, candidates map[string]struct{}) bool
 	return false
 }
 
+func refreshRuntimeConfig(ctx context.Context, changed map[string]struct{}, scorer scoreConfigRefresher, cache cacheConfigRefresher) {
+	hasScoring := hasConfigKey(changed, scoringRefreshKeys)
+	hasCache := hasConfigKey(changed, cacheRefreshKeys)
+	if hasScoring && scorer != nil {
+		go func(keys map[string]struct{}) {
+			n, err := scorer.RefreshAfterConfigChange(ctx, keys)
+			if err != nil {
+				log.Error().Err(err).Int("updated", n).Msg("config: scoring refresh failed")
+				return
+			}
+			log.Info().Int("updated", n).Msg("config: scoring refresh complete")
+			if hasCache && cache != nil {
+				cache.TriggerRebuild(ctx)
+			}
+		}(changed)
+		return
+	}
+	if hasCache && cache != nil {
+		cache.TriggerRebuild(ctx)
+	}
+}
+
 // ConfigHandler implements GET/PUT /api/v1/config.
 type ConfigHandler struct {
 	db     *gorm.DB
@@ -316,18 +338,7 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 		return
 	}
 	changed := changedConfigKeys(previous, req)
-	if hasConfigKey(changed, scoringRefreshKeys) && h.scorer != nil {
-		go func(keys map[string]struct{}) {
-			if n, err := h.scorer.RefreshAfterConfigChange(context.Background(), keys); err != nil {
-				log.Error().Err(err).Int("updated", n).Msg("config: scoring refresh failed")
-			} else {
-				log.Info().Int("updated", n).Msg("config: scoring refresh complete")
-			}
-		}(changed)
-	}
-	if hasConfigKey(changed, cacheRefreshKeys) && h.cache != nil {
-		h.cache.TriggerRebuild(context.Background())
-	}
+	refreshRuntimeConfig(context.Background(), changed, h.scorer, h.cache)
 	var rows []model.Config
 	if err := h.db.Find(&rows).Error; err != nil {
 		response.InternalError(c, "failed to get configs")

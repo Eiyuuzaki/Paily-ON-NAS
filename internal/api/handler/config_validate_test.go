@@ -1,6 +1,10 @@
 package handler
 
-import "testing"
+import (
+	"context"
+	"fmt"
+	"testing"
+)
 
 // validateNumericConfigs guards the two silent failure modes: a negative
 // window pushes the cleanup cutoff into the future (deleting every row) and a
@@ -100,3 +104,52 @@ func TestConfigRefreshKeyAllowLists(t *testing.T) {
 		t.Fatal("filename changes must not trigger cache refresh")
 	}
 }
+
+func TestRefreshRuntimeConfigOrdersScoringBeforeCache(t *testing.T) {
+	events := make(chan string, 2)
+	refreshRuntimeConfig(context.Background(), map[string]struct{}{"grade_s_min": {}, "node_max_stale_hours": {}}, fakeScoreRefresh{events: events}, fakeCacheRefresh{events: events})
+	if got := <-events; got != "score" {
+		t.Fatalf("first event = %q, want score", got)
+	}
+	if got := <-events; got != "cache" {
+		t.Fatalf("second event = %q, want cache", got)
+	}
+}
+
+func TestRefreshRuntimeConfigSkipsCacheAfterScoreFailure(t *testing.T) {
+	events := make(chan string, 2)
+	refreshRuntimeConfig(context.Background(), map[string]struct{}{"grade_s_min": {}, "node_max_stale_hours": {}}, fakeScoreRefresh{events: events, fail: true}, fakeCacheRefresh{events: events})
+	if got := <-events; got != "score" {
+		t.Fatalf("first event = %q, want score", got)
+	}
+	select {
+	case got := <-events:
+		t.Fatalf("unexpected event after failed scoring refresh: %q", got)
+	default:
+	}
+}
+
+func TestRefreshRuntimeConfigCacheOnly(t *testing.T) {
+	events := make(chan string, 1)
+	refreshRuntimeConfig(context.Background(), map[string]struct{}{"node_max_stale_hours": {}}, nil, fakeCacheRefresh{events: events})
+	if got := <-events; got != "cache" {
+		t.Fatalf("event = %q, want cache", got)
+	}
+}
+
+type fakeScoreRefresh struct {
+	events chan<- string
+	fail   bool
+}
+
+func (f fakeScoreRefresh) RefreshAfterConfigChange(context.Context, map[string]struct{}) (int, error) {
+	f.events <- "score"
+	if f.fail {
+		return 0, fmt.Errorf("forced scoring failure")
+	}
+	return 1, nil
+}
+
+type fakeCacheRefresh struct{ events chan<- string }
+
+func (f fakeCacheRefresh) TriggerRebuild(context.Context) { f.events <- "cache" }
