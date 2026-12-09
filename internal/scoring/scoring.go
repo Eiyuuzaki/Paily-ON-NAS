@@ -408,6 +408,12 @@ WHERE n.archived_at IS NULL AND n.alive AND d.source = 'direct'`
 	}
 	updated := 0
 	for _, row := range rows {
+		if err := ctx.Err(); err != nil {
+			return updated, err
+		}
+		if generation != s.refreshGeneration.Load() {
+			return updated, context.Canceled
+		}
 		if err := s.computeAndUpdateTagScore(ctx, row.NodeID, row.CheckerTag); err != nil {
 			return updated, err
 		}
