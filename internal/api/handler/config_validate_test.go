@@ -70,3 +70,33 @@ func TestValidateScoringConfigIgnoresUnrelatedChanges(t *testing.T) {
 		t.Fatalf("unrelated config change must not require scoring rows: %v", err)
 	}
 }
+
+func TestChangedConfigKeysOnlyIncludesActualChanges(t *testing.T) {
+	previous := map[string]string{"score_unmeasured_max": "0.84", "node_max_stale_hours": "12"}
+	incoming := map[string]string{"score_unmeasured_max": "0.84", "node_max_stale_hours": "24", "dist_max_nodes": "200"}
+	got := changedConfigKeys(previous, incoming)
+	if _, ok := got["score_unmeasured_max"]; ok {
+		t.Fatal("unchanged scoring value must not trigger refresh")
+	}
+	if _, ok := got["node_max_stale_hours"]; !ok {
+		t.Fatal("changed cache value must trigger refresh")
+	}
+	if _, ok := got["dist_max_nodes"]; !ok {
+		t.Fatal("new config key must be reported as changed")
+	}
+}
+
+func TestConfigRefreshKeyAllowLists(t *testing.T) {
+	if !hasConfigKey(map[string]struct{}{"grade_s_min": {}}, scoringRefreshKeys) {
+		t.Fatal("grade threshold must trigger scoring refresh")
+	}
+	if hasConfigKey(map[string]struct{}{"dist_max_nodes": {}}, scoringRefreshKeys) {
+		t.Fatal("distribution count must not trigger scoring refresh")
+	}
+	if !hasConfigKey(map[string]struct{}{"node_distribute_filter": {}}, cacheRefreshKeys) {
+		t.Fatal("distribution filter must trigger cache refresh")
+	}
+	if hasConfigKey(map[string]struct{}{"filename_clash": {}}, cacheRefreshKeys) {
+		t.Fatal("filename changes must not trigger cache refresh")
+	}
+}

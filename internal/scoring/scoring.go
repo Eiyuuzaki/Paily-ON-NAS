@@ -361,6 +361,50 @@ func (s *Service) RecomputeUnmeasuredCappedScores(ctx context.Context) (int, err
 	return updated, nil
 }
 
+// RefreshAfterConfigChange invalidates cached scoring parameters and recomputes
+// existing scores when a scoring threshold changes. It only reads stored direct
+// checks; no network probe or synthetic checker tag is created.
+func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[string]struct{}) (int, error) {
+	_, capChanged := changed["score_unmeasured_max"]
+	_, gradeChanged := changed["grade_s_min"]
+	if !capChanged && !gradeChanged {
+		return 0, nil
+	}
+
+	s.mu.Lock()
+	s.paramsExpireAt = time.Time{}
+	s.mu.Unlock()
+	s.loadParams(ctx)
+
+	query := `SELECT DISTINCT d.node_id, d.checker_tag
+FROM node_deep_checks d
+JOIN nodes n ON n.id = d.node_id
+WHERE n.archived_at IS NULL AND n.alive AND d.source = 'direct'`
+	if capChanged && !gradeChanged {
+		query += ` AND NOT EXISTS (
+  SELECT 1 FROM node_deep_checks measured
+  WHERE measured.node_id = d.node_id
+    AND measured.source = 'direct'
+    AND measured.speed_kbps > 0
+)`
+	}
+	var rows []struct {
+		NodeID     uuid.UUID `gorm:"column:node_id"`
+		CheckerTag string    `gorm:"column:checker_tag"`
+	}
+	if err := s.db.WithContext(ctx).Raw(query).Scan(&rows).Error; err != nil {
+		return 0, err
+	}
+	updated := 0
+	for _, row := range rows {
+		if err := s.ComputeAndUpdateTagScore(ctx, row.NodeID, row.CheckerTag); err != nil {
+			return updated, err
+		}
+		updated++
+	}
+	return updated, nil
+}
+
 // ComputeAndUpdateTagScore computes the EWMA score for a specific checker tag,
 // UPSERTs node_tag_scores, then updates nodes.score with the AVG across all
 // tags that have at least one deep check recorded.

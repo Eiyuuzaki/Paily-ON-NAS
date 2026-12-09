@@ -60,7 +60,7 @@ func New(
 		search:       &SearchHandler{db: db},
 		formatConfig: &FormatConfigHandler{db: db},
 		distribute:   distribution.NewHandler(aliveCache, db, cfg),
-		config:       &ConfigHandler{db: db},
+		config:       &ConfigHandler{db: db, scorer: scoring.NewService(db), cache: aliveCache},
 		logs:         &LogHandler{db: db},
 		stats:        &StatsHandler{db: db},
 		cfg:          cfg,

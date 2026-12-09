@@ -272,6 +272,7 @@ func main() {
 		} else if n > 0 {
 			log.Info().Int("tag_scores", n).Msg("scoring: repaired scores above unmeasured cap")
 		}
+		aliveCache.TriggerRebuild(context.Background())
 	}()
 
 	// ── HTTP engine ──────────────────────────────────────────────────────────

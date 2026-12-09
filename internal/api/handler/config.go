@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -12,6 +14,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/gin-gonic/gin"
+	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 )
 
@@ -173,9 +176,50 @@ func validateWindowConstraints(db *gorm.DB, incoming map[string]string) error {
 	return nil
 }
 
+// scoreConfigRefresher invalidates scoring parameters and refreshes stored scores.
+type scoreConfigRefresher interface {
+	RefreshAfterConfigChange(context.Context, map[string]struct{}) (int, error)
+}
+
+// cacheConfigRefresher schedules a debounced cache rebuild.
+type cacheConfigRefresher interface {
+	TriggerRebuild(context.Context)
+}
+
+var scoringRefreshKeys = map[string]struct{}{
+	"score_unmeasured_max": {},
+	"grade_s_min":          {},
+}
+
+var cacheRefreshKeys = map[string]struct{}{
+	"node_max_stale_hours":   {},
+	"node_distribute_filter": {},
+}
+
+func changedConfigKeys(previous, incoming map[string]string) map[string]struct{} {
+	changed := make(map[string]struct{})
+	for key, value := range incoming {
+		if old, ok := previous[key]; !ok || old != value {
+			changed[key] = struct{}{}
+		}
+	}
+	return changed
+}
+
+func hasConfigKey(keys map[string]struct{}, candidates map[string]struct{}) bool {
+	for key := range keys {
+		if _, ok := candidates[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // ConfigHandler implements GET/PUT /api/v1/config.
 type ConfigHandler struct {
-	db *gorm.DB
+	db     *gorm.DB
+	scorer scoreConfigRefresher
+	cache  cacheConfigRefresher
 }
 
 // Get handles GET /api/v1/config — returns the full KV config map.
@@ -222,6 +266,21 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 		response.BadRequest(c, "invalid request body")
 		return
 	}
+	// Snapshot existing values so unchanged PUTs do not trigger expensive refreshes.
+	previous := make(map[string]string, len(req))
+	for key := range req {
+		var row model.Config
+		err := h.db.Select("value").Where("key = ?", key).First(&row).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			continue
+		}
+		if err != nil {
+			response.InternalError(c, "failed to read existing config")
+			return
+		}
+		previous[key] = row.Value
+	}
+
 	// Validate and write inside one transaction: a half-applied batch would
 	// leave the cleanup window shorter than the dead-evaluation window, and the
 	// cleanup goroutine would then delete records the dead logic still needs.
@@ -256,7 +315,19 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 		response.InternalError(c, "failed to update config")
 		return
 	}
-	// Return the full config after update.
+	changed := changedConfigKeys(previous, req)
+	if hasConfigKey(changed, scoringRefreshKeys) && h.scorer != nil {
+		go func(keys map[string]struct{}) {
+			if n, err := h.scorer.RefreshAfterConfigChange(context.Background(), keys); err != nil {
+				log.Error().Err(err).Int("updated", n).Msg("config: scoring refresh failed")
+			} else {
+				log.Info().Int("updated", n).Msg("config: scoring refresh complete")
+			}
+		}(changed)
+	}
+	if hasConfigKey(changed, cacheRefreshKeys) && h.cache != nil {
+		h.cache.TriggerRebuild(context.Background())
+	}
 	var rows []model.Config
 	if err := h.db.Find(&rows).Error; err != nil {
 		response.InternalError(c, "failed to get configs")
