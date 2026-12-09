@@ -293,13 +293,19 @@ WHERE n.id <> ? AND n.server = ?
 // predate it. Runs once at startup: a cutoff, measurement or grading change must
 // not leave nodes unscored/unlabelled and thereby unranked.
 func (s *Service) RecomputeZeroScores(ctx context.Context) (int, error) {
-	type row struct{ NodeID uuid.UUID }
+	type row struct {
+		NodeID     uuid.UUID `gorm:"column:node_id"`
+		CheckerTag string    `gorm:"column:checker_tag"`
+	}
 	var rows []row
-	// Default: only nodes that have no usable score yet.
+	// Recompute only real checker tags recorded for this node. A synthetic
+	// "local" tag would pollute node_tag_scores and could skew the global AVG.
 	query := `
-SELECT n.id AS node_id FROM nodes n
+SELECT DISTINCT d.node_id, d.checker_tag
+FROM node_deep_checks d
+JOIN nodes n ON n.id = d.node_id
 WHERE n.archived_at IS NULL AND n.alive AND (n.score <= 0 OR n.grade = '')
-  AND EXISTS (SELECT 1 FROM node_deep_checks d WHERE d.node_id = n.id)`
+  AND d.source = 'direct'`
 	if RescoreAllOnStart() {
 		// Widened: every alive node that has history. Needed when the scoring
 		// FORMULA changes, because a stored score is only rewritten for the nodes
@@ -308,9 +314,10 @@ WHERE n.archived_at IS NULL AND n.alive AND (n.score <= 0 OR n.grade = '')
 		// ranking would be a blend of two formulas. Reads only node_deep_checks:
 		// no network, no Worker quota.
 		query = `
-SELECT n.id AS node_id FROM nodes n
-WHERE n.archived_at IS NULL AND n.alive
-  AND EXISTS (SELECT 1 FROM node_deep_checks d WHERE d.node_id = n.id)`
+SELECT DISTINCT d.node_id, d.checker_tag
+FROM node_deep_checks d
+JOIN nodes n ON n.id = d.node_id
+WHERE n.archived_at IS NULL AND n.alive AND d.source = 'direct'`
 	}
 	err := s.db.WithContext(ctx).Raw(query).Scan(&rows).Error
 	if err != nil {
@@ -318,7 +325,7 @@ WHERE n.archived_at IS NULL AND n.alive
 	}
 	n := 0
 	for _, r := range rows {
-		if err := s.ComputeAndUpdateTagScore(ctx, r.NodeID, "local"); err != nil {
+		if err := s.ComputeAndUpdateTagScore(ctx, r.NodeID, r.CheckerTag); err != nil {
 			continue
 		}
 		n++

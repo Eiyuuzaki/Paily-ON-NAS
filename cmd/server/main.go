@@ -330,7 +330,7 @@ func main() {
 		}
 	})
 
-	srv := handler.New(cfg.Auth.AdminPassword, cfg.Auth.JWTSecret, sourceSvc, fetchHandler, nodeSvc, checkerHandler, sponsorSvc, aliveCache, database, cfg)
+	srv := handler.New(cfg.Auth.AdminPassword, cfg.Auth.JWTSecret, sourceSvc, fetchHandler, nodeSvc, checkerHandler, scoringSvc, sponsorSvc, aliveCache, database, cfg)
 
 	// CF module (opt-in advanced) — registered before RegisterHandlers so the
 	// global auth middleware sees these paths and applies adminMW by default.
