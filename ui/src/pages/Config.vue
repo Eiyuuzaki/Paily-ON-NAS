@@ -16,7 +16,6 @@ const KEY_LABELS: Record<string, string> = {
   score_decay_alpha: 'EWMA 衰减因子',
   score_weight_latency: '评分权重·延迟',
   score_weight_stability: '评分权重·稳定性',
-  score_weight_speed: '评分权重·速度',
   grade_s_min: 'S 级最低分（评分 0~1）',
   grade_a_min: 'A 级最低分（评分 0~1）',
   grade_b_min: 'B 级最低分（评分 0~1）',
@@ -85,7 +84,7 @@ const DIST_KEYS = ['cf_per_worker_max', 'dist_region_other_max', 'dist_allow_pai
 // priority_ratio is read and immediately discarded, and the two history keys were
 // superseded by check_run_history_days. grade_*_min is the opposite case: it is
 // what actually decides the band, so it must stay visible.
-const HIDE_KEYS = ['cf_module', 'grade_s_ms', 'grade_a_ms', 'grade_b_ms', 'grade_c_ms', 'priority_ratio', 'score_weight_speed', 'initial_check_history_days', 'deep_check_history_days']
+const HIDE_KEYS = ['cf_module', 'grade_s_ms', 'grade_a_ms', 'grade_b_ms', 'grade_c_ms', 'priority_ratio', 'initial_check_history_days', 'deep_check_history_days']
 const HIDE_PREFIX = ['cf_usage_']
 const FALLBACK_OPTS = [
   { title: '不足即补（推荐）', value: 'short' },
@@ -108,7 +107,6 @@ const DEFAULTS: Record<string, string> = {
   score_decay_alpha: '0.7',
   score_weight_latency: '0.7',
   score_weight_stability: '0.3',
-  score_weight_speed: '0.55',
   score_latency_curve_k: '0.3',
   score_jitter_linear_threshold_ms: '200',
   grade_s_min: '0.85',

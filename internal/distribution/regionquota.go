@@ -73,7 +73,13 @@ func betterTie(a, b *cache.NodeCacheEntry) bool {
 	if a.SpeedKbps != b.SpeedKbps {
 		return a.SpeedKbps > b.SpeedKbps
 	}
-	return a.Server < b.Server
+	if a.Server != b.Server {
+		return a.Server < b.Server
+	}
+	if a.Hash != b.Hash {
+		return a.Hash < b.Hash
+	}
+	return a.ID.String() < b.ID.String()
 }
 
 func displayBefore(a, b *cache.NodeCacheEntry) bool {

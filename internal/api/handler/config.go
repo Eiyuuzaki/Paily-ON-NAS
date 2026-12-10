@@ -90,6 +90,57 @@ func validateUnmeasuredScoreCap(capRaw, gradeRaw string) error {
 	return nil
 }
 
+// validateScoringValues rejects non-finite or out-of-range scoring parameters.
+func validateScoringValues(incoming map[string]string) error {
+	for key, raw := range incoming {
+		if _, ok := scoringRefreshKeys[key]; !ok {
+			continue
+		}
+		value := strings.TrimSpace(raw)
+		if key == "score_curve" {
+			if value != "log" && value != "exp" {
+				return fmt.Errorf("config %q must be log or exp", key)
+			}
+			continue
+		}
+		if key == "score_history_since" {
+			if value != "" {
+				if _, err := time.Parse(time.RFC3339, value); err != nil {
+					return fmt.Errorf("config %q must be RFC3339 or empty", key)
+				}
+			}
+			continue
+		}
+		n, err := strconv.ParseFloat(value, 64)
+		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+			return fmt.Errorf("config %q must be a finite number", key)
+		}
+		valid := true
+		switch key {
+		case "score_decay_alpha":
+			valid = n > 0 && n <= 1
+		case "score_weight_latency", "score_weight_stability":
+			valid = n >= 0 && n <= 1
+		case "score_speed_anchor_kbps", "score_speed_neutral_kbps", "score_max_latency_ms", "score_max_jitter_ms":
+			valid = n > 0
+		case "score_speed_mult_min", "score_speed_mult_max":
+			valid = n >= 0 && n <= 2
+		case "score_speed_unusable_kbps", "score_speed_gate_kbps", "score_jitter_linear_threshold_ms", "grade_jitter_weight", "grade_fail_cost_ms":
+			valid = n >= 0
+		case "score_speed_gate_penalty":
+			valid = n > 0 && n <= 1
+		case "score_unmeasured_max", "grade_s_min", "grade_a_min", "grade_b_min", "grade_c_min":
+			valid = n >= 0 && n <= 1
+		case "score_latency_curve_k":
+			valid = n > 0
+		}
+		if !valid {
+			return fmt.Errorf("config %q is outside its allowed range", key)
+		}
+	}
+	return nil
+}
+
 // validateScoringConfig checks the effective cap and grade threshold when either
 // setting changes, keeping separate PUT requests from creating an invalid pair.
 func validateScoringConfig(db *gorm.DB, incoming map[string]string) error {
@@ -187,8 +238,29 @@ type cacheConfigRefresher interface {
 }
 
 var scoringRefreshKeys = map[string]struct{}{
-	"score_unmeasured_max": {},
-	"grade_s_min":          {},
+	"score_decay_alpha":                {},
+	"score_weight_latency":             {},
+	"score_weight_stability":           {},
+	"score_speed_anchor_kbps":          {},
+	"score_speed_neutral_kbps":         {},
+	"score_speed_mult_min":             {},
+	"score_speed_mult_max":             {},
+	"score_speed_unusable_kbps":        {},
+	"score_speed_gate_kbps":            {},
+	"score_speed_gate_penalty":         {},
+	"score_unmeasured_max":             {},
+	"score_latency_curve_k":            {},
+	"score_jitter_linear_threshold_ms": {},
+	"score_max_latency_ms":             {},
+	"score_max_jitter_ms":              {},
+	"score_history_since":              {},
+	"score_curve":                      {},
+	"grade_jitter_weight":              {},
+	"grade_fail_cost_ms":               {},
+	"grade_s_min":                      {},
+	"grade_a_min":                      {},
+	"grade_b_min":                      {},
+	"grade_c_min":                      {},
 }
 
 var cacheRefreshKeys = map[string]struct{}{
@@ -309,6 +381,10 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 			previous[key] = row.Value
 		}
 		if err := validateNumericConfigs(req); err != nil {
+			validationErr = err
+			return err
+		}
+		if err := validateScoringValues(req); err != nil {
 			validationErr = err
 			return err
 		}

@@ -302,7 +302,7 @@ func capByEgress(entries []*cache.NodeCacheEntry) []*cache.NodeCacheEntry {
 	for _, key := range order {
 		g := groups[key]
 		if len(g) > limit {
-			sort.SliceStable(g, func(i, j int) bool { return g[i].Score > g[j].Score })
+			sort.SliceStable(g, func(i, j int) bool { return displayBefore(g[i], g[j]) })
 			g = g[:limit]
 		}
 		for _, e := range g {
