@@ -793,7 +793,11 @@ type Breakdown struct {
 	SpeedKbps int `json:"speed_kbps"`
 	// SpeedMultiplier scales Quality; 1.0 is neutral, 0 means unusable.
 	SpeedMultiplier float64 `json:"speed_multiplier"`
-	// Score is the final value, min(1, Quality*SpeedMultiplier).
+	// ScoreCap is the ceiling applied to an unmeasured score, when enabled.
+	ScoreCap float64 `json:"score_cap"`
+	// CapApplied reports whether ScoreCap limited the final score.
+	CapApplied bool `json:"cap_applied"`
+	// Score is the final value after multiplier and optional cap.
 	Score float64 `json:"score"`
 }
 
@@ -894,6 +898,8 @@ func ExplainScore(records []model.NodeDeepCheck, params BreakdownParams) Breakdo
 		score = math.Min(score, cap)
 	}
 
+	cap := currentUnmeasuredScoreCap()
+	capApplied := cap > 0 && speed <= 0 && score < math.Min(1.0, quality*mult)
 	return Breakdown{
 		Quality:           quality,
 		LatencyScore:      scoreLatency,
@@ -902,6 +908,8 @@ func ExplainScore(records []model.NodeDeepCheck, params BreakdownParams) Breakdo
 		WeightedJitterMs:  weightedJitter,
 		SpeedKbps:         speed,
 		SpeedMultiplier:   mult,
+		ScoreCap:          cap,
+		CapApplied:        capApplied,
 		Score:             score,
 	}
 }

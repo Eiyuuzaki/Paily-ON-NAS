@@ -239,6 +239,10 @@ const deepHeaders = [
                             : '未测速（按中位值计）'
                         }}</span>
                       </div>
+                      <div v-if="detail.score_breakdown.cap_applied">
+                        <span class="text-disabled">未测速封顶</span>
+                        <span class="ml-1 text-warning">{{ (detail.score_breakdown.score_cap ?? 0).toFixed(3) }}</span>
+                      </div>
                     </div>
                     <div class="d-flex flex-wrap ga-4 text-caption mt-1">
                       <div>

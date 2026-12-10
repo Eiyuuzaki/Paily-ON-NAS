@@ -190,6 +190,8 @@ components:
           type: number
           format: double
           description: "Scales quality: 1.0 neutral, 0 unusable"
+        score_cap: { type: number, format: double, description: "Applied final-score ceiling, when present" }
+        cap_applied: { type: boolean, description: "True when score_cap limited the final score" }
         score: { type: number, format: double }
 
     DeepCheckRecord:

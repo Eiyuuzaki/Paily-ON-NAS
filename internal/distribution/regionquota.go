@@ -76,15 +76,19 @@ func betterTie(a, b *cache.NodeCacheEntry) bool {
 	return a.Server < b.Server
 }
 
+func displayBefore(a, b *cache.NodeCacheEntry) bool {
+	if a.Score != b.Score {
+		return a.Score > b.Score
+	}
+	if a.SourcePriority != b.SourcePriority {
+		return a.SourcePriority > b.SourcePriority
+	}
+	return betterTie(a, b)
+}
+
 func rankDisplay(xs []*cache.NodeCacheEntry) {
 	sort.SliceStable(xs, func(i, j int) bool {
-		if xs[i].Score != xs[j].Score {
-			return xs[i].Score > xs[j].Score
-		}
-		if xs[i].SourcePriority != xs[j].SourcePriority {
-			return xs[i].SourcePriority > xs[j].SourcePriority
-		}
-		return betterTie(xs[i], xs[j])
+		return displayBefore(xs[i], xs[j])
 	})
 }
 

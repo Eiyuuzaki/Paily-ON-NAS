@@ -204,7 +204,8 @@ func (h *NodeHandler) Delete(c *gin.Context, id openapi_types.UUID) {
 func breakdownToAPI(b scoring.Breakdown) *api.ScoreBreakdown {
 	q, ls, ss := b.Quality, b.LatencyScore, b.StabilityScore
 	wl, wj := b.WeightedLatencyMs, b.WeightedJitterMs
-	sp, mult, sc := b.SpeedKbps, b.SpeedMultiplier, b.Score
+	sp, mult, cap, sc := b.SpeedKbps, b.SpeedMultiplier, b.ScoreCap, b.Score
+	capApplied := b.CapApplied
 	return &api.ScoreBreakdown{
 		Quality:           &q,
 		LatencyScore:      &ls,
@@ -213,6 +214,8 @@ func breakdownToAPI(b scoring.Breakdown) *api.ScoreBreakdown {
 		WeightedJitterMs:  &wj,
 		SpeedKbps:         &sp,
 		SpeedMultiplier:   &mult,
+		ScoreCap:          &cap,
+		CapApplied:        &capApplied,
 		Score:             &sc,
 	}
 }

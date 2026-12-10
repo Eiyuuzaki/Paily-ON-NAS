@@ -588,7 +588,7 @@ func assembleOutput(nodes []*cache.NodeCacheEntry) []SelectedNode {
 	var out []SelectedNode
 	for _, r := range regions {
 		pool := regionMap[r]
-		sort.SliceStable(pool, func(i, j int) bool { return pool[i].Score > pool[j].Score })
+		sort.SliceStable(pool, func(i, j int) bool { return displayBefore(pool[i], pool[j]) })
 		for seq, e := range pool {
 			seqNo := seq + 1
 			out = append(out, SelectedNode{
@@ -630,10 +630,9 @@ func assembleOutputPriority(nodes []*cache.NodeCacheEntry) []SelectedNode {
 		// (SelectWithPreset splits the quota by tier) and the origin prefix
 		// ([自建]/[付费]/[一手]) already shows where a node comes from, so ordering
 		// by it here repeated the label and misled the reader. SliceStable keeps
-		// equal scores in a deterministic order across rebuilds (sort.Slice does
-		// not, so ties drifted between subscriptions).
+		// equal scores use the same deterministic comparator as quota selection.
 		sort.SliceStable(pool, func(i, j int) bool {
-			return pool[i].Score > pool[j].Score
+			return displayBefore(pool[i], pool[j])
 		})
 		for seq, e := range pool {
 			seqNo := seq + 1
@@ -654,7 +653,7 @@ func topNByScore(pool []*cache.NodeCacheEntry, n int) []*cache.NodeCacheEntry {
 	}
 	sorted := make([]*cache.NodeCacheEntry, len(pool))
 	copy(sorted, pool)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Score > sorted[j].Score })
+	sort.Slice(sorted, func(i, j int) bool { return displayBefore(sorted[i], sorted[j]) })
 	if n > len(sorted) {
 		n = len(sorted)
 	}
@@ -748,7 +747,7 @@ func selectFromPool(pool []*cache.NodeCacheEntry, quota int) (selected []*cache.
 	// Situation B: pool ≤ 1.5 × quota → deterministic top-N by score.
 	if float64(n) <= float64(quota)*1.5 {
 		sorted := append([]*cache.NodeCacheEntry(nil), pool...)
-		sort.Slice(sorted, func(i, j int) bool { return sorted[i].Score > sorted[j].Score })
+		sort.Slice(sorted, func(i, j int) bool { return displayBefore(sorted[i], sorted[j]) })
 		return sorted[:quota], 0
 	}
 	// Situation C: pool > 1.5 × quota → Efraimidis-Spirakis A-Res weighted sampling.

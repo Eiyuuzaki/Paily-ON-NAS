@@ -85,7 +85,7 @@ const DIST_KEYS = ['cf_per_worker_max', 'dist_region_other_max', 'dist_allow_pai
 // priority_ratio is read and immediately discarded, and the two history keys were
 // superseded by check_run_history_days. grade_*_min is the opposite case: it is
 // what actually decides the band, so it must stay visible.
-const HIDE_KEYS = ['cf_module', 'grade_s_ms', 'grade_a_ms', 'grade_b_ms', 'grade_c_ms', 'priority_ratio', 'initial_check_history_days', 'deep_check_history_days']
+const HIDE_KEYS = ['cf_module', 'grade_s_ms', 'grade_a_ms', 'grade_b_ms', 'grade_c_ms', 'priority_ratio', 'score_weight_speed', 'initial_check_history_days', 'deep_check_history_days']
 const HIDE_PREFIX = ['cf_usage_']
 const FALLBACK_OPTS = [
   { title: '不足即补（推荐）', value: 'short' },
@@ -120,7 +120,6 @@ const DEFAULTS: Record<string, string> = {
   cleanup_interval_minutes: '30',
   default_sponsor_text: '',
   node_distribute_filter: '',
-  node_name_template: `"[" + node.protocol + "] " + node.grade + " - " + node.region_flag + " " + node.region + " " + node.seq`,
   filename_clash: 'Paily Connect.yaml',
   filename_singbox: 'Paily Connect.json',
   filename_base64: 'Paily Connect.txt',
@@ -158,6 +157,9 @@ async function loadConfig() {
         localConfig[k] = v
       }
     }
+  } catch (err) {
+    console.warn('加载配置失败', err)
+    showSnack('加载配置失败', 'error')
   } finally {
     loading.value = false
   }
@@ -190,6 +192,9 @@ async function saveConfig() {
     for (const k of serverKeys.value) payload[k] = String(localConfig[k] ?? '')
     await updateConfig(payload)
     showSnack('配置已保存')
+  } catch (err) {
+    console.warn('保存配置失败', err)
+    showSnack('保存失败，请检查配置值', 'error')
   } finally {
     saving.value = false
   }
@@ -208,7 +213,7 @@ const normalKeys = computed(() =>
 )
 
 // 把 0~1 的键渲染成滑杆
-const RATIO_KEYS = ['score_decay_alpha', 'score_weight_latency', 'score_weight_stability', 'score_weight_speed']
+const RATIO_KEYS = ['score_decay_alpha', 'score_weight_latency', 'score_weight_stability']
 
 onMounted(loadConfig)
 </script>
@@ -218,7 +223,7 @@ onMounted(loadConfig)
     <div class="page-head">
       <div>
         <h1 class="page-title">运行时配置</h1>
-        <p class="page-sub">修改后立即写入数据库，部分项需重启 core 生效</p>
+        <p class="page-sub">配置写入后按类型异步刷新评分或缓存，刷新失败会记录日志</p>
       </div>
       <div class="d-flex ga-2">
         <v-btn variant="tonal" prepend-icon="mdi-refresh" :loading="loading" @click="loadConfig">重新加载</v-btn>

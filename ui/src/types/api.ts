@@ -98,6 +98,10 @@ export interface ScoreBreakdown {
   speed_kbps?: number
   /** 倍率：1.0 中性，0 表示不可用 */
   speed_multiplier?: number
+  /** 未测速节点的最终分数上限 */
+  score_cap?: number
+  /** 最终分数是否被上限截断 */
+  cap_applied?: boolean
   score?: number
 }
 
