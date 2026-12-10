@@ -30,8 +30,8 @@ https://your-domain.example/base64
 
 ## 鉴权
 
-订阅正文包含可直接使用的节点凭据，因此三个地址**都需要订阅 token**（`internal/auth/bearer.go` 的
-`SubscribeTokenMiddleware`）。两种传法等价：
+订阅正文包含可直接使用的节点凭据，因此三个地址在 `configs.subscribe_token` 非空时都需要 token（`internal/auth/bearer.go` 的
+`SubscribeTokenMiddleware`）；该键为空时接口不设防。两种传法等价：
 
 ```text
 /clash?token=<token>                       # 查询参数，Clash 客户端可直接用完整 URL
