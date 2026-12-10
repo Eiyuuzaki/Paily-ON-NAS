@@ -192,6 +192,7 @@ components:
           description: "Scales quality: 1.0 neutral, 0 unusable"
         score_cap: { type: number, format: double, description: "Applied final-score ceiling, when present" }
         cap_applied: { type: boolean, description: "True when score_cap limited the final score" }
+        stale: { type: boolean, description: "True when stored score used older scoring parameters" }
         score: { type: number, format: double }
 
     DeepCheckRecord:
