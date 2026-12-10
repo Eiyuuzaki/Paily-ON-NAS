@@ -151,7 +151,13 @@ SFTP 常规 `UploadFile` 在 28~36 MB 的二进制上会报 "Failure"。可行�
 分块写入：`Create()` 打开流 → 512 KB~1 MB 分块写入 → 先写临时文件
 `/tmp/xxx.tmp` → 手动 `mv` 到目标位置。
 
-### 5. 管理界面容器
+### 5. v1.5.6 部署验收
+
+部署后必须同时确认 core 和 UI 返回 HTTP 200，等待 cache rebuild 完成，并用订阅 token 验证订阅返回 HTTP 200 且包含代理条目。配置并发保护可用有效 AdminJWT 获取 `/api/v1/config` 的 ETag，再使用过期 `If-Match` 发送空 PUT，预期返回 409；该请求不会修改配置。
+
+checker 日志应先出现 `checker: processing done`，再出现 `cache: rebuild complete`。若顺序相反，说明订阅可能暂时使用上一轮评分。
+
+### 6. 管理界面容器
 
 nginx 配置做了同源反代（`/api/` → core，`/clash`、`/singbox`、`/base64` 同步代理）。
 界面里的订阅链接按当前访问地址推导出完整 URL（`http://<主机>:21380/clash` 等），

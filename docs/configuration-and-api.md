@@ -189,7 +189,7 @@ curl -X POST http://127.0.0.1:21380/api/v1/filter/preview \
 curl -X PUT http://127.0.0.1:21380/api/v1/config \
   -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"node_distribute_filter":"Region == \"CN\" || Latency > 800"}'
-# 之后需重启 core 触发缓存重建
+# 保存后由 core 异步刷新评分或 debounce 重建缓存，无需重启 core
 ```
 
 ## API 与权限
@@ -205,13 +205,17 @@ curl -X PUT http://127.0.0.1:21380/api/v1/config \
 
 ### 可观测接口
 
-两个只读接口供管理面板展示池子健康状况，需要管理员 JWT。`hours` 参数取值 1–720，默认 48。
+四个只读接口供管理面板展示池子健康状况，需要管理员 JWT。`hours` 参数取值 1–720，默认 48。
 
 | 接口 | 返回 |
 | --- | --- |
 | `GET /api/v1/observability/fail-reasons?hours=` | 窗口内判死记录按 `fail_reason` 聚合的数量与占比，空原因归为 `unknown`。 |
 | `GET /api/v1/observability/health-trend?hours=` | 每轮测活的节点总数、存活数、存活率、存活节点延迟 P50，按时间正序。 |
+| `GET /api/v1/observability/paths?hours=` | 节点路径观测、region source、稳定性和能力证据。 |
+| `GET /api/v1/observability/path-coverage` | alive 池中已验证、失败、未验证和可分发节点的覆盖统计。 |
 
 健康趋势先取窗口内**最新** 200 轮再正序输出，因此长窗口（如 30 天）不会因为截断而丢掉最近的数据。节点总数按实际写入的初筛记录统计，与存活数同口径。
+
+配置 GET 会返回 ETag；PUT 可携带 `If-Match`，若配置已被其他窗口修改则返回 409，客户端应重新 GET 后再保存。配置成功后评分和缓存按类型异步刷新，无需重启。
 
 完整接口定义见 [`../api/openapi/spec.yaml`](../api/openapi/spec.yaml)。

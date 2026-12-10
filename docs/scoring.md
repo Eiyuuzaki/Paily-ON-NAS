@@ -134,6 +134,8 @@ mult    = lo + spread × pos(speed_kbps)
 
 评分参数写入后会异步刷新已有节点的评分和等级；刷新成功后会触发缓存重建。缓存筛选类参数使用 debounce 重建。刷新失败会记录错误，下一轮 checker 仍可恢复。
 
+每条 `node_tag_scores` 记录同时保存评分参数指纹。节点详情中的 `score_breakdown.stale=true` 表示存储分数使用旧参数，当前分解只供诊断，等待刷新完成后再作最终解释。
+
 ## 等级
 
 等级**由评分切分**（`internal/scoring/grade.go` 的 `gradeForScore`），阈值可在「运行时配置」里调整：
