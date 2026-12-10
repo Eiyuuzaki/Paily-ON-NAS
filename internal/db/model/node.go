@@ -16,10 +16,11 @@ type CheckerRun struct {
 
 // NodeTagScore stores the per-tag EWMA score for a node (UPSERT table).
 type NodeTagScore struct {
-	NodeID     uuid.UUID `gorm:"type:uuid;primaryKey"`
-	CheckerTag string    `gorm:"primaryKey"`
-	Score      float64   `gorm:"not null;default:0"`
-	UpdatedAt  time.Time
+	NodeID            uuid.UUID `gorm:"type:uuid;primaryKey"`
+	CheckerTag        string    `gorm:"primaryKey"`
+	Score             float64   `gorm:"not null;default:0"`
+	ParamsFingerprint string    `gorm:"size:64;not null;default:''"`
+	UpdatedAt         time.Time
 }
 
 // Node represents a single proxy node in the pool.

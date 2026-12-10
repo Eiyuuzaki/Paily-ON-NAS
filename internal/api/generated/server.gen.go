@@ -506,6 +506,7 @@ type ScoreBreakdown struct {
 	SpeedMultiplier   *float64 `json:"speed_multiplier,omitempty"`
 	ScoreCap          *float64 `json:"score_cap,omitempty"`
 	CapApplied        *bool    `json:"cap_applied,omitempty"`
+	Stale             *bool    `json:"stale,omitempty"`
 	StabilityScore    *float64 `json:"stability_score,omitempty"`
 	WeightedJitterMs  *float64 `json:"weighted_jitter_ms,omitempty"`
 	WeightedLatencyMs *float64 `json:"weighted_latency_ms,omitempty"`

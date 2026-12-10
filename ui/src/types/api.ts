@@ -102,6 +102,8 @@ export interface ScoreBreakdown {
   score_cap?: number
   /** 最终分数是否被上限截断 */
   cap_applied?: boolean
+  /** 存储分数使用旧评分参数，解释仅供参考 */
+  stale?: boolean
   score?: number
 }
 

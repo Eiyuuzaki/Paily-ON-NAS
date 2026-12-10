@@ -209,7 +209,7 @@ func breakdownToAPI(b scoring.Breakdown) *api.ScoreBreakdown {
 	q, ls, ss := b.Quality, b.LatencyScore, b.StabilityScore
 	wl, wj := b.WeightedLatencyMs, b.WeightedJitterMs
 	sp, mult, cap, sc := b.SpeedKbps, b.SpeedMultiplier, b.ScoreCap, b.Score
-	capApplied := b.CapApplied
+	capApplied, stale := b.CapApplied, b.Stale
 	return &api.ScoreBreakdown{
 		Quality:           &q,
 		LatencyScore:      &ls,
@@ -220,6 +220,7 @@ func breakdownToAPI(b scoring.Breakdown) *api.ScoreBreakdown {
 		SpeedMultiplier:   &mult,
 		ScoreCap:          &cap,
 		CapApplied:        &capApplied,
+		Stale:             &stale,
 		Score:             &sc,
 	}
 }

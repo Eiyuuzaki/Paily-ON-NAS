@@ -4,6 +4,9 @@ package scoring
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"math"
 	"os"
 	"strconv"
@@ -492,10 +495,11 @@ func (s *Service) computeAndUpdateTagScore(ctx context.Context, nodeID uuid.UUID
 
 	// UPSERT node_tag_scores.
 	upsert := model.NodeTagScore{
-		NodeID:     nodeID,
-		CheckerTag: checkerTag,
-		Score:      tagScore,
-		UpdatedAt:  time.Now(),
+		NodeID:            nodeID,
+		CheckerTag:        checkerTag,
+		Score:             tagScore,
+		ParamsFingerprint: paramsFingerprint(params),
+		UpdatedAt:         time.Now(),
 	}
 	if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "node_id"}, {Name: "checker_tag"}},
@@ -762,7 +766,7 @@ func (s *Service) ExplainNode(ctx context.Context, nodeID uuid.UUID, checkerTag 
 		}
 		records = filterDirect(records)
 	}
-	return ExplainScore(records, BreakdownParams{
+	breakdown := ExplainScore(records, BreakdownParams{
 		Alpha:                   params.alpha,
 		WLatency:                params.wLatency,
 		WStability:              params.wStability,
@@ -771,7 +775,12 @@ func (s *Service) ExplainNode(ctx context.Context, nodeID uuid.UUID, checkerTag 
 		LatencyAnchorMs:         params.latencyAnchorMs,
 		JitterAnchorMs:          params.jitterAnchorMs,
 		Curve:                   params.curve,
-	}), nil
+	})
+	var stored model.NodeTagScore
+	if err := s.db.WithContext(ctx).Where("node_id = ? AND checker_tag = ?", nodeID, checkerTag).First(&stored).Error; err == nil {
+		breakdown.Stale = stored.ParamsFingerprint == "" || stored.ParamsFingerprint != paramsFingerprint(params)
+	}
+	return breakdown, nil
 }
 
 // Breakdown explains how a node's score was formed.
@@ -799,6 +808,8 @@ type Breakdown struct {
 	CapApplied bool `json:"cap_applied"`
 	// Score is the final value after multiplier and optional cap.
 	Score float64 `json:"score"`
+	// Stale reports that the stored score used different scoring parameters.
+	Stale bool `json:"stale"`
 }
 
 // ExplainScore recomputes the breakdown for a set of deep-check records.
@@ -934,6 +945,16 @@ func clamp01(v float64) float64 {
 		return 1
 	}
 	return v
+}
+
+func paramsFingerprint(p scoreParams) string {
+	raw := fmt.Sprintf("%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%s|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g", p.alpha, p.wLatency, p.wStability, p.speedAnchorKbps, p.speedNeutralKbps, p.speedMultMin, p.speedMultMax, p.speedUnusableKbps, p.speedGateKbps, p.speedGatePenalty, p.unmeasuredCap, p.latencyCurveK, p.jitterThresholdMs, p.latencyAnchorMs, p.curve, p.jitterAnchorMs, p.jitterWeight, p.failCostMs, p.gradeSMin, p.gradeAMin, p.gradeBMin, p.gradeCMin)
+	h := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(h[:])
+}
+
+func (s *Service) currentParamsFingerprint(ctx context.Context) string {
+	return paramsFingerprint(s.loadParams(ctx))
 }
 
 func (s *Service) loadParams(ctx context.Context) scoreParams {
