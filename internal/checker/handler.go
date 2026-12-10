@@ -608,17 +608,11 @@ WHERE n.id = d.node_id
 
 		// ── Phase 3: async scoring ────────────────────────────────────────
 		nodesWithDeep := h.nodeIDsWithDeep(results)
-		if len(nodesWithDeep) > 0 {
-			go func(ids []uuid.UUID, t string) {
-				sCtx, sCancel := context.WithTimeout(context.Background(), 10*time.Minute)
-				defer sCancel()
-				for _, id := range ids {
-					if err := h.scoring.ComputeAndUpdateTagScore(sCtx, id, t); err != nil {
-						log.Warn().Err(err).Str("node", id.String()).Str("tag", t).
-							Msg("checker: scoring failed")
-					}
-				}
-			}(nodesWithDeep, tag)
+		for _, id := range nodesWithDeep {
+			if err := h.scoring.ComputeAndUpdateTagScore(ctx, id, tag); err != nil {
+				log.Warn().Err(err).Str("node", id.String()).Str("tag", tag).
+					Msg("checker: scoring failed")
+			}
 		}
 
 		// ── Phase 4: dead-source evaluation + cache rebuild ───────────────
