@@ -6,8 +6,8 @@ export function getConfig(): Promise<AxiosResponse<ConfigMap>> {
   return request.get<ConfigMap>('/api/v1/config')
 }
 
-export function updateConfig(data: ConfigMap): Promise<AxiosResponse<ConfigMap>> {
-  return request.put<ConfigMap>('/api/v1/config', data)
+export function updateConfig(data: ConfigMap, etag = ''): Promise<AxiosResponse<ConfigMap>> {
+  return request.put<ConfigMap>('/api/v1/config', data, etag ? { headers: { 'If-Match': etag } } : undefined)
 }
 
 // 每个配置项的说明（后端 configs.description，来自 model.ConfigDocs）。

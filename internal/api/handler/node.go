@@ -170,10 +170,14 @@ func (h *NodeHandler) Get(c *gin.Context, id openapi_types.UUID) {
 	}
 
 	detail := nodeToDetail(node, sources, latestDeep, latestInitial[nodeID], tagScores, latestDeepByTag)
-	// Attach the score breakdown so the UI can explain the number instead of just
-	// showing it. Best effort: a failure here must not hide the node itself.
-	if h.scorer != nil {
-		if b, err := h.scorer.ExplainNode(c.Request.Context(), nodeID, "local"); err == nil {
+	// Explain the latest direct checker tag; hard-coding a synthetic tag would
+	// make details empty for deployments whose checker tag is not "local".
+	checkerTag := ""
+	if latestDeep != nil && latestDeep.Source == "direct" {
+		checkerTag = latestDeep.CheckerTag
+	}
+	if h.scorer != nil && checkerTag != "" {
+		if b, err := h.scorer.ExplainNode(c.Request.Context(), nodeID, checkerTag); err == nil {
 			detail.ScoreBreakdown = breakdownToAPI(b)
 		}
 	}

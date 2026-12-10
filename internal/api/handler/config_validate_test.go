@@ -69,6 +69,18 @@ func TestValidateUnmeasuredScoreCap(t *testing.T) {
 	}
 }
 
+func TestValidateScoringCrossFields(t *testing.T) {
+	if err := validateScoringCrossFields(map[string]string{"score_speed_mult_min": "1.2", "score_speed_mult_max": "1.1"}); err == nil {
+		t.Fatal("inverted speed multiplier range must be rejected")
+	}
+	if err := validateScoringCrossFields(map[string]string{"grade_s_min": "0.7", "grade_a_min": "0.8", "grade_b_min": "0.6", "grade_c_min": "0.3"}); err == nil {
+		t.Fatal("non-descending grade thresholds must be rejected")
+	}
+	if err := validateScoringCrossFields(map[string]string{"score_weight_latency": "0", "score_weight_stability": "0"}); err == nil {
+		t.Fatal("zero quality weights must be rejected")
+	}
+}
+
 func TestValidateScoringConfigIgnoresUnrelatedChanges(t *testing.T) {
 	if err := validateScoringConfig(nil, map[string]string{"dist_max_nodes": "100"}); err != nil {
 		t.Fatalf("unrelated config change must not require scoring rows: %v", err)

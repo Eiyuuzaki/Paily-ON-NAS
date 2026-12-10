@@ -2,10 +2,13 @@ package handler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -16,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // numericConfigRules bounds the config keys that drive a duration or a
@@ -136,6 +140,44 @@ func validateScoringValues(incoming map[string]string) error {
 		}
 		if !valid {
 			return fmt.Errorf("config %q is outside its allowed range", key)
+		}
+	}
+	if err := validateScoringCrossFields(incoming); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateScoringCrossFields(incoming map[string]string) error {
+	read := func(key string) (float64, bool) {
+		raw, ok := incoming[key]
+		if !ok {
+			return 0, false
+		}
+		v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+		return v, err == nil && !math.IsNaN(v) && !math.IsInf(v, 0)
+	}
+	if lo, okLo := read("score_speed_mult_min"); okLo {
+		if hi, okHi := read("score_speed_mult_max"); okHi && lo > hi {
+			return fmt.Errorf("score_speed_mult_min must be <= score_speed_mult_max")
+		}
+	}
+	gradeKeys := []string{"grade_s_min", "grade_a_min", "grade_b_min", "grade_c_min"}
+	grades := make([]float64, len(gradeKeys))
+	allGrades := true
+	for i, key := range gradeKeys {
+		grades[i], allGrades = func() (float64, bool) { v, ok := read(key); return v, ok && allGrades }()
+	}
+	if allGrades {
+		for i := 0; i+1 < len(grades); i++ {
+			if grades[i] <= grades[i+1] {
+				return fmt.Errorf("grade thresholds must descend S>A>B>C")
+			}
+		}
+	}
+	if l, lok := read("score_weight_latency"); lok {
+		if s, sok := read("score_weight_stability"); sok && l+s <= 0 {
+			return fmt.Errorf("score latency/stability weights cannot both be zero")
 		}
 	}
 	return nil
@@ -318,6 +360,21 @@ type ConfigHandler struct {
 	cache  cacheConfigRefresher
 }
 
+var errConfigConflict = errors.New("config changed since the client read it")
+
+func configETag(rows []model.Config) string {
+	copyRows := append([]model.Config(nil), rows...)
+	sort.Slice(copyRows, func(i, j int) bool { return copyRows[i].Key < copyRows[j].Key })
+	h := sha256.New()
+	for _, row := range copyRows {
+		h.Write([]byte(row.Key))
+		h.Write([]byte{0})
+		h.Write([]byte(row.Value))
+		h.Write([]byte{0})
+	}
+	return `"` + hex.EncodeToString(h.Sum(nil)) + `"`
+}
+
 // Get handles GET /api/v1/config — returns the full KV config map.
 func (h *ConfigHandler) Get(c *gin.Context) {
 	var rows []model.Config
@@ -329,6 +386,7 @@ func (h *ConfigHandler) Get(c *gin.Context) {
 	for _, r := range rows {
 		cm[r.Key] = r.Value
 	}
+	c.Header("ETag", configETag(rows))
 	c.JSON(http.StatusOK, cm)
 }
 
@@ -369,6 +427,13 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 	var validationErr error
 	now := time.Now()
 	txErr := h.db.WithContext(c).Transaction(func(tx *gorm.DB) error {
+		var beforeRows []model.Config
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Find(&beforeRows).Error; err != nil {
+			return err
+		}
+		if expected := c.GetHeader("If-Match"); expected != "" && expected != configETag(beforeRows) {
+			return errConfigConflict
+		}
 		for key := range req {
 			var row model.Config
 			err := tx.Select("value").Where("key = ?", key).First(&row).Error
@@ -405,6 +470,10 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 		return nil
 	})
 	if txErr != nil {
+		if errors.Is(txErr, errConfigConflict) {
+			c.JSON(http.StatusConflict, gin.H{"error": "config changed; reload before saving"})
+			return
+		}
 		if validationErr != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": validationErr.Error()})
 			return
@@ -423,5 +492,6 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 	for _, r := range rows {
 		cm[r.Key] = r.Value
 	}
+	c.Header("ETag", configETag(rows))
 	c.JSON(http.StatusOK, cm)
 }

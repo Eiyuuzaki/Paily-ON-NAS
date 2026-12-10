@@ -73,6 +73,7 @@ const saving = ref(false)
 const snack = ref<string | null>(null)
 const snackColor = ref('success')
 const serverKeys = ref<string[]>([])
+const configEtag = ref('')
 const localConfig = reactive<ConfigMap>({})
 const search = ref('')
 
@@ -147,6 +148,7 @@ async function loadConfig() {
     ])
     configDocs.value = docs.data ?? {}
     const data = res.data
+    configEtag.value = res.headers.etag ?? ''
     serverKeys.value = Object.keys(data)
     Object.assign(localConfig, data)
     for (const [k, v] of Object.entries(DEFAULTS)) {
@@ -187,8 +189,9 @@ async function saveConfig() {
     // 后端 PUT /config 绑定 map[string]string：滑杆是 v-model.number，
     // 直接发送会得到 number，请求体在绑定阶段就会 400。统一转字符串。
     const payload: ConfigMap = {}
-    for (const k of serverKeys.value) payload[k] = String(localConfig[k] ?? '')
-    await updateConfig(payload)
+    for (const k of editableKeys.value) payload[k] = String(localConfig[k] ?? '')
+    const response = await updateConfig(payload, configEtag.value)
+    configEtag.value = response.headers.etag ?? configEtag.value
     showSnack('配置已保存')
   } catch (err) {
     console.warn('保存配置失败', err)
@@ -204,6 +207,8 @@ const configDocs = ref<Record<string, string>>({})
 function docOf(key: string): string {
   return configDocs.value[key] ?? ''
 }
+
+const editableKeys = computed(() => serverKeys.value.filter((k) => !HIDE_KEYS.includes(k) && !HIDE_PREFIX.some((p) => k.startsWith(p))))
 
 const normalKeys = computed(() =>
   serverKeys.value.filter((k) => !EXPR_KEYS.includes(k) && !DIST_KEYS.includes(k) && !HIDE_KEYS.includes(k) && !HIDE_PREFIX.some((p) => k.startsWith(p)) && (!search.value || k.includes(search.value) ||
