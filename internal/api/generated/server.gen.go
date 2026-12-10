@@ -504,8 +504,8 @@ type ScoreBreakdown struct {
 
 	// SpeedMultiplier Scales quality: 1.0 neutral, 0 unusable
 	SpeedMultiplier   *float64 `json:"speed_multiplier,omitempty"`
-	ScoreCap         *float64 `json:"score_cap,omitempty"`
-	CapApplied       *bool `json:"cap_applied,omitempty"`
+	ScoreCap          *float64 `json:"score_cap,omitempty"`
+	CapApplied        *bool    `json:"cap_applied,omitempty"`
 	StabilityScore    *float64 `json:"stability_score,omitempty"`
 	WeightedJitterMs  *float64 `json:"weighted_jitter_ms,omitempty"`
 	WeightedLatencyMs *float64 `json:"weighted_latency_ms,omitempty"`
