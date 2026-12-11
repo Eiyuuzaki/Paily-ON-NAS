@@ -107,24 +107,45 @@ func Compute(db *gorm.DB, workerURL string) (health string, alive, total int64, 
 // keeps quota out of node health precisely so a quota blip does not punish
 // healthy nodes.
 func ComputeAccount(db *gorm.DB, accountID uuid.UUID, workerURL string) (health string, alive, total int64, err error) {
-	host := HostOf(workerURL)
-	if host == "" {
-		return "", 0, 0, fmt.Errorf("cfhealth: worker_url has no host")
-	}
-	pattern := LikePattern(host)
-
-	if err = db.Model(&model.Node{}).
-		Where(`archived_at IS NULL AND (server LIKE ? ESCAPE '\' OR raw LIKE ? ESCAPE '\')`, pattern, pattern).
-		Count(&total).Error; err != nil {
-		return "", 0, 0, err
-	}
-	if total == 0 {
-		return Unknown, 0, 0, nil
-	}
-	if err = db.Model(&model.Node{}).
-		Where(`archived_at IS NULL AND alive = true AND (server LIKE ? ESCAPE '\' OR raw LIKE ? ESCAPE '\')`, pattern, pattern).
-		Count(&alive).Error; err != nil {
-		return "", 0, 0, err
+	// Prefer the stored ownership link: a node is attributed by the host it
+	// presents as SNI, which is not always the account's worker_url — a Pages
+	// project serves a different hostname than the workers.dev URL. Matching
+	// worker_url alone reported 0/0 with health "unknown" for an account whose
+	// nodes were all attributed (observed 2026-12-11). The URL match stays as
+	// the fallback for callers that only hold a URL (Compute).
+	if accountID != uuid.Nil {
+		if err = db.Model(&model.Node{}).
+			Where("archived_at IS NULL AND cf_account_id = ?", accountID).
+			Count(&total).Error; err != nil {
+			return "", 0, 0, err
+		}
+		if total == 0 {
+			return Unknown, 0, 0, nil
+		}
+		if err = db.Model(&model.Node{}).
+			Where("archived_at IS NULL AND alive = true AND cf_account_id = ?", accountID).
+			Count(&alive).Error; err != nil {
+			return "", 0, 0, err
+		}
+	} else {
+		host := HostOf(workerURL)
+		if host == "" {
+			return "", 0, 0, fmt.Errorf("cfhealth: worker_url has no host")
+		}
+		pattern := LikePattern(host)
+		if err = db.Model(&model.Node{}).
+			Where(`archived_at IS NULL AND (server LIKE ? ESCAPE '\' OR raw LIKE ? ESCAPE '\')`, pattern, pattern).
+			Count(&total).Error; err != nil {
+			return "", 0, 0, err
+		}
+		if total == 0 {
+			return Unknown, 0, 0, nil
+		}
+		if err = db.Model(&model.Node{}).
+			Where(`archived_at IS NULL AND alive = true AND (server LIKE ? ESCAPE '\' OR raw LIKE ? ESCAPE '\')`, pattern, pattern).
+			Count(&alive).Error; err != nil {
+			return "", 0, 0, err
+		}
 	}
 
 	// Quota first: an exhausted account's nodes are healthy but unfilterable
