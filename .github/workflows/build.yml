@@ -126,6 +126,10 @@ jobs:
             goarm: 7
             suffix: linux-armv7
     steps:
+      # 这个作业原本只 clone 两个外部仓库，没有 checkout 本仓；而 .github/companions.lock
+      # 就在本仓里，漏了这一步会让下面的 `. .github/companions.lock` 直接报 file not found。
+      - uses: actions/checkout@v4
+
       - uses: actions/setup-go@v5
         with:
           go-version: '1.24'
