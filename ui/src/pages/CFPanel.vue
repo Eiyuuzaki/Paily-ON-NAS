@@ -63,7 +63,7 @@ const loading = ref(false)
 const dialogVisible = ref(false)
 const isEditing = ref(false)
 const editingId = ref("")
-const form = reactive({ name: "", role: "backup", worker_url: "", worker_name: "", subdomain: "", uuid: "", note: "" })
+const form = reactive({ name: "", role: "backup", worker_url: "", worker_name: "", subdomain: "", node_hosts: "", uuid: "", note: "" })
 
 const healthColor = (h: string) =>
   h === "ok" ? "success" : h === "degraded" ? "warning" : h === "exhausted" ? "info" : h === "down" ? "error" : "grey"
@@ -88,14 +88,14 @@ async function reloadAll() {
 
 function openCreate() {
   isEditing.value = false
-  Object.assign(form, { name: "", role: "backup", worker_url: "", worker_name: "", subdomain: "", uuid: "", note: "" })
+  Object.assign(form, { name: "", role: "backup", worker_url: "", worker_name: "", subdomain: "", node_hosts: "", uuid: "", note: "" })
   dialogVisible.value = true
 }
 
 function openEdit(a: CFAccount) {
   isEditing.value = true
   editingId.value = a.id
-  Object.assign(form, { name: a.name, role: a.role, worker_url: a.worker_url, worker_name: a.worker_name, subdomain: a.subdomain, uuid: a.uuid, note: a.note })
+  Object.assign(form, { name: a.name, role: a.role, worker_url: a.worker_url, worker_name: a.worker_name, subdomain: a.subdomain, node_hosts: a.node_hosts ?? "", uuid: a.uuid, note: a.note })
   dialogVisible.value = true
 }
 
@@ -521,6 +521,7 @@ onMounted(bootstrap)
           <v-text-field v-model="form.worker_url" label="Worker URL" placeholder="https://xxx.workers.dev" variant="outlined" class="mb-2" />
           <v-text-field v-model="form.worker_name" label="Worker 名称" variant="outlined" class="mb-2" />
           <v-text-field v-model="form.subdomain" label="workers.dev 子域" variant="outlined" class="mb-2" />
+          <v-text-field v-model="form.node_hosts" label="节点主机（逗号分隔）" placeholder="xxx.pages.dev,xxx.workers.dev" variant="outlined" class="mb-2" />
           <v-text-field v-model="form.uuid" label="VLESS UUID" variant="outlined" class="mb-2" />
           <v-text-field v-model="form.note" label="备注" variant="outlined" />
         </v-card-text>

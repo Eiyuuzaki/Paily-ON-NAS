@@ -7,6 +7,7 @@ export interface CFAccount {
   worker_url: string
   worker_name: string
   subdomain: string
+  node_hosts: string
   uuid: string
   repo_url: string
   enabled: boolean
