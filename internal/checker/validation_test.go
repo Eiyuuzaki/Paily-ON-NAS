@@ -9,8 +9,8 @@ import (
 	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
-func uuidOf(s string) openapi_types.UUID {
-	return openapi_types.UUID(uuid.MustParse(s))
+func newNodeID() openapi_types.UUID {
+	return openapi_types.UUID(uuid.New())
 }
 
 // A checker that held results through an outage can say when it measured them;
@@ -92,7 +92,7 @@ func TestBuildCheckRecordsValidates(t *testing.T) {
 
 	results := []api.CheckResult{
 		{ // valid, with client timestamp
-			NodeId:    uuidOf("11111111-1111-1111-1111-111111111111"),
+			NodeId:    newNodeID(),
 			CheckedAt: &measuredAt,
 			Initial:   api.CheckInitialResult{LatencyMs: 120},
 			Deep: &api.CheckDeepResult{
@@ -104,7 +104,7 @@ func TestBuildCheckRecordsValidates(t *testing.T) {
 			Initial: api.CheckInitialResult{LatencyMs: 99},
 		},
 		{ // out-of-range measurements: clamped, not stored raw
-			NodeId:  uuidOf("22222222-2222-2222-2222-222222222222"),
+			NodeId:  newNodeID(),
 			Initial: api.CheckInitialResult{LatencyMs: 10_000_000},
 			Deep: &api.CheckDeepResult{
 				AvgLatencyMs: -20,

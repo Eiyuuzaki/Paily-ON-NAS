@@ -9,8 +9,8 @@ import (
 func validAuth() AuthConfig {
 	return AuthConfig{
 		JWTSecret:     strings.Repeat("k", 32),
-		ServiceSecret: "svc-7d1c9f2a4b",
-		AdminPassword: "adm-3e8b1c07d5",
+		ServiceSecret: strings.Repeat("s", 20),
+		AdminPassword: strings.Repeat("a", 20),
 	}
 }
 
