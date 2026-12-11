@@ -166,7 +166,9 @@ jobs:
           CGO_ENABLED: '0'
         working-directory: check
         run: |
-          go build -trimpath -ldflags="-s -w" \
+          # with_gvisor 是必须的：测活要跑 WARP/WireGuard 节点，靠 gvisor 用户态栈。
+          # 不带这个 tag 编出来的二进制体积小一半，且这类节点会直接测不了。
+          go build -trimpath -tags with_gvisor -ldflags="-s -w" \
             -o ../dist/paily-check-${{ matrix.suffix }} ./cmd/checker
 
       - name: List built files
