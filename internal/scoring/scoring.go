@@ -414,7 +414,13 @@ func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[stri
 	defer s.scoreMu.Unlock()
 	_, capChanged := changed["score_unmeasured_max"]
 	_, gradeChanged := changed["grade_s_min"]
-	if !capChanged && !gradeChanged {
+	_, jitterChanged := changed["score_jitter_aggregate"]
+	// Only these keys actually change the stored score of a measurable node.
+	// The other keys listed in the handler's scoringRefreshKeys are still
+	// accepted there but intentionally do not force a rescore (a full pass over
+	// every alive node is not free); changing one of them requires the explicit
+	// RESCORE_ALL_ON_START switch.
+	if !capChanged && !gradeChanged && !jitterChanged {
 		return 0, nil
 	}
 
@@ -427,7 +433,7 @@ func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[stri
 FROM node_deep_checks d
 JOIN nodes n ON n.id = d.node_id
 WHERE n.archived_at IS NULL AND n.alive AND d.source = 'direct'`
-	if capChanged && !gradeChanged {
+	if capChanged && !gradeChanged && !jitterChanged {
 		query += ` AND NOT EXISTS (
   SELECT 1 FROM node_deep_checks measured
   WHERE measured.node_id = d.node_id
