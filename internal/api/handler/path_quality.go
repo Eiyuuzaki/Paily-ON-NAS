@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/distribution"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
@@ -87,6 +89,19 @@ func coverageConfigInt(db *gorm.DB, key string, def int) int {
 	return v
 }
 
+// coverageConfigFloat reads a float config, falling back to def on any problem.
+func coverageConfigFloat(db *gorm.DB, key string, def float64) float64 {
+	var raw string
+	if err := db.Raw("SELECT value FROM configs WHERE key = ?", key).Scan(&raw).Error; err != nil {
+		return def
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil {
+		return def
+	}
+	return v
+}
+
 // Coverage reports how much of the alive pool carries a data-path verdict.
 //
 // The number that matters is not "how many did this round probe" but "how many
@@ -123,7 +138,20 @@ func (h *PathQualityHandler) Coverage(c *gin.Context) {
 	var resp coverageResponse
 
 	// One pass over the alive pool, joining each node to its newest deep check.
-	const q = `
+	//
+	// "Distributable" mirrors the selector's score rule: nodes in the preferred
+	// regions are not subject to a score floor, everything else must clear
+	// dist_other_min_score. Two things this page does not model are stated
+	// instead of guessed: self-built sources may use a lower floor
+	// (dist_selfbuilt_min_score), and a node without a path verdict may be
+	// admitted by the checker's own rule — both are visible in the neighbouring
+	// columns.
+	common := distribution.CommonRegions()
+	placeholders := make([]string, len(common))
+	for i := range common {
+		placeholders[i] = "?"
+	}
+	q := fmt.Sprintf(`
 WITH latest AS (
     SELECT DISTINCT ON (node_id) node_id, metadata, checked_at
     FROM node_deep_checks
@@ -137,12 +165,19 @@ SELECT
     count(*) FILTER (WHERE NOT jsonb_exists(l.metadata::jsonb, 'path_ok')
         AND n.score * 100 >= ?) AS unverified_high,
     count(*) FILTER (WHERE l.checked_at > now() - interval '24 hours') AS checked_last_24h,
-    count(*) FILTER (WHERE n.score * 100 >= 35 AND coalesce(n.region, '') <> '') AS distributable
+    count(*) FILTER (WHERE coalesce(n.region, '') <> ''
+        AND (upper(n.region) IN (%s) OR n.score * 100 >= ?)) AS distributable
 FROM nodes n
 LEFT JOIN latest l ON l.node_id = n.id
-WHERE n.alive AND n.archived_at IS NULL`
+WHERE n.alive AND n.archived_at IS NULL`, strings.Join(placeholders, ","))
 
 	minScore := coverageConfigInt(h.db, "check_unverified_min_score_pct", 70)
+	// The same knob the distributor applies to non-preferred regions (0.70 by
+	// default). This page used to hardcode 35%, so moving the floor left the
+	// number describing a rule nothing enforced.
+	otherFloor := coverageConfigFloat(h.db, "dist_other_min_score", distribution.DefaultOtherMinScore)
+	otherFloorPct := int(otherFloor*100 + 0.5)
+
 	// Scan into a flat row, not coverageResponse: GORM treats a struct field that
 	// is a slice as a has-many association and fails with "define a valid foreign
 	// key" before the query even runs.
@@ -155,7 +190,13 @@ WHERE n.alive AND n.archived_at IS NULL`
 		CheckedLast24h int64 `gorm:"column:checked_last_24h"`
 		Distributable  int64 `gorm:"column:distributable"`
 	}
-	if err := h.db.WithContext(c.Request.Context()).Raw(q, minScore).Scan(&row).Error; err != nil {
+	args := make([]any, 0, 2+len(common))
+	args = append(args, minScore)
+	for _, r := range common {
+		args = append(args, r)
+	}
+	args = append(args, otherFloorPct)
+	if err := h.db.WithContext(c.Request.Context()).Raw(q, args...).Scan(&row).Error; err != nil {
 		response.InternalError(c, "failed to compute path coverage")
 		return
 	}

@@ -9,6 +9,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/format"
 	"github.com/gin-gonic/gin"
+	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 )
 
@@ -49,13 +50,15 @@ func (h *FormatConfigHandler) Update(c *gin.Context, formatName string) {
 
 	var req api.FormatConfigUpdateRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		log.Warn().Err(err).Str("format", formatName).Msg("format-config: invalid request body")
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
 
 	raw, err := json.Marshal(req.Config)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "marshal config: " + err.Error()})
+		log.Error().Err(err).Str("format", formatName).Msg("format-config: encode failed")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encode format config"})
 		return
 	}
 
@@ -66,7 +69,8 @@ func (h *FormatConfigHandler) Update(c *gin.Context, formatName string) {
 		UpdatedAt:  now,
 	}
 	if err := h.db.Save(&row).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "save config: " + err.Error()})
+		log.Error().Err(err).Str("format", formatName).Msg("format-config: save failed")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save format config"})
 		return
 	}
 

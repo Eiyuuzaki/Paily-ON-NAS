@@ -7,6 +7,7 @@ import (
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/paging"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	openapi_types "github.com/oapi-codegen/runtime/types"
@@ -112,18 +113,14 @@ func checkRunID(id uuid.UUID) *openapi_types.UUID {
 // handlerNormalise coerces page/limit pointer params to sensible defaults.
 // Default: page=1, limit=20. Max limit=200.
 func handlerNormalise(pagePtr, limitPtr *int) (page, limit int) {
-	page = 1
+	page, limit = 1, paging.DefaultLimit
 	if pagePtr != nil && *pagePtr > 0 {
 		page = *pagePtr
 	}
-	limit = 20
 	if limitPtr != nil && *limitPtr > 0 {
 		limit = *limitPtr
 	}
-	if limit > 200 {
-		limit = 200
-	}
-	return
+	return paging.Normalise(page, limit)
 }
 
 // paginationInfo builds an api.PaginationInfo from raw values.

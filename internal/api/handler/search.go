@@ -1,12 +1,14 @@
 package handler
 
 import (
+	"context"
 	"net/http"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/filter"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/paging"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	openapi_types "github.com/oapi-codegen/runtime/types"
@@ -189,16 +191,16 @@ func (h *SearchHandler) SourceSearch(c *gin.Context) {
 
 // SourceGetNodes handles GET /api/v1/sources/{id}/nodes.
 func (h *SearchHandler) SourceGetNodes(c *gin.Context, id openapi_types.UUID, params api.SourceGetNodesParams) {
-	page, limit := 1, 20
-	if params.Page != nil && *params.Page > 0 {
+	page, limit := 1, paging.DefaultLimit
+	if params.Page != nil {
 		page = *params.Page
 	}
-	if params.Limit != nil && *params.Limit > 0 {
+	if params.Limit != nil {
 		limit = *params.Limit
-		if limit > 200 {
-			limit = 200
-		}
 	}
+	// Clamp through the shared helper: page comes straight from the request, and
+	// a large enough value makes (page-1)*limit overflow into a negative OFFSET.
+	page, limit = paging.Normalise(page, limit)
 
 	sourceID := uuid.UUID(id)
 	// Retired nodes stay in the table only so their hash keeps blocking
@@ -249,19 +251,31 @@ func (h *SearchHandler) SourceGetNodes(c *gin.Context, id openapi_types.UUID, pa
 // loadNodeMaps returns streaming, source ID and initial-latency maps keyed by node UUID string.
 // A non-nil error means the maps are unusable: filters must not run against
 // partial ones, which would look like "no matching nodes".
-func loadNodeMaps(_ interface{ Done() <-chan struct{} }, db *gorm.DB) (streamMap map[string]string, sourceMap map[string][]string, latencyMap map[string]int, err error) {
+func loadNodeMaps(ctx context.Context, db *gorm.DB) (streamMap map[string]string, sourceMap map[string][]string, latencyMap map[string]int, err error) {
 	streamMap = make(map[string]string)
 	sourceMap = make(map[string][]string)
 	latencyMap = make(map[string]int)
 
+	// Latest deep check per node.
+	//
+	// GROUP BY MAX(id) + JOIN, not
+	//   WHERE checked_at = (SELECT MAX(...) WHERE node_id = ...)
+	// The correlated form recomputes the maximum once per row; on the 650k-row
+	// check tables this project measured 5.9s, against ~150ms for the aggregate
+	// form (same note as filter.go, which already uses it).
 	type streamRow struct {
 		NodeID          uuid.UUID `gorm:"column:node_id"`
 		StreamingResult string    `gorm:"column:streaming_result"`
 	}
 	var rows []streamRow
-	if err := db.Model(&model.NodeDeepCheck{}).
-		Select("node_id, streaming_result").
-		Where("checked_at = (SELECT MAX(dc2.checked_at) FROM node_deep_checks dc2 WHERE dc2.node_id = node_deep_checks.node_id)").
+	if err := db.WithContext(ctx).Model(&model.NodeDeepCheck{}).
+		Select("dc.node_id, dc.streaming_result").
+		Joins(`INNER JOIN (
+			SELECT node_id, MAX(id) AS mid
+			FROM node_deep_checks
+			GROUP BY node_id
+		) t ON dc.id = t.mid`).
+		Table("node_deep_checks dc").
 		Scan(&rows).Error; err != nil {
 		return nil, nil, nil, err
 	}
@@ -274,9 +288,14 @@ func loadNodeMaps(_ interface{ Done() <-chan struct{} }, db *gorm.DB) (streamMap
 		LatencyMs int       `gorm:"column:latency_ms"`
 	}
 	var latRows []latRow
-	if err := db.Model(&model.NodeInitialCheck{}).
-		Select("node_id, latency_ms").
-		Where("checked_at = (SELECT MAX(ic2.checked_at) FROM node_initial_checks ic2 WHERE ic2.node_id = node_initial_checks.node_id)").
+	if err := db.WithContext(ctx).Model(&model.NodeInitialCheck{}).
+		Select("ic.node_id, ic.latency_ms").
+		Joins(`INNER JOIN (
+			SELECT node_id, MAX(id) AS mid
+			FROM node_initial_checks
+			GROUP BY node_id
+		) t ON ic.id = t.mid`).
+		Table("node_initial_checks ic").
 		Scan(&latRows).Error; err != nil {
 		return nil, nil, nil, err
 	}
@@ -285,7 +304,7 @@ func loadNodeMaps(_ interface{ Done() <-chan struct{} }, db *gorm.DB) (streamMap
 	}
 
 	var mappings []model.NodeSource
-	if err := db.Find(&mappings).Error; err != nil {
+	if err := db.WithContext(ctx).Select("node_id, source_id").Find(&mappings).Error; err != nil {
 		return nil, nil, nil, err
 	}
 	for _, m := range mappings {

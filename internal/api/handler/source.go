@@ -3,6 +3,7 @@ package handler
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
@@ -269,6 +270,26 @@ func sourceToDetail(s *model.Source, aliveNodeCount *int) api.SourceDetail {
 	}
 }
 
+// sourceContentPreviewLen bounds the snippet a list row carries. The list column
+// shows one line; the editor fetches the full body from /sources/{id}.
+const sourceContentPreviewLen = 160
+
+// previewSourceContent truncates content on a rune boundary and flattens
+// newlines, so a multi-line node list does not become a tall table cell. The
+// full body is never truncated where it is actually edited.
+func previewSourceContent(content string) *string {
+	if content == "" {
+		return nil
+	}
+	flat := strings.ReplaceAll(content, "\r\n", "\n")
+	flat = strings.ReplaceAll(flat, "\n", " ")
+	runes := []rune(flat)
+	if len(runes) > sourceContentPreviewLen {
+		flat = string(runes[:sourceContentPreviewLen]) + "…"
+	}
+	return &flat
+}
+
 func sourceToSummary(s *model.Source, latestFetchNodeCount *int, aliveNodeCount *int) api.SourceSummary {
 	st := api.SourceSummaryStatus(s.Status)
 	tp := api.SourceSummaryType(s.Type)
@@ -281,7 +302,7 @@ func sourceToSummary(s *model.Source, latestFetchNodeCount *int, aliveNodeCount 
 		Id:                   openapi_types.UUID(s.ID),
 		Identifier:           s.Identifier,
 		Info:                 s.Info,
-		Content:              &s.Content,
+		ContentPreview:       previewSourceContent(s.Content),
 		Status:               st,
 		Type:                 tp,
 		IgnoreDead:           &s.IgnoreDead,

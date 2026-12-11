@@ -261,23 +261,57 @@ func createIndexes(db *gorm.DB) error {
 		}
 	}
 	if db.Dialector.Name() == "postgres" {
-		pgIndexes := []string{
-			`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sfh_source_success_only_time
+		type pgIndex struct{ name, ddl string }
+		pgIndexes := []pgIndex{
+			{"idx_sfh_source_success_only_time", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sfh_source_success_only_time
 			     ON source_fetch_histories (source_id, fetched_at DESC)
-			     WHERE success = true`,
-			`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nic_run_tag_node_alive
+			     WHERE success = true`},
+			{"idx_nic_run_tag_node_alive", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nic_run_tag_node_alive
 			     ON node_initial_checks (check_run_id, checker_tag, node_id)
-			     WHERE latency_ms != -1`,
-			`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nic_checked_at_brin
-			     ON node_initial_checks USING BRIN (checked_at)`,
-			`CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ndc_checked_at_brin
-			     ON node_deep_checks USING BRIN (checked_at)`,
+			     WHERE latency_ms != -1`},
+			{"idx_nic_checked_at_brin", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nic_checked_at_brin
+			     ON node_initial_checks USING BRIN (checked_at)`},
+			{"idx_ndc_checked_at_brin", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ndc_checked_at_brin
+			     ON node_deep_checks USING BRIN (checked_at)`},
 		}
-		for _, sql := range pgIndexes {
-			if err := db.Exec(sql).Error; err != nil {
-				return fmt.Errorf("create postgres index: %w", err)
+		for _, idx := range pgIndexes {
+			if err := db.Exec(idx.ddl).Error; err != nil {
+				// A failed or cancelled CONCURRENTLY build leaves the index INVALID,
+				// and IF NOT EXISTS then skips it on every later start — the pool
+				// would run without that index and nothing would say so. Drop it so
+				// the next start rebuilds, and keep serving in the meantime: a
+				// missing performance index must not stop the service from starting.
+				log.Warn().Err(err).Str("index", idx.name).Msg("db: concurrent index build failed; dropping partial index")
+				if dropErr := db.Exec("DROP INDEX CONCURRENTLY IF EXISTS " + idx.name).Error; dropErr != nil {
+					log.Warn().Err(dropErr).Str("index", idx.name).Msg("db: could not drop partial index")
+				}
+				continue
 			}
 		}
+		// A cancelled build can also leave INVALID behind without returning an
+		// error here, so verify instead of assuming. Only names this function
+		// created are ever dropped.
+		ours := make(map[string]struct{}, len(pgIndexes))
+		for _, idx := range pgIndexes {
+			ours[idx.name] = struct{}{}
+		}
+		var invalid []string
+		if err := db.Raw(`SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE NOT i.indisvalid`).Scan(&invalid).Error; err != nil {
+			log.Warn().Err(err).Msg("db: could not verify index validity")
+		} else {
+			for _, name := range invalid {
+				if _, ok := ours[name]; !ok {
+					continue
+				}
+				log.Warn().Str("index", name).Msg("db: index is INVALID; dropping so the next start rebuilds it")
+				if dropErr := db.Exec("DROP INDEX CONCURRENTLY IF EXISTS " + name).Error; dropErr != nil {
+					log.Warn().Err(dropErr).Str("index", name).Msg("db: could not drop invalid index")
+				}
+			}
+		}
+		// Autovacuum tuning needs table ownership. A deployment running as a
+		// non-owner must keep working with PostgreSQL's defaults rather than fail
+		// to start, so these are advisory.
 		pgTableTunings := []string{
 			`ALTER TABLE node_initial_checks SET (
 				autovacuum_vacuum_scale_factor = 0.005,
@@ -292,7 +326,7 @@ func createIndexes(db *gorm.DB) error {
 		}
 		for _, sql := range pgTableTunings {
 			if err := db.Exec(sql).Error; err != nil {
-				return fmt.Errorf("tune postgres table: %w", err)
+				log.Warn().Err(err).Msg("db: autovacuum tuning skipped (needs table ownership)")
 			}
 		}
 	}

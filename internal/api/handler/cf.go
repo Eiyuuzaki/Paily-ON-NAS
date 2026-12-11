@@ -20,6 +20,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cfhealth"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cfquota"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
@@ -315,8 +316,14 @@ func (h *CFHandler) CheckAccount(c *gin.Context) {
 	// 规则本身在 cfhealth 包里：checker 每轮用同一个函数刷新，避免两处口径漂移。
 	health, aliveCnt, totalCnt, err := cfhealth.ComputeAccount(h.db.WithContext(c), row.ID, row.WorkerURL)
 	if err != nil {
-		// 空 worker_url 会让 LIKE 变成 '%%'，把整池节点算到这个号头上。
-		response.BadRequest(c, "worker_url is not configured for this account")
+		// 空 worker_url 会让 LIKE 变成 '%%'，把整池节点算到这个号头上——这是配置问题。
+		// 其余错误来自数据库，必须报 500，否则运维会去改配置而不是查库。
+		if errors.Is(err, cfhealth.ErrNoWorkerHost) {
+			response.BadRequest(c, "worker_url is not configured for this account")
+			return
+		}
+		log.Error().Err(err).Str("account", id.String()).Msg("cf: compute account health failed")
+		response.InternalError(c, "failed to compute account health")
 		return
 	}
 	now := time.Now()
@@ -346,22 +353,36 @@ func (h *CFHandler) Summary(c *gin.Context) {
 		NodeAlive int `json:"node_alive"`
 		NodeTotal int `json:"node_total"`
 	}
+	// One aggregate for the whole fleet instead of two COUNTs per account. The
+	// summary used to issue 2×len(accounts) round-trips and fail the entire page
+	// if any single one errored; ownership follows the stored cf_account_id, the
+	// same link cfhealth uses.
+	type accCount struct {
+		AccountID uuid.UUID `gorm:"column:cf_account_id"`
+		Alive     int64     `gorm:"column:alive"`
+		Total     int64     `gorm:"column:total"`
+	}
+	var counts []accCount
+	if err := h.db.WithContext(c).Raw(`
+SELECT cf_account_id, count(*) FILTER (WHERE alive) AS alive, count(*) AS total
+FROM nodes
+WHERE archived_at IS NULL AND cf_account_id IS NOT NULL
+GROUP BY cf_account_id`).Scan(&counts).Error; err != nil {
+		log.Warn().Err(err).Msg("cf summary: account node counts failed")
+		response.InternalError(c, "failed to count account nodes")
+		return
+	}
+	countByAccount := make(map[uuid.UUID]accCount, len(counts))
+	for _, r := range counts {
+		countByAccount[r.AccountID] = r
+	}
 	infos := make([]accInfo, 0, len(accounts))
 	cfAlive, cfTotal := 0, 0
 	for _, a := range accounts {
-		info := accInfo{CFAccount: a}
-		// Reuse cfhealth so the panel, the check endpoint and the per-cycle
-		// refresh cannot drift apart: counts follow the stored ownership link
-		// (cf_account_id), falling back to the worker_url match only when there
-		// is no account id to match on.
-		_, alive, total, err := cfhealth.ComputeAccount(h.db.WithContext(c), a.ID, a.WorkerURL)
-		if err != nil {
-			log.Warn().Err(err).Str("account", a.Name).Msg("cf summary: account node count failed")
-			response.InternalError(c, "failed to count account nodes")
-			return
-		}
-		info.NodeAlive = int(alive)
-		info.NodeTotal = int(total)
+		// An account with no attributed nodes is absent from the aggregate, which
+		// is the same 0/0 the per-account query reported.
+		cnt := countByAccount[a.ID]
+		info := accInfo{CFAccount: a, NodeAlive: int(cnt.Alive), NodeTotal: int(cnt.Total)}
 		cfAlive += info.NodeAlive
 		cfTotal += info.NodeTotal
 		infos = append(infos, info)
@@ -411,12 +432,24 @@ func (h *CFHandler) Summary(c *gin.Context) {
 		response.InternalError(c, "failed to aggregate egress regions")
 		return
 	}
+	// Disabled accounts serve nothing, so they must not inflate the pool's
+	// quota: the probes_today counter below is pool-wide.
+	enabledAccounts := 0
+	for _, a := range accounts {
+		if a.Enabled {
+			enabledAccounts++
+		}
+	}
 	response.OK(c, gin.H{
-		"accounts":          infos,
-		"cf_alive":          cfAlive,
-		"cf_total":          cfTotal,
-		"probes_today":      probes,
-		"quota_daily":       100000,
+		"accounts":     infos,
+		"cf_alive":     cfAlive,
+		"cf_total":     cfTotal,
+		"probes_today": probes,
+		"quota_daily":  100000,
+		// probes_today is counted across the whole CF pool, so its denominator
+		// has to be the pool's quota. Reporting one account's 100k made a
+		// two-account panel show double the real share.
+		"quota_total":       100000 * enabledAccounts,
 		"quota_reset_hours": math.Round(hoursLeft*10) / 10,
 		"ech_enabled":       ech == "1",
 		"egress_regions":    regions,
@@ -499,7 +532,8 @@ func (h *CFHandler) SetToken(c *gin.Context) {
 		return
 	}
 	if err := writeTokenFile(id, body.Token); err != nil {
-		response.InternalError(c, "write token file failed: "+err.Error())
+		log.Error().Err(err).Str("account", id.String()).Msg("cf: write token file failed")
+		response.InternalError(c, "failed to store account token")
 		return
 	}
 	note := acc.Note
@@ -512,7 +546,8 @@ func (h *CFHandler) SetToken(c *gin.Context) {
 		note += "has_token=true"
 	}
 	if err := h.db.WithContext(c).Model(&acc).Update("note", note).Error; err != nil {
-		response.InternalError(c, err.Error())
+		log.Error().Err(err).Str("account", id.String()).Msg("cf: update account note failed")
+		response.InternalError(c, "failed to record token state")
 		return
 	}
 	response.OK(c, gin.H{"account_id": id.String(), "has_token": true})
@@ -592,13 +627,24 @@ func (h *CFHandler) SelfCheck(c *gin.Context) {
 		}
 		return res
 	}
+	// Each probe owns its channel slot and always publishes a result, so a panic
+	// inside one of them (recorded by safe.Go) cannot leave this handler waiting
+	// on a value that never arrives.
+	probe := func(ch chan checkResult, name, target string, useProxy bool) {
+		safe.Go("cf-selfcheck-"+name, func() {
+			res := checkResult{Name: name, Detail: "probe aborted"}
+			defer func() { ch <- res }()
+			res = do(name, target, useProxy)
+		})
+	}
 	r1 := make(chan checkResult, 1)
 	r2 := make(chan checkResult, 1)
-	r3 := make(chan checkResult, 1)
-	go func() { r1 <- do("direct_cn", "https://www.cloudflare.com/cdn-cgi/trace", false) }()
-	go func() { r2 <- do("direct_cf", "https://www.cloudflare.com/cdn-cgi/trace", false) }()
-	go func() { r3 <- do("proxied", "https://www.cloudflare.com/cdn-cgi/trace", true) }()
-	results := []checkResult{<-r1, <-r2, <-r3}
+	// Two probes, not three: the former "direct_cn" row requested the same URL
+	// over the same non-proxied path as "direct_cf", so the two rows could only
+	// ever agree — it looked like an independent measurement and was not one.
+	probe(r1, "direct_cf", "https://www.cloudflare.com/cdn-cgi/trace", false)
+	probe(r2, "proxied", "https://www.cloudflare.com/cdn-cgi/trace", true)
+	results := []checkResult{<-r1, <-r2}
 	response.OK(c, gin.H{"results": results, "checked_at": time.Now()})
 }
 
@@ -646,7 +692,8 @@ func (h *CFHandler) AccountUsage(c *gin.Context) {
 			response.NotFound(c, "token not configured for this account")
 			return
 		}
-		response.InternalError(c, err.Error())
+		log.Error().Err(err).Str("account", id.String()).Msg("cf: account usage failed")
+		response.InternalError(c, "failed to read account usage")
 		return
 	}
 	response.OK(c, payload)
@@ -883,7 +930,7 @@ func releaseRecoveredNodes(ctx context.Context, db *gorm.DB, ids []uuid.UUID) er
 }
 
 func StartUsageRefresher(ctx context.Context, db *gorm.DB, interval time.Duration, rebuild RebuildTrigger) {
-	go func() {
+	safe.Go("cf-usage-refresher", func() {
 		h := &CFHandler{db: db}
 		refresh := func() {
 			var ids []uuid.UUID
@@ -947,5 +994,5 @@ func StartUsageRefresher(ctx context.Context, db *gorm.DB, interval time.Duratio
 				refresh()
 			}
 		}
-	}()
+	})
 }

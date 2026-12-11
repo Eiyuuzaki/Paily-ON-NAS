@@ -179,7 +179,8 @@ func (h *ExtAccessHandler) SetToken(c *gin.Context) {
 		return
 	}
 	if err := h.mgr.Set(tok); err != nil {
-		response.InternalError(c, "failed to store token: "+err.Error())
+		log.Error().Err(err).Msg("extaccess: store subscribe token failed")
+		response.InternalError(c, "failed to store token")
 		return
 	}
 	response.OK(c, gin.H{"token": tok})
@@ -189,12 +190,14 @@ func (h *ExtAccessHandler) SetToken(c *gin.Context) {
 func (h *ExtAccessHandler) RotateToken(c *gin.Context) {
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
-		response.InternalError(c, "rand failed: "+err.Error())
+		log.Error().Err(err).Msg("extaccess: token generation failed")
+		response.InternalError(c, "failed to generate token")
 		return
 	}
 	tok := base64.RawURLEncoding.EncodeToString(buf)
 	if err := h.mgr.Set(tok); err != nil {
-		response.InternalError(c, "failed to store token: "+err.Error())
+		log.Error().Err(err).Msg("extaccess: store rotated token failed")
+		response.InternalError(c, "failed to store token")
 		return
 	}
 	response.OK(c, gin.H{"token": tok})
@@ -280,7 +283,8 @@ func (h *ExtAccessHandler) SetHost(c *gin.Context) {
 	}
 	if err := h.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
 		extAccessHostKey, host).Error; err != nil {
-		response.InternalError(c, "failed to store host: "+err.Error())
+		log.Error().Err(err).Str("host", host).Msg("extaccess: store public host failed")
+		response.InternalError(c, "failed to store host")
 		return
 	}
 	response.OK(c, gin.H{"public_host": host})

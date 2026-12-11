@@ -3,6 +3,7 @@ package response
 import (
 	"net/http"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/paging"
 	"github.com/gin-gonic/gin"
 )
 
@@ -85,7 +86,7 @@ func NotImplemented(c *gin.Context) {
 // negative index, and callers slice with it: matched[start:end] with a negative
 // start panics, which the recovery middleware turns into a 500 the caller can
 // trigger on demand.
-const MaxPage = 1_000_000
+const MaxPage = paging.MaxPage
 
 // ParsePage extracts and validates page/limit query params.
 // Defaults: page=1, limit=20. Max limit=200, max page=MaxPage.
@@ -102,13 +103,7 @@ func ParsePage(c *gin.Context) (page, limit int) {
 			limit = n
 		}
 	}
-	if limit > 200 {
-		limit = 200
-	}
-	if page > MaxPage {
-		page = MaxPage
-	}
-	return page, limit
+	return paging.Normalise(page, limit)
 }
 
 func parseInt(s string) int {

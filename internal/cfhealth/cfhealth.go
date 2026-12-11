@@ -14,7 +14,7 @@ package cfhealth
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +25,12 @@ import (
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 )
+
+// ErrNoWorkerHost means the account has neither an ownership link nor a usable
+// worker_url, so its nodes cannot be identified at all. Callers must report it
+// as a configuration problem (400), not as a server fault: every other error
+// from ComputeAccount is a database failure.
+var ErrNoWorkerHost = errors.New("cfhealth: worker_url has no host")
 
 // Account health values stored in cf_accounts.health.
 //
@@ -130,7 +136,7 @@ func ComputeAccount(db *gorm.DB, accountID uuid.UUID, workerURL string) (health 
 	} else {
 		host := HostOf(workerURL)
 		if host == "" {
-			return "", 0, 0, fmt.Errorf("cfhealth: worker_url has no host")
+			return "", 0, 0, ErrNoWorkerHost
 		}
 		pattern := LikePattern(host)
 		if err = db.Model(&model.Node{}).
