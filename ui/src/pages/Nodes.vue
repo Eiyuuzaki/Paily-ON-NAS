@@ -11,6 +11,10 @@ import { getCheckers } from '../api/checkers'
 import type { NodeSummary, NodeListResponse } from '../types/api'
 import { formatLatency } from '../utils/format'
 import { copyText } from '../utils/clipboard'
+import { errMsg } from '../utils/error'
+import { useOneShot } from '../utils/oneShot'
+
+const oneShot = useOneShot()
 
 // ── state ──────────────────────────────────────────────────────────────
 const tableData = ref<NodeSummary[]>([])
@@ -51,16 +55,10 @@ function openSourceDrawer(id: string) {
   sourceDrawerVisible.value = true
 }
 
-function errMsg(e: unknown): string {
-  // API failures arrive as {"error": "..."}; reading only "message" threw that
-  // reason away and left "AxiosError: Request failed with status code 400".
-  const anyE = e as { response?: { data?: { error?: string; message?: string } } }
-  return anyE?.response?.data?.error || anyE?.response?.data?.message || String(e)
-}
 
 function snack(text: string) {
   snake.value = text
-  setTimeout(() => (snake.value = null), 1800)
+  oneShot(() => (snake.value = null), 1800)
 }
 
 // ── fetch ──────────────────────────────────────────────────────────────

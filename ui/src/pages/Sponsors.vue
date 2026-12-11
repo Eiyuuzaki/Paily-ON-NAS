@@ -5,6 +5,10 @@ import StatusTag from '../components/StatusTag.vue'
 import { getSponsors, createSponsor, updateSponsor, deleteSponsor } from '../api/sponsors'
 import { previewFilter } from '../api/filter'
 import type { SponsorSummary, NodeSummary } from '../types/api'
+import { errMsg } from '../utils/error'
+import { useOneShot } from '../utils/oneShot'
+
+const oneShot = useOneShot()
 
 // ── list ─────────────────────────────────────────────────────────────────
 const tableData = ref<SponsorSummary[]>([])
@@ -16,17 +20,11 @@ const pageOptions = [20, 50, 100]
 const snack = ref<string | null>(null)
 const snackColor = ref('success')
 
-function errMsg(e: unknown): string {
-  // API failures arrive as {"error": "..."}; reading only "message" threw that
-  // reason away and left "AxiosError: Request failed with status code 400".
-  const anyE = e as { response?: { data?: { error?: string; message?: string } } }
-  return anyE?.response?.data?.error || anyE?.response?.data?.message || String(e)
-}
 
 function notify(text: string, color = 'success') {
   snack.value = text
   snackColor.value = color
-  setTimeout(() => (snack.value = null), 2000)
+  oneShot(() => (snack.value = null), 2000)
 }
 
 // ── form shared ───────────────────────────────────────────────────────────

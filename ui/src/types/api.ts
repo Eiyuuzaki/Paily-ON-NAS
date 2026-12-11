@@ -30,6 +30,8 @@ export interface SourceSummary {
     info: string
     status: SourceStatus
     ignore_dead?: boolean
+    // 列表只返回截断预览；完整正文见 SourceDetail（GET /sources/{id}）。
+    content_preview?: string
     content?: string
     latest_fetch_node_count?: number
     alive_node_count?: number

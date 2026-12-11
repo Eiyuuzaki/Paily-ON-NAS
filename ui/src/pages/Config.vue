@@ -3,6 +3,9 @@ import { ref, reactive, computed, onMounted } from 'vue'
 import ExprEditor from '../components/ExprEditor.vue'
 import { getConfig, getConfigDocs, updateConfig } from '../api/config'
 import type { ConfigMap } from '../types/api'
+import { useOneShot } from '../utils/oneShot'
+
+const oneShot = useOneShot()
 
 // Keys with friendly labels; all others rendered generically
 const KEY_LABELS: Record<string, string> = {
@@ -135,7 +138,7 @@ const DEFAULTS: Record<string, string> = {
 function showSnack(text: string, color = 'success') {
   snack.value = text
   snackColor.value = color
-  setTimeout(() => (snack.value = null), 2000)
+  oneShot(() => (snack.value = null), 2000)
 }
 
 async function loadConfig() {
@@ -144,7 +147,11 @@ async function loadConfig() {
     // 说明与值并行加载：说明失败不应挡住配置页本身。
     const [res, docs] = await Promise.all([
       getConfig(),
-      getConfigDocs().catch(() => ({ data: {} })),
+      // 说明文档失败不挡配置页，但不能吞得毫无痕迹：真实错误进 console。
+      getConfigDocs().catch((e) => {
+        console.warn('[Config] config docs failed', e)
+        return { data: {} }
+      }),
     ])
     configDocs.value = docs.data ?? {}
     const data = res.data

@@ -2,6 +2,10 @@
 import { ref, reactive, onMounted, computed } from 'vue'
 import { getCFStatus, activateCF, deactivateCF, getCFAccounts, createCFAccount, updateCFAccount, deleteCFAccount, checkCFAccount, getCFSummary, setCFToken, getAccountUsage, type CFAccount, type CFSummary } from '../api/cf'
 import { getExtAccess } from '../api/extaccess'
+import { errMsg } from '../utils/error'
+import { useOneShot } from '../utils/oneShot'
+
+const oneShot = useOneShot()
 
 // ── activation ───────────────────────────────────────────────────────
 const activated = ref<boolean | null>(null) // null = loading
@@ -14,7 +18,7 @@ const snackColor = ref("success")
 function notify(text: string, color = "success") {
   snack.value = text
   snackColor.value = color
-  setTimeout(() => (snack.value = null), 2500)
+  oneShot(() => (snack.value = null), 2500)
 }
 
 async function loadStatus() {
@@ -48,14 +52,6 @@ async function deactivate() {
   }
 }
 
-function errMsg(e: unknown): string {
-  // The API always reports failures as {"error": "..."} (see response.BadRequest
-  // & friends). Reading "message" here yielded undefined for every error, so the
-  // panel showed "AxiosError: Request failed with status code 400" and threw
-  // away the reason the server actually gave.
-  const anyE = e as { response?: { data?: { error?: string; message?: string } } }
-  return anyE?.response?.data?.error || anyE?.response?.data?.message || String(e)
-}
 
 // ── accounts ─────────────────────────────────────────────────────────
 const accounts = ref<CFAccount[]>([])
@@ -160,26 +156,53 @@ const mergedAccounts = computed(() => {
   return accounts.value.map((a) => ({ ...a, ...(byId.get(a.id) ?? {}) }))
 })
 
-const quotaPct = computed(() => {
-  if (!summary.value) return 0
-  return Math.min(100, Math.round((summary.value.probes_today / summary.value.quota_daily) * 100))
-})
-const quotaColor = computed(() => (quotaPct.value >= 90 ? 'error' : quotaPct.value >= 70 ? 'warning' : 'success'))
-
-// 真实用量：优先取主力号，否则第一个有数据的号
-const realUsage = computed(() => {
-  const main = accounts.value.find(a => a.role === 'main')
-  if (main && usageMap.value[main.id] >= 0) return { id: main.id, name: main.name, total: usageMap.value[main.id] }
-  for (const a of accounts.value) {
-    if (usageMap.value[a.id] >= 0) return { id: a.id, name: a.name, total: usageMap.value[a.id] }
-  }
-  return null
-})
 // 每号配额取自接口，而不是写死 100k。两个数字目前相同，所以写死时看不出问题；
 // 一旦后端调配额，比例与轴标会一起错，而且不会有任何报错。
 const quotaDaily = computed(() => summary.value?.quota_daily ?? 100000)
-const quotaK = computed(() => quotaDaily.value / 1000)
-const realUsagePct = computed(() => realUsage.value ? Math.min(100, Math.round(realUsage.value.total / quotaDaily.value * 1000) / 10) : 0)
+// probes_today 是全池统计（所有 CF 节点今天的初筛次数），分母必须是全池额度：
+// 账号数 × 单号额度。用单号额度当分母时，两个号的面板会显示成两倍的占比。
+// 老后端没有 quota_total 时退回单号额度，至少不会除零。
+const quotaTotal = computed(() => {
+  const total = summary.value?.quota_total ?? 0
+  return total > 0 ? total : quotaDaily.value
+})
+const quotaTotalK = computed(() => quotaTotal.value / 1000)
+
+// 全池真实用量 = Σ 每号 analytics 用量（只计启用且读到的号）。
+//
+// 探针也是经过 Worker 的请求，本来就会被配额计数——它是用量的子集，不是
+// 第二个独立指标。所以两者画在同一根条上：底色段是全池用量，斜纹叠加段是
+// 其中属于我们自己的探针部分。并排两根条会让人误以为可以相加。
+const poolUsage = computed(() => {
+  let sum = 0
+  let known = 0
+  let enabled = 0
+  for (const a of accounts.value) {
+    if (!a.enabled) continue
+    enabled++
+    const v = usageMap.value[a.id]
+    if (v !== undefined && v >= 0) {
+      sum += v
+      known++
+    }
+  }
+  return { sum, known, enabled, partial: known < enabled }
+})
+const haveUsage = computed(() => poolUsage.value.known > 0)
+const poolUsagePct = computed(() => Math.min(100, (poolUsage.value.sum / quotaTotal.value) * 100))
+const probeSharePct = computed(() =>
+  Math.min(100, ((summary.value?.probes_today ?? 0) / quotaTotal.value) * 100),
+)
+// 探针段永远不超过用量段：analytics 有延迟（或某个号没读到）时会短暂出现
+// 探针多于已统计用量，夹住即可，不额外解释。
+const probeOnBarPct = computed(() => Math.min(poolUsagePct.value, probeSharePct.value))
+// 没有任何 analytics 数据时退回「探针 / 全池额度」，条上只画一段。
+const barUsagePct = computed(() => (haveUsage.value ? poolUsagePct.value : probeSharePct.value))
+const barProbePct = computed(() => (haveUsage.value ? probeOnBarPct.value : 0))
+const barTone = computed(() => {
+  const p = barUsagePct.value
+  return p >= 90 ? 'error' : p >= 70 ? 'warning' : 'success'
+})
 const resetText = computed(() => {
   if (!summary.value) return ''
   const h = summary.value.quota_reset_hours
@@ -274,12 +297,9 @@ async function saveToken() {
 }
 const remainingQuota = computed(() => {
   if (!summary.value) return null
-  return Math.max(0, summary.value.quota_daily - summary.value.probes_today)
-})
-
-const probePctOfQuota = computed(() => {
-  if (!summary.value) return '0'
-  return ((summary.value.probes_today / summary.value.quota_daily) * 100).toFixed(1)
+  // 有 analytics 就用真实用量算剩余；没有时退回探针数，并已在条上标明口径。
+  const used = haveUsage.value ? poolUsage.value.sum : (summary.value.probes_today ?? 0)
+  return Math.max(0, quotaTotal.value - used)
 })
 
 async function checkAll() {
@@ -410,15 +430,26 @@ onMounted(bootstrap)
           <span class="text-subtitle-2 font-weight-medium">配额</span>
           <v-spacer />
           <span class="text-body-2 text-medium-emphasis">
-            <template v-if="realUsage">
-              <b>{{ realUsage.name }}</b> {{ realUsage.total.toLocaleString() }} / {{ quotaK }}k（{{ realUsagePct }}%）· {{ resetText }}后重置
+            <template v-if="haveUsage">
+              <b>全池</b> {{ poolUsage.sum.toLocaleString() }}{{ poolUsage.partial ? '+' : '' }} / {{ quotaTotalK }}k（{{ poolUsagePct.toFixed(1) }}%）
+              · 其中探针 {{ summary?.probes_today?.toLocaleString() ?? 0 }}（斜纹段 {{ probeSharePct.toFixed(1) }}%）
             </template>
             <template v-else>
-              {{ summary?.probes_today?.toLocaleString() ?? 0 }} / {{ quotaK }}k（{{ probePctOfQuota }}%）
+              <b>全池探针</b> {{ summary?.probes_today?.toLocaleString() ?? 0 }} / {{ quotaTotalK }}k（{{ probeSharePct.toFixed(1) }}%）
             </template>
+            · {{ resetText }}后重置
           </span>
         </div>
-        <v-progress-linear :model-value="realUsage ? realUsagePct : quotaPct" :color="realUsage ? (realUsagePct >= 90 ? 'error' : realUsagePct >= 70 ? 'warning' : 'success') : quotaColor" height="8" rounded />
+        <!-- 一根条两个量：底色段=全池真实用量，斜纹叠加段=其中属于我们的探针。
+             探针本身也经过 Worker、会被配额计数，所以是子集而非并列指标。 -->
+        <div
+          class="quota-track"
+          role="img"
+          :aria-label="`全池额度 ${quotaTotalK}k，已用 ${barUsagePct.toFixed(1)}%，其中探针 ${probeSharePct.toFixed(1)}%`"
+        >
+          <div class="quota-seg quota-seg--usage" :class="`tone-${barTone}`" :style="{ width: barUsagePct + '%' }" />
+          <div v-if="barProbePct > 0" class="quota-seg quota-seg--probe" :style="{ width: barProbePct + '%' }" />
+        </div>
       </div>
 
       <!-- 号池（核心操作区）-->
@@ -620,6 +651,34 @@ onMounted(bootstrap)
   min-width: 160px;
 }
 .stat-cell:first-child { padding-left: 0; }
+/* 额度条：底色段是全池真实用量，斜纹叠加段是其中属于我们自己的探针。
+   两段同一起点、同一分母，所以「探针是用量的子集」在视觉上就是叠加关系。 */
+.quota-track {
+  position: relative;
+  height: 8px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: rgba(var(--v-theme-on-surface), 0.12);
+}
+.quota-seg {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  border-radius: 4px;
+  transition: width 0.3s ease;
+}
+.quota-seg--usage.tone-success { background: rgb(var(--v-theme-success)); }
+.quota-seg--usage.tone-warning { background: rgb(var(--v-theme-warning)); }
+.quota-seg--usage.tone-error { background: rgb(var(--v-theme-error)); }
+/* 探针段用斜纹而不是实心深色：用量很低时，实心深色会让整段变成「深色块」，
+   看起来像没用量；斜纹能透出底下的用量颜色，读作「其中一部分」。 */
+.quota-seg--probe {
+  background-image: repeating-linear-gradient(
+    135deg,
+    rgba(var(--v-theme-on-surface), 0.6) 0 2px,
+    transparent 2px 5px
+  );
+}
 .cf-table :deep(th) {
   font-weight: 500;
   color: rgb(var(--v-theme-on-surface-variant));

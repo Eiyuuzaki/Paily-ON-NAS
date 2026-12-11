@@ -17,6 +17,10 @@ import {
   type HealthTrendResponse,
 } from '../api/observability'
 import type { EChartsOption } from 'echarts'
+import { errMsg } from '../utils/error'
+import { useOneShot } from '../utils/oneShot'
+
+const oneShot = useOneShot()
 const ObservabilityChart = defineAsyncComponent(() => import('../components/ObservabilityChart.vue'))
 
 // 宽屏用 dialog 承载接入指引（避免展开面板把同 grid 行的卡片拉长），
@@ -57,9 +61,11 @@ const trafficError = ref('')
 const obsError = ref('')
 // axios 的 e.message 只是 "Request failed with status code NNN"，后端真正的原因在
 // response.data.error；和其他页面的 errMsg() 取法一致。
-function errMsg(e: unknown): string {
-  const anyE = e as { response?: { data?: { error?: string; message?: string } } }
-  return anyE?.response?.data?.error || anyE?.response?.data?.message || String(e)
+
+// The layout owns the snackbar; pages raise events into it (same contract the
+// other pages use). Needed here because three loads used to fail silently.
+function notify(text: string, color: 'error' | 'success' = 'success') {
+  window.dispatchEvent(new CustomEvent('paily-notify', { detail: { text, color } }))
 }
 const copiedKey = ref<string | null>(null)
 
@@ -169,7 +175,7 @@ async function copyUrl(key: string, url: string) {
   const ok = await copyText(url)
   if (ok) {
     copiedKey.value = key
-    setTimeout(() => (copiedKey.value = null), 1600)
+    oneShot(() => (copiedKey.value = null), 1600)
   }
 }
 
@@ -191,6 +197,13 @@ async function fetchStats() {
     stats.value.aliveNodes = res.data.alive_nodes
     stats.value.totalSources = res.data.total_sources
     stats.value.deadSources = res.data.dead_sources
+  } catch (e) {
+    // Without this the cards stayed at "—" and the failure was an unhandled
+    // rejection: the page looked like an empty database, not a failed read.
+    if (mySeq === statsSeq) {
+      console.warn('[Dashboard] stats failed', e)
+      notify('概览统计加载失败：' + errMsg(e), 'error')
+    }
   } finally {
     if (mySeq === statsSeq) loading.value = false
   }
@@ -332,7 +345,7 @@ async function fetchCoverage() {
     coverage.value = res.data
   } catch (e) {
     // 保留真实错误，便于定位（按项目约定 catch 里不能静默）
-    coverageError.value = e instanceof Error ? e.message : String(e)
+    coverageError.value = errMsg(e)
   }
 }
 

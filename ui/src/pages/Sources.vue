@@ -4,10 +4,14 @@ import StatusTag from '../components/StatusTag.vue'
 import ExprEditor from '../components/ExprEditor.vue'
 import SourceDetailDrawer from '../components/SourceDetailDrawer.vue'
 import NodeDetailDrawer from '../components/NodeDetailDrawer.vue'
-import { getSources, createSource, updateSource, deleteSource, searchSources, ignoreDeadSource } from '../api/sources'
+import { getSources, getSource, createSource, updateSource, deleteSource, searchSources, ignoreDeadSource } from '../api/sources'
 import type { SourceSummary, SourceType, SourceStatus } from '../types/api'
 import { formatBytes, formatUnixDate } from '../utils/format'
 import { copyText } from '../utils/clipboard'
+import { errMsg } from '../utils/error'
+import { useOneShot } from '../utils/oneShot'
+
+const oneShot = useOneShot()
 
 // ── list state ──────────────────────────────────────────────────────────
 const tableData = ref<SourceSummary[]>([])
@@ -42,16 +46,10 @@ function openNodeDrawer(id: string) {
   nodeDrawerVisible.value = true
 }
 
-function errMsg(e: unknown): string {
-  // API failures arrive as {"error": "..."}; reading only "message" threw that
-  // reason away and left "AxiosError: Request failed with status code 400".
-  const anyE = e as { response?: { data?: { error?: string; message?: string } } }
-  return anyE?.response?.data?.error || anyE?.response?.data?.message || String(e)
-}
 
 function snack(text: string) {
   snake.value = text
-  setTimeout(() => (snake.value = null), 1800)
+  oneShot(() => (snake.value = null), 1800)
 }
 
 // ── create dialog ───────────────────────────────────────────────────────
@@ -135,9 +133,11 @@ async function changePriority(row: SourceSummary, val: number) {
   try {
     await updateSource(row.id, { priority: val })
     snack(`优先级已改为 ${val}`)
-  } catch {
+  } catch (e) {
     row.priority = prev
-    snack('修改失败')
+    // The response interceptor already surfaces the backend's reason
+    // (paily-api-error → snackbar); a second generic "修改失败" only hid it.
+    console.warn('[Sources] priority change failed', e)
   }
 }
 
@@ -224,14 +224,24 @@ async function submitCreate() {
 }
 
 // ── edit ──────────────────────────────────────────────────────────────────
-function openEdit(row: SourceSummary) {
+async function openEdit(row: SourceSummary) {
   editingId.value = row.id
   editForm.identifier = row.identifier
   editForm.info = row.info
   editForm.type = row.type
-  editForm.content = row.content || ''
+  editForm.content = ''
   editForm.priority = row.priority ?? 0
   editDialogVisible.value = true
+  // 列表只带 content_preview（截断），编辑必须回填全文：先取详情再打开输入。
+  // 直接拿预览当正文保存会把整份订阅截断写回库里。
+  try {
+    const res = await getSource(row.id)
+    editForm.content = res.data.content ?? ''
+  } catch (e) {
+    console.warn('[Sources] load detail for edit failed', e)
+    snack('读取来源内容失败，未打开编辑')
+    editDialogVisible.value = false
+  }
 }
 
 async function submitEdit() {
@@ -443,7 +453,7 @@ onMounted(fetchSources)
 
         <template #item.content="{ item }">
           <span v-if="item.type === 'node'" class="text-caption text-disabled">结构化节点</span>
-          <span v-else class="text-caption mono content-cell">{{ formatContent(item.content) }}</span>
+          <span v-else class="text-caption mono content-cell">{{ formatContent(item.content_preview) }}</span>
         </template>
 
         <template #item.node_count="{ item }">

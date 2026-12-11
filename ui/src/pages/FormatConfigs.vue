@@ -5,6 +5,9 @@ import type { FormatName } from '../api/formatConfigs'
 import { getExtAccess } from '../api/extaccess'
 import ExtAccessCard from '../components/ExtAccessCard.vue'
 import { copyText } from '../utils/clipboard'
+import { useOneShot } from '../utils/oneShot'
+
+const oneShot = useOneShot()
 
 // 未注入 VITE_API_BASE 时按当前访问地址推导，显示完整链接而不是相对路径
 // The port comes from the core, which reports the one it actually listens on.
@@ -69,7 +72,7 @@ const tabs = reactive<Record<FormatName, TabState>>({
 function notify(text: string, color = 'success') {
   snack.value = text
   snackColor.value = color
-  setTimeout(() => (snack.value = null), 2000)
+  oneShot(() => (snack.value = null), 2000)
 }
 
 async function loadTab(fmt: FormatName) {
@@ -107,7 +110,7 @@ async function copyUrl(fmt: FormatName, url: string) {
   const ok = await copyText(url)
   if (ok) {
     copied.value = fmt
-    setTimeout(() => (copied.value = null), 1600)
+    oneShot(() => (copied.value = null), 1600)
   } else {
     notify('复制失败', 'error')
   }

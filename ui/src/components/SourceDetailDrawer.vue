@@ -5,6 +5,10 @@ import { getSource, getSourceNodes, updateSource, deleteSource, ignoreDeadSource
 import StatusTag from './StatusTag.vue'
 import type { FetchLogEntry, NodeSummary, SourceDetail, SourceUpdateRequest } from '../types/api'
 import { formatBytes, formatUnixDate, formatDate } from '../utils/format'
+import { errMsg } from '../utils/error'
+import { useOneShot } from '../utils/oneShot'
+
+const oneShot = useOneShot()
 
 const props = defineProps<{ sourceId: string; modelValue: boolean }>()
 const emit = defineEmits<{
@@ -17,17 +21,11 @@ const activeTab = ref('info')
 const snack = ref<string | null>(null)
 const snackColor = ref('success')
 
-function errMsg(e: unknown): string {
-  // API failures arrive as {"error": "..."}; reading only "message" threw that
-  // reason away and left "AxiosError: Request failed with status code 400".
-  const anyE = e as { response?: { data?: { error?: string; message?: string } } }
-  return anyE?.response?.data?.error || anyE?.response?.data?.message || String(e)
-}
 
 function notify(text: string, color = 'success') {
   snack.value = text
   snackColor.value = color
-  setTimeout(() => (snack.value = null), 2000)
+  oneShot(() => (snack.value = null), 2000)
 }
 
 const detail = ref<SourceDetail | null>(null)

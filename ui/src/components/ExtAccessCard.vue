@@ -10,6 +10,10 @@ import {
   type ExtTestResult,
 } from '../api/extaccess'
 import { copyText } from '../utils/clipboard'
+import { errMsg } from '../utils/error'
+import { useOneShot } from '../utils/oneShot'
+
+const oneShot = useOneShot()
 
 const info = ref<ExtAccessInfo | null>(null)
 const showToken = ref(false)
@@ -30,12 +34,6 @@ const mode = ref<'public' | 'lan'>('public')
 const loadError = ref('')
 const testError = ref('')
 
-function errText(e: unknown): string {
-  // The API reports failures as {"error": "..."}; falling back to String(e) keeps
-  // network errors readable when there is no response body at all.
-  const anyE = e as { response?: { data?: { error?: string; message?: string } } }
-  return anyE?.response?.data?.error || anyE?.response?.data?.message || String(e)
-}
 
 // Do not hardcode the NAS address here: this file is committed, and a LAN IP in a
 // public source tree is an internal detail that does not belong in it. In a
@@ -67,7 +65,7 @@ async function load() {
   } catch (e) {
     // Without this the card rendered empty inputs, which reads as "never
     // configured" rather than "the read failed".
-    loadError.value = errText(e)
+    loadError.value = errMsg(e)
     console.warn('[ExtAccessCard] load failed', e)
   }
 }
@@ -83,7 +81,10 @@ async function saveToken() {
     await setExtToken(tok)
     await load()
   } catch (e) {
+    // Saving used to fail silently: the input kept the old value and nothing
+    // said why, which reads as "saved but not applied".
     console.warn('[ExtAccessCard] saveToken', e)
+    window.dispatchEvent(new CustomEvent('paily-notify', { detail: { text: '保存令牌失败：' + errMsg(e), color: 'error' } }))
   } finally {
     saving.value = false
   }
@@ -97,6 +98,7 @@ async function doRotate() {
     tokenDraft.value = info.value?.token ?? ''
   } catch (e) {
     console.warn('[ExtAccessCard] rotate', e)
+    window.dispatchEvent(new CustomEvent('paily-notify', { detail: { text: '生成令牌失败：' + errMsg(e), color: 'error' } }))
   } finally {
     saving.value = false
   }
@@ -125,7 +127,7 @@ async function runTest() {
   try {
     testResult.value = (await testExtAccess()).data
   } catch (e) {
-    testError.value = errText(e)
+    testError.value = errMsg(e)
     console.warn('[ExtAccessCard] test', e)
   } finally {
     testing.value = false
@@ -144,7 +146,7 @@ async function copy(url: string, key: string) {
     return
   }
   copiedKey.value = key
-  setTimeout(() => (copiedKey.value = ''), 1500)
+  oneShot(() => (copiedKey.value = ''), 1500)
 }
 
 onMounted(load)

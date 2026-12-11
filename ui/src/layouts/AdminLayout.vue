@@ -5,6 +5,9 @@ import { useTheme, useDisplay } from 'vuetify'
 import { useAuthStore } from '../stores/auth'
 import { useSettingsStore } from '../stores/settings'
 import QuickOpenDrawer from '../components/QuickOpenDrawer.vue'
+import { useOneShot } from '../utils/oneShot'
+
+const oneShot = useOneShot()
 
 const route = useRoute()
 const router = useRouter()
@@ -54,7 +57,7 @@ function onApiOk(e: Event) {
     apiOk.value = d || '已完成'
     apiOkColor.value = 'success'
   }
-  setTimeout(() => (apiOk.value = null), 2500)
+  oneShot(() => (apiOk.value = null), 2500)
 }
 onMounted(() => window.addEventListener('paily-notify', onApiOk))
 onUnmounted(() => window.removeEventListener('paily-notify', onApiOk))

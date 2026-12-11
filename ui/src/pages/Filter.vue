@@ -4,22 +4,20 @@ import ExprEditor from '../components/ExprEditor.vue'
 import StatusTag from '../components/StatusTag.vue'
 import { previewFilter } from '../api/filter'
 import type { NodeSummary, SourceSummary, FilterTarget } from '../types/api'
+import { errMsg } from '../utils/error'
+import { useOneShot } from '../utils/oneShot'
+
+const oneShot = useOneShot()
 
 const activeTab = ref<FilterTarget>('node')
 const snack = ref<string | null>(null)
 const snackColor = ref('success')
 
-function errMsg(e: unknown): string {
-  // Same shape as CFPanel's helper: the API always reports failures as {"error":
-  // "..."}, and reading "message" alone threw that reason away.
-  const anyE = e as { response?: { data?: { error?: string; message?: string } } }
-  return anyE?.response?.data?.error || anyE?.response?.data?.message || String(e)
-}
 
 function notify(text: string, color = 'success') {
   snack.value = text
   snackColor.value = color
-  setTimeout(() => (snack.value = null), 2000)
+  oneShot(() => (snack.value = null), 2000)
 }
 
 // node tab
