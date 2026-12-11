@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -124,9 +125,11 @@ func init() {
 	speedGateKbps.Store(math.Float64bits(defaultSpeedGateKbps))
 	speedGatePenalty.Store(math.Float64bits(defaultSpeedGatePenalty))
 	unmeasuredCapVal.Store(math.Float64bits(defaultUnmeasuredScoreCap))
-	// Mean until loadParams reads the config; the seeded default is median, and
-	// production always runs loadParams before scoring.
-	jitterAggregateMedian.Store(0)
+	// Median matches the seeded default for score_jitter_aggregate. Starting at
+	// mean made any score written before loadParams ran differ in meaning from
+	// the configuration the pool is supposed to be scored under, and that value
+	// was persisted.
+	jitterAggregateMedian.Store(1)
 }
 
 // currentJitterAggregateMedian reports whether jitter is aggregated by median
@@ -229,9 +232,14 @@ type Service struct {
 	mu                sync.RWMutex
 	refreshMu         sync.Mutex
 	refreshGeneration atomic.Uint64
-	scoreMu           sync.Mutex
-	params            scoreParams
-	paramsExpireAt    time.Time
+	// nodeMu guards nodeLocks. Two tag rows of the SAME node must not interleave
+	// (each upsert is followed by an AVG over that node's tags), but different
+	// nodes share nothing. The previous single mutex serialised the whole pool,
+	// so a config-triggered rescore blocked every checker submission behind it.
+	nodeMu         sync.Mutex
+	nodeLocks      map[uuid.UUID]*sync.Mutex
+	params         scoreParams
+	paramsExpireAt time.Time
 }
 
 // scoreParams mirrors the configurable scoring tunables.
@@ -279,42 +287,6 @@ func NewService(db *gorm.DB) *Service {
 // "default" checker tag. It satisfies checker.ScoringPort.
 func (s *Service) ComputeAndUpdateScore(ctx context.Context, nodeID uuid.UUID) error {
 	return s.ComputeAndUpdateTagScore(ctx, nodeID, "default")
-}
-
-// deprecatedSiblingRecords is retained only as documentation of a rejected
-// design: borrowing a sibling's measurement makes an unmeasured node look fresh.
-// It is not called anywhere.
-func (s *Service) deprecatedSiblingRecords(ctx context.Context, nodeID uuid.UUID, checkerTag string, since time.Time) []model.NodeDeepCheck {
-	var peers []struct {
-		Server string
-		SNI    string
-	}
-	err := s.db.WithContext(ctx).Raw(`
-SELECT server, coalesce(nullif(raw::jsonb->>'sni',''), nullif(raw::jsonb->>'servername',''), nullif(raw::jsonb->>'host',''), '') AS sni
-FROM nodes WHERE id = ?`, nodeID).Scan(&peers).Error
-	if err != nil || len(peers) == 0 || peers[0].Server == "" {
-		return nil
-	}
-
-	var peerIDs []uuid.UUID
-	q := s.db.WithContext(ctx).Raw(`
-SELECT n.id FROM nodes n
-WHERE n.id <> ? AND n.server = ?
-  AND coalesce(nullif(n.raw::jsonb->>'sni',''), nullif(n.raw::jsonb->>'servername',''), nullif(n.raw::jsonb->>'host',''), '') = ?
-  AND n.archived_at IS NULL`, nodeID, peers[0].Server, peers[0].SNI)
-	if err := q.Scan(&peerIDs).Error; err != nil || len(peerIDs) == 0 {
-		return nil
-	}
-
-	var out []model.NodeDeepCheck
-	dq := s.db.WithContext(ctx).Where("node_id IN ? AND checker_tag = ?", peerIDs, checkerTag)
-	if !since.IsZero() {
-		dq = dq.Where("checked_at >= ?", since)
-	}
-	if err := dq.Order("checked_at DESC").Limit(20).Find(&out).Error; err != nil {
-		return nil
-	}
-	return out
 }
 
 // RecomputeZeroScores repairs nodes whose score collapsed to 0 while they do
@@ -400,6 +372,49 @@ func (s *Service) RecomputeUnmeasuredCappedScores(ctx context.Context) (int, err
 	return updated, nil
 }
 
+// scoreAffectingKeys are the config keys whose change invalidates a stored
+// score or grade. It mirrors what loadParams consumes; a key that is missing
+// here would be editable in the panel while having no effect on existing rows.
+// score_weight_speed is deliberately absent: computeScore stopped reading it
+// when speed became a multiplier, and leaving it in would trigger a full pass
+// for a setting that does nothing.
+var scoreAffectingKeys = map[string]struct{}{
+	"score_decay_alpha":                {},
+	"score_weight_latency":             {},
+	"score_weight_stability":           {},
+	"score_speed_anchor_kbps":          {},
+	"score_speed_neutral_kbps":         {},
+	"score_speed_mult_min":             {},
+	"score_speed_mult_max":             {},
+	"score_speed_unusable_kbps":        {},
+	"score_speed_gate_kbps":            {},
+	"score_speed_gate_penalty":         {},
+	"score_unmeasured_max":             {},
+	"score_latency_curve_k":            {},
+	"score_jitter_linear_threshold_ms": {},
+	"score_max_latency_ms":             {},
+	"score_max_jitter_ms":              {},
+	"score_history_since":              {},
+	"score_curve":                      {},
+	"score_jitter_aggregate":           {},
+	"grade_jitter_weight":              {},
+	"grade_fail_cost_ms":               {},
+	"grade_s_min":                      {},
+	"grade_a_min":                      {},
+	"grade_b_min":                      {},
+	"grade_c_min":                      {},
+}
+
+// affectsStoredScores reports whether any changed key feeds the score or grade.
+func affectsStoredScores(changed map[string]struct{}) bool {
+	for key := range changed {
+		if _, ok := scoreAffectingKeys[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // RefreshAfterConfigChange invalidates cached scoring parameters and recomputes
 // existing scores when a scoring threshold changes. It only reads stored direct
 // checks; no network probe or synthetic checker tag is created.
@@ -410,17 +425,13 @@ func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[stri
 	if generation != s.refreshGeneration.Load() {
 		return 0, nil
 	}
-	s.scoreMu.Lock()
-	defer s.scoreMu.Unlock()
-	_, capChanged := changed["score_unmeasured_max"]
-	_, gradeChanged := changed["grade_s_min"]
-	_, jitterChanged := changed["score_jitter_aggregate"]
-	// Only these keys actually change the stored score of a measurable node.
-	// The other keys listed in the handler's scoringRefreshKeys are still
-	// accepted there but intentionally do not force a rescore (a full pass over
-	// every alive node is not free); changing one of them requires the explicit
-	// RESCORE_ALL_ON_START switch.
-	if !capChanged && !gradeChanged && !jitterChanged {
+	// Recompute whenever a setting that feeds the stored score or the grade
+	// changes. The earlier version only accepted three keys and documented the
+	// rest as "do not change the stored score", which was untrue for the
+	// formula's own inputs: editing score_max_latency_ms, score_curve or
+	// score_decay_alpha in the panel left every row ranked by the old formula
+	// until someone set RESCORE_ALL_ON_START, and nothing in the UI said so.
+	if !affectsStoredScores(changed) {
 		return 0, nil
 	}
 
@@ -433,7 +444,10 @@ func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[stri
 FROM node_deep_checks d
 JOIN nodes n ON n.id = d.node_id
 WHERE n.archived_at IS NULL AND n.alive AND d.source = 'direct'`
-	if capChanged && !gradeChanged && !jitterChanged {
+	// Raising the unmeasured ceiling is the one change whose affected set is
+	// precisely known (nodes with no speed reading), so keep the narrow query
+	// when that is the only key that moved.
+	if _, capOnly := changed["score_unmeasured_max"]; capOnly && len(changed) == 1 {
 		query += ` AND NOT EXISTS (
   SELECT 1 FROM node_deep_checks measured
   WHERE measured.node_id = d.node_id
@@ -448,28 +462,83 @@ WHERE n.archived_at IS NULL AND n.alive AND d.source = 'direct'`
 	if err := s.db.WithContext(ctx).Raw(query).Scan(&rows).Error; err != nil {
 		return 0, err
 	}
-	updated := 0
+	// Rescore with a bounded worker pool. Different nodes are independent (see
+	// lockNode), and one pass over the alive pool is thousands of nodes — done
+	// serially it held the process for minutes, and with the old single mutex it
+	// also stalled every checker submission queued behind it.
+	const refreshWorkers = 4
+	var (
+		wg       sync.WaitGroup
+		countMu  sync.Mutex
+		updated  int
+		firstErr error
+	)
+	sem := make(chan struct{}, refreshWorkers)
 	for _, row := range rows {
-		if err := ctx.Err(); err != nil {
-			return updated, err
+		if ctx.Err() != nil {
+			break
 		}
 		if generation != s.refreshGeneration.Load() {
-			return updated, context.Canceled
+			break
 		}
-		if err := s.computeAndUpdateTagScore(ctx, row.NodeID, row.CheckerTag); err != nil {
-			return updated, err
-		}
-		updated++
+		row := row
+		sem <- struct{}{}
+		wg.Add(1)
+		safe.Go("scoring-refresh-worker", func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			unlock := s.lockNode(row.NodeID)
+			err := s.computeAndUpdateTagScore(ctx, row.NodeID, row.CheckerTag)
+			unlock()
+			countMu.Lock()
+			defer countMu.Unlock()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				return
+			}
+			updated++
+		})
 	}
-	return updated, nil
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return updated, err
+	}
+	if generation != s.refreshGeneration.Load() {
+		return updated, context.Canceled
+	}
+	return updated, firstErr
+}
+
+// lockNode serialises scoring of one node; the returned func releases it.
+//
+// The only ordering that matters is between the tag rows of the same node: each
+// tag upsert is followed by an AVG over that node's tags, so interleaving them
+// could leave the AVG computed from a stale set. Nodes are independent, which is
+// what makes a parallel rescore safe. One mutex per node ever scored is a few
+// thousand pointers, released with the process.
+func (s *Service) lockNode(id uuid.UUID) func() {
+	s.nodeMu.Lock()
+	if s.nodeLocks == nil {
+		s.nodeLocks = make(map[uuid.UUID]*sync.Mutex)
+	}
+	mu := s.nodeLocks[id]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		s.nodeLocks[id] = mu
+	}
+	s.nodeMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
 }
 
 // ComputeAndUpdateTagScore computes the EWMA score for a specific checker tag,
 // UPSERTs node_tag_scores, then updates nodes.score with the AVG across all
 // tags that have at least one deep check recorded.
 func (s *Service) ComputeAndUpdateTagScore(ctx context.Context, nodeID uuid.UUID, checkerTag string) error {
-	s.scoreMu.Lock()
-	defer s.scoreMu.Unlock()
+	unlock := s.lockNode(nodeID)
+	defer unlock()
 	return s.computeAndUpdateTagScore(ctx, nodeID, checkerTag)
 }
 
@@ -535,7 +604,7 @@ func (s *Service) computeAndUpdateTagScore(ctx context.Context, nodeID uuid.UUID
 	}
 	if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "node_id"}, {Name: "checker_tag"}},
-		DoUpdates: clause.AssignmentColumns([]string{"score", "updated_at"}),
+		DoUpdates: clause.AssignmentColumns([]string{"score", "updated_at", "params_fingerprint"}),
 	}).Create(&upsert).Error; err != nil {
 		return err
 	}
@@ -990,7 +1059,18 @@ func clamp01(v float64) float64 {
 }
 
 func paramsFingerprint(p scoreParams) string {
-	raw := fmt.Sprintf("%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%s|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g", p.alpha, p.wLatency, p.wStability, p.speedAnchorKbps, p.speedNeutralKbps, p.speedMultMin, p.speedMultMax, p.speedUnusableKbps, p.speedGateKbps, p.speedGatePenalty, p.unmeasuredCap, p.latencyCurveK, p.jitterThresholdMs, p.latencyAnchorMs, p.curve, p.jitterAnchorMs, p.jitterWeight, p.failCostMs, p.gradeSMin, p.gradeAMin, p.gradeBMin, p.gradeCMin)
+	// jitterMode and historySince both change the number computeScore produces,
+	// so they belong in the fingerprint; omitting them let a row keep claiming
+	// to describe settings it was never computed under.
+	jitterMode := "mean"
+	if currentJitterAggregateMedian() {
+		jitterMode = "median"
+	}
+	historySince := "none"
+	if !p.historySince.IsZero() {
+		historySince = p.historySince.UTC().Format(time.RFC3339)
+	}
+	raw := fmt.Sprintf("%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%s|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%s|%s", p.alpha, p.wLatency, p.wStability, p.speedAnchorKbps, p.speedNeutralKbps, p.speedMultMin, p.speedMultMax, p.speedUnusableKbps, p.speedGateKbps, p.speedGatePenalty, p.unmeasuredCap, p.latencyCurveK, p.jitterThresholdMs, p.latencyAnchorMs, p.curve, p.jitterAnchorMs, p.jitterWeight, p.failCostMs, p.gradeSMin, p.gradeAMin, p.gradeBMin, p.gradeCMin, jitterMode, historySince)
 	h := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(h[:])
 }
