@@ -74,6 +74,9 @@ components:
         info: { type: string }
         status: { type: string, enum: [active, dead] }
         ignore_dead: { type: boolean }
+        # 列表里只给预览：content 是整份订阅原文（可达数百 KB），列表页既不需要
+        # 全文，也不该为了编辑回填而整表搬运。编辑请取 /sources/{id} 的 detail。
+        content_preview: { type: string }
         content: { type: string }
         priority: { type: integer }
         upload: { type: integer, format: int64 }
@@ -392,6 +395,9 @@ components:
       required: [node_id, initial]
       properties:
         node_id: { type: string, format: uuid }
+        # When the checker measured this node. Optional: a checker that omits it
+        # is stamped at submission time, as before. Older checkers keep working.
+        checked_at: { type: string, format: date-time }
         initial: { $ref: "#/components/schemas/CheckInitialResult" }
         deep: { $ref: "#/components/schemas/CheckDeepResult" }
 

@@ -335,9 +335,11 @@ type CheckNodesResponse struct {
 
 // CheckResult defines model for CheckResult.
 type CheckResult struct {
-	Deep    *CheckDeepResult   `json:"deep,omitempty"`
-	Initial CheckInitialResult `json:"initial"`
-	NodeId  openapi_types.UUID `json:"node_id"`
+	// CheckedAt when the checker measured this node; omitted means "now".
+	CheckedAt *time.Time         `json:"checked_at,omitempty"`
+	Deep      *CheckDeepResult   `json:"deep,omitempty"`
+	Initial   CheckInitialResult `json:"initial"`
+	NodeId    openapi_types.UUID `json:"node_id"`
 }
 
 // CheckResultsRequest defines model for CheckResultsRequest.
@@ -631,8 +633,11 @@ type SourceSearchRequest struct {
 
 // SourceSummary defines model for SourceSummary.
 type SourceSummary struct {
-	AliveNodeCount *int               `json:"alive_node_count,omitempty"`
-	Content        *string            `json:"content,omitempty"`
+	AliveNodeCount *int `json:"alive_node_count,omitempty"`
+	// Content 列表不返回全文，编辑请取 detail；保留字段以兼容 detail 的 allOf 合并。
+	Content *string `json:"content,omitempty"`
+	// ContentPreview 首屏预览片段（截断），完整内容见 /sources/{id}。
+	ContentPreview *string            `json:"content_preview,omitempty"`
 	Download       *int64             `json:"download,omitempty"`
 	Expire         *int64             `json:"expire,omitempty"`
 	Id             openapi_types.UUID `json:"id"`

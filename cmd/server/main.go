@@ -2,13 +2,16 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"math"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	// Embed the IANA timezone database so TZ=Asia/Shanghai works on a bare
@@ -35,6 +38,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/migrate"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/naming"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/node"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/scoring"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/source"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/sponsor"
@@ -180,6 +184,18 @@ func main() {
 	sqlDB, _ := database.DB()
 	defer sqlDB.Close()
 
+	// Root context: SIGTERM/SIGINT (docker stop / systemctl stop) cancels it,
+	// which ends every background loop and lets the shutdown sequence below
+	// drain in-flight work. Previously the signal killed the process outright,
+	// cutting a checker submission in half and leaving the round's remaining
+	// nodes with whatever partial rows had been written.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// Detached submissions are tracked so shutdown waits for them instead of
+	// exiting underneath a half-written batch.
+	tasks := &safe.Group{}
+
 	// ── Dependency wiring ────────────────────────────────────────────────────
 	nodeSvc := node.NewService(database)
 	upsertSvc := node.NewUpsertService(database)
@@ -188,18 +204,18 @@ func main() {
 	// aliveCache must exist before the fetcher handler: the ingest path asks it
 	// to reload so freshly upserted nodes reach subscriptions immediately.
 	aliveCache := cache.New(database, cfg)
-	fetchHandler := fetcher.NewHandler(sourceSvc, upsertSvc, aliveCache)
-	checkerHandler := checker.NewHandler(database, sourceSvc, nodeSvc, scoringSvc, aliveCache)
+	fetchHandler := fetcher.NewHandler(sourceSvc, upsertSvc, aliveCache, tasks)
+	checkerHandler := checker.NewHandler(database, sourceSvc, nodeSvc, scoringSvc, aliveCache, tasks)
 
 	// Start periodic history cleanup goroutine.
-	cleanup.Start(context.Background(), database, aliveCache)
+	cleanup.Start(ctx, database, aliveCache)
 
 	// Start traffic reporter (polls mihomo external-controller for per-source traffic).
 	mihomoURL := os.Getenv("MIHOMO_API_URL")
 	mihomoSecret := os.Getenv("MIHOMO_API_SECRET")
 	if mihomoURL != "" {
 		trafficReporter := traffic.New(mihomoURL, mihomoSecret, database)
-		go trafficReporter.Run(context.Background())
+		safe.Go("traffic-reporter", func() { trafficReporter.Run(ctx) })
 	}
 
 	sponsorSvc := sponsor.NewService(database)
@@ -216,64 +232,80 @@ func main() {
 	}
 
 	// Trigger an initial cache rebuild so distribution is ready immediately on startup.
-	aliveCache.TriggerRebuild(context.Background())
+	aliveCache.TriggerRebuild(ctx)
 
 	// Refresh the per-entry-IP view from the deep checks that are already being
 	// produced. This costs one query and keeps entry labels/rankings current
 	// without any extra probing (2026-11-17).
-	go func() {
+	safe.Go("entryip-passive", func() {
 		tick := time.NewTicker(10 * time.Minute)
 		defer tick.Stop()
 		for {
-			if n, err := entryip.RefreshPassive(context.Background(), database, 6*time.Hour); err != nil {
+			if n, err := entryip.RefreshPassive(ctx, database, 6*time.Hour); err != nil {
 				log.Warn().Err(err).Msg("entryip: passive refresh failed")
 			} else {
 				log.Debug().Int("entries", n).Msg("entryip: passive refresh")
 			}
-			<-tick.C
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
 		}
-	}()
+	})
 
 	// Refresh each CF entry's measured colo on its own schedule. Off the request
 	// path on purpose: a full sweep over the pool takes minutes, and the earlier
 	// inline version inside the checker's PostResults stretched one cycle to 41
 	// minutes (2026-11-26). A drift therefore surfaces one cycle late, which is
 	// the right trade — the label is a measurement, not a gate.
-	go func() {
-		time.Sleep(2 * time.Minute) // let startup traffic settle first
+	safe.Go("entryip-colo-probe", func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * time.Minute): // let startup traffic settle first
+		}
 		tick := time.NewTicker(6 * time.Hour)
 		defer tick.Stop()
 		for {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-			n, err := entryip.ProbeColos(ctx, database, entryip.ProbeOptions{})
+			probeCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+			n, err := entryip.ProbeColos(probeCtx, database, entryip.ProbeOptions{})
 			cancel()
 			if err != nil {
 				log.Warn().Err(err).Msg("entryip: colo probe failed")
 			} else {
 				log.Info().Int("updated", n).Msg("entryip: colo probe")
 			}
-			<-tick.C
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
 		}
-	}()
+	})
 
 	// Repair nodes left unscored by a scoring/config change: a node with history
 	// but score 0 is unranked and sinks to the bottom of every subscription.
-	go func() {
-		time.Sleep(5 * time.Second)
-		if n, err := scoringSvc.RecomputeZeroScores(context.Background()); err != nil {
+	safe.Go("scoring-startup-rescore", func() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+		if n, err := scoringSvc.RecomputeZeroScores(ctx); err != nil {
 			log.Warn().Err(err).Msg("scoring: startup rescore failed")
 		} else if scoring.RescoreAllOnStart() {
 			log.Info().Int("nodes", n).Msg("scoring: full rescore done (RESCORE_ALL_ON_START) — unset it and restart to return to normal")
 		} else {
 			log.Info().Int("nodes", n).Msg("scoring: repaired zero scores")
 		}
-		if n, err := scoringSvc.RecomputeUnmeasuredCappedScores(context.Background()); err != nil {
+		if n, err := scoringSvc.RecomputeUnmeasuredCappedScores(ctx); err != nil {
 			log.Warn().Err(err).Msg("scoring: unmeasured-cap rescore failed")
 		} else if n > 0 {
 			log.Info().Int("tag_scores", n).Msg("scoring: repaired scores above unmeasured cap")
 		}
-		aliveCache.TriggerRebuild(context.Background())
-	}()
+		aliveCache.TriggerRebuild(ctx)
+	})
 
 	// ── HTTP engine ──────────────────────────────────────────────────────────
 	gin.SetMode(gin.ReleaseMode)
@@ -288,9 +320,9 @@ func main() {
 	adminMW := auth.AdminJWTMiddleware(cfg.Auth.JWTSecret)
 	sourceCreateMW := auth.AdminOrServiceMiddleware(cfg.Auth.JWTSecret, cfg.Auth.ServiceSecret)
 	tokenMgr := handler.NewSubscribeTokenManager(database, cfg.Auth.SubscribeToken)
-	subMW := auth.SubscribeTokenMiddleware(tokenMgr.Get)
+	subMW := auth.SubscribeTokenMiddleware(tokenMgr.Get, cfg.Auth.SubscribeRequireToken)
 	if tokenMgr.Get() == "" {
-		fmt.Fprintln(os.Stderr, "warning: auth.subscribe_token is empty — /clash, /singbox and /base64 are unauthenticated and expose working node credentials")
+		fmt.Fprintln(os.Stderr, "warning: auth.subscribe_token is empty — /clash, /singbox and /base64 are unauthenticated and expose working node credentials; set it to require a token, and auth.subscribe_require_token=true to refuse requests while it is unset")
 	}
 
 	engine.Use(func(c *gin.Context) {
@@ -302,12 +334,9 @@ func main() {
 			strings.HasPrefix(p, "/api/v1/auth/"):
 			// public — no auth required
 		case p == "/:format":
-			// Subscription output carries node credentials; guard it when a token
-			// is configured, otherwise fall through to the open behaviour.
-			if tokenMgr.Get() == "" {
-				c.Next()
-				return
-			}
+			// Subscription output carries node credentials. When a token is
+			// configured this endpoint requires it; with no token it stays open
+			// (announced once at startup) unless auth.subscribe_require_token is on.
 			subMW(c)
 		case p == "/api/v1/check/urgent" && m == http.MethodPost:
 			// Operator-triggered recheck: the panel holds an admin JWT, scripts
@@ -340,7 +369,7 @@ func main() {
 	// the reading behind it; a reading refreshed on demand went stale whenever
 	// nobody had the UI open. The pool itself only changes on the checker cycle
 	// (every two hours), so a shorter interval is plenty.
-	handler.StartUsageRefresher(context.Background(), database, 5*time.Minute, aliveCache)
+	handler.StartUsageRefresher(ctx, database, 5*time.Minute, aliveCache)
 	cf := engine.Group("/api/v1/cf")
 	{
 		cf.GET("/module", cfHandler.Status)
@@ -641,9 +670,37 @@ ORDER BY r.completed_at ASC`
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
-	if err := httpSrv.ListenAndServe(); err != nil {
-		log.Fatal().Err(err).Msg("server exited")
+	serveErr := make(chan error, 1)
+	go func() {
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- err
+			return
+		}
+		serveErr <- nil
+	}()
+
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			log.Fatal().Err(err).Msg("server exited")
+		}
+		return
+	case <-ctx.Done():
 	}
+
+	// Graceful stop: refuse new connections, let in-flight requests finish,
+	// then wait for detached submissions. Without this the signal killed the
+	// process and any checker batch mid-write was lost.
+	log.Info().Msg("shutdown: draining in-flight requests")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		log.Warn().Err(err).Msg("shutdown: http server did not drain cleanly")
+	}
+	cancel()
+	if !tasks.Wait(20 * time.Second) {
+		log.Warn().Msg("shutdown: background submissions still running, exiting anyway")
+	}
+	log.Info().Msg("shutdown complete")
 }
 
 func corsMiddleware(allowedOrigins []string) gin.HandlerFunc {

@@ -8,6 +8,7 @@ import (
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/source"
 	"github.com/gin-gonic/gin"
 	openapi_types "github.com/oapi-codegen/runtime/types"
@@ -26,11 +27,24 @@ type Handler struct {
 	sourceSvc  *source.Service
 	upsertPort NodeUpsertPort
 	rebuild    RebuildTrigger
+	// tasks tracks detached ingestion so shutdown can wait for it and a panic
+	// in it cannot take the process down.
+	tasks *safe.Group
 }
 
-// NewHandler creates a new fetcher handler.
-func NewHandler(svc *source.Service, upsert NodeUpsertPort, rebuild RebuildTrigger) *Handler {
-	return &Handler{sourceSvc: svc, upsertPort: upsert, rebuild: rebuild}
+// NewHandler creates a new fetcher handler. tasks may be nil.
+func NewHandler(svc *source.Service, upsert NodeUpsertPort, rebuild RebuildTrigger, tasks *safe.Group) *Handler {
+	return &Handler{sourceSvc: svc, upsertPort: upsert, rebuild: rebuild, tasks: tasks}
+}
+
+// runDetached starts fn off the request goroutine with panic protection and,
+// when a task group is configured, shutdown tracking.
+func (h *Handler) runDetached(name string, fn func()) {
+	if h.tasks != nil {
+		h.tasks.Go(name, fn)
+		return
+	}
+	safe.Go(name, fn)
 }
 
 // GetSources handles GET /api/v1/fetch/sources.
@@ -84,7 +98,8 @@ func (h *Handler) PostResults(c *gin.Context) {
 	processed := len(req.Results)
 	c.JSON(http.StatusOK, gin.H{"processed": processed})
 
-	go func(results []api.FetchResult) {
+	results := req.Results
+	h.runDetached("fetcher-post-results", func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
 
@@ -138,7 +153,7 @@ func (h *Handler) PostResults(c *gin.Context) {
 			h.rebuild.TriggerRebuild(ctx)
 		}
 		log.Info().Int("count", len(results)).Dur("elapsed", time.Since(start)).Msg("fetcher: processing results finished")
-	}(req.Results)
+	})
 }
 
 // marshalNodes converts the generic map nodes from the API request into

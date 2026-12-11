@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 )
@@ -121,7 +122,7 @@ ORDER BY 1`
 		ep := ep
 		wg.Add(1)
 		sem <- struct{}{}
-		go func() {
+		safe.Go("entryip-colo-worker", func() {
 			defer wg.Done()
 			defer func() { <-sem }()
 
@@ -149,7 +150,7 @@ ON CONFLICT (ip) DO UPDATE SET colo = EXCLUDED.colo`, ep.IP, colo).Error; err !=
 			mu.Lock()
 			okCount++
 			mu.Unlock()
-		}()
+		})
 	}
 	wg.Wait()
 

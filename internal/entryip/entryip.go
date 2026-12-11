@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 )
@@ -176,7 +177,7 @@ func Discover(ctx context.Context, db *gorm.DB, opt ScanOptions) (found int, pro
 		seen[ip] = true
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(ip string) {
+		safe.Go("entryip-discover-worker", func() {
 			defer wg.Done()
 			defer func() { <-sem }()
 			mu.Lock()
@@ -208,7 +209,7 @@ SET colo = EXCLUDED.colo,
     source = 'scan',
     measured_at = EXCLUDED.measured_at`,
 				ip, colo, int(rtt), now).Error
-		}(ip)
+		})
 	}
 	wg.Wait()
 

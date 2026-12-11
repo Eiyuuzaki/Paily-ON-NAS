@@ -16,6 +16,7 @@ import (
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
@@ -334,10 +335,10 @@ func refreshRuntimeConfig(ctx context.Context, changed map[string]struct{}, scor
 	hasScoring := hasConfigKey(changed, scoringRefreshKeys)
 	hasCache := hasConfigKey(changed, cacheRefreshKeys)
 	if hasScoring && scorer != nil {
-		go func(keys map[string]struct{}) {
+		safe.Go("config-scoring-refresh", func() {
 			refreshCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			defer cancel()
-			n, err := scorer.RefreshAfterConfigChange(refreshCtx, keys)
+			n, err := scorer.RefreshAfterConfigChange(refreshCtx, changed)
 			if err != nil {
 				log.Error().Err(err).Int("updated", n).Msg("config: scoring refresh failed")
 				return
@@ -346,7 +347,7 @@ func refreshRuntimeConfig(ctx context.Context, changed map[string]struct{}, scor
 			if hasCache && cache != nil {
 				cache.TriggerRebuild(ctx)
 			}
-		}(changed)
+		})
 		return
 	}
 	if hasCache && cache != nil {

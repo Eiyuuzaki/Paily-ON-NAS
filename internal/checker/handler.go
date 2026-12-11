@@ -2,8 +2,10 @@ package checker
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/checkqueue"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	nodePkg "github.com/Eiyuuzaki/paily-on-nas/internal/node"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/scoring"
 	sourcePkg "github.com/Eiyuuzaki/paily-on-nas/internal/source"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/workerhealth"
@@ -35,15 +38,22 @@ type Handler struct {
 	scoring   ScoringPort
 	cache     CacheRebuildPort
 	tagMu     sync.Map // key: string (checker_tag) → *sync.Mutex
+	// tasks tracks detached submission processing so shutdown can wait for it
+	// and so a panic inside it cannot take the process down.
+	tasks *safe.Group
+	// dedupe drops a byte-identical resubmission (checker-side timeout retry).
+	dedupe *batchDeduper
 }
 
-// NewHandler creates a checker Handler.
+// NewHandler creates a checker Handler. tasks may be nil, in which case
+// detached work still gets panic protection but is not waited for on shutdown.
 func NewHandler(
 	db *gorm.DB,
 	sourceSvc *sourcePkg.Service,
 	nodeSvc *nodePkg.Service,
 	scoring ScoringPort,
 	cache CacheRebuildPort,
+	tasks *safe.Group,
 ) *Handler {
 	return &Handler{
 		db:        db,
@@ -51,7 +61,190 @@ func NewHandler(
 		nodeSvc:   nodeSvc,
 		scoring:   scoring,
 		cache:     cache,
+		tasks:     tasks,
+		dedupe:    newBatchDeduper(),
 	}
+}
+
+// runDetached starts fn off the request goroutine with panic protection and,
+// when a task group is configured, shutdown tracking.
+func (h *Handler) runDetached(name string, fn func()) {
+	if h.tasks != nil {
+		h.tasks.Go(name, fn)
+		return
+	}
+	safe.Go(name, fn)
+}
+
+const (
+	// maxResultsPerPost bounds one submission. A full rotation is about 1.4k
+	// nodes; the cap exists to keep a runaway or hostile payload from turning
+	// into a multi-minute insert.
+	maxResultsPerPost = 20000
+
+	// Measurement bounds. A checker bug (or a hand-built payload) must not be
+	// able to store a value that then decides alive/dead or drags an average.
+	maxCheckLatencyMs = 60_000
+	maxCheckJitterMs  = 60_000
+	maxCheckSpeedKbps = 1_000_000 // 1 Gbps
+
+	// maxCheckAge bounds how far in the past a client-supplied checked_at may
+	// be. A checker that held results through an outage cannot claim a
+	// measurement older than this.
+	maxCheckAge = 24 * time.Hour
+
+	// duplicateBatchTTL is how long a byte-identical submission counts as a
+	// retry of the previous one rather than a new round.
+	duplicateBatchTTL = 30 * time.Minute
+	// duplicateBatchMax bounds the dedupe map.
+	duplicateBatchMax = 256
+)
+
+// batchDeduper remembers recent submission hashes so a retried POST is not
+// applied twice. It is in-process on purpose: dedupe is a defence against a
+// timeout retry seconds later, not a durable ledger.
+type batchDeduper struct {
+	mu   sync.Mutex
+	seen map[[32]byte]time.Time
+}
+
+func newBatchDeduper() *batchDeduper {
+	return &batchDeduper{seen: make(map[[32]byte]time.Time)}
+}
+
+// seen reports whether key was submitted within duplicateBatchTTL and records
+// it. It keeps the first timestamp, so a retry never extends the window.
+func (d *batchDeduper) SeenRecently(key [32]byte, now time.Time) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if at, ok := d.seen[key]; ok && now.Sub(at) < duplicateBatchTTL {
+		return true
+	}
+	d.pruneLocked(now)
+	d.seen[key] = now
+	return false
+}
+
+// pruneLocked keeps the map bounded. It runs only when the map is at its limit,
+// so the common path stays a single map lookup.
+func (d *batchDeduper) pruneLocked(now time.Time) {
+	if len(d.seen) < duplicateBatchMax {
+		return
+	}
+	for k, at := range d.seen {
+		if now.Sub(at) >= duplicateBatchTTL {
+			delete(d.seen, k)
+		}
+	}
+	for len(d.seen) >= duplicateBatchMax {
+		var oldestKey [32]byte
+		var oldest time.Time
+		first := true
+		for k, at := range d.seen {
+			if first || at.Before(oldest) {
+				oldestKey, oldest, first = k, at, false
+			}
+		}
+		delete(d.seen, oldestKey)
+	}
+}
+
+// checkRunIDFromHeader reads the optional idempotency key a checker may send.
+func checkRunIDFromHeader(c *gin.Context) (uuid.UUID, bool) {
+	raw := strings.TrimSpace(c.GetHeader("X-Check-Run-Id"))
+	if raw == "" {
+		return uuid.Nil, false
+	}
+	id, err := uuid.Parse(raw)
+	if err != nil {
+		return uuid.Nil, false
+	}
+	return id, true
+}
+
+// runExists reports whether this run id was already committed.
+func (h *Handler) runExists(ctx context.Context, id uuid.UUID) bool {
+	var n int64
+	if err := h.db.WithContext(ctx).Model(&model.CheckerRun{}).Where("id = ?", id).Count(&n).Error; err != nil {
+		// Cannot prove either way; let the submission through and let the
+		// insert report the real error instead of silently dropping a round.
+		log.Warn().Err(err).Msg("checker: idempotency lookup failed")
+		return false
+	}
+	return n > 0
+}
+
+// onlyKnownNodes drops results whose node id does not exist. The check tables
+// have no foreign key, so without this a stale id writes a row that no graph
+// query can join and that cleanup only removes at the end of the retention
+// window. A failed lookup fails open: recording a real round matters more than
+// filtering a hypothetical stale id.
+func (h *Handler) onlyKnownNodes(ctx context.Context, results []api.CheckResult) []api.CheckResult {
+	if len(results) == 0 {
+		return results
+	}
+	ids := make([]uuid.UUID, 0, len(results))
+	seenIDs := make(map[uuid.UUID]struct{}, len(results))
+	for _, r := range results {
+		id := uuid.UUID(r.NodeId)
+		if id == uuid.Nil {
+			continue
+		}
+		if _, ok := seenIDs[id]; ok {
+			continue
+		}
+		seenIDs[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	known := make(map[uuid.UUID]struct{}, len(ids))
+	for _, batch := range chunkUUIDs(ids, 5000) {
+		var found []uuid.UUID
+		if err := h.db.WithContext(ctx).Model(&model.Node{}).Where("id IN ?", batch).Pluck("id", &found).Error; err != nil {
+			log.Warn().Err(err).Msg("checker: node existence check failed; keeping submitted ids")
+			return results
+		}
+		for _, id := range found {
+			known[id] = struct{}{}
+		}
+	}
+	kept := results[:0]
+	for _, r := range results {
+		if _, ok := known[uuid.UUID(r.NodeId)]; ok {
+			kept = append(kept, r)
+		}
+	}
+	return kept
+}
+
+// clampIntRange bounds v into [lo, hi]. A measurement outside the range is a
+// checker bug; clamping keeps the ordering it asserts without letting the value
+// distort averages or alive decisions.
+func clampIntRange(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// checkTimestamp clamps a client-supplied measurement time into
+// [now-maxCheckAge, now]. Absent means "stamped at submission", which is what
+// every checker does today; a checker that held results through an outage can
+// now say when it actually measured instead of claiming the processing time.
+func checkTimestamp(at *time.Time, now time.Time) time.Time {
+	if at == nil {
+		return now
+	}
+	t := at.UTC()
+	if t.After(now) {
+		return now
+	}
+	if oldest := now.Add(-maxCheckAge); t.Before(oldest) {
+		return oldest
+	}
+	return t
 }
 
 // tagLock returns (or lazily creates) the per-tag mutex for serialising
@@ -489,8 +682,17 @@ func (h *Handler) UrgentPending(c *gin.Context) {
 //  3. Async scoring: fire-and-forget goroutine per node that has deep data.
 //  4. Dead-source evaluation + cache rebuild trigger.
 func (h *Handler) PostResults(c *gin.Context) {
+	// Bound the body before parsing: gin's default reader is unbounded and this
+	// endpoint accepts whatever a (possibly buggy) checker posts. 8 MiB is well
+	// above a full round (~1.4k nodes) and still refuses a runaway payload.
+	const maxBodyBytes = 8 << 20
+	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, maxBodyBytes))
+	if err != nil {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body exceeds 8 MiB"})
+		return
+	}
 	var req api.CheckResultsRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := json.Unmarshal(body, &req); err != nil {
 		response.BadRequest(c, "invalid request body")
 		return
 	}
@@ -498,12 +700,41 @@ func (h *Handler) PostResults(c *gin.Context) {
 		c.Status(http.StatusNoContent)
 		return
 	}
+	if len(req.Results) > maxResultsPerPost {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{
+			"error": fmt.Sprintf("too many results in one submission: %d > %d", len(req.Results), maxResultsPerPost),
+		})
+		return
+	}
 
 	// Read checker_tag from context BEFORE spawning goroutine (gin context
 	// must not be accessed from other goroutines after the handler returns).
 	checkerTag := middleware.CheckerTagFromCtx(c)
 
-	go func(tag string, results []api.CheckResult) {
+	// Idempotency. A checker that times out and retries must not write the same
+	// round twice: the EWMA window would weigh it twice and the alive vote would
+	// count it twice. Two independent keys cover both shapes:
+	//   · X-Check-Run-Id, when the checker sends one — exact, and survives any
+	//     payload difference between attempts.
+	//   · hash(tag, body) — covers the current checker, which retries an
+	//     identical payload and sends no id.
+	runID, hasRunID := checkRunIDFromHeader(c)
+	if hasRunID && h.runExists(c.Request.Context(), runID) {
+		log.Info().Str("tag", checkerTag).Str("run_id", runID.String()).
+			Msg("checker: run id already processed, skipping duplicate submission")
+		c.JSON(http.StatusOK, gin.H{"duplicate": true, "accepted": 0})
+		return
+	}
+	batchKey := sha256.Sum256(append([]byte(checkerTag+"\x00"), body...))
+	if h.dedupe.SeenRecently(batchKey, time.Now()) {
+		log.Info().Str("tag", checkerTag).Int("count", len(req.Results)).
+			Msg("checker: identical submission repeated within the dedupe window, skipping")
+		c.JSON(http.StatusOK, gin.H{"duplicate": true, "accepted": 0})
+		return
+	}
+
+	tag, results := checkerTag, req.Results
+	h.runDetached("checker-post-results", func() {
 		mu := h.tagLock(tag)
 		mu.Lock()
 		defer mu.Unlock()
@@ -511,7 +742,25 @@ func (h *Handler) PostResults(c *gin.Context) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
 
+		// Drop ids this database does not have. There is no foreign key on the
+		// check tables, so a stale or hand-built id would otherwise write rows
+		// nothing can join back and that cleanup only removes when the window
+		// closes.
+		if kept := h.onlyKnownNodes(ctx, results); len(kept) != len(results) {
+			log.Warn().Str("tag", tag).
+				Int("submitted", len(results)).Int("known", len(kept)).
+				Msg("checker: dropped results for unknown node ids")
+			results = kept
+		}
+		if len(results) == 0 {
+			log.Warn().Str("tag", tag).Msg("checker: no known node ids in submission, nothing to record")
+			return
+		}
+
 		checkRunID := uuid.New()
+		if hasRunID {
+			checkRunID = runID
+		}
 		now := time.Now()
 		start := now
 
@@ -641,7 +890,7 @@ WHERE n.id = d.node_id
 
 		log.Info().Str("tag", tag).Str("run_id", checkRunID.String()).
 			Dur("elapsed", time.Since(start)).Msg("checker: processing done")
-	}(checkerTag, req.Results)
+	})
 
 	c.Status(http.StatusNoContent)
 }
@@ -686,14 +935,18 @@ func (h *Handler) buildCheckRecords(
 
 	for _, result := range results {
 		nodeID := uuid.UUID(result.NodeId)
+		if nodeID == uuid.Nil {
+			continue
+		}
+		checkedAt := checkTimestamp(result.CheckedAt, now)
 
 		initialChecks = append(initialChecks, model.NodeInitialCheck{
 			NodeID:     nodeID,
 			CheckRunID: checkRunID,
 			CheckerTag: tag,
-			LatencyMs:  result.Initial.LatencyMs,
+			LatencyMs:  clampIntRange(result.Initial.LatencyMs, -1, maxCheckLatencyMs),
 			FailReason: stringValue(result.Initial.FailReason),
-			CheckedAt:  now,
+			CheckedAt:  checkedAt,
 		})
 
 		if _, ok := seen[nodeID]; !ok {
@@ -725,12 +978,12 @@ func (h *Handler) buildCheckRecords(
 				CheckRunID:      checkRunID,
 				CheckerTag:      tag,
 				Source:          "direct", // written only for nodes the checker actually measured
-				AvgLatencyMs:    d.AvgLatencyMs,
-				JitterMs:        d.JitterMs,
-				SpeedKbps:       speedKbps,
+				AvgLatencyMs:    clampIntRange(d.AvgLatencyMs, 0, maxCheckLatencyMs),
+				JitterMs:        clampIntRange(d.JitterMs, 0, maxCheckJitterMs),
+				SpeedKbps:       clampIntRange(speedKbps, 0, maxCheckSpeedKbps),
 				StreamingResult: streamJSON,
 				Metadata:        metaJSON,
-				CheckedAt:       now,
+				CheckedAt:       checkedAt,
 			})
 
 			if d.Region != nil && *d.Region != "" {
@@ -775,8 +1028,13 @@ func (h *Handler) batchAliveDecision(
 	windowStart := time.Now().Add(-time.Duration(windowMinutes) * time.Minute)
 	const batchSize = 10000
 
-	// Aggregate every check inside the window across ALL tags: one checker
-	// seeing the node work is enough to keep it in the pool.
+	// Aggregate every check inside the window across ALL tags and take the
+	// majority: a node stays alive while successful samples are at least as
+	// numerous as failed ones. With the single "local" checker a window usually
+	// holds one or two samples, so one failed round does not condemn a node — it
+	// takes a second failing sample to outweigh the successes. Reading only the
+	// newest sample (the previous behaviour) let one bad burst kill 1044 healthy
+	// nodes on 2026-11-21.
 	var rows []row
 	for _, batch := range chunkUUIDs(nodeIDs, batchSize) {
 		var batchRows []row

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/config"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
@@ -99,7 +100,7 @@ func New(db *gorm.DB, cfg *config.Config) *AliveCache {
 		tags:      make(map[string]*tagSubCache),
 		rebuildCh: make(chan struct{}, 1),
 	}
-	go c.rebuildLoop()
+	safe.Go("cache-rebuild-loop", c.rebuildLoop)
 	return c
 }
 
