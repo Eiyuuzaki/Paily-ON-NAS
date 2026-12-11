@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
-	"gorm.io/gorm"
 )
 
 // warpConfig is the persisted shape of an optional WARP (WireGuard) exit.
@@ -73,11 +72,11 @@ func (c warpConfig) clashMap() map[string]any {
 // Returns nil when the feature is off, the JSON is unreadable, or the stored
 // endpoint is incomplete. Serving silence is deliberate: a malformed WARP block
 // must never break an otherwise healthy subscription.
-func loadWARPNode(db *gorm.DB) *node.ProxyNode {
-	if configInt(db, "warp_enabled", 0) == 0 {
+func loadWARPNode(values map[string]string) *node.ProxyNode {
+	if cfgInt(values, "warp_enabled", 0) == 0 {
 		return nil
 	}
-	raw := configString(db, "warp_config", "")
+	raw := cfgString(values, "warp_config", "")
 	if strings.TrimSpace(raw) == "" {
 		return nil
 	}
@@ -104,8 +103,8 @@ func loadWARPNode(db *gorm.DB) *node.ProxyNode {
 // warpRegion returns the region label used for subscription grouping. The
 // measured landing zone of this line is the US west coast (LAX/SJC), so that is
 // the fallback when the config does not state one.
-func warpRegion(db *gorm.DB) string {
-	raw := configString(db, "warp_config", "")
+func warpRegion(values map[string]string) string {
+	raw := cfgString(values, "warp_config", "")
 	var c warpConfig
 	if raw != "" && json.Unmarshal([]byte(raw), &c) == nil && c.Region != "" {
 		return c.Region
@@ -118,15 +117,15 @@ func warpRegion(db *gorm.DB) string {
 // sing-box drops wireguard unconditionally (its generator lists the type as
 // unsupported), so a subscription in that format simply will not carry the
 // exit. That is the intended degradation: no format is broken by enabling it.
-func pushWARP(db *gorm.DB, gen interface {
+func pushWARP(values map[string]string, gen interface {
 	Push(*node.ProxyNode, string)
 }) {
-	n := loadWARPNode(db)
+	n := loadWARPNode(values)
 	if n == nil {
 		return
 	}
-	name := configString(db, "warp_name", "WARP")
-	if region := warpRegion(db); region != "" {
+	name := cfgString(values, "warp_name", "WARP")
+	if region := warpRegion(values); region != "" {
 		if rg, ok := gen.(interface {
 			PushWithRegion(*node.ProxyNode, string, string)
 		}); ok {

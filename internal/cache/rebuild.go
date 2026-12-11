@@ -278,6 +278,9 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	}
 
 	sponsorSvc := sponsorPkg.NewService(db)
+	// Load the sponsor rules once for this rebuild: matching runs per tag × node,
+	// and each call used to re-read the table and the default text.
+	sponsorMatcher := sponsorSvc.Snapshot(ctx)
 
 	// A8. Pre-parse clash proxy JSON once per node – shared across all tags.
 	sharedProxy := make(map[uuid.UUID]*node.ProxyNode, len(nodes))
@@ -410,7 +413,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 				Origin:          originByNode[n.ID],
 				ProxyNode:       sharedProxy[n.ID],
 			}
-			entry.SponsorText = sponsorSvc.Match(ctx, nodeEnv)
+			entry.SponsorText = sponsorMatcher.Match(nodeEnv)
 			entry.ChainEntryOnly = chainEntryOnly
 			entry.TrustTier = n.TrustTier
 			entry.PathChecked, entry.PathVerified = ParsePathVerdict(dc.Metadata)

@@ -89,7 +89,9 @@ func parseECHProof(row echProofRow, now time.Time) (echAssessment, bool) {
 // overriding a newer plaintext success, failed check, or a legacy checker report.
 func (h *Handler) loadECHProofs(ctx context.Context, selected []SelectedNode, tag string) (map[uuid.UUID]echAssessment, error) {
 	proofs := make(map[uuid.UUID]echAssessment)
-	if configInt(h.db, "ech_enabled", 1) == 0 {
+	// Reuse the request's config snapshot (already cached, no extra query).
+	values, _ := h.configSnapshot(ctx)
+	if cfgInt(values, "ech_enabled", 1) == 0 {
 		return proofs, nil
 	}
 	ids := make([]uuid.UUID, 0, len(selected))
@@ -102,7 +104,7 @@ func (h *Handler) loadECHProofs(ctx context.Context, selected []SelectedNode, ta
 		return proofs, nil
 	}
 	if tag == "" {
-		tag = configString(h.db, "ech_checker_tag", "local")
+		tag = cfgString(values, "ech_checker_tag", "local")
 	}
 	now := time.Now().UTC()
 	cutoff := now.Add(-echEvidenceMaxAge)

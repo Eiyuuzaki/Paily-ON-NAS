@@ -9,7 +9,6 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cache"
 	node "github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
 	"github.com/rs/zerolog/log"
-	"gorm.io/gorm"
 )
 
 // Port redundancy for CF-fronted entries.
@@ -38,8 +37,8 @@ import (
 // (relay.example.com) and a workers.dev entry. 2053 answers on the custom domain
 // too but not on workers.dev, so it is not enabled by default. An empty value
 // disables the feature entirely.
-func cfPortVariants(db *gorm.DB) []int {
-	raw := configString(db, "dist_cf_port_variants", "8443")
+func cfPortVariants(values map[string]string) []int {
+	raw := cfgString(values, "dist_cf_port_variants", "8443")
 	if strings.TrimSpace(raw) == "" {
 		return nil
 	}

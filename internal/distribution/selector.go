@@ -25,6 +25,14 @@ type SelectedNode struct {
 // commonRegions defines the preferred regions for the "common" preset.
 var commonRegions = []string{"HK", "TW", "SG", "US", "JP"}
 
+// CommonRegions returns a copy of the preset's preferred regions. Observability
+// needs the same set the selector uses: the score floor applies only to the
+// remaining regions, so a coverage page that ignores this overstates how much of
+// the pool can actually be shipped.
+func CommonRegions() []string {
+	return append([]string(nil), commonRegions...)
+}
+
 func commonRegionSet() map[string]bool {
 	m := make(map[string]bool, len(commonRegions))
 	for _, r := range commonRegions {

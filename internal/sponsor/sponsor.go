@@ -7,6 +7,7 @@ import (
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/filter"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/paging"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
@@ -26,15 +27,37 @@ func NewService(db *gorm.DB) *Service {
 // env should be populated with the node's filter fields.
 // Sponsors are evaluated in ascending priority order; higher priority wins.
 // If no sponsor matches and the default_sponsor_text config is set, it is returned.
+//
+// Callers that match many nodes in one pass (a cache rebuild matches every node
+// per checker tag) should take a Snapshot instead: this method reloads the table
+// and the default text on every call.
 func (s *Service) Match(ctx context.Context, env filter.NodeFilterEnv) string {
-	var sponsors []model.Sponsor
-	if err := s.db.WithContext(ctx).Order("priority asc").Find(&sponsors).Error; err != nil {
-		log.Warn().Err(err).Msg("sponsor: failed to load sponsors")
-		return s.defaultText(ctx)
-	}
+	return s.Snapshot(ctx).Match(env)
+}
 
+// Matcher is a sponsor list loaded once, for matching many nodes against the
+// same rules. A rebuild used to call Match per node per tag, so one pass cost
+// thousands of identical SELECTs over a table of a handful of rows.
+type Matcher struct {
+	rules       []model.Sponsor
+	defaultText string
+}
+
+// Snapshot loads the sponsor rules and the default text once.
+func (s *Service) Snapshot(ctx context.Context) *Matcher {
+	m := &Matcher{}
+	if err := s.db.WithContext(ctx).Order("priority asc").Find(&m.rules).Error; err != nil {
+		log.Warn().Err(err).Msg("sponsor: failed to load sponsors for snapshot")
+		m.rules = nil
+	}
+	m.defaultText = s.defaultText(ctx)
+	return m
+}
+
+// Match evaluates the snapshot against one node. It performs no I/O.
+func (m *Matcher) Match(env filter.NodeFilterEnv) string {
 	matched := ""
-	for _, sp := range sponsors {
+	for _, sp := range m.rules {
 		if sp.FilterExpr == "" {
 			continue
 		}
@@ -47,9 +70,8 @@ func (s *Service) Match(ctx context.Context, env filter.NodeFilterEnv) string {
 			matched = sp.Text
 		}
 	}
-
 	if matched == "" {
-		return s.defaultText(ctx)
+		return m.defaultText
 	}
 	return matched
 }
@@ -69,14 +91,10 @@ func (s *Service) List(ctx context.Context, page, limit int) ([]model.Sponsor, i
 	if err := s.db.WithContext(ctx).Model(&model.Sponsor{}).Count(&total).Error; err != nil {
 		return nil, 0, err
 	}
-	// Callers normalise the page, but a guard here costs nothing: page 0 used
-	// to produce a negative OFFSET, which PostgreSQL and SQLite both reject.
-	if page < 1 {
-		page = 1
-	}
-	if limit < 1 {
-		limit = 20
-	}
+	// Clamp through the shared helper: page 0 used to produce a negative OFFSET
+	// (which both PostgreSQL and SQLite reject), and an enormous page wraps the
+	// offset into a negative number.
+	page, limit = paging.Normalise(page, limit)
 	offset := (page - 1) * limit
 	var rows []model.Sponsor
 	if err := s.db.WithContext(ctx).Order("priority asc").Offset(offset).Limit(limit).Find(&rows).Error; err != nil {

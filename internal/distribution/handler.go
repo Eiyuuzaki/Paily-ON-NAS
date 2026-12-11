@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -29,11 +30,72 @@ type Handler struct {
 	cache *cache.AliveCache
 	db    *gorm.DB
 	cfg   *config.Config
+
+	// cfgMu guards the config snapshot below. One subscription request used to
+	// issue ~21 single-row SELECTs against the configs table; they all read the
+	// same rows, and none of those rows changes between requests.
+	cfgMu     sync.RWMutex
+	cfgValues map[string]string
+	cfgExpire time.Time
 }
+
+// configCacheTTL bounds how stale a subscription may see a config edit. The
+// panel writes are human-paced, so 30s of staleness is invisible, while the
+// alternative is one query per config key per request.
+const configCacheTTL = 30 * time.Second
 
 // NewHandler creates a distribution Handler.
 func NewHandler(c *cache.AliveCache, db *gorm.DB, cfg *config.Config) *Handler {
 	return &Handler{cache: c, db: db, cfg: cfg}
+}
+
+// configSnapshot returns the configs table as a map, refreshing it at most once
+// per configCacheTTL. The bool reports whether this call refreshed the snapshot,
+// so the caller can publish the selection knobs once instead of rewriting them
+// on every request.
+func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, bool) {
+	now := time.Now()
+	h.cfgMu.RLock()
+	if h.cfgValues != nil && now.Before(h.cfgExpire) {
+		values := h.cfgValues
+		h.cfgMu.RUnlock()
+		return values, false
+	}
+	h.cfgMu.RUnlock()
+
+	h.cfgMu.Lock()
+	defer h.cfgMu.Unlock()
+	if h.cfgValues != nil && now.Before(h.cfgExpire) {
+		return h.cfgValues, false
+	}
+	var rows []model.Config
+	if err := h.db.WithContext(ctx).Select("key", "value").Find(&rows).Error; err != nil {
+		// Keep serving the previous snapshot: an empty map would silently fall
+		// back to every built-in default and change what gets distributed.
+		log.Warn().Err(err).Msg("distribution: config snapshot failed, keeping previous values")
+		if h.cfgValues != nil {
+			return h.cfgValues, false
+		}
+		return map[string]string{}, false
+	}
+	values := make(map[string]string, len(rows))
+	for _, r := range rows {
+		values[r.Key] = r.Value
+	}
+	h.cfgValues = values
+	h.cfgExpire = now.Add(configCacheTTL)
+	return values, true
+}
+
+// applySelectionConfig publishes the knobs the selector reads from package
+// state. It runs only when the snapshot refreshes: setting them on every request
+// made concurrent subscriptions rewrite process-wide state they all share.
+func applySelectionConfig(values map[string]string) {
+	SetPerEgressCap(cfgInt(values, "distribute_per_egress_max", DefaultPerEgressMax))
+	SetOtherMinScore(cfgFloat(values, "dist_other_min_score", DefaultOtherMinScore))
+	SetSelfBuiltMinScore(cfgFloat(values, "dist_selfbuilt_min_score", DefaultSelfBuiltMinScore))
+	SetOtherFallbackMin(cfgFloat(values, "dist_other_fallback_min", DefaultOtherFallbackMin))
+	SetSameServerDedup(cfgInt(values, "dist_dedupe_same_server", 1) != 0)
 }
 
 // Distribute handles GET /{format} with region, filter_unlock, filter_mode params.
@@ -48,13 +110,20 @@ func (h *Handler) Distribute(
 		return
 	}
 
+	// One snapshot per request: every knob below is read from the same configs
+	// table, and the snapshot refreshes at most every configCacheTTL.
+	values, refreshed := h.configSnapshot(c.Request.Context())
+	if refreshed {
+		applySelectionConfig(values)
+	}
+
 	// ── 1. Collect alive entries and apply unlock filter ──────────────────────
 	tag := ""
 	if params.Tag != nil && *params.Tag != "" {
 		tag = *params.Tag
 	}
 	all := h.cache.ForTag(tag)
-	requireIPv4 := configInt(h.db, "dist_require_ipv4", 0) != 0
+	requireIPv4 := cfgInt(values, "dist_require_ipv4", 0) != 0
 
 	// Unlock filter + mode.
 	var requestedUnlocks []string
@@ -73,7 +142,7 @@ func (h *Handler) Distribute(
 
 	// Path verification gate. On by default: a node that cannot complete a
 	// request is useless to a client no matter how good its latency looks.
-	pathFilterEnabled := configInt(h.db, "dist_require_path_ok", 1) != 0
+	pathFilterEnabled := cfgInt(values, "dist_require_path_ok", 1) != 0
 
 	// Time-of-day alive rates for the current UTC hour (pre-aggregated by cleanup).
 	timeHealth := h.loadTimeHealth(c.Request.Context())
@@ -154,20 +223,15 @@ func (h *Handler) Distribute(
 	if params.Preset != nil && params.Preset.Valid() {
 		preset = string(*params.Preset)
 	}
-	maxDistribute := configInt(h.db, "dist_max_nodes", 200)
-	priorityRatio := configFloat(h.db, "priority_ratio", 0.6)
+	maxDistribute := cfgInt(values, "dist_max_nodes", 200)
+	priorityRatio := cfgFloat(values, "priority_ratio", 0.6)
 	_ = priorityRatio // region-quota selection no longer uses the global priority ratio
-	// Cap how many nodes may share one egress (same Worker behind many entry
-	// IPs). Each extra entry point costs a client url-test probe and a checker
-	// probe against the same daily request budget, so shipping hundreds of
-	// them burns the quota without adding redundancy users can perceive.
-	SetPerEgressCap(configInt(h.db, "distribute_per_egress_max", DefaultPerEgressMax))
-	SetOtherMinScore(configFloat(h.db, "dist_other_min_score", DefaultOtherMinScore))
-	SetSelfBuiltMinScore(configFloat(h.db, "dist_selfbuilt_min_score", DefaultSelfBuiltMinScore))
-	SetOtherFallbackMin(configFloat(h.db, "dist_other_fallback_min", DefaultOtherFallbackMin))
-	SetSameServerDedup(configInt(h.db, "dist_dedupe_same_server", 1) != 0)
-	cfPerWorker := configInt(h.db, "cf_per_worker_max", 4)
-	otherMax := configInt(h.db, "dist_region_other_max", 16)
+	// Selection knobs (per-egress cap, score floors, same-server dedupe) are
+	// published by applySelectionConfig when the snapshot refreshes, not here:
+	// rewriting process-wide state on every request made concurrent
+	// subscriptions race on values they all shared anyway.
+	cfPerWorker := cfgInt(values, "cf_per_worker_max", 4)
+	otherMax := cfgInt(values, "dist_region_other_max", 16)
 
 	// Worker circuit breaker (2026-11-18): CF nodes inherit the breaker state of
 	// their Worker SNI (see internal/workerhealth). An aggregate Worker failure is
@@ -201,10 +265,10 @@ func (h *Handler) Distribute(
 	}
 
 	candidates = applyWorkerBreaker(candidates, openWorkers, throttledWorkers)
-	allowPaid := configInt(h.db, "dist_allow_paid_selfsigned", 1) != 0
-	allowPlain := configInt(h.db, "dist_allow_plaintext", 0) != 0
-	fallback := configString(h.db, "dist_selfsigned_fallback", "short")
-	pathMax := configInt(h.db, "dist_per_path_max", 2)
+	allowPaid := cfgInt(values, "dist_allow_paid_selfsigned", 1) != 0
+	allowPlain := cfgInt(values, "dist_allow_plaintext", 0) != 0
+	fallback := cfgString(values, "dist_selfsigned_fallback", "short")
+	pathMax := cfgInt(values, "dist_per_path_max", 2)
 	selected := SelectRegionQuota(candidates, cfPerWorker, otherMax, pathMax, allowPaid, allowPlain, fallback)
 	if maxDistribute > 0 && len(selected) > maxDistribute {
 		log.Info().Int("before", len(selected)).Int("max", maxDistribute).
@@ -241,8 +305,8 @@ func (h *Handler) Distribute(
 	gen := factory.NewGenerator()
 	// Smart balance (C/D ·智能 load-balance groups). Config-gated, default off:
 	// dist_smart_regions="HK" + dist_smart_snis="relay.example.com,dcf1-example.pages.dev".
-	smartRegions := csvSet(configString(h.db, "dist_smart_regions", ""))
-	smartSNIs := csvSet(configString(h.db, "dist_smart_snis", ""))
+	smartRegions := csvSet(cfgString(values, "dist_smart_regions", ""))
+	smartSNIs := csvSet(cfgString(values, "dist_smart_snis", ""))
 	type smartPick struct {
 		name  string
 		score float64
@@ -268,7 +332,7 @@ func (h *Handler) Distribute(
 		return
 	}
 	// Port redundancy: one extra dialable port per CF entry, no probe cost.
-	portVariants := cfPortVariants(h.db)
+	portVariants := cfPortVariants(values)
 	rg, hasRegion := gen.(interface {
 		PushWithRegion(n *node.ProxyNode, name, region string)
 	})
@@ -346,8 +410,8 @@ func (h *Handler) Distribute(
 	// Off by default. Unlike pool nodes it is never checked, scored or deduped:
 	// it exists only so a subscription still has a working exit when every
 	// measured node is gone. See warp.go for the measured limits.
-	if configInt(h.db, "warp_enabled", 0) != 0 {
-		pushWARP(h.db, gen)
+	if cfgInt(values, "warp_enabled", 0) != 0 {
+		pushWARP(values, gen)
 	}
 
 	// ── 4. Load format config and generate output ─────────────────────────────
@@ -360,13 +424,13 @@ func (h *Handler) Distribute(
 	}
 
 	contentType := contentTypeFor(string(formatName))
-	if filename := configString(h.db, "filename_"+string(formatName), ""); filename != "" {
+	if filename := cfgString(values, "filename_"+string(formatName), ""); filename != "" {
 		c.Header("Content-Disposition", contentDisposition(filename))
 	}
 	if ui := h.subscriptionUserinfo(c.Request.Context()); ui != "" {
 		c.Header("Subscription-Userinfo", ui)
 		c.Header("Profile-Update-Interval",
-			strconv.Itoa(configInt(h.db, "dist_profile_update_interval", 24)))
+			strconv.Itoa(cfgInt(values, "dist_profile_update_interval", 24)))
 	}
 	c.Data(http.StatusOK, contentType, output)
 }
@@ -620,40 +684,38 @@ func loadFormatConfig(db *gorm.DB, formatName string, factory format.FormatFacto
 	return factory.DefaultConfig()
 }
 
-// configInt reads an integer config value from the DB config table.
-// configInt reads an integer config value from the DB config table.
-func configInt(db *gorm.DB, key string, def int) int {
-	var row model.Config
-	if err := db.First(&row, "key = ?", key).Error; err != nil {
+// cfgInt reads an integer from a config snapshot, falling back to def.
+func cfgInt(values map[string]string, key string, def int) int {
+	raw, ok := values[key]
+	if !ok {
 		return def
 	}
-	v, err := strconv.Atoi(row.Value)
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil {
 		return def
 	}
 	return v
 }
 
-// configFloat reads a float config value from the DB config table.
-func configFloat(db *gorm.DB, key string, def float64) float64 {
-	var row model.Config
-	if err := db.First(&row, "key = ?", key).Error; err != nil {
+// cfgFloat reads a float from a config snapshot, falling back to def.
+func cfgFloat(values map[string]string, key string, def float64) float64 {
+	raw, ok := values[key]
+	if !ok {
 		return def
 	}
-	v, err := strconv.ParseFloat(row.Value, 64)
+	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
 	if err != nil {
 		return def
 	}
 	return v
 }
 
-// configString reads a string config value from the DB config table.
-func configString(db *gorm.DB, key string, def string) string {
-	var row model.Config
-	if err := db.First(&row, "key = ?", key).Error; err != nil {
-		return def
+// cfgString reads a string from a config snapshot, falling back to def.
+func cfgString(values map[string]string, key string, def string) string {
+	if raw, ok := values[key]; ok {
+		return raw
 	}
-	return row.Value
+	return def
 }
 
 // contentDisposition builds a Content-Disposition header value that supports
