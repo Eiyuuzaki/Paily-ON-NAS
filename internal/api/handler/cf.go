@@ -145,6 +145,7 @@ type cfCreateAccountReq struct {
 	WorkerURL  string `json:"worker_url"`
 	WorkerName string `json:"worker_name"`
 	Subdomain  string `json:"subdomain"`
+	NodeHosts  string `json:"node_hosts"`
 	UUID       string `json:"uuid"`
 	RepoURL    string `json:"repo_url"`
 	Note       string `json:"note"`
@@ -164,6 +165,7 @@ func (h *CFHandler) CreateAccount(c *gin.Context) {
 		WorkerURL:  body.WorkerURL,
 		WorkerName: body.WorkerName,
 		Subdomain:  body.Subdomain,
+		NodeHosts:  body.NodeHosts,
 		UUID:       body.UUID,
 		RepoURL:    body.RepoURL,
 		Note:       body.Note,
@@ -208,6 +210,7 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 		WorkerURL  *string `json:"worker_url"`
 		WorkerName *string `json:"worker_name"`
 		Subdomain  *string `json:"subdomain"`
+		NodeHosts  *string `json:"node_hosts"`
 		UUID       *string `json:"uuid"`
 		RepoURL    *string `json:"repo_url"`
 		Enabled    *bool   `json:"enabled"`
@@ -246,6 +249,10 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 	if req.Subdomain != nil {
 		row.Subdomain = *req.Subdomain
 		updates["subdomain"] = row.Subdomain
+	}
+	if req.NodeHosts != nil {
+		row.NodeHosts = *req.NodeHosts
+		updates["node_hosts"] = row.NodeHosts
 	}
 	if req.UUID != nil {
 		row.UUID = *req.UUID
@@ -372,9 +379,9 @@ func (h *CFHandler) Summary(c *gin.Context) {
 	if err := h.db.WithContext(c).Raw(
 		"SELECT count(*) FROM node_initial_checks ic JOIN nodes n ON n.id = ic.node_id " +
 			"WHERE ic.checked_at > (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') " +
-			// 旧的自建域名已于 2026-12-05 因 CF abuse 封禁，库里对应节点为 0；
-			// 保留它只会让这个特征永远匹配不到，把判断拖慢。
-			"AND (n.raw LIKE '%CF-HKG%' OR n.raw LIKE '%CF-LHR%' OR n.raw LIKE '%dcf1%')").Scan(&probes).Error; err != nil {
+			// Ownership is a derived fact, not a name fragment: match the account a
+			// node belongs to instead of a deployment-specific host literal.
+			"AND n.cf_account_id IS NOT NULL").Scan(&probes).Error; err != nil {
 		// A failed count would otherwise be reported as a quiet day: zero probes.
 		log.Warn().Err(err).Msg("cf summary: probe count failed")
 		response.InternalError(c, "failed to count probes")
@@ -404,8 +411,8 @@ func (h *CFHandler) Summary(c *gin.Context) {
 	var regions []regionRow
 	if err := h.db.WithContext(c).Raw(
 		"SELECT CASE WHEN region IS NULL OR region = '' THEN '其他' ELSE region END AS region, COUNT(*) AS cnt FROM nodes " +
-			// 同上：旧域名已封禁且无节点，按它筛只会白扫一遍。
-			"WHERE alive = true AND archived_at IS NULL AND raw LIKE '%dcf1%' " +
+			// Same as above: the account link is the identity, not a host fragment.
+			"WHERE alive = true AND archived_at IS NULL AND cf_account_id IS NOT NULL " +
 			"GROUP BY region ORDER BY cnt DESC LIMIT 8").Scan(&regions).Error; err != nil {
 		log.Warn().Err(err).Msg("cf summary: egress region query failed")
 		response.InternalError(c, "failed to aggregate egress regions")

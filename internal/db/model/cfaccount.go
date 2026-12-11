@@ -12,14 +12,18 @@ import (
 // source plus optionally an API token file reference; credentials never
 // leave the NAS. The module is intentionally minimal: read-mostly.
 type CFAccount struct {
-	ID          uuid.UUID  `gorm:"type:uuid;primaryKey" json:"id"`
-	Name        string     `gorm:"not null" json:"name"`                // C, D, ...
-	Role        string     `gorm:"not null;default:backup" json:"role"` // main | backup | asset
-	WorkerURL   string     `gorm:"" json:"worker_url"`                  // full worker URL
-	WorkerName  string     `gorm:"" json:"worker_name"`
-	Subdomain   string     `gorm:"" json:"subdomain"` // workers.dev subdomain
-	UUID        string     `gorm:"" json:"uuid"`      // vless uuid
-	RepoURL     string     `gorm:"" json:"repo_url"`  // GitHub repo (activation)
+	ID         uuid.UUID `gorm:"type:uuid;primaryKey" json:"id"`
+	Name       string    `gorm:"not null" json:"name"`                // C, D, ...
+	Role       string    `gorm:"not null;default:backup" json:"role"` // main | backup | asset
+	WorkerURL  string    `gorm:"" json:"worker_url"`                  // full worker URL
+	WorkerName string    `gorm:"" json:"worker_name"`
+	Subdomain  string    `gorm:"" json:"subdomain"` // workers.dev subdomain
+	// NodeHosts lists the hostnames (or suffixes) this account's Workers serve,
+	// comma separated. A node whose TLS servername matches one is attributed to
+	// this account. Deployment data: values live in the database, not the repo.
+	NodeHosts   string     `gorm:"" json:"node_hosts"`
+	UUID        string     `gorm:"" json:"uuid"`     // vless uuid
+	RepoURL     string     `gorm:"" json:"repo_url"` // GitHub repo (activation)
 	Enabled     bool       `gorm:"not null;default:true" json:"enabled"`
 	Health      string     `gorm:"not null;default:unknown" json:"health"` // ok | degraded | down | exhausted | unknown
 	LastCheckAt *time.Time `gorm:"" json:"last_check_at"`
