@@ -73,10 +73,15 @@ services:
       CF_TOKEN_DIR: /app/tokens
       # 订阅令牌可只从环境变量维护；为空时回落到 configs 表里的值。
       PAILY_AUTH_SUBSCRIBE_TOKEN: ${PAILY_AUTH_SUBSCRIBE_TOKEN:-}
+      # -ipscan 的外部候选地址文件（cfst 之类的扫描器产出）。文件不存在时该路自动跳过。
+      IPSCAN_EXTRA_FILE: ${IPSCAN_EXTRA_FILE:-/app/data/cfst-candidates.txt}
+      # 一次性全量重算开关，默认关；改完评分参数临时启用一次即可。
+      RESCORE_ALL_ON_START: ${RESCORE_ALL_ON_START:-0}
     volumes:
       - ./bin/paily-core:/app/paily-core:ro
       - ./etc/core.yaml:/app/config.yaml:ro
       - ./tokens:/app/tokens
+      - ./data:/app/data
     ports:
       - "${CORE_PORT:-21380}:21380"
     networks:
@@ -100,6 +105,13 @@ services:
       FETCH_INTERVAL: ${FETCH_INTERVAL:-10800}
       FETCH_CONCURRENCY: ${FETCH_CONCURRENCY:-16}
       FETCH_UA: ${FETCH_UA:-clash-verge/v1.0.0}
+      # 单轮最长耗时（秒）。超时即放弃该轮，下一 tick 重新开始。
+      FETCH_ROUND_TIMEOUT: ${FETCH_ROUND_TIMEOUT:-900}
+    # 容器内嵌 DNS 解析 fastly.jsdelivr.net 会 i/o timeout，很多源都落在这个域名下。
+    # 这是国内网络的绕行方案（阿里/腾讯公共 DNS）；部署在别处可按需删除或替换。
+    dns:
+      - 223.5.5.5
+      - 119.29.29.29
     volumes:
       - ./bin/paily-fetch:/app/paily-fetch:ro
     networks:
@@ -110,6 +122,9 @@ services:
   check:
     image: alpine:3.21
     container_name: paily-check
+    # 关闭时给 checker 收尾的时间：先取消在途周期、最多等 60s 再退出。
+    # 默认 10s 会让它被 SIGKILL，丢掉一轮已测完但未上报的结果。
+    stop_grace_period: 75s
     restart: unless-stopped
     depends_on:
       - core
@@ -129,6 +144,9 @@ services:
       # 写成 "0 */2 * * * *" 会变成每 2 分钟（*/2 落在「分」位），
       # 曾导致测活每 2 分钟扫一遍全量节点、把家宽打满。默认每 2 小时。
       CHECK_CRON: ${CHECK_CRON:-0 0 */2 * * *}
+      # 单轮总超时（分钟）。默认 120 与 6h 节奏错配，发现波会把整轮打超时丢掉；
+      # 生产用 .env 调到 300。
+      CHECK_CYCLE_TIMEOUT_MINUTES: ${CHECK_CYCLE_TIMEOUT_MINUTES:-120}
       INITIAL_CONCURRENCY: ${INITIAL_CONCURRENCY:-64}
       INITIAL_PING_URL: ${INITIAL_PING_URL:-https://www.gstatic.com/generate_204}
       INITIAL_PING_TIMEOUT_MS: ${INITIAL_PING_TIMEOUT_MS:-6000}
@@ -138,11 +156,20 @@ services:
       DEEP_PING_FILTER_DEAD: ${DEEP_PING_FILTER_DEAD:-true}
       GEO_MODE: ${GEO_MODE:-native_api}
       SPEED_ENABLED: ${SPEED_ENABLED:-false}
+      # 下载测速目标；开启 SPEED_ENABLED 时必须给值，否则测速项整体跳过。
+      SPEED_URL: ${SPEED_URL:-}
       SCRIPT_DIR: "/app/scripts"
       # 节点级并发：yaml 默认 2 是脚本检查 90 分钟瓶颈（423 节点 0.08/s）
       DEEP_SCRIPT_NODE_CONCURRENCY: "12"
       DEEP_SCRIPT_CONCURRENCY: "64"  # config.go reads this exact variable; 12 nodes x 5 scripts = 60 demand
       PROGRESS_BAR: ${PROGRESS_BAR:-false}
+    # WireGuard/WARP 测试需要 NET_ADMIN 配置路由（即使用 gvisor 用户态栈）。
+    # 注意这是一项额外容器权限：不测 WARP 时删掉这两项更安全；
+    # 宿主没有 /dev/net/tun 时它们也会让 check 起不来。
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
     volumes:
       - ./bin/paily-check:/app/paily-check:ro
       - ./etc/check.yaml:/app/config.yaml:ro
@@ -170,3 +197,10 @@ services:
 networks:
   paily:
     driver: bridge
+    # IPv6 网络是 v6 入口那套（entryip 的 v6 colo、v6 节点分发）的前提。
+    # 固定网段让地址稳定、便于排查；若与宿主既有网段冲突，改成别的私网段即可。
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+        - subnet: fd00:beef:10::/64
