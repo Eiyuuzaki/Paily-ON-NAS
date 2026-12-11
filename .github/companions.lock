@@ -1,0 +1,12 @@
+# 伴生服务（paily-fetch / paily-check）的构建来源。
+#
+# 上游 openpaily 已停更（两个仓的 main 都只有一个 Initial Commit），实际开发在
+# 本账号的 fork 里，所以 CI 从 fork 构建。**必须钉 commit**：不钉的话每次发版都
+# 会取当时的 HEAD，发出的二进制既不可复现，也可能悄悄多/少功能——v1.5.6 之前
+# 的 Release 正是这个问题（伴生二进制来自上游初版，缺 userinfo 上报等）。
+#
+# 升级步骤：把 URL/REF 改成目标提交，单独提交一次，让「换了哪一个版本」留在历史里。
+FETCH_URL=https://github.com/Eiyuuzaki/paily-fetch.git
+FETCH_REF=0cd4ff5cad9c890e2c5f2a1c358b2f8aaa78df1a
+CHECK_URL=https://github.com/Eiyuuzaki/paily-check.git
+CHECK_REF=6e8cd213d35aaae30b6eb6896b67873aae6cd0bf

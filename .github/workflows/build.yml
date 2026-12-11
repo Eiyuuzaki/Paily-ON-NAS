@@ -104,8 +104,9 @@ jobs:
           if-no-files-found: error
 
   # ── 3. 编译配套服务（paily-fetch / paily-check）─────────────────────────────
-  #  这两个服务不在本仓库，从上游克隆后编译，结果一并打进 Release。
-  #  上游已归档但代码仍可访问；如果将来不可访问，把 clone 地址换成你的镜像即可。
+  #  这两个服务不在本仓库，从 fork 克隆后编译，结果一并打进 Release。
+  #  上游 openpaily 已停更（main 只有 Initial Commit），开发都在 fork 里；
+  #  版本钉在 .github/companions.lock，升级必须显式改那一处，避免发版时悄悄换源。
   build-companions:
     needs: verify
     if: startsWith(github.ref, 'refs/tags/v')
@@ -129,10 +130,21 @@ jobs:
         with:
           go-version: '1.24'
 
-      - name: Clone upstream services
+      - name: Clone companion services (pinned)
         run: |
-          git clone --depth 1 https://github.com/openpaily/paily-fetch.git fetch
-          git clone --depth 1 https://github.com/openpaily/paily-check.git check
+          set -euo pipefail
+          # 来源与版本只在这里读取，改版本改 .github/companions.lock 一处即可。
+          . .github/companions.lock
+          clone_at() {
+            dir="$1"; url="$2"; ref="$3"
+            mkdir -p "$dir"
+            git -C "$dir" init -q
+            git -C "$dir" remote add origin "$url"
+            git -C "$dir" fetch -q --depth 1 origin "$ref"
+            git -C "$dir" checkout -q FETCH_HEAD
+          }
+          clone_at fetch "$FETCH_URL" "$FETCH_REF"
+          clone_at check "$CHECK_URL" "$CHECK_REF"
 
       - name: Build paily-fetch
         env:
@@ -303,14 +315,16 @@ jobs:
             | 文件 | 说明 |
             | --- | --- |
             | `paily-core-linux-{arm64,amd64,armv7}` | 主服务（本仓库编译） |
-            | `paily-fetch-linux-{arm64,amd64,armv7}` | 抓取服务（上游编译） |
-            | `paily-check-linux-{arm64,amd64,armv7}` | 测活服务（上游编译） |
+            | `paily-fetch-linux-{arm64,amd64,armv7}` | 抓取服务（fork 编译，commit 见 `.github/companions.lock`） |
+            | `paily-check-linux-{arm64,amd64,armv7}` | 测活服务（fork 编译，commit 见 `.github/companions.lock`） |
             | `paily-core-darwin-{arm64,amd64}` | macOS 版主服务（仅调试用） |
             | `paily-on-nas-configs.tar.gz` | 全部配置模板（compose / env / etc / ui） |
             | `paily-on-nas-source.tar.gz` | 完整源码快照 |
             | `SHA256SUMS.txt` | 校验文件 |
 
-            > 配套服务与主服务只通过 HTTP API 通信，无代码依赖，因此直接使用上游编译产物。
+            > 配套服务与主服务只通过 HTTP API 通信，无代码依赖。它们从 fork 构建并钉住
+            > commit（见 `.github/companions.lock`）：上游 openpaily 已停更，此前从上游
+            > 初始版本构建的产物缺少 userinfo 上报、下载重试、单轮 deadline 等功能。
             > macOS 版只含主服务，配套服务需在 Linux 上运行。
 
             ---
