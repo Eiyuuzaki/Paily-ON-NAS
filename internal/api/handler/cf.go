@@ -350,27 +350,20 @@ func (h *CFHandler) Summary(c *gin.Context) {
 	cfAlive, cfTotal := 0, 0
 	for _, a := range accounts {
 		info := accInfo{CFAccount: a}
-		if a.WorkerURL != "" {
-			domain := strings.TrimPrefix(strings.TrimPrefix(a.WorkerURL, "https://"), "http://")
-			domain = strings.TrimSuffix(domain, "/")
-			type cnt struct{ Alive, Total int }
-			var cc cnt
-			// ESCAPE: an underscore in the host is a wildcard to LIKE, so without it
-			// the count included every node whose host differed by one character.
-			pattern := cfhealth.LikePattern(domain)
-			if err := h.db.WithContext(c).Raw(
-				"SELECT count(*) FILTER (WHERE alive) AS alive, count(*) AS total FROM nodes "+
-					`WHERE archived_at IS NULL AND (server LIKE ? ESCAPE '\' OR raw LIKE ? ESCAPE '\')`,
-				pattern, pattern).Scan(&cc).Error; err != nil {
-				log.Warn().Err(err).Str("worker_host", domain).Msg("cf summary: account node count failed")
-				response.InternalError(c, "failed to count account nodes")
-				return
-			}
-			info.NodeAlive = cc.Alive
-			info.NodeTotal = cc.Total
-			cfAlive += cc.Alive
-			cfTotal += cc.Total
+		// Reuse cfhealth so the panel, the check endpoint and the per-cycle
+		// refresh cannot drift apart: counts follow the stored ownership link
+		// (cf_account_id), falling back to the worker_url match only when there
+		// is no account id to match on.
+		_, alive, total, err := cfhealth.ComputeAccount(h.db.WithContext(c), a.ID, a.WorkerURL)
+		if err != nil {
+			log.Warn().Err(err).Str("account", a.Name).Msg("cf summary: account node count failed")
+			response.InternalError(c, "failed to count account nodes")
+			return
 		}
+		info.NodeAlive = int(alive)
+		info.NodeTotal = int(total)
+		cfAlive += info.NodeAlive
+		cfTotal += info.NodeTotal
 		infos = append(infos, info)
 	}
 
