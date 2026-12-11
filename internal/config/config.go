@@ -162,8 +162,18 @@ func normalizePlaceholder(s string) string {
 }
 
 // isWeakSecret reports whether v is a shipped placeholder in any spelling.
+//
+// Prefix match on the normalised value, not an exact lookup: placeholders ship
+// with suffixes, and one of them ("CHANGE_ME_jwt_secret_at_least_32_chars_long")
+// is 42 characters — long enough to satisfy minJWTSecretLen, so an exact-match
+// blacklist accepted it and a copied .env.example started a server whose JWT
+// key was public. Any suffix, any separator spelling is now rejected.
 func isWeakSecret(v string) bool {
-	return weakSecrets[normalizePlaceholder(v)]
+	n := normalizePlaceholder(v)
+	if weakSecrets[n] {
+		return true
+	}
+	return strings.HasPrefix(n, "change-me") || strings.HasPrefix(n, "changeme")
 }
 
 // validate refuses an auth configuration that cannot authenticate anyone.

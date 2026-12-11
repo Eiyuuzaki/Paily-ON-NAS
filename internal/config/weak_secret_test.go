@@ -28,6 +28,15 @@ func TestValidateRejectsUnderscorePlaceholders(t *testing.T) {
 		"hyphen spelling": {func(a *AuthConfig) {
 			a.AdminPassword = "change-me-admin-password"
 		}},
+		// 42 characters: long enough to pass minJWTSecretLen, and absent from an
+		// exact-match blacklist — the shape that made a copied .env.example
+		// inherit a public JWT key.
+		"jwt placeholder with suffix": {func(a *AuthConfig) {
+			a.JWTSecret = "CHANGE_ME_jwt_secret_at_least_32_chars_long"
+		}},
+		"jwt bare prefix": {func(a *AuthConfig) {
+			a.JWTSecret = "changeme-0123456789abcdefghijklmnop"
+		}},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -35,7 +44,7 @@ func TestValidateRejectsUnderscorePlaceholders(t *testing.T) {
 			tc.mutate(&auth)
 			cfg := Config{Auth: auth}
 			if err := cfg.validate(); err == nil {
-				t.Fatalf("validate accepted placeholder %q", auth.AdminPassword)
+				t.Fatalf("validate accepted placeholder: %+v", auth)
 			}
 		})
 	}
@@ -45,6 +54,26 @@ func TestValidateAcceptsRealSecrets(t *testing.T) {
 	cfg := Config{Auth: validAuth()}
 	if err := cfg.validate(); err != nil {
 		t.Fatalf("validate rejected non-placeholder secrets: %v", err)
+	}
+}
+
+// The prefix rule must be anchored: a real secret that merely contains
+// "change-me" somewhere is not a placeholder.
+func TestWeakSecretPrefixIsAnchored(t *testing.T) {
+	allowed := []string{
+		"my-change-me-key-0123456789abcdef",
+		"xchange-me-0123456789abcdefghij",
+	}
+	for _, v := range allowed {
+		if isWeakSecret(v) {
+			t.Fatalf("isWeakSecret(%q) = true, want false (prefix not anchored)", v)
+		}
+	}
+	rejected := []string{"CHANGE_ME", "change-me", "CHANGEME", "changeme-later"}
+	for _, v := range rejected {
+		if !isWeakSecret(v) {
+			t.Fatalf("isWeakSecret(%q) = false, want true", v)
+		}
 	}
 }
 

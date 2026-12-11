@@ -33,7 +33,7 @@ database:
 auth:
   admin_password: "CHANGE_ME"
   service_secret: "CHANGE_ME"
-  jwt_secret: "CHANGE_ME_CHANGE_ME_CHANGE_ME_32"
+  jwt_secret: "CHANGE_ME"
   # 订阅令牌：留空 = /clash、/singbox、/base64 开放（启动时打印一次提醒）。
   # 这些响应里是可直接使用的节点凭证，端口能被动到就该设一个。
   # 也可用环境变量 PAILY_AUTH_SUBSCRIBE_TOKEN 覆盖。
