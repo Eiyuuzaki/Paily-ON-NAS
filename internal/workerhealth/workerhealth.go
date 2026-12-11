@@ -29,6 +29,14 @@ const (
 	MinAirSamples    = 5
 	OpenAfterBad     = 2
 	HealthyAfterGood = 2
+	// InconclusiveDecayRounds and InconclusiveDecayTTL bound how long a latched
+	// non-healthy state may survive without fresh confirming evidence. A round
+	// that cannot be classified (airport cohort too thin) must not sustain a
+	// punishment: degraded/open used to freeze forever, throttling one Worker to
+	// a single entry per region (measured: a shared Worker stayed degraded ~14h).
+	// Whichever bound is reached first steps the state toward healthy.
+	InconclusiveDecayRounds = 2
+	InconclusiveDecayTTL    = 12 * time.Hour
 )
 
 type RoundKind string
@@ -54,47 +62,73 @@ func Classify(cfMed float64, cfN, airMed, airN int) RoundKind {
 	return RoundNormal
 }
 
-func Next(state State, kind RoundKind, consBad, consGood int) (State, int, int) {
+// Next advances the breaker one round.
+//
+// Decisive rounds (bad/normal/good) run the reviewed transitions unchanged and
+// reset the inconclusive streak. An INCONCLUSIVE round used to be a pure no-op,
+// which let a latched degraded/open state persist forever whenever the airport
+// control cohort stayed under MinAirSamples — the Worker then throttled to one
+// entry per region (open: dropped entirely) with no path back. Now an
+// inconclusive round steps a non-healthy state toward healthy once either
+// InconclusiveDecayRounds consecutive inconclusive rounds or the
+// InconclusiveDecayTTL dwell (dwellExpired) is reached:
+// degraded->healthy, half_open->healthy, open->half_open. Healthy is never moved
+// by an inconclusive round. This matches the rest of the system: absent evidence
+// must not punish (cfquota unknown=keep, path unprobed!=failed).
+func Next(state State, kind RoundKind, consBad, consGood, consIncon int, dwellExpired bool) (State, int, int, int) {
 	if kind == RoundInconclusive {
-		return state, consBad, consGood
+		if state == Healthy {
+			return Healthy, consBad, consGood, 0
+		}
+		consIncon++
+		if consIncon >= InconclusiveDecayRounds || dwellExpired {
+			switch state {
+			case Degraded, HalfOpen:
+				return Healthy, 0, 0, 0
+			case Open:
+				return HalfOpen, 0, 0, 0
+			}
+		}
+		return state, consBad, consGood, consIncon
 	}
+	consIncon = 0
 	switch state {
 	case Healthy:
 		if kind == RoundBad {
-			return Degraded, 1, 0
+			return Degraded, 1, 0, 0
 		}
-		return Healthy, 0, 0
+		return Healthy, 0, 0, 0
 	case Degraded:
 		if kind == RoundBad {
 			consBad++
 			if consBad >= OpenAfterBad {
-				return Open, 0, 0
+				return Open, 0, 0, 0
 			}
-			return Degraded, consBad, 0
+			return Degraded, consBad, 0, 0
 		}
-		return Healthy, 0, 0
+		return Healthy, 0, 0, 0
 	case Open:
 		if kind == RoundGood {
 			// Enter half_open; the good-round counter restarts from zero here so
 			// promotion requires two good rounds counted while inside half_open,
 			// matching the reviewed state machine.
-			return HalfOpen, 0, 0
+			return HalfOpen, 0, 0, 0
 		}
-		return Open, 0, 0
+		return Open, 0, 0, 0
 	case HalfOpen:
 		if kind == RoundBad {
-			return Open, 0, 0
+			return Open, 0, 0, 0
 		}
 		if kind == RoundGood {
 			consGood++
 			if consGood >= HealthyAfterGood {
-				return Healthy, 0, 0
+				return Healthy, 0, 0, 0
 			}
-			return HalfOpen, 0, consGood
+			return HalfOpen, 0, consGood, 0
 		}
-		return HalfOpen, 0, 0
+		return HalfOpen, 0, 0, 0
 	}
-	return state, consBad, consGood
+	return state, consBad, consGood, 0
 }
 
 type Aggregates struct {
@@ -183,16 +217,26 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 			cur = model.WorkerHealth{WorkerID: row.SNI, State: string(Healthy)}
 		}
 		state := State(cur.State)
-		next, nextBad, nextGood := Next(state, kind, cur.ConsBad, cur.ConsGood)
-		// A counter that moved is itself a verdict: only skip the write when
-		// nothing about the decision changed.
-		if found && next == state && nextBad == cur.ConsBad && nextGood == cur.ConsGood {
+		// Dwell: a latched non-healthy state may not persist without fresh
+		// confirming evidence. When the airport control cohort stays too thin the
+		// round is Inconclusive; without a bound that used to freeze degraded/open
+		// forever (a shared Worker stayed degraded ~14h).
+		dwellExpired := state != Healthy && cur.StateSince != nil && now.Sub(*cur.StateSince) >= InconclusiveDecayTTL
+		next, nextBad, nextGood, nextIncon := Next(state, kind, cur.ConsBad, cur.ConsGood, cur.InconclusiveStreak, dwellExpired)
+		// A counter or the dwell clock moving is itself a verdict: only skip the
+		// write when nothing about the decision changed and StateSince is known.
+		if found && cur.StateSince != nil && next == state && nextBad == cur.ConsBad && nextGood == cur.ConsGood && nextIncon == cur.InconclusiveStreak {
 			db.WithContext(ctx).Model(&model.WorkerHealth{}).Where("worker_id = ?", row.SNI).Update("updated_at", now)
 			continue
 		}
+		prevState := cur.State
 		cur.State = string(next)
 		cur.ConsBad = nextBad
 		cur.ConsGood = nextGood
+		cur.InconclusiveStreak = nextIncon
+		if next != state || cur.StateSince == nil {
+			cur.StateSince = &now
+		}
 		switch {
 		case next == Open && state != Open:
 			cur.OpenedAt = &now
@@ -203,8 +247,8 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 		if err := db.WithContext(ctx).Save(&cur).Error; err != nil {
 			return fmt.Errorf("workerhealth: upsert %s: %w", row.SNI, err)
 		}
-		reason := fmt.Sprintf("cf_med=%dms air_med=%dms cf_n=%d air_n=%d kind=%s", cfMed, airMed, row.N, airN, kind)
-		if err := db.WithContext(ctx).Create(&model.WorkerHealthHistory{WorkerID: row.SNI, FromState: string(state), ToState: string(next), Reason: reason, CfN: row.N, CfMedEff: cfMed, AirN: airN, CreatedAt: now}).Error; err != nil {
+		reason := fmt.Sprintf("cf_med=%dms air_med=%dms cf_n=%d air_n=%d kind=%s streak=%d ttl=%v", cfMed, airMed, row.N, airN, kind, nextIncon, dwellExpired)
+		if err := db.WithContext(ctx).Create(&model.WorkerHealthHistory{WorkerID: row.SNI, FromState: prevState, ToState: string(next), Reason: reason, CfN: row.N, CfMedEff: cfMed, AirN: airN, CreatedAt: now}).Error; err != nil {
 			// The state row above is already saved, so a lost history row must not
 			// fail the transition. It must not pass unmentioned either.
 			log.Warn().Err(err).Str("worker", row.SNI).Msg("workerhealth: transition history not recorded")

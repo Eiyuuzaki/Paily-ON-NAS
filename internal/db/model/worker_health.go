@@ -18,11 +18,19 @@ import "time"
 //	recovery: half_open after 1 valid round with CF med <= 1.2x airport,
 //	          healthy after 2 such consecutive rounds
 type WorkerHealth struct {
-	WorkerID    string `gorm:"primaryKey;size:128"` // Worker SNI, e.g. relay.example.com
-	State       string `gorm:"size:16;not null;default:'healthy'"`
-	ConsBad     int    `gorm:"not null;default:0"` // consecutive degraded-qualifying rounds
-	ConsGood    int    `gorm:"not null;default:0"` // consecutive recovery-qualifying rounds (half_open)
-	BaselineEff int    `gorm:"not null;default:0"` // last healthy median eff — monitoring only, not a trigger
+	WorkerID string `gorm:"primaryKey;size:128"` // Worker SNI, e.g. relay.example.com
+	State    string `gorm:"size:16;not null;default:'healthy'"`
+	ConsBad  int    `gorm:"not null;default:0"` // consecutive degraded-qualifying rounds
+	ConsGood int    `gorm:"not null;default:0"` // consecutive recovery-qualifying rounds (half_open)
+	// InconclusiveStreak counts consecutive inconclusive rounds taken while in a
+	// non-healthy state. It bounds how long degraded/open may persist without
+	// fresh confirming evidence (see workerhealth.InconclusiveDecayRounds).
+	InconclusiveStreak int `gorm:"not null;default:0"`
+	// StateSince is when the current State was entered. It is the wall-clock base
+	// for the dwell TTL that releases a latched non-healthy state even when the
+	// control cohort stays too thin to produce a decisive round.
+	StateSince  *time.Time
+	BaselineEff int `gorm:"not null;default:0"` // last healthy median eff — monitoring only, not a trigger
 	OpenedAt    *time.Time
 	UpdatedAt   time.Time `gorm:"not null"`
 }
