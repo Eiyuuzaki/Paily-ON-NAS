@@ -34,11 +34,17 @@ auth:
   admin_password: "CHANGE_ME"
   service_secret: "CHANGE_ME"
   jwt_secret: "CHANGE_ME_CHANGE_ME_CHANGE_ME_32"
+  # 订阅令牌：留空 = /clash、/singbox、/base64 开放（启动时打印一次提醒）。
+  # 这些响应里是可直接使用的节点凭证，端口能被动到就该设一个。
+  # 也可用环境变量 PAILY_AUTH_SUBSCRIBE_TOKEN 覆盖。
+  subscribe_token: ""
+  # 设为 true 时，上面为空会直接 401（拒绝服务而不是放行）。
+  subscribe_require_token: false
 
 # 测活后端列表。tag 是测活视角的标识，secret 必须与 etc/check.yaml 对应
 checkers:
   - tag: "local"
-    # ！必须与 .env 的 CHECKER_SECRET、etc/check.yaml 的 core.secret 三者一致
+    # ！必须与 etc/check.yaml 的 core.secret 一致（同一个值手工写两处；.env 不生效）
     secret: "CHANGE_ME_checker_secret"
     # 该 tag 的订阅默认地区策略：common / all / other
     default_preset: "common"

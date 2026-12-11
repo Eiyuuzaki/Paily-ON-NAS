@@ -49,11 +49,17 @@ type AuthConfig struct {
 	// JWTSecret is the HMAC key for signing JWTs. Min 32 chars recommended.
 	JWTSecret string `mapstructure:"jwt_secret"`
 
-	// SubscribeToken optionally protects the public subscription endpoints
-	// (/:format). Empty keeps the historic open behaviour for LAN use; set it
-	// when the service is reachable from anywhere else, because the response
-	// contains working node credentials.
+	// SubscribeToken protects the public subscription endpoints (/:format) when
+	// set: the response contains working node credentials, so an empty token on
+	// a reachable port is an exposure.
 	SubscribeToken string `mapstructure:"subscribe_token"`
+
+	// SubscribeRequireToken decides what happens when SubscribeToken is empty.
+	// False (default) keeps the endpoints open and logs a repeating warning;
+	// true answers 401 instead. Open is the default because this is a personal
+	// service and an operator may deliberately keep it credential-free on a
+	// private network — but the exposure is announced either way.
+	SubscribeRequireToken bool `mapstructure:"subscribe_require_token"`
 }
 
 // Load reads config from file and environment variables.
@@ -93,6 +99,8 @@ func Load(cfgFile string) (*Config, error) {
 	// shipped examples, so without a default PAILY_AUTH_SUBSCRIBE_TOKEN was
 	// silently ignored and the subscription fell back to unauthenticated.
 	v.SetDefault("auth.subscribe_token", "")
+	// Same reason: keep the key known so PAILY_AUTH_SUBSCRIBE_REQUIRE_TOKEN works.
+	v.SetDefault("auth.subscribe_require_token", false)
 
 	if err := v.ReadInConfig(); err != nil {
 		// A missing config file is only fatal when the path was specified
@@ -118,6 +126,11 @@ const minJWTSecretLen = 32
 
 // weakSecrets are placeholder values that ship in examples and docs. Accepting
 // them in production would leave the deployment wide open.
+//
+// Keys are written the way normalizePlaceholder rewrites a value, so the
+// underscore spelling used by .env.example (CHANGE_ME_admin_password) is
+// rejected too: a plain ToLower comparison never matched it, and the shipped
+// example therefore started a server whose admin password was public.
 var weakSecrets = map[string]bool{
 	"":                         true,
 	"change-me":                true,
@@ -127,6 +140,30 @@ var weakSecrets = map[string]bool{
 	"change-me-checker-secret": true,
 	"password":                 true,
 	"secret":                   true,
+}
+
+// normalizePlaceholder canonicalises a secret before it is compared against
+// weakSecrets: lowercase, and every run of '_' or whitespace folded to a single
+// '-'. Without it the blacklist only caught the hyphenated spellings, while the
+// placeholders actually shipped in .env.example are underscore-separated.
+func normalizePlaceholder(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.Map(func(r rune) rune {
+		switch r {
+		case '_', ' ', '\t':
+			return '-'
+		}
+		return r
+	}, s)
+	for strings.Contains(s, "--") {
+		s = strings.ReplaceAll(s, "--", "-")
+	}
+	return s
+}
+
+// isWeakSecret reports whether v is a shipped placeholder in any spelling.
+func isWeakSecret(v string) bool {
+	return weakSecrets[normalizePlaceholder(v)]
 }
 
 // validate refuses an auth configuration that cannot authenticate anyone.
@@ -141,7 +178,7 @@ func (c *Config) validate() error {
 	if jwt == "" {
 		return fmt.Errorf("auth.jwt_secret is required: an empty secret allows forged admin tokens")
 	}
-	if weakSecrets[strings.ToLower(jwt)] {
+	if isWeakSecret(jwt) {
 		return fmt.Errorf("auth.jwt_secret must not be a placeholder value")
 	}
 	if len(jwt) < minJWTSecretLen {
@@ -151,14 +188,14 @@ func (c *Config) validate() error {
 	if svc == "" {
 		return fmt.Errorf("auth.service_secret is required: an empty secret accepts an empty Bearer token")
 	}
-	if weakSecrets[strings.ToLower(svc)] {
+	if isWeakSecret(svc) {
 		return fmt.Errorf("auth.service_secret must not be a placeholder value")
 	}
 	admin := strings.TrimSpace(c.Auth.AdminPassword)
 	if admin == "" {
 		return fmt.Errorf("auth.admin_password is required")
 	}
-	if weakSecrets[strings.ToLower(admin)] {
+	if isWeakSecret(admin) {
 		return fmt.Errorf("auth.admin_password must not be a placeholder value")
 	}
 	return nil

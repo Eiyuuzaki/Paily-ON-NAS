@@ -68,15 +68,33 @@ func AdminOrServiceMiddleware(jwtSecret, serviceSecret string) gin.HandlerFunc {
 // Clash clients working (they can use the full URL).
 // expected is a provider so the panel can rotate the token at runtime
 // (configs-table backed) without a core restart.
-func SubscribeTokenMiddleware(expected func() string) gin.HandlerFunc {
+//
+// With no token configured the endpoints stay open. That is a deliberate
+// product choice for a personal/LAN deployment: requiring a credential by
+// default is friction the operator may not want. The exposure is announced
+// once at startup (see main.go) rather than repeated per request, and
+// auth.subscribe_require_token turns the endpoints into 401s for deployments
+// that prefer to enforce it.
+func SubscribeTokenMiddleware(expected func() string, requireToken bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		exp := expected()
+		if exp == "" {
+			if requireToken {
+				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+					"error": "subscription is disabled: auth.subscribe_require_token is on but no subscribe token is configured",
+				})
+				return
+			}
+			c.Next()
+			return
+		}
 		token := c.Query("token")
 		if token == "" {
 			if h, ok := bearerToken(c); ok {
 				token = h
 			}
 		}
-		if subtle.ConstantTimeCompare([]byte(token), []byte(expected())) != 1 {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(exp)) != 1 {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing subscribe token"})
 			return
 		}

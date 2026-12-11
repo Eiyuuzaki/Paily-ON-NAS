@@ -5,7 +5,9 @@
 #   cp .env.example .env                 # 修改里面的 CHANGE_ME 密钥
 #   cp etc/core.yaml.example  etc/core.yaml
 #   cp etc/check.yaml.example etc/check.yaml
-#   # 把 .env 里的 CHECKER_SECRET 同步填进 etc/core.yaml 与 etc/check.yaml
+#   # 测活后端密钥不在 .env 生效：同一个值手工写进
+#   #   etc/core.yaml 的 checkers[0].secret
+#   #   etc/check.yaml 的 secret
 #   docker compose up -d
 #
 # 订阅地址（CORE_PORT 默认 21380）：
@@ -50,6 +52,9 @@ services:
     image: alpine:3.21
     container_name: paily-core
     restart: unless-stopped
+    # 停机时 core 会先排空在途请求（≤25s）再等后台提交（≤20s），docker 默认只给 10s
+    # 就 SIGKILL，宽限太短会让优雅停机的代码形同虚设。
+    stop_grace_period: 45s
     depends_on:
       postgres:
         condition: service_healthy
