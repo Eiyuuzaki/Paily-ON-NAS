@@ -79,6 +79,7 @@ var ConfigDocs = map[string]string{
 	"score_latency_curve_k":            "延迟曲线的陡峭度, 越大则延迟稍高就掉分越快",
 	"score_max_jitter_ms":              "抖动扣分的上限(ms)",
 	"score_max_latency_ms":             "延迟扣分的上限(ms)",
+	"score_jitter_aggregate":           "抖动聚合方式: median(抗离群,默认) | mean(旧EWMA均值)",
 	"score_speed_anchor_kbps":          "速度倍率的上锚点(kbps), 达到即拿满倍率上限",
 	"score_speed_mult_max":             "速度倍率上限",
 	"score_speed_mult_min":             "速度倍率下限",

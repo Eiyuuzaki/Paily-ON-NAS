@@ -41,6 +41,8 @@ var DefaultConfigs = map[string]string{
 	// measurement path changes (e.g. from a connection per sample to keep-alive).
 	"score_max_latency_ms": "1500",
 	"score_max_jitter_ms":  "400",
+	// Jitter aggregation: "median" (outlier-robust, default) or "mean" (old EWMA).
+	"score_jitter_aggregate": "median",
 	// Grade bands. Tuned 2026-11-17 against 844 live CF nodes after the probing
 	// fix flattened the pool: S top ~0.5%, A ~2.7%, B ~32%, C ~56%.
 	"grade_s_min": "0.85",

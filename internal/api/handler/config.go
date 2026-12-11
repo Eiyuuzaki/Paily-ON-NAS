@@ -295,6 +295,7 @@ var scoringRefreshKeys = map[string]struct{}{
 	"score_jitter_linear_threshold_ms": {},
 	"score_max_latency_ms":             {},
 	"score_max_jitter_ms":              {},
+	"score_jitter_aggregate":           {},
 	"score_history_since":              {},
 	"score_curve":                      {},
 	"grade_jitter_weight":              {},

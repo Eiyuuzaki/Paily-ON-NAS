@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -110,6 +111,8 @@ var (
 	speedGateKbps     atomic.Uint64
 	speedGatePenalty  atomic.Uint64
 	unmeasuredCapVal  atomic.Uint64
+	// jitterAggregateMedian: 0 = EWMA mean (old), 1 = median (outlier-robust).
+	jitterAggregateMedian atomic.Uint64
 )
 
 func init() {
@@ -121,6 +124,29 @@ func init() {
 	speedGateKbps.Store(math.Float64bits(defaultSpeedGateKbps))
 	speedGatePenalty.Store(math.Float64bits(defaultSpeedGatePenalty))
 	unmeasuredCapVal.Store(math.Float64bits(defaultUnmeasuredScoreCap))
+	// Mean until loadParams reads the config; the seeded default is median, and
+	// production always runs loadParams before scoring.
+	jitterAggregateMedian.Store(0)
+}
+
+// currentJitterAggregateMedian reports whether jitter is aggregated by median
+// instead of the EWMA mean. Median is outlier-robust: one ~2s probe spike among
+// otherwise ~1ms samples no longer drags a healthy node's stability score down.
+func currentJitterAggregateMedian() bool { return jitterAggregateMedian.Load() == 1 }
+
+// medianFloat returns the median of xs (mean of the two middle values for even
+// length). Empty input yields 0.
+func medianFloat(xs []float64) float64 {
+	if len(xs) == 0 {
+		return 0
+	}
+	s := append([]float64(nil), xs...)
+	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
+	n := len(s)
+	if n%2 == 1 {
+		return s[n/2]
+	}
+	return (s[n/2-1] + s[n/2]) / 2
 }
 
 func currentSpeedAnchorKbps() float64 {
@@ -556,6 +582,7 @@ func computeScore(
 
 	// Step 1 — EWMA accumulators.
 	var sumW, sumLatency, sumJitter float64
+	jits := make([]float64, 0, len(records))
 	// The throughput reading comes from the newest record that HAS one, not from
 	// records[0]. A measurement happens once per check_speed_refresh_hours while
 	// latency is checked every cycle, so the newest record is almost always a
@@ -585,10 +612,14 @@ func computeScore(
 		sumW += w
 		sumLatency += w * float64(latency)
 		sumJitter += w * float64(jitter)
+		jits = append(jits, float64(jitter))
 	}
 
 	weightedLatency := sumLatency / sumW
 	weightedJitter := sumJitter / sumW
+	if currentJitterAggregateMedian() {
+		weightedJitter = medianFloat(jits)
+	}
 
 	// Step 2 — Normalise to [0,1].
 	latencyX := weightedLatency / latencyAnchorMs
@@ -844,6 +875,7 @@ func ExplainScore(records []model.NodeDeepCheck, params BreakdownParams) Breakdo
 	}
 
 	var sumW, sumLatency, sumJitter float64
+	jits := make([]float64, 0, len(records))
 	for i, r := range records {
 		latency := r.AvgLatencyMs
 		jitter := r.JitterMs
@@ -857,12 +889,16 @@ func ExplainScore(records []model.NodeDeepCheck, params BreakdownParams) Breakdo
 		sumW += w
 		sumLatency += w * float64(latency)
 		sumJitter += w * float64(jitter)
+		jits = append(jits, float64(jitter))
 	}
 	if sumW <= 0 {
 		return Breakdown{}
 	}
 	weightedLatency := sumLatency / sumW
 	weightedJitter := sumJitter / sumW
+	if currentJitterAggregateMedian() {
+		weightedJitter = medianFloat(jits)
+	}
 
 	latencyX := weightedLatency / latencyAnchorMs
 	jitterX := weightedJitter / jitterAnchorMs
@@ -1011,6 +1047,7 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 		"score_max_jitter_ms",
 		"score_history_since",
 		"score_curve",
+		"score_jitter_aggregate",
 		"grade_jitter_weight",
 		"grade_fail_cost_ms",
 		"grade_s_min",
@@ -1020,6 +1057,8 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 	}
 	var rows []model.Config
 	params := defaults
+	// Default to median (outlier-robust); a "mean" row below rolls it back.
+	jitterAggregateMedian.Store(1)
 	if err := s.db.WithContext(ctx).Where("key IN ?", keys).Find(&rows).Error; err == nil {
 		for _, row := range rows {
 			// The cutoff is an RFC3339 timestamp, not a float: parse it before the
@@ -1036,6 +1075,14 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 			if row.Key == "score_history_since" {
 				if ts, err := time.Parse(time.RFC3339, row.Value); err == nil {
 					params.historySince = ts
+				}
+				continue
+			}
+			if row.Key == "score_jitter_aggregate" {
+				if strings.EqualFold(strings.TrimSpace(row.Value), "mean") {
+					jitterAggregateMedian.Store(0)
+				} else {
+					jitterAggregateMedian.Store(1)
 				}
 				continue
 			}
