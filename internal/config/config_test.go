@@ -11,6 +11,27 @@ import (
 // silently ignored: the service then ran with an empty token and the
 // subscription endpoint fell open. Guard the key's presence, not just the
 // parse.
+func TestDefaultsMatchProductionDeployment(t *testing.T) {
+	t.Chdir(t.TempDir()) // never pick up a developer's real config.yaml
+	t.Setenv("PAILY_AUTH_JWT_SECRET", strings.Repeat("k", 32))
+	t.Setenv("PAILY_AUTH_SERVICE_SECRET", "svc-token-value")
+	t.Setenv("PAILY_AUTH_ADMIN_PASSWORD", "admin-pass-value")
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.Port != 21380 {
+		t.Fatalf("server.port = %d, want production default 21380", cfg.Server.Port)
+	}
+	if cfg.Database.Type != "postgres" {
+		t.Fatalf("database.type = %q, want production default postgres", cfg.Database.Type)
+	}
+	if cfg.Database.DSN != "" {
+		t.Fatalf("database.dsn = %q, want empty default so a missing DSN is explicit", cfg.Database.DSN)
+	}
+}
+
 func TestSubscribeTokenReadsFromEnv(t *testing.T) {
 	t.Chdir(t.TempDir()) // never pick up a developer's real config.yaml
 	t.Setenv("PAILY_AUTH_JWT_SECRET", strings.Repeat("k", 32))

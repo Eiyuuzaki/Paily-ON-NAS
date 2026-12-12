@@ -82,10 +82,12 @@ func Load(cfgFile string) (*Config, error) {
 		v.AddConfigPath("./config")
 	}
 
-	// Defaults
-	v.SetDefault("server.port", 8080)
-	v.SetDefault("database.type", "sqlite")
-	v.SetDefault("database.dsn", "paily.db")
+	// Defaults match the production deployment (PostgreSQL on :21380). Missing
+	// config values should not silently fall back to a local SQLite file and a
+	// different port than the shipped examples use.
+	v.SetDefault("server.port", 21380)
+	v.SetDefault("database.type", "postgres")
+	v.SetDefault("database.dsn", "")
 	v.SetDefault("database.max_open_conns", 0)
 	v.SetDefault("database.max_idle_conns", 0)
 	v.SetDefault("database.conn_max_lifetime_minutes", 0)
