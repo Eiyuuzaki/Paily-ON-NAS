@@ -9,4 +9,4 @@
 FETCH_URL=https://github.com/Eiyuuzaki/paily-fetch.git
 FETCH_REF=0cd4ff5cad9c890e2c5f2a1c358b2f8aaa78df1a
 CHECK_URL=https://github.com/Eiyuuzaki/paily-check.git
-CHECK_REF=6e8cd213d35aaae30b6eb6896b67873aae6cd0bf
+CHECK_REF=cf211e8cdbb98d92247b44eb3577228940bce24a
