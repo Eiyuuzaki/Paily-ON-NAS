@@ -6,6 +6,7 @@ import { getSponsors, createSponsor, updateSponsor, deleteSponsor } from '../api
 import { previewFilter } from '../api/filter'
 import type { SponsorSummary, NodeSummary } from '../types/api'
 import { errMsg } from '../utils/error'
+import { notify } from '../utils/notify'
 import { useOneShot } from '../utils/oneShot'
 
 const oneShot = useOneShot()
@@ -17,15 +18,6 @@ const total = ref(0)
 const page = ref(1)
 const pageSize = ref(20)
 const pageOptions = [20, 50, 100]
-const snack = ref<string | null>(null)
-const snackColor = ref('success')
-
-
-function notify(text: string, color = 'success') {
-  snack.value = text
-  snackColor.value = color
-  oneShot(() => (snack.value = null), 2000)
-}
 
 // ── form shared ───────────────────────────────────────────────────────────
 const dialogVisible = ref(false)
@@ -227,10 +219,6 @@ onMounted(fetchSponsors)
         </v-card-actions>
       </v-card>
     </v-dialog>
-
-    <v-snackbar :model-value="!!snack" :color="snackColor" :timeout="2000" location="bottom">
-      {{ snack }}
-    </v-snackbar>
   </div>
 </template>
 

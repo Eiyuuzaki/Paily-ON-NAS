@@ -9,9 +9,7 @@ import type { SourceSummary, SourceType, SourceStatus } from '../types/api'
 import { formatBytes, formatUnixDate } from '../utils/format'
 import { copyText } from '../utils/clipboard'
 import { errMsg } from '../utils/error'
-import { useOneShot } from '../utils/oneShot'
-
-const oneShot = useOneShot()
+import { notify } from '../utils/notify'
 
 // ── list state ──────────────────────────────────────────────────────────
 const tableData = ref<SourceSummary[]>([])
@@ -20,7 +18,6 @@ const total = ref(0)
 const page = ref(1)
 const pageSize = ref(20)
 const filtersOpen = ref(true)
-const snake = ref<string | null>(null)
 const pageOptions = [20, 50, 100]
 
 const filters = reactive({
@@ -46,11 +43,6 @@ function openNodeDrawer(id: string) {
   nodeDrawerVisible.value = true
 }
 
-
-function snack(text: string) {
-  snake.value = text
-  oneShot(() => (snake.value = null), 1800)
-}
 
 // ── create dialog ───────────────────────────────────────────────────────
 const createDialogVisible = ref(false)
@@ -132,7 +124,7 @@ async function changePriority(row: SourceSummary, val: number) {
   row.priority = val
   try {
     await updateSource(row.id, { priority: val })
-    snack(`优先级已改为 ${val}`)
+    notify(`优先级已改为 ${val}`)
   } catch (e) {
     row.priority = prev
     // The response interceptor already surfaces the backend's reason
@@ -148,7 +140,7 @@ async function handleIgnoreDead(row: SourceSummary, val: boolean) {
   } catch (e) {
     row.ignore_dead = !val
     console.warn('[Sources] ignore-dead failed', e)
-    snack('修改失败')
+    notify('修改失败', 'error')
   }
 }
 
@@ -157,7 +149,7 @@ async function handleDelete(row: SourceSummary) {
   if (!confirm(`确定删除来源 "${row.identifier || row.id}"？`)) return
   try {
     await deleteSource(row.id)
-    snack('已删除')
+    notify('已删除')
     fetchSources()
   } catch (e: unknown) {
     // The interceptor already shows the backend's reason in the global
@@ -170,7 +162,7 @@ async function handleDelete(row: SourceSummary) {
 
 async function copyId(id: string) {
   const ok = await copyText(id)
-  snack(ok ? '已复制 ID' : '复制失败')
+  notify(ok ? '已复制 ID' : '复制失败', ok ? 'success' : 'error')
 }
 
 function formatContent(content: string | undefined): string {
@@ -196,13 +188,13 @@ async function submitCreate() {
   let content: string
   if (createForm.type === 'node') {
     if (!nodeForm.nodeContent.trim()) {
-      snack('节点内容不能为空')
+      notify('节点内容不能为空', 'error')
       return
     }
     content = JSON.stringify({ type: nodeForm.formatType, content: nodeForm.nodeContent })
   } else {
     if (!createForm.content.trim()) {
-      snack('内容不能为空')
+      notify('内容不能为空', 'error')
       return
     }
     content = createForm.content
@@ -215,7 +207,7 @@ async function submitCreate() {
       ...(createForm.identifier ? { identifier: createForm.identifier } : {}),
       ...(createForm.info ? { info: createForm.info } : {}),
     })
-    snack('来源已创建')
+    notify('来源已创建')
     createDialogVisible.value = false
     fetchSources()
   } finally {
@@ -239,7 +231,7 @@ async function openEdit(row: SourceSummary) {
     editForm.content = res.data.content ?? ''
   } catch (e) {
     console.warn('[Sources] load detail for edit failed', e)
-    snack('读取来源内容失败，未打开编辑')
+    notify('读取来源内容失败，未打开编辑', 'error')
     editDialogVisible.value = false
   }
 }
@@ -254,7 +246,7 @@ async function submitEdit() {
     }
     if (editForm.type === 'subscribe') payload.content = editForm.content
     await updateSource(editingId.value, payload)
-    snack('已保存')
+    notify('已保存')
     editDialogVisible.value = false
     fetchSources()
   } finally {
@@ -626,10 +618,6 @@ onMounted(fetchSources)
       :node-id="selectedNodeId"
       @open-source="(id: string) => { selectedSourceId = id; drawerVisible = true }"
     />
-
-    <v-snackbar :model-value="!!snake" :timeout="1800" location="bottom">
-      {{ snake }}
-    </v-snackbar>
   </div>
 </template>
 

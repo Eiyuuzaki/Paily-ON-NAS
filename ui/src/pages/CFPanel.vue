@@ -3,23 +3,13 @@ import { ref, reactive, onMounted, computed } from 'vue'
 import { getCFStatus, activateCF, deactivateCF, getCFAccounts, createCFAccount, updateCFAccount, deleteCFAccount, checkCFAccount, getCFSummary, setCFToken, getAccountUsage, type CFAccount, type CFSummary } from '../api/cf'
 import { getExtAccess } from '../api/extaccess'
 import { errMsg } from '../utils/error'
-import { useOneShot } from '../utils/oneShot'
-
-const oneShot = useOneShot()
+import { notify } from '../utils/notify'
 
 // ── activation ───────────────────────────────────────────────────────
 const activated = ref<boolean | null>(null) // null = loading
 const repoUrl = ref("")
 const repoInput = ref("")
 const activating = ref(false)
-const snack = ref<string | null>(null)
-const snackColor = ref("success")
-
-function notify(text: string, color = "success") {
-  snack.value = text
-  snackColor.value = color
-  oneShot(() => (snack.value = null), 2500)
-}
 
 async function loadStatus() {
   const res = await getCFStatus()
@@ -603,7 +593,7 @@ onMounted(bootstrap)
         </v-card>
       </v-dialog>
 
-    <v-snackbar :model-value="snack !== null" :color="snackColor" timeout="2500" @update:model-value="(v: boolean) => { if (!v) snack = null }">{{ snack }}</v-snackbar>
+
   </div>
 </template>
 

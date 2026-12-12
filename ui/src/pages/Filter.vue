@@ -5,20 +5,12 @@ import StatusTag from '../components/StatusTag.vue'
 import { previewFilter } from '../api/filter'
 import type { NodeSummary, SourceSummary, FilterTarget } from '../types/api'
 import { errMsg } from '../utils/error'
+import { notify } from '../utils/notify'
 import { useOneShot } from '../utils/oneShot'
 
 const oneShot = useOneShot()
 
 const activeTab = ref<FilterTarget>('node')
-const snack = ref<string | null>(null)
-const snackColor = ref('success')
-
-
-function notify(text: string, color = 'success') {
-  snack.value = text
-  snackColor.value = color
-  oneShot(() => (snack.value = null), 2000)
-}
 
 // node tab
 const nodeExpr = ref('')
@@ -199,10 +191,6 @@ const sourceHeaders = [
         </v-window-item>
       </v-window>
     </v-card>
-
-    <v-snackbar :model-value="!!snack" :color="snackColor" :timeout="2000" location="bottom">
-      {{ snack }}
-    </v-snackbar>
   </div>
 </template>
 

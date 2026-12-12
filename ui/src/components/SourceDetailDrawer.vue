@@ -5,6 +5,7 @@ import { getSource, getSourceNodes, updateSource, deleteSource, ignoreDeadSource
 import StatusTag from './StatusTag.vue'
 import type { FetchLogEntry, NodeSummary, SourceDetail, SourceUpdateRequest } from '../types/api'
 import { formatBytes, formatUnixDate, formatDate } from '../utils/format'
+import { notify } from '../utils/notify'
 import { errMsg } from '../utils/error'
 import { useOneShot } from '../utils/oneShot'
 
@@ -18,15 +19,6 @@ const emit = defineEmits<{
 }>()
 
 const activeTab = ref('info')
-const snack = ref<string | null>(null)
-const snackColor = ref('success')
-
-
-function notify(text: string, color = 'success') {
-  snack.value = text
-  snackColor.value = color
-  oneShot(() => (snack.value = null), 2000)
-}
 
 const detail = ref<SourceDetail | null>(null)
 const loadingDetail = ref(false)
@@ -426,10 +418,6 @@ const logHeaders = [
         </v-card-actions>
       </v-card>
     </v-dialog>
-
-    <v-snackbar :model-value="!!snack" :color="snackColor" :timeout="2000" location="bottom">
-      {{ snack }}
-    </v-snackbar>
   </v-navigation-drawer>
 </template>
 

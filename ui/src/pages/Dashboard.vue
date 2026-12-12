@@ -19,6 +19,7 @@ import {
 } from '../api/observability'
 import type { EChartsOption } from 'echarts'
 import { errMsg } from '../utils/error'
+import { notify } from '../utils/notify'
 import { useOneShot } from '../utils/oneShot'
 
 const oneShot = useOneShot()
@@ -63,11 +64,6 @@ const obsError = ref('')
 // axios 的 e.message 只是 "Request failed with status code NNN"，后端真正的原因在
 // response.data.error；和其他页面的 errMsg() 取法一致。
 
-// The layout owns the snackbar; pages raise events into it (same contract the
-// other pages use). Needed here because three loads used to fail silently.
-function notify(text: string, color: 'error' | 'success' = 'success') {
-  window.dispatchEvent(new CustomEvent('paily-notify', { detail: { text, color } }))
-}
 const copiedKey = ref<string | null>(null)
 
 const extToken = ref('')

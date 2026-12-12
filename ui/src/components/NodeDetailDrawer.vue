@@ -6,6 +6,7 @@ import StatusTag from './StatusTag.vue'
 import type { NodeDetail, InitialCheckRecord, DeepCheckRecord } from '../types/api'
 import { formatDate } from '../utils/format'
 import { errMsg } from '../utils/error'
+import { notify } from '../utils/notify'
 
 const props = defineProps<{ nodeId: string; modelValue: boolean }>()
 const emit = defineEmits<{
@@ -14,12 +15,6 @@ const emit = defineEmits<{
 }>()
 
 const detail = ref<NodeDetail | null>(null)
-
-// The layout owns the snackbar. Without these, a failed read left the drawer
-// blank and the only trace was an unhandled rejection in the console.
-function notify(text: string) {
-  window.dispatchEvent(new CustomEvent('paily-notify', { detail: { text, color: 'error' } }))
-}
 
 function regionSourceLabel(source?: string): string {
   switch (source) {
@@ -58,7 +53,7 @@ async function loadDetail() {
   } catch (e) {
     if (version === requestVersion && nodeId === props.nodeId) {
       console.warn('[NodeDetailDrawer] detail failed', e)
-      notify('加载节点详情失败：' + errMsg(e))
+      notify('加载节点详情失败：' + errMsg(e), 'error')
     }
   } finally {
     if (version === requestVersion && nodeId === props.nodeId) loadingDetail.value = false
@@ -81,7 +76,7 @@ async function loadInitialChecks(p = 1) {
   } catch (e) {
     if (version === requestVersion && nodeId === props.nodeId) {
       console.warn('[NodeDetailDrawer] initial checks failed', e)
-      notify('加载初筛记录失败：' + errMsg(e))
+      notify('加载初筛记录失败：' + errMsg(e), 'error')
     }
   } finally {
     if (version === requestVersion && nodeId === props.nodeId) loadingInitial.value = false
@@ -104,7 +99,7 @@ async function loadDeepChecks(p = 1) {
   } catch (e) {
     if (version === requestVersion && nodeId === props.nodeId) {
       console.warn('[NodeDetailDrawer] deep checks failed', e)
-      notify('加载复筛记录失败：' + errMsg(e))
+      notify('加载复筛记录失败：' + errMsg(e), 'error')
     }
   } finally {
     if (version === requestVersion && nodeId === props.nodeId) loadingDeep.value = false

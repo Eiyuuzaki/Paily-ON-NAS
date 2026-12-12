@@ -5,6 +5,7 @@ import type { FormatName } from '../api/formatConfigs'
 import { getExtAccess } from '../api/extaccess'
 import ExtAccessCard from '../components/ExtAccessCard.vue'
 import { copyText } from '../utils/clipboard'
+import { notify } from '../utils/notify'
 import { useOneShot } from '../utils/oneShot'
 
 const oneShot = useOneShot()
@@ -61,19 +62,11 @@ interface TabState {
 
 const activeTab = ref<FormatName>('clash')
 const copied = ref<string | null>(null)
-const snack = ref<string | null>(null)
-const snackColor = ref('success')
 const tabs = reactive<Record<FormatName, TabState>>({
   clash: { config: {}, loading: false, saving: false, loaded: false },
   singbox: { config: {}, loading: false, saving: false, loaded: false },
   base64: { config: {}, loading: false, saving: false, loaded: false },
 })
-
-function notify(text: string, color = 'success') {
-  snack.value = text
-  snackColor.value = color
-  oneShot(() => (snack.value = null), 2000)
-}
 
 async function loadTab(fmt: FormatName) {
   const t = tabs[fmt]
@@ -221,10 +214,6 @@ onMounted(() => { loadTab('clash'); loadExtToken() })
     </v-card>
 
 <ExtAccessCard class="mt-4" />
-
-    <v-snackbar :model-value="!!snack" :color="snackColor" :timeout="2000" location="bottom">
-      {{ snack }}
-    </v-snackbar>
   </div>
 </template>
 

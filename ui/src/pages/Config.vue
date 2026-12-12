@@ -3,9 +3,7 @@ import { ref, reactive, computed, onMounted } from 'vue'
 import ExprEditor from '../components/ExprEditor.vue'
 import { getConfig, getConfigDocs, updateConfig } from '../api/config'
 import type { ConfigMap } from '../types/api'
-import { useOneShot } from '../utils/oneShot'
-
-const oneShot = useOneShot()
+import { notify } from '../utils/notify'
 
 // Keys with friendly labels; all others rendered generically
 const KEY_LABELS: Record<string, string> = {
@@ -73,8 +71,6 @@ const KEY_LABELS: Record<string, string> = {
 
 const loading = ref(false)
 const saving = ref(false)
-const snack = ref<string | null>(null)
-const snackColor = ref('success')
 const serverKeys = ref<string[]>([])
 const configEtag = ref('')
 const localConfig = reactive<ConfigMap>({})
@@ -135,12 +131,6 @@ const DEFAULTS: Record<string, string> = {
   dist_require_ipv4: '0',
 }
 
-function showSnack(text: string, color = 'success') {
-  snack.value = text
-  snackColor.value = color
-  oneShot(() => (snack.value = null), 2000)
-}
-
 async function loadConfig() {
   loading.value = true
   try {
@@ -166,7 +156,7 @@ async function loadConfig() {
     }
   } catch (err) {
     console.warn('加载配置失败', err)
-    showSnack('加载配置失败', 'error')
+    notify('加载配置失败', 'error')
   } finally {
     loading.value = false
   }
@@ -179,11 +169,11 @@ function validate(): boolean {
   const nd = Number(localConfig['node_dead_window_days'])
 
   if (!isNaN(fh) && !isNaN(fd) && fh < fd) {
-    showSnack('抓取历史保留天数必须 ≥ 来源死亡判定天数', 'error')
+    notify('抓取历史保留天数必须 ≥ 来源死亡判定天数', 'error')
     return false
   }
   if (!isNaN(ih) && !isNaN(nd) && ih < nd) {
-    showSnack('Checker 提交历史保留天数必须 ≥ 节点死亡判定天数', 'error')
+    notify('Checker 提交历史保留天数必须 ≥ 节点死亡判定天数', 'error')
     return false
   }
   return true
@@ -199,10 +189,10 @@ async function saveConfig() {
     for (const k of editableKeys.value) payload[k] = String(localConfig[k] ?? '')
     const response = await updateConfig(payload, configEtag.value)
     configEtag.value = response.headers.etag ?? configEtag.value
-    showSnack('配置已保存')
+    notify('配置已保存')
   } catch (err) {
     console.warn('保存配置失败', err)
-    showSnack('保存失败，请检查配置值', 'error')
+    notify('保存失败，请检查配置值', 'error')
   } finally {
     saving.value = false
   }
@@ -359,10 +349,6 @@ onMounted(loadConfig)
         </v-card-actions>
       </v-card>
     </v-dialog>
-
-    <v-snackbar :model-value="!!snack" :color="snackColor" :timeout="2000" location="bottom">
-      {{ snack }}
-    </v-snackbar>
   </div>
 </template>
 

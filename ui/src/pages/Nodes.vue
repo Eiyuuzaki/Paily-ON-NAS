@@ -12,9 +12,7 @@ import type { NodeSummary, NodeListResponse } from '../types/api'
 import { formatLatency } from '../utils/format'
 import { copyText } from '../utils/clipboard'
 import { errMsg } from '../utils/error'
-import { useOneShot } from '../utils/oneShot'
-
-const oneShot = useOneShot()
+import { notify } from '../utils/notify'
 
 // ── state ──────────────────────────────────────────────────────────────
 const tableData = ref<NodeSummary[]>([])
@@ -22,7 +20,6 @@ const loading = ref(false)
 const total = ref(0)
 const page = ref(1)
 const pageSize = ref(20)
-const snake = ref<string | null>(null)
 
 const filtersOpen = ref(true)
 
@@ -55,11 +52,6 @@ function openSourceDrawer(id: string) {
   sourceDrawerVisible.value = true
 }
 
-
-function snack(text: string) {
-  snake.value = text
-  oneShot(() => (snake.value = null), 1800)
-}
 
 // ── fetch ──────────────────────────────────────────────────────────────
 // Guards against an earlier request landing after a later one. Paging quickly or
@@ -122,7 +114,7 @@ async function handleDelete(node: NodeSummary) {
   // row silently stays while the user believes it went.
   try {
     await deleteNode(node.id)
-    snack('已删除')
+    notify('已删除')
     fetchNodes()
   } catch (e: unknown) {
     // The interceptor already shows the backend's reason in the global
@@ -135,7 +127,7 @@ async function handleDelete(node: NodeSummary) {
 
 async function copyId(id: string) {
   const ok = await copyText(id)
-  snack(ok ? '已复制 ID' : '复制失败')
+  notify(ok ? '已复制 ID' : '复制失败', ok ? 'success' : 'error')
 }
 
 function openDetail(node: NodeSummary) {
@@ -170,7 +162,7 @@ async function getShareUri(id: string): Promise<string | null> {
     // The caller reads an empty link as "protocol not supported", which sent
     // people looking at the node when the request itself had failed.
     console.warn('[Nodes] share link: node detail failed', e)
-    window.dispatchEvent(new CustomEvent('paily-notify', { detail: { text: '获取节点详情失败', color: 'error' } }))
+    notify('获取节点详情失败', 'error')
     return null
   }
 }
@@ -183,7 +175,7 @@ async function copyShare(item: { id: string }) {
   // http 内网非 secure context 无 navigator.clipboard，降级 execCommand
   if (navigator.clipboard && window.isSecureContext) {
     await navigator.clipboard.writeText(uri)
-    window.dispatchEvent(new CustomEvent('paily-notify', { detail: '节点链接已复制' }))
+    notify('节点链接已复制')
     return
   }
   const ta = document.createElement('textarea')
@@ -195,8 +187,8 @@ async function copyShare(item: { id: string }) {
   let ok = false
   try { ok = document.execCommand('copy') } catch { ok = false }
   document.body.removeChild(ta)
-  const detail = ok ? '节点链接已复制' : { text: '复制失败，请手动复制', color: 'error' }
-  window.dispatchEvent(new CustomEvent<{ text: string; color: string } | string>('paily-notify', { detail }))
+  if (ok) notify('节点链接已复制')
+  else notify('复制失败，请手动复制', 'error')
 }
 
 onMounted(async () => {
@@ -445,10 +437,6 @@ onMounted(async () => {
       @open-node="(id: string) => { selectedNodeId = id; drawerVisible = true }"
       @deleted="fetchNodes()"
     />
-
-    <v-snackbar :model-value="!!snake" :timeout="1800" location="bottom">
-      {{ snake }}
-    </v-snackbar>
   </div>
 </template>
 
