@@ -101,6 +101,18 @@ docker compose --profile ui up -d
 
 环境变量优先级高于配置文件，前缀 `PAILY_`，嵌套键的 `.` 替换为 `_`。
 
+仓库默认值与当前 NAS 生产覆盖值并不相同，排查时不要混用：
+
+| 项目 | 仓库默认值 | 当前 NAS 实际值 |
+| --- | --- | --- |
+| 监听端口 | `21380`（代码内置默认） | `21380` |
+| 数据库 | `postgres`（代码内置默认） | `postgres` |
+| 测活周期 | `CHECK_CRON=0 0 */2 * * *`（每 2 小时） | `0 0 */6 * * *`（每 6 小时，由 NAS `.env` 覆盖） |
+| 单轮测活超时 | `CHECK_CYCLE_TIMEOUT_MINUTES=120`（compose 默认） | `300`（由 NAS `.env` 覆盖） |
+
+`fetch` / `check` 的周期与超时属于伴生服务配置；仓库 compose 只提供默认值，
+生产 NAS 通过 `.env` 显式覆盖。后续核对线上状态时，以 NAS `.env` 和容器实际环境为准。
+
 完整的启动配置与运行时配置列表见
 [configuration-and-api.md](configuration-and-api.md)。
 

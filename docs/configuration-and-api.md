@@ -21,11 +21,11 @@ Paily 主服务的配置分为两层：
 
 | YAML 键 | 环境变量 | 说明 |
 | --- | --- | --- |
-| `server.port` | `PAILY_SERVER_PORT` | HTTP 监听端口，内置默认值 `8080`。 |
+| `server.port` | `PAILY_SERVER_PORT` | HTTP 监听端口，内置默认值 `21380`。 |
 | `server.cors_origins` | `PAILY_SERVER_CORS_ORIGINS` | 精确允许的浏览器 Origin；`*` 会被忽略。 |
 | `server.verbose` | `PAILY_SERVER_VERBOSE` | 是否记录全部请求。 |
-| `database.type` | `PAILY_DATABASE_TYPE` | `sqlite` 或 `postgres`。 |
-| `database.dsn` | `PAILY_DATABASE_DSN` | SQLite 文件路径或 PostgreSQL DSN。 |
+| `database.type` | `PAILY_DATABASE_TYPE` | 固定为 `postgres`（内置默认值也是 `postgres`；`sqlite` 需要 cgo，静态构建下不可用）。 |
+| `database.dsn` | `PAILY_DATABASE_DSN` | PostgreSQL DSN；内置默认为空，必须通过配置文件或环境变量显式提供。 |
 | `auth.admin_password` | `PAILY_AUTH_ADMIN_PASSWORD` | 管理员密码或 bcrypt 哈希。 |
 | `auth.service_secret` | `PAILY_AUTH_SERVICE_SECRET` | Paily Fetch、Paily 测活后端和源提交器使用的服务密钥。 |
 | `auth.jwt_secret` | `PAILY_AUTH_JWT_SECRET` | JWT HMAC 密钥。 |
