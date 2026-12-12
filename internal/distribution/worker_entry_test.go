@@ -10,7 +10,7 @@ func TestIsCFEntryUsesRebuildFlag(t *testing.T) {
 	// A scan-named entry (raw name HKG-055) carries no CF- prefix but the cache
 	// marks it as one of our Workers; it must land under the per-Worker cap.
 	scanNamed := &cache.NodeCacheEntry{
-		Raw:         `{"name":"HKG-055","server":"104.16.157.237","servername":"dcf1-llieowell.pages.dev"}`,
+		Raw:         `{"name":"HKG-055","server":"104.16.157.237","servername":"dcf1-example.pages.dev"}`,
 		WorkerEntry: true,
 	}
 	if !isCFEntry(scanNamed) {

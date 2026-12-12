@@ -7,11 +7,11 @@ func TestIsWorkerHost(t *testing.T) {
 		host string
 		want bool
 	}{
-		{"dcf1-llieowell.pages.dev", true},
-		{"dcf1.llieowell.workers.dev", true},
-		{"DCF1-LLIEOWELL.PAGES.DEV", true},
-		{" dcf1-llieowell.pages.dev ", true},
-		{"lencf.dpdns.org", false},
+		{"dcf1-example.pages.dev", true},
+		{"dcf1.example.workers.dev", true},
+		{"DCF1-EXAMPLE.PAGES.DEV", true},
+		{" dcf1-example.pages.dev ", true},
+		{"example.dpdns.org", false},
 		{"www.cloudflare.com", false},
 		{"myapp-g9bt.go.altare.global", false},
 		{"", false},
