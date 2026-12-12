@@ -72,6 +72,14 @@ const emit = defineEmits<{
 </template>
 
 <style scoped>
+.card-head {
+  display: flex;
+  align-items: center;
+  padding: 16px 20px 0;
+}
+.card-body {
+  padding: 16px 20px 20px;
+}
 /* ── 订阅卡 ── */
 .sub-url.url-hidden {
   filter: blur(5px);

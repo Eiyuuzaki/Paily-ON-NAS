@@ -131,6 +131,14 @@ const emit = defineEmits<{ (e: 'update:hours', value: number): void }>()
 </template>
 
 <style scoped>
+.card-head {
+  display: flex;
+  align-items: center;
+  padding: 16px 20px 0;
+}
+.card-body {
+  padding: 16px 20px 20px;
+}
 .obs-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
