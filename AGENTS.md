@@ -21,6 +21,7 @@
   `ingress_max_per_endpoint`（默认 3）的配额，排在末尾的新节点被静默丢弃
   （实测日志 `in=200 kept=158 protocol_quota=41`）。priority 0 的源另受
   `ingress_max_new_per_source`（默认 40）限制，priority>0 自建源豁免该项但**不豁免前两项**
+- **测试夹具禁止写真实域名**（12-13）：`*_test.go`、示例配置和文档示例里的 `*.pages.dev` / `*.workers.dev` 只能用 `example` 中性名（`dcf1-example.pages.dev`、`dcf1.example.workers.dev`）；现役入口域名只允许出现在数据库 `cf_accounts.node_hosts` 与运维脚本，写进公开仓库后即使改名完成，历史仍会长期暴露。
 - **CF 号 health 是派生量，不是探测结果**（11-23 落地）：`cf_accounts.health` 由 `internal/cfhealth`
   从节点池聚合（`archived_at IS NULL AND (server LIKE ? OR raw LIKE ?)`，与 `Summary` 同口径；
   只匹配 `raw` 会漏掉域名入口节点）。**checker 每轮结束自动刷新**（`PostResults` Phase 4，

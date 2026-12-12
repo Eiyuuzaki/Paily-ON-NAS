@@ -39,7 +39,7 @@ func TestMatchHost(t *testing.T) {
 	a := fixtureUUID("000000000001")
 	b := fixtureUUID("000000000002")
 	accounts := []model.CFAccount{
-		{ID: a, NodeHosts: "one.pages.dev, .svc.workers.dev"},
+		{ID: a, NodeHosts: "one.pages.dev, .svc.example.workers.dev"},
 		{ID: b, NodeHosts: "two.pages.dev"},
 	}
 	cases := []struct {
@@ -50,7 +50,7 @@ func TestMatchHost(t *testing.T) {
 	}{
 		{"exact", "one.pages.dev", a, true},
 		{"case-insensitive", "ONE.Pages.Dev", a, true},
-		{"dot suffix", "x.svc.workers.dev", a, true},
+		{"dot suffix", "x.svc.example.workers.dev", a, true},
 		{"other account", "two.pages.dev", b, true},
 		{"unrelated", "elsewhere.example", uuid.Nil, false},
 		{"ip", "104.28.1.1", uuid.Nil, false},

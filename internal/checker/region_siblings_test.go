@@ -29,7 +29,7 @@ func TestSiblingsEligibleKeepsOnlyWorkerDiallersForEntryColo(t *testing.T) {
 // a stored SNI in another case or with padding is still a Worker host.
 func TestSiblingsEligibleAgreesWithIsCFWorkerHost(t *testing.T) {
 	id := uuid.New()
-	snis := []string{"Team.Sub.Workers.Dev", "  edge.pages.dev  ", "workers.dev", "notworkers.dev", "pages.dev.example.com", ""}
+	snis := []string{"Team.Sub.Example.Workers.Dev", "  edge.example.pages.dev  ", "example.workers.dev", "notexample.dev", "pages.dev.example.com", ""}
 	for _, sni := range snis {
 		rows := []siblingSNI{{ID: id, SNI: sni}}
 		got := len(siblingsEligible("entry_colo", rows)) == 1
