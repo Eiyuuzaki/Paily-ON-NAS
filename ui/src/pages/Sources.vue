@@ -9,11 +9,12 @@ import type { SourceSummary, SourceType, SourceStatus } from '../types/api'
 import { formatBytes, formatUnixDate } from '../utils/format'
 import { copyText } from '../utils/clipboard'
 import { errMsg } from '../utils/error'
+import { useListRequest } from '../utils/listRequest'
 import { notify } from '../utils/notify'
 
 // ── list state ──────────────────────────────────────────────────────────
 const tableData = ref<SourceSummary[]>([])
-const loading = ref(false)
+const { loading, begin, isCurrent, finish } = useListRequest()
 const total = ref(0)
 const page = ref(1)
 const pageSize = ref(20)
@@ -71,13 +72,8 @@ const editForm = reactive({
 })
 
 // ── fetch ───────────────────────────────────────────────────────────────
-// Same guard as Nodes.vue: a stale response must not overwrite a newer page, and
-// must not clear the loading flag while a newer request is still in flight.
-let fetchSeq = 0
-
 async function fetchSources() {
-  const mySeq = ++fetchSeq
-  loading.value = true
+  const token = begin()
   try {
     let res: Awaited<ReturnType<typeof getSources>>
     if (advancedMode.value && exprValue.value.trim()) {
@@ -92,11 +88,11 @@ async function fetchSources() {
       if (filters.sort_dir) params.sort_dir = filters.sort_dir
       res = await getSources(params)
     }
-    if (mySeq !== fetchSeq) return
+    if (!isCurrent(token)) return
     tableData.value = res.data.data
     total.value = res.data.pagination.total
   } finally {
-    if (mySeq === fetchSeq) loading.value = false
+    finish(token)
   }
 }
 

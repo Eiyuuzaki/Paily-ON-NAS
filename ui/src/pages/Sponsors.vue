@@ -6,14 +6,12 @@ import { getSponsors, createSponsor, updateSponsor, deleteSponsor } from '../api
 import { previewFilter } from '../api/filter'
 import type { SponsorSummary, NodeSummary } from '../types/api'
 import { errMsg } from '../utils/error'
+import { useListRequest } from '../utils/listRequest'
 import { notify } from '../utils/notify'
-import { useOneShot } from '../utils/oneShot'
-
-const oneShot = useOneShot()
 
 // ── list ─────────────────────────────────────────────────────────────────
 const tableData = ref<SponsorSummary[]>([])
-const loading = ref(false)
+const { loading, begin, isCurrent, finish } = useListRequest()
 const total = ref(0)
 const page = ref(1)
 const pageSize = ref(20)
@@ -31,20 +29,15 @@ const previewVisible = ref(false)
 const previewLoading = ref(false)
 const previewNodes = ref<NodeSummary[]>([])
 
-// Same guard as the other list pages: a stale page must not replace the rows the
-// pager is currently showing.
-let fetchSeq = 0
-
 async function fetchSponsors() {
-  const mySeq = ++fetchSeq
-  loading.value = true
+  const token = begin()
   try {
     const res = await getSponsors({ page: page.value, limit: pageSize.value })
-    if (mySeq !== fetchSeq) return
+    if (!isCurrent(token)) return
     tableData.value = res.data.data
     total.value = res.data.pagination.total
   } finally {
-    if (mySeq === fetchSeq) loading.value = false
+    finish(token)
   }
 }
 

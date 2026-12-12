@@ -12,11 +12,12 @@ import type { NodeSummary, NodeListResponse } from '../types/api'
 import { formatLatency } from '../utils/format'
 import { copyText } from '../utils/clipboard'
 import { errMsg } from '../utils/error'
+import { useListRequest } from '../utils/listRequest'
 import { notify } from '../utils/notify'
 
 // ── state ──────────────────────────────────────────────────────────────
 const tableData = ref<NodeSummary[]>([])
-const loading = ref(false)
+const { loading, begin, isCurrent, finish } = useListRequest()
 const total = ref(0)
 const page = ref(1)
 const pageSize = ref(20)
@@ -54,16 +55,8 @@ function openSourceDrawer(id: string) {
 
 
 // ── fetch ──────────────────────────────────────────────────────────────
-// Guards against an earlier request landing after a later one. Paging quickly or
-// changing a filter while a request is in flight lets the stale response overwrite
-// the newer one, and the table then shows rows that match neither the page number
-// nor the filters displayed above it. A response is applied only while it is still
-// the newest request, and only the newest one clears the loading flag.
-let fetchSeq = 0
-
 async function fetchNodes() {
-  const mySeq = ++fetchSeq
-  loading.value = true
+  const token = begin()
   try {
     let res: { data: NodeListResponse }
     if (advancedMode.value && exprValue.value.trim()) {
@@ -83,11 +76,11 @@ async function fetchNodes() {
       if (filters.sort_dir) params.sort_dir = filters.sort_dir
       res = await getNodes(params)
     }
-    if (mySeq !== fetchSeq) return
+    if (!isCurrent(token)) return
     tableData.value = res.data.data
     total.value = res.data.pagination.total
   } finally {
-    if (mySeq === fetchSeq) loading.value = false
+    finish(token)
   }
 }
 
