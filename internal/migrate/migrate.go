@@ -1,6 +1,11 @@
 // Package migrate provides one-shot SQLite → PostgreSQL migration for the
 // configuration tables (sources, configs, sponsors, format_configs).
 // Node and check/fetch-history tables are intentionally excluded.
+//
+// Testing boundary: Run opens real SQLite and PostgreSQL handles directly, so
+// it needs a two-database integration test rather than a unit test with fakes.
+// The row copy itself is deliberately thin (see migrateRows): read all, insert
+// in batches, skip primary-key conflicts.
 package migrate
 
 import (
