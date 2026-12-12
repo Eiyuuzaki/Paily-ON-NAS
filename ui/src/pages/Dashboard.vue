@@ -9,6 +9,7 @@ import { formatBytes } from '../utils/format'
 import { copyText } from '../utils/clipboard'
 import TrafficSetupGuide from '../components/TrafficSetupGuide.vue'
 import CFQuotaCard from '../components/CFQuotaCard.vue'
+import DashboardObservability from '../components/DashboardObservability.vue'
 import {
   getFailReasons,
   getHealthTrend,
@@ -611,112 +612,20 @@ onMounted(() => {
         </div>
       </div>
     </v-card>
-        <!-- 可观测性：失败原因分布 + 池子健康趋势（数据来自 checker 每轮结果） -->
-    <div class="obs-grid">
-      <v-card rounded="xl" flat class="bg-surface-container-low">
-        <div class="card-head">
-          <span class="md3-title-medium">通路验证覆盖率</span>
-        </div>
-        <div class="card-body">
-          <v-alert v-if="coverageError" type="error" variant="tonal" density="compact" class="mb-2">
-            覆盖率加载失败：{{ coverageError }}
-          </v-alert>
-          <template v-if="coverage">
-            <div class="d-flex flex-wrap ga-6">
-              <div>
-                <div class="text-caption text-disabled">已验证</div>
-                <div class="md3-headline-small">{{ coverage.verified }}</div>
-                <div class="text-caption text-disabled">共 {{ coverage.alive }} 存活</div>
-              </div>
-              <div>
-                <div class="text-caption text-disabled">未验证</div>
-                <div class="md3-headline-small" :class="coverage.unverified > 0 ? 'text-warning' : ''">
-                  {{ coverage.unverified }}
-                </div>
-                <div class="text-caption text-disabled">无证据仍在分发</div>
-              </div>
-              <div>
-                <div class="text-caption text-disabled">通路失败</div>
-                <div class="md3-headline-small" :class="coverage.failed > 0 ? 'text-error' : ''">
-                  {{ coverage.failed }}
-                </div>
-                <div class="text-caption text-disabled">已从订阅剔除</div>
-              </div>
-              <div>
-                <div class="text-caption text-disabled">强制补测门槛</div>
-                <div class="md3-headline-small">{{ coverage.unverified_min_score_pct }}%</div>
-                <div class="text-caption text-disabled">未验证且分数高于此值会被塞进下一轮</div>
-              </div>
-            </div>
-            <v-progress-linear
-              class="mt-4"
-              :model-value="coverage.alive ? Math.round(coverage.verified / coverage.alive * 100) : 0"
-              height="8"
-              rounded
-              color="primary"
-            />
-            <div class="text-caption text-disabled mt-1">
-              覆盖率 {{ coverage.alive ? Math.round(coverage.verified / coverage.alive * 100) : 0 }}%
-              · 24 小时内测过 {{ coverage.checked_last_24h }} 个
-            </div>
-          </template>
-          <div v-else class="obs-empty">加载中…</div>
-        </div>
-      </v-card>
-      <v-card rounded="xl" flat class="bg-surface-container-low">
-        <div class="card-head">
-          <span class="md3-title-medium">失败原因分布</span>
-          <v-spacer />
-          <span v-if="failData" class="md3-label-small text-disabled mr-2">
-            {{ failData.total_failures }} 次判死
-          </span>
-          <v-btn-toggle
-            :model-value="obsHours"
-            mandatory
-            density="compact"
-            variant="text"
-            divided
-            class="range-toggle md3-label-small"
-            @update:model-value="(v: any) => { obsHours = Number(v); fetchObservability() }"
-          >
-            <v-btn v-for="opt in obsRanges" :key="opt.value" :value="opt.value" size="x-small">
-              {{ opt.title }}
-            </v-btn>
-          </v-btn-toggle>
-        </div>
-        <div class="card-body">
-          <v-alert v-if="obsError" type="error" variant="tonal" density="compact" class="mb-2">
-            失败原因分布加载失败：{{ obsError }}
-          </v-alert>
-          <template v-if="obsLoading">
-            <v-skeleton-loader type="image" height="240" />
-          </template>
-          <template v-else-if="failData && failData.reasons.length">
-            <ObservabilityChart :option="failOption" />
-          </template>
-          <div v-else class="obs-empty">暂无失败记录，测活轮次跑完自动出现</div>
-        </div>
-      </v-card>
-      <v-card rounded="xl" flat class="bg-surface-container-low">
-        <div class="card-head">
-          <span class="md3-title-medium">池子健康趋势</span>
-</div>
-        <div class="card-body">
-          <v-alert v-if="obsError" type="error" variant="tonal" density="compact" class="mb-2">
-            池子健康趋势加载失败：{{ obsError }}
-          </v-alert>
-          <template v-if="obsLoading">
-            <v-skeleton-loader type="image" height="240" />
-          </template>
-          <template v-else-if="trendData && trendData.runs.length">
-            <ObservabilityChart :option="trendOption" />
-          </template>
-          <div v-else class="obs-empty">还没有 check 轮次记录</div>
-        </div>
-      </v-card>
-    </div>
-
-
+        <!-- 可观测性：覆盖率 / 失败原因 / 健康趋势。数据与图表配置仍在页面，组件只负责呈现。 -->
+    <DashboardObservability
+      :coverage="coverage"
+      :coverage-error="coverageError"
+      :fail-data="failData"
+      :trend-data="trendData"
+      :obs-error="obsError"
+      :obs-loading="obsLoading"
+      :obs-hours="obsHours"
+      :obs-ranges="obsRanges"
+      :fail-option="failOption"
+      :trend-option="trendOption"
+      @update:hours="(v: number) => { obsHours = v; fetchObservability() }"
+    />
 
     <!-- 流量统计接入指引（宽屏用 dialog，避免把同 grid 行的卡片拉长） -->
     <v-dialog v-model="trafficHelpOpen" max-width="560" scrollable>
@@ -947,20 +856,6 @@ onMounted(() => {
 }
 
 /* ── 可观测性卡片 ── */
-.obs-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
-  gap: 16px;
-  margin-top: 16px;
-}
-.obs-empty {
-  height: 240px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: rgb(var(--v-theme-on-surface-variant));
-  font-size: 13px;
-}
 
 /* ── 流量统计配置指引 ── */
 /* 标题栏的 ⓘ：默认弱化，悬停才亮起来，避免抢标题的视觉重量 */
