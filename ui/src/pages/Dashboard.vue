@@ -10,6 +10,8 @@ import { copyText } from '../utils/clipboard'
 import TrafficSetupGuide from '../components/TrafficSetupGuide.vue'
 import CFQuotaCard from '../components/CFQuotaCard.vue'
 import DashboardObservability from '../components/DashboardObservability.vue'
+import DashboardOverview from '../components/DashboardOverview.vue'
+import DashboardTraffic from '../components/DashboardTraffic.vue'
 import DashboardSubscriptions from '../components/DashboardSubscriptions.vue'
 import {
   getFailReasons,
@@ -373,198 +375,31 @@ onMounted(() => {
       />
     </div>
 
-    <!-- 概览：MD3 容器色块 -->
-    <div class="overview-grid">
-      <v-card
-        v-for="c in overview"
-        :key="c.title"
-        class="overview-card"
-        :class="`bg-${c.container}`"
-        flat
-        rounded="xl"
-      >
-        <div class="overview-inner">
-          <!-- 用内联 CSS 变量着色，避免 v-icon 的 color prop 走不到 on-* token -->
-          <v-icon
-            :icon="c.icon"
-            size="28"
-            class="overview-icon"
-            :style="{ color: `rgb(var(--v-theme-${c.onContainer}))` }"
-          />
-          <div>
-            <div
-              class="overview-label md3-label-medium"
-              :style="{ color: `rgb(var(--v-theme-${c.onContainer}))` }"
-            >
-              {{ c.title }}
-            </div>
-            <div
-              class="overview-value md3-headline-large"
-              :style="{ color: `rgb(var(--v-theme-${c.onContainer}))` }"
-            >
-              {{ loading ? '—' : (c.value ?? '—') }}
-            </div>
-          </div>
-        </div>
+    <DashboardOverview
+      :cards="overview"
+      :loading="loading"
+      :alive-ratio="aliveRatio"
+      :ratio-color="ratioColor"
+      :alive-nodes="stats.aliveNodes ?? 0"
+      :total-nodes="stats.totalNodes ?? 0"
+    />
 
-      </v-card>
-    </div>
-
-    <!-- 健康度 + 流量 -->
-    <div class="detail-grid">
-      <v-card rounded="xl" flat class="bg-surface-container-low">
-        <div class="card-head">
-          <v-icon icon="mdi-chart-donut" size="20" class="mr-2" style="color: rgb(var(--v-theme-on-surface-variant))" />
-          <span class="md3-title-medium">节点存活率</span>
-</div>
-        <div class="ring-wrap">
-          <v-progress-circular
-            :model-value="aliveRatio"
-            :size="140"
-            :width="16"
-            :color="ratioColor"
-            bg-color="surface-container-high"
-          >
-            <div class="ring-num md3-headline-medium">{{ aliveRatio }}%</div>
-          </v-progress-circular>
-          <div class="ring-caption md3-body-small">
-            {{ stats.aliveNodes ?? 0 }} / {{ stats.totalNodes ?? 0 }} 个节点存活
-          </div>
-        </div>
-      </v-card>
-
-      <v-card rounded="xl" flat class="bg-surface-container-low">
-        <div class="card-head">
-          <v-icon icon="mdi-swap-vertical-bold" size="20" class="mr-2" style="color: rgb(var(--v-theme-on-surface-variant))" />
-          <span class="md3-title-medium">实际流量统计</span>
-          <!--
-            宽屏：用图标按钮把接入指引收进 dialog，避免展开面板把卡片撑高、
-            进而把同一 grid 行的"节点存活率"卡一起拉长。
-            窄屏本来就是单列，用下方 accordion 更直接。
-          -->
-          <v-tooltip v-if="isWide" text="为什么没有数据？" location="top">
-            <template #activator="{ props }">
-              <v-btn
-                v-bind="props"
-                icon="mdi-information-outline"
-                variant="text"
-                size="x-small"
-                density="comfortable"
-                class="guide-btn ml-1"
-                @click="trafficHelpOpen = true"
-              />
-            </template>
-          </v-tooltip>
-          <v-spacer />
-          <!-- 时间范围切换：今天 / 近 7 天 / 近 30 天 / 全部 -->
-          <v-btn-toggle
-            :model-value="trafficRange"
-            mandatory
-            density="compact"
-            variant="text"
-            divided
-            class="range-toggle md3-label-small"
-            @update:model-value="(v: any) => {
-              if (!v) return
-              trafficRange = v
-              onRangeChange(v)
-            }"
-          >
-            <v-btn
-              v-for="opt in rangeOptions"
-              :key="opt.value"
-              :value="opt.value"
-              size="x-small"
-            >
-              {{ opt.title }}
-            </v-btn>
-          </v-btn-toggle>
-        </div>
-
-        <div class="card-body">
-          <v-alert v-if="trafficError" type="error" variant="tonal" density="compact" class="mb-2">
-            流量统计加载失败：{{ trafficError }}
-          </v-alert>
-          <template v-if="trafficLoading">
-            <v-skeleton-loader type="list-item-two-line" />
-          </template>
-
-          <template v-else-if="trafficSplit.hasData">
-            <!-- MD3 分段条 -->
-            <div class="split-bar">
-              <div class="split-seg split-airport" :style="{ width: trafficSplit.airportPct + '%' }" />
-              <div class="split-seg split-free" :style="{ width: trafficSplit.freePct + '%' }" />
-            </div>
-
-            <div class="split-legend">
-              <div class="legend-item">
-                <span class="dot dot-airport" />
-                <div>
-                  <div class="md3-label-medium legend-name">机场节点</div>
-                  <div class="md3-title-large legend-val">{{ formatBytes(trafficSplit.airport) }}</div>
-                  <div class="md3-body-small legend-pct">{{ trafficSplit.airportPct }}%</div>
-                </div>
-              </div>
-              <div class="legend-item">
-                <span class="dot dot-free" />
-                <div>
-                  <div class="md3-label-medium legend-name">公益节点</div>
-                  <div class="md3-title-large legend-val">{{ formatBytes(trafficSplit.free) }}</div>
-                  <div class="md3-body-small legend-pct">{{ trafficSplit.freePct }}%</div>
-                </div>
-              </div>
-            </div>
-
-            <v-divider class="my-3" />
-            <div class="total-row md3-body-medium">
-              <span class="total-label">合计</span>
-              <span class="total-val">
-                上传 {{ formatBytes(traffic?.total_upload ?? 0) }} · 下载 {{ formatBytes(traffic?.total_download ?? 0) }}
-              </span>
-            </div>
-
-            <div class="hint md3-body-small">
-              仅统计经过 NAS mihomo 的流量。若手机等设备直连节点（订阅模式），这部分流量不计入。
-            </div>
-          </template>
-
-          <!--
-            无数据时的空状态。
-            宽屏：只保留一行原因说明，详细步骤收进标题栏 ⓘ 打开的 dialog，
-                  卡片高度固定，不会把同行的"节点存活率"卡拉长。
-            窄屏：卡片本来就是单列，用 accordion 就地展开更省事。
-          -->
-          <div v-else-if="!trafficLoading" class="empty-state">
-            <v-icon icon="mdi-chart-timeline-variant-shimmer" size="40" class="mb-2" style="color: rgb(var(--v-theme-on-surface-variant))" />
-            <div class="md3-body-medium empty-text">暂无流量数据</div>
-            <div class="md3-body-small empty-sub">
-              {{ trafficConfigured
-                ? 'traffic reporter 已在运行，但目前没有流量经过 NAS mihomo。'
-                : '未配置 mihomo 接口，traffic reporter 没有启动。' }}
-            </div>
-
-            <!-- 窄屏：就地展开 -->
-            <v-expansion-panels v-if="!isWide" variant="accordion" class="mt-3 text-left">
-              <v-expansion-panel
-                :title="trafficConfigured ? '怎么让流量被统计？' : '如何开启流量统计？'"
-                elevation="0"
-              >
-                <v-expansion-panel-text>
-                  <TrafficSetupGuide :configured="trafficConfigured" />
-                </v-expansion-panel-text>
-              </v-expansion-panel>
-            </v-expansion-panels>
-
-            <!-- 宽屏：指向标题栏那个 ⓘ -->
-            <div v-else class="empty-wide-hint md3-body-small">
-              点击标题旁的 <v-icon icon="mdi-information-outline" size="14" class="mx-1" /> 查看接入方法
-            </div>
-          </div>
-        </div>
-      </v-card>
-
-      <CFQuotaCard />
-    </div>
+    <DashboardTraffic
+      :stats="stats"
+      :alive-ratio="aliveRatio"
+      :ratio-color="ratioColor"
+      :traffic="traffic"
+      :traffic-split="trafficSplit"
+      :traffic-configured="trafficConfigured"
+      :traffic-loading="trafficLoading"
+      :traffic-error="trafficError"
+      :traffic-range="trafficRange"
+      :range-options="rangeOptions"
+      :is-wide="isWide"
+      :traffic-help-open="trafficHelpOpen"
+      @update:range="(v: TrafficRange) => { trafficRange = v; onRangeChange(v) }"
+      @update:traffic-help-open="(v: boolean) => { trafficHelpOpen = v }"
+    />
 
     <DashboardSubscriptions
       :subscriptions="subscriptions"
@@ -636,190 +471,6 @@ onMounted(() => {
   color: rgb(var(--v-theme-on-surface-variant));
 }
 
-
-/* ── 概览卡片 ── */
-.overview-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 16px;
-}
-.overview-card {
-  transition: transform 0.15s ease;
-}
-.overview-card:hover {
-  transform: translateY(-2px);
-}
-.overview-inner {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  padding: 20px;
-}
-.overview-icon {
-  opacity: 0.9;
-  flex-shrink: 0;
-}
-.overview-label {
-  margin-bottom: 2px;
-}
-.overview-value {
-  font-weight: 500;
-  line-height: 1.1;
-}
-
-/* ── 详情两列 ── */
-.detail-grid {
-  display: grid;
-  grid-template-columns: 1fr 1.4fr 1fr;
-  gap: 16px;
-  margin-top: 16px;
-}
-@media (max-width: 1200px) {
-  .detail-grid {
-    grid-template-columns: 1fr 1.4fr;
-  }
-  .detail-grid > :nth-child(3) {
-    grid-column: 1 / -1;
-  }
-}
-@media (max-width: 960px) {
-  .detail-grid {
-    grid-template-columns: 1fr;
-  }
-}
-.card-head {
-  display: flex;
-  align-items: center;
-  padding: 20px 20px 0;
-  color: rgb(var(--v-theme-on-surface));
-}
-.card-body {
-  padding: 16px 20px 20px;
-}
-
-/* ── 存活率环 ── */
-.ring-wrap {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  padding: 20px 20px 28px;
-}
-.ring-num {
-  font-weight: 500;
-  color: rgb(var(--v-theme-on-surface));
-}
-.ring-caption {
-  margin-top: 14px;
-  color: rgb(var(--v-theme-on-surface-variant));
-}
-
-/* ── 流量分段条 ── */
-.split-bar {
-  display: flex;
-  height: 12px;
-  border-radius: 6px;
-  overflow: hidden;
-  background: rgb(var(--v-theme-surface-container-high));
-}
-.split-seg {
-  transition: width 0.4s ease;
-}
-.split-airport {
-  background: rgb(var(--v-theme-primary));
-}
-.split-free {
-  background: rgb(var(--v-theme-tertiary));
-}
-
-.split-legend {
-  display: flex;
-  gap: 32px;
-  margin-top: 20px;
-}
-.legend-item {
-  display: flex;
-  gap: 10px;
-  align-items: flex-start;
-}
-.dot {
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  margin-top: 4px;
-  flex-shrink: 0;
-}
-.dot-airport {
-  background: rgb(var(--v-theme-primary));
-}
-.dot-free {
-  background: rgb(var(--v-theme-tertiary));
-}
-.legend-name {
-  color: rgb(var(--v-theme-on-surface-variant));
-}
-.legend-val {
-  font-weight: 500;
-  color: rgb(var(--v-theme-on-surface));
-  line-height: 1.2;
-}
-.legend-pct {
-  color: rgb(var(--v-theme-on-surface-variant));
-}
-
-.total-row {
-  display: flex;
-  justify-content: space-between;
-  color: rgb(var(--v-theme-on-surface));
-}
-.total-label {
-  color: rgb(var(--v-theme-on-surface-variant));
-}
-.total-val {
-  font-weight: 500;
-}
-.hint {
-  margin-top: 12px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: rgb(var(--v-theme-surface-container));
-  color: rgb(var(--v-theme-on-surface-variant));
-  line-height: 1.5;
-}
-
-/* 时间范围切换：紧凑一点，不要抢标题的视觉重量 */
-.range-toggle {
-  border: 1px solid rgba(var(--v-theme-outline-variant), 0.8);
-  border-radius: 8px;
-  overflow: hidden;
-}
-.range-toggle :deep(.v-btn) {
-  border-radius: 0 !important;
-  text-transform: none;
-  letter-spacing: 0;
-  min-width: 0;
-  padding-inline: 10px;
-}
-
-/* ── 空状态 ── */
-.empty-state {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  padding: 28px 12px;
-  text-align: center;
-}
-.empty-text {
-  color: rgb(var(--v-theme-on-surface));
-  font-weight: 500;
-}
-.empty-sub {
-  margin-top: 4px;
-  color: rgb(var(--v-theme-on-surface-variant));
-}
-
-/* ── 可观测性卡片 ── */
-
-/* ── 流量统计配置指引 ── */
 /* 标题栏的 ⓘ：默认弱化，悬停才亮起来，避免抢标题的视觉重量 */
 .guide-btn {
   opacity: 0.55;
