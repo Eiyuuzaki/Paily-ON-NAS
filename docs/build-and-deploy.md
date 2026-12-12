@@ -122,10 +122,12 @@ docker network ls | grep paily   # 删除残留网络
 docker compose up -d
 ```
 
-### 2. 容器自定义 DNS 破坏服务名解析
+### 2. 容器自定义 DNS 与服务名解析
 
-给容器配 `dns:` 会绕过 Docker 内嵌 DNS（`127.0.0.11`），导致容器间
-`lookup core: NXDOMAIN`。**不要给容器配自定义 dns**。
+`dns:` 会绕过 Docker 内嵌 DNS（`127.0.0.11`），配错后会出现
+`lookup core: NXDOMAIN`。现行 compose 只在 `fetch` 服务上显式配置公共 DNS，
+用于绕过容器内嵌 DNS 对部分订阅域名的解析超时；不要把它照搬到 `core`、
+`check` 或 `postgres`，也不要在未验证的情况下删除它。
 
 ### 3. 替换二进制报 `Text file busy`
 

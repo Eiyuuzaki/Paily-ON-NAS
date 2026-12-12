@@ -136,7 +136,10 @@ echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)"
 echo "PAILY_ADMIN_PASSWORD=$(openssl rand -hex 16)"
 echo "PAILY_SERVICE_SECRET=$(openssl rand -hex 24)"
 echo "PAILY_JWT_SECRET=$(openssl rand -hex 32)"
-echo "CHECKER_SECRET=$(openssl rand -hex 24)"
+# 测活后端密钥单独生成，并把同一个值写入下面两份 YAML 的对应字段：
+#   etc/core.yaml  -> checkers[0].secret
+#   etc/check.yaml -> secret
+echo "CHECKER_SECRET_VALUE=$(openssl rand -hex 24)"
 
 # 3. 下载三个二进制到 bin/（按架构选，见 Releases 页面）
 #    bin/paily-core   bin/paily-fetch   bin/paily-check
@@ -147,11 +150,11 @@ chmod +x bin/paily-core bin/paily-fetch bin/paily-check
 docker compose up -d
 ```
 
-> **三处密钥必须一致**
-> `.env` 的 `CHECKER_SECRET`、`etc/core.yaml` 的 `checkers[0].secret`、
-> `etc/check.yaml` 的 `core.secret` —— 三个值要完全相同。
-> `checkers` 是列表，viper 无法用环境变量覆盖，只能写死在配置文件里。
-> 不一致的表现是测活服务一直 401。
+> **两处测活密钥必须一致**
+> 同一个随机值必须同时写进 `etc/core.yaml` 的 `checkers[0].secret` 与
+> `etc/check.yaml` 的 `secret`。`.env` 里的 `CHECKER_SECRET` 不会传给这两个服务，
+> 不要把它当作配置来源。`checkers` 是列表，viper 无法用环境变量覆盖。
+> 两处不一致的表现是测活服务一直 401。
 
 **订阅地址**
 
