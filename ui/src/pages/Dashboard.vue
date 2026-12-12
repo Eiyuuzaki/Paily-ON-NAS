@@ -312,10 +312,6 @@ onMounted(() => {
     <DashboardOverview
       :cards="overview"
       :loading="loading"
-      :alive-ratio="aliveRatio"
-      :ratio-color="ratioColor"
-      :alive-nodes="stats.aliveNodes ?? 0"
-      :total-nodes="stats.totalNodes ?? 0"
     />
 
     <DashboardTraffic
@@ -402,55 +398,6 @@ onMounted(() => {
   font-size: 14px;
   line-height: 20px;
   margin: 4px 0 0;
-  color: rgb(var(--v-theme-on-surface-variant));
-}
-
-/* 标题栏的 ⓘ：默认弱化，悬停才亮起来，避免抢标题的视觉重量 */
-.guide-btn {
-  opacity: 0.55;
-  transition: opacity 0.15s ease;
-}
-.guide-btn:hover {
-  opacity: 1;
-}
-/* 宽屏空状态里指向 ⓘ 的那行提示 */
-.empty-wide-hint {
-  margin-top: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: rgb(var(--v-theme-on-surface-variant));
-  opacity: 0.75;
-}
-.setup-list {
-  line-height: 1.7;
-}
-.setup-list p {
-  margin: 0 0 8px;
-}
-.setup-list code {
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: rgb(var(--v-theme-surface-container-high));
-  font-family: ui-monospace, Consolas, monospace;
-  font-size: 0.9em;
-}
-.setup-code {
-  margin: 4px 0 10px;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: rgb(var(--v-theme-surface-container-high));
-  font-family: ui-monospace, Consolas, monospace;
-  font-size: 11px;
-  line-height: 1.6;
-  white-space: pre;
-  overflow-x: auto;
-  text-align: left;
-}
-.setup-note {
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid rgba(var(--v-theme-outline-variant), 0.5);
   color: rgb(var(--v-theme-on-surface-variant));
 }
 </style>

@@ -10,10 +10,6 @@ export interface OverviewCard {
 defineProps<{
   cards: OverviewCard[]
   loading: boolean
-  aliveRatio: number
-  ratioColor: 'success' | 'warning' | 'error'
-  aliveNodes: number
-  totalNodes: number
 }>()
 </script>
 
