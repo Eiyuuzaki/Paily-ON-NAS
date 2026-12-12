@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cache"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/cfhost"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/filter"
 	"github.com/rs/zerolog/log"
@@ -223,11 +224,10 @@ var cfOfficialV4 = mustCIDRs(
 // (2026-12-05: an Altare node dialling an AWS Tokyo preferred-entry IP measured
 // colo NRT but exited via 172.241.7.161 / colo SIN).
 func IsCFWorkerHost(sni string) bool {
-	h := strings.ToLower(strings.TrimSpace(sni))
-	if h == "" {
-		return false
-	}
-	return strings.HasSuffix(h, ".workers.dev") || strings.HasSuffix(h, ".pages.dev")
+	// The suffix test lives in cfhost so the cache can use it without an import
+	// cycle (naming imports cache). This stays as the stable name the checker
+	// calls; do not duplicate the predicate elsewhere.
+	return cfhost.IsWorkerHost(sni)
 }
 
 func mustCIDRs(cidrs ...string) []*net.IPNet {

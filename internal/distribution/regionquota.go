@@ -33,6 +33,21 @@ func isCFNode(raw string) bool {
 	return strings.HasPrefix(parseRaw(raw).Name, "CF-")
 }
 
+// isCFEntry reports whether a node dials one of our own Workers, which puts it
+// under the per-Worker cap (cf_per_worker_max) instead of the per-path one.
+//
+// WorkerEntry is computed by the cache rebuild from cf_accounts.node_hosts plus
+// the source origin; the CF- name prefix stays as a fallback for entries whose
+// source rows are missing. Sources that name entries by scan position (HKG-055)
+// are real Workers and must not be counted as third-party (2026-12-12: they let
+// HK ship six entries instead of four).
+func isCFEntry(e *cache.NodeCacheEntry) bool {
+	if e == nil {
+		return false
+	}
+	return e.WorkerEntry || isCFNode(e.Raw)
+}
+
 func isPlaintext(e *cache.NodeCacheEntry) bool {
 	p := e.Protocol
 	if p != "http" && p != "socks" && p != "socks5" {
@@ -180,7 +195,7 @@ func SelectRegionQuota(candidates []*cache.NodeCacheEntry, cfPerWorker, otherMax
 		var cf, secureOther, skipOther []*cache.NodeCacheEntry
 		for _, e := range list {
 			switch {
-			case isCFNode(e.Raw):
+			case isCFEntry(e):
 				cf = append(cf, e)
 			case isSkipCert(e) && !(e.SourcePriority >= 1 && allowPaidSelfSigned):
 				skipOther = append(skipOther, e)

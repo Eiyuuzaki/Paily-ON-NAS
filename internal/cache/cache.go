@@ -44,6 +44,14 @@ type NodeCacheEntry struct {
 	// quality floor instead of the third-party one.
 	Origin string
 
+	// WorkerEntry is true when this node dials a Worker we operate: a
+	// self-built source (or the CF apex subscription), a servername, an IP
+	// server, and a host that is ours (cf_accounts.node_hosts, or a
+	// pages.dev/workers.dev name). Distribution uses it for the per-Worker cap
+	// and to keep such entries out of the third-party quality floor.
+	// Computed in Rebuild; kept in sync with workerhealth's cohort test.
+	WorkerEntry bool
+
 	// Sponsor text (filled by sponsor step in Rebuild)
 	SponsorText string
 

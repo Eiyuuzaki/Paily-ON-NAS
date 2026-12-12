@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/cfhost"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cfquota"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/config"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
@@ -310,6 +311,21 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 		}
 	}
 
+	// Which nodes dial a Worker we operate. The raw-name convention (CF-*) is not
+	// reliable: sources that name entries by scan position produced HKG-055 and
+	// HKG-057, which are real self-built Worker entries but were counted as
+	// third-party. That let HK ship 6 entries (4 under the per-Worker cap plus 2
+	// under the per-path cap) and gave two of them third-party treatment.
+	// The host list is the panel field deployments already maintain, so custom
+	// domain entries are covered without guessing from the hostname suffix.
+	workerHosts := loadWorkerHosts(db)
+	workerEntryByNode := make(map[uuid.UUID]bool, len(nodes))
+	for i := range nodes {
+		n := &nodes[i]
+		sni, _ := sharedRawConfig[n.ID]["servername"].(string)
+		workerEntryByNode[n.ID] = isWorkerEntry(n.Server, sni, sourcesByNode[n.ID], workerHosts)
+	}
+
 	// ── Phase B: per-tag sub-caches ───────────────────────────────────────
 	// Build the set of tags to cache: from cfg.Checkers + from latestRunByTag.
 	tagSet := make(map[string]struct{})
@@ -411,6 +427,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 				SourceIDs:       sourceIDsByNode[n.ID],
 				SourcePriority:  priorityByNode[n.ID],
 				Origin:          originByNode[n.ID],
+				WorkerEntry:     workerEntryByNode[n.ID],
 				ProxyNode:       sharedProxy[n.ID],
 			}
 			entry.SponsorText = sponsorMatcher.Match(nodeEnv)
@@ -576,6 +593,59 @@ func chainEntryCandidate(n *model.Node, raw map[string]any) bool {
 		}
 	}
 	return false
+}
+
+// loadWorkerHosts collects the hostnames our Workers answer on: the node_hosts
+// field of every CF account. That field is where a custom domain is registered,
+// so it is the only list that sees every Worker we operate. A read failure must
+// not reclassify the pool, so it degrades to an empty set and isWorkerEntry's
+// pages.dev/workers.dev fallback still recognises first-party hosts.
+func loadWorkerHosts(db *gorm.DB) map[string]struct{} {
+	out := make(map[string]struct{}, 8)
+	var rows []model.CFAccount
+	if err := db.Select("node_hosts").Find(&rows).Error; err != nil {
+		log.Warn().Err(err).Msg("cache: worker host list unavailable; using suffix fallback")
+		return out
+	}
+	for _, r := range rows {
+		for _, h := range strings.Split(r.NodeHosts, ",") {
+			h = strings.ToLower(strings.TrimSpace(h))
+			if h != "" {
+				out[h] = struct{}{}
+			}
+		}
+	}
+	return out
+}
+
+// isWorkerEntry reports whether a node dials a Worker we operate.
+//
+// The shape test (servername present, server is an IP) alone is not enough and
+// the origin test alone is not enough: our own VPS exits are self-built, have a
+// servername and an IP too, and several present decoy names (cloudflare.com,
+// altare.global). Treating those as Workers would move them into the CF bucket,
+// which has no score floor, so a 0-scored Reality node would ship. The host
+// must therefore be one of ours: registered in node_hosts, or a
+// pages.dev/workers.dev name for a Worker that was just deployed.
+func isWorkerEntry(server, sni string, srcs []model.Source, hosts map[string]struct{}) bool {
+	sni = strings.ToLower(strings.TrimSpace(sni))
+	if sni == "" || net.ParseIP(strings.TrimSpace(server)) == nil {
+		return false
+	}
+	selfBuilt := false
+	for _, s := range srcs {
+		if s.Origin == "self-built" || s.Identifier == "cf-apex-sub" {
+			selfBuilt = true
+			break
+		}
+	}
+	if !selfBuilt {
+		return false
+	}
+	if _, ok := hosts[sni]; ok {
+		return true
+	}
+	return cfhost.IsWorkerHost(sni)
 }
 
 // ParsePathVerdict reads the data-path verdict the checker stored in a deep

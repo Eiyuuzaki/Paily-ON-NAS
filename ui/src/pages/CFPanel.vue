@@ -552,7 +552,9 @@ onMounted(bootstrap)
           <v-text-field v-model="form.worker_url" label="Worker URL" placeholder="https://xxx.workers.dev" variant="outlined" class="mb-2" />
           <v-text-field v-model="form.worker_name" label="Worker 名称" variant="outlined" class="mb-2" />
           <v-text-field v-model="form.subdomain" label="workers.dev 子域" variant="outlined" class="mb-2" />
-          <v-text-field v-model="form.node_hosts" label="节点主机（逗号分隔）" placeholder="xxx.pages.dev,xxx.workers.dev" variant="outlined" class="mb-2" />
+          <v-text-field v-model="form.node_hosts" label="节点主机（逗号分隔）" placeholder="xxx.pages.dev,xxx.workers.dev"
+            hint="本账号 Worker 的入口域名；绑了自定义域名也必须填在这里，否则该 Worker 的节点不会被当作自有入口计算配额"
+            persistent-hint variant="outlined" class="mb-2" />
           <v-text-field v-model="form.uuid" label="VLESS UUID" variant="outlined" class="mb-2" />
           <v-text-field v-model="form.note" label="备注" variant="outlined" />
         </v-card-text>
