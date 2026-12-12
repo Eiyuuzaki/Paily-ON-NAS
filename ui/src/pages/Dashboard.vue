@@ -16,13 +16,13 @@ import DashboardSubscriptions from '../components/DashboardSubscriptions.vue'
 import {
   getFailReasons,
   getHealthTrend,
-  REASON_LABELS,
   type FailReasonsResponse,
   type HealthTrendResponse,
 } from '../api/observability'
 import type { EChartsOption } from 'echarts'
 import { errMsg } from '../utils/error'
 import { notify } from '../utils/notify'
+import { buildFailOption, buildTrendOption } from '../utils/observabilityOptions'
 import { useOneShot } from '../utils/oneShot'
 
 const oneShot = useOneShot()
@@ -267,74 +267,8 @@ async function fetchObservability() {
   }
 }
 
-// MD3 容器色对应的固定 hex（echarts 不识别 vuetify token）
-const OBS_COLORS = { primary: '#6750A4', error: '#B3261E', warn: '#F9AE3D', success: '#3E9F5B', outline: '#938F99' }
-
-function reasonColor(code: string): string {
-  if (code === 'unknown') return OBS_COLORS.outline
-  if (code.includes('tls') || code.includes('refused')) return OBS_COLORS.error
-  if (code.includes('timeout')) return OBS_COLORS.warn
-  return OBS_COLORS.primary
-}
-
-const failOption = computed<EChartsOption>(() => {
-  const rows = [...(failData.value?.reasons || [])].reverse()
-  return {
-    tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
-    grid: { left: 8, right: 44, top: 8, bottom: 4, containLabel: true },
-    xAxis: { type: 'value', splitLine: { lineStyle: { color: 'rgba(147,143,153,0.18)' } }, axisLabel: { show: false } },
-    yAxis: {
-      type: 'category',
-      data: rows.map((r) => REASON_LABELS[r.reason] || r.reason),
-      axisLine: { show: false },
-      axisTick: { show: false },
-      axisLabel: { fontSize: 11 },
-    },
-    series: [
-      {
-        type: 'bar',
-        barMaxWidth: 14,
-        data: rows.map((r) => ({
-          value: r.count,
-          itemStyle: { color: reasonColor(r.reason), borderRadius: [0, 4, 4, 0] as [number, number, number, number] },
-        })),
-        label: {
-          show: true,
-          position: 'right',
-          fontSize: 10,
-          formatter: (p: any) => {
-            const it = rows[p.dataIndex]
-            return it && it.pct > 0 ? `${it.pct}%` : ''
-          },
-        },
-      },
-    ],
-  }
-})
-
-const trendOption = computed<EChartsOption>(() => {
-  const runs = trendData.value?.runs || []
-  return {
-    tooltip: { trigger: 'axis' },
-    legend: { data: ['存活率', 'P50 延迟'], top: 0, itemWidth: 14, textStyle: { fontSize: 11 } },
-    grid: { left: 8, right: 8, top: 30, bottom: 4, containLabel: true },
-    xAxis: {
-      type: 'category',
-      data: runs.map((r) =>
-        new Date(r.completed_at).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit' })
-      ),
-      axisLabel: { fontSize: 10 },
-    },
-    yAxis: [
-      { type: 'value', max: 100, axisLabel: { formatter: '{value}%', fontSize: 10 }, splitLine: { lineStyle: { color: 'rgba(147,143,153,0.18)' } } },
-      { type: 'value', axisLabel: { formatter: '{value}ms', fontSize: 10 }, splitLine: { show: false } },
-    ],
-    series: [
-      { name: '存活率', type: 'line', smooth: true, symbolSize: 4, data: runs.map((r) => r.alive_pct), lineStyle: { color: OBS_COLORS.success }, itemStyle: { color: OBS_COLORS.success } },
-      { name: 'P50 延迟', type: 'line', yAxisIndex: 1, smooth: true, symbolSize: 4, data: runs.map((r) => r.p50_latency_ms), lineStyle: { color: OBS_COLORS.primary }, itemStyle: { color: OBS_COLORS.primary } },
-    ],
-  }
-})
+const failOption = computed<EChartsOption>(() => buildFailOption(failData.value))
+const trendOption = computed<EChartsOption>(() => buildTrendOption(trendData.value))
 
 // 通路验证覆盖率：回答「这个节点为什么没证据还在分发」。
 const coverage = ref<PathCoverage | null>(null)
