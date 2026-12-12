@@ -139,6 +139,18 @@ const emit = defineEmits<{ (e: 'update:hours', value: number): void }>()
 .card-body {
   padding: 16px 20px 20px;
 }
+.range-toggle {
+  border: 1px solid rgba(var(--v-theme-outline-variant), 0.8);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.range-toggle :deep(.v-btn) {
+  border-radius: 0 !important;
+  text-transform: none;
+  letter-spacing: 0;
+  min-width: 0;
+  padding-inline: 10px;
+}
 .obs-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
