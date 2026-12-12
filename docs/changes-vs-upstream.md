@@ -84,7 +84,7 @@ Region == "CN" || Region == "UN" || Latency > 800
 
 ---
 
-## 3. 修正了无法使用的 Dockerfile
+## 3. Dockerfile：先修正，后删除
 
 上游 `Dockerfile` 有三个问题，直接 `docker build` 必定失败：
 
@@ -94,7 +94,10 @@ Region == "CN" || Region == "UN" || Latency > 800
 | 强制 cgo | `CGO_ENABLED=1` + 安装 `gcc musl-dev`，镜像臃肿且不必要 |
 | `--tags="noclash"` | 关闭 clash 支持，但静态编译下这个 tag 并非必需 |
 
-本版本改为标准形式 + `CGO_ENABLED=0` 纯静态编译，镜像更小、ARM 上构建更快。
+本分支曾把它改成标准形式 + `CGO_ENABLED=0` 静态编译。后续确认**它从未参与实际部署**：
+compose 一直用 `alpine` 基础镜像挂载 `./bin/` 下的预编译二进制，Dockerfile 只是随
+Release 分发、逐渐与 compose 脱节。因此在 2026-12-12 直接删除（连同 `.dockerignore`），
+部署方式以 `docker-compose.yml` 为准；需要镜像时另行构建，见 `docs/build-and-deploy.md`。
 
 ---
 

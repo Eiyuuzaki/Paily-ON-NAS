@@ -211,7 +211,7 @@ jobs:
           #     注意：GitHub 会把以 "." 开头的资产名改成 "default."，
           #     所以 .env.example 只放进压缩包，不放根目录。
           mkdir -p cfgs/etc cfgs/scripts cfgs/ui
-          cp docker-compose.yml Dockerfile config.example.yaml LICENSE README.md cfgs/
+          cp docker-compose.yml config.example.yaml LICENSE README.md cfgs/
           cp .env.example cfgs/
           cp etc/core.yaml.example etc/check.yaml.example cfgs/etc/
           cp scripts/.keep cfgs/scripts/
@@ -222,7 +222,7 @@ jobs:
           for arch in arm64 amd64 armv7; do
             d="bundle-$arch/paily-on-nas"
             mkdir -p "$d/bin"
-            cp docker-compose.yml Dockerfile config.example.yaml LICENSE README.md "$d/"
+            cp docker-compose.yml config.example.yaml LICENSE README.md "$d/"
             cp .env.example "$d/.env.example"
             mkdir -p "$d/etc" "$d/scripts" "$d/ui"
             cp etc/core.yaml.example etc/check.yaml.example "$d/etc/"
@@ -354,5 +354,5 @@ jobs:
 
             - 上游：[openpaily/paily-core](https://github.com/openpaily/paily-core)（已归档，AGPL-3.0）
             - 本版本相对上游的改动：内联 paily-fetch 依赖（解除死依赖）、新增 `Latency` 过滤字段、
-              修复 Dockerfile、加入多架构 CI
+              加入多架构 CI；Dockerfile 曾修好，后因部署一直走 compose + 预编译二进制而移除
             - 详见 [README](https://github.com/Eiyuuzaki/Paily-ON-NAS#项目特色)

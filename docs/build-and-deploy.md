@@ -19,22 +19,14 @@ GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
 **构建不再需要访问 `openpaily/paily-fetch`**，只需能拉取通用第三方库
 （gin、gorm 等）。
 
-### 单独构建镜像
+### 关于镜像
 
-```bash
-docker build --build-arg TARGETARCH=arm64 -t paily-on-nas/core:local .
-```
+本仓库**不再提供 Dockerfile**。线上部署方式一直是「compose 用 `alpine` 基础镜像 +
+挂载 `./bin/` 里的预编译二进制」，Dockerfile 从未参与实际部署，却随 Release 一起分发，
+只会腐化（最后一次修改停在 10 月，与当前 compose 的挂载方式已经脱节）。
 
-> **`docker-compose.yml` 默认使用现成镜像，不自动构建**
->
-> `core` 服务配置的是 `image: paily-on-nas/core:local` 而非 `build:`。
-> 原因是 compose 的 `build.context` 需要**完整仓库源码**（`go.mod`、`internal/`、
-> `third_party/` 等），而实际部署目录里通常只有二进制和配置文件。
->
-> | 场景 | 做法 |
-> | --- | --- |
-> | 已有镜像（默认） | `docker build -t paily-on-nas/core:local .` 先构建好，再 `docker compose up -d` |
-> | 想用 compose 直接构建 | 取消 `docker-compose.yml` 里 `build:` 段的注释，并确保仓库源码在 context 内 |
+需要镜像时可在本仓库外自行编写，把编译产物放进一个 `alpine`/`scratch` 镜像即可；
+如果长期需要，建议新增一条独立的镜像构建与发布链路，而不是把 Dockerfile 留在这里当装饰。
 
 ### 不用 Docker 直接跑
 

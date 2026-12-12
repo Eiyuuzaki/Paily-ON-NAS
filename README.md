@@ -329,7 +329,7 @@ oapi-codegen -config oapi-codegen.yaml api/openapi/spec.yaml
 > 保持前行，保持热爱。
 
 这份 README 里提到的每一个「修正」和「新增」，本质上都是在他们打好的地基上继续盖房子。
-内联依赖、补 `Latency` 字段、修 Dockerfile——如果不是他们先把架构搭清楚、把代码整理干净
+内联依赖、补 `Latency` 字段、修构建与依赖——如果不是他们先把架构搭清楚、把代码整理干净
 并选择开源，这个分支根本不会存在。
 
 感谢每一位使用过、反馈过问题、提供过建议，以及曾经关注过 Paily Connect 的人。
