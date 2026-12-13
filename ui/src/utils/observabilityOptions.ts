@@ -22,7 +22,8 @@ export function buildFailOption(data: FailReasonsResponse | null): EChartsOption
   const rows = [...(data?.reasons || [])].reverse()
   return {
     tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
-    grid: { left: 8, right: 44, top: 8, bottom: 4, containLabel: true },
+    // containLabel 在 ECharts 6 已弃用；官方等价写法见 GridOption.outerBoundsMode 注释
+    grid: { left: 8, right: 44, top: 8, bottom: 4, outerBoundsMode: 'same', outerBoundsContain: 'axisLabel' },
     xAxis: { type: 'value', splitLine: { lineStyle: { color: 'rgba(147,143,153,0.18)' } }, axisLabel: { show: false } },
     yAxis: {
       type: 'category',
@@ -58,7 +59,7 @@ export function buildTrendOption(data: HealthTrendResponse | null): EChartsOptio
   return {
     tooltip: { trigger: 'axis' },
     legend: { data: ['存活率', 'P50 延迟'], top: 0, itemWidth: 14, textStyle: { fontSize: 11 } },
-    grid: { left: 8, right: 8, top: 30, bottom: 4, containLabel: true },
+    grid: { left: 8, right: 8, top: 30, bottom: 4, outerBoundsMode: 'same', outerBoundsContain: 'axisLabel' },
     xAxis: {
       type: 'category',
       data: runs.map((r) =>

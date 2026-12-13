@@ -51,6 +51,9 @@ async function handleLogin() {
             v-model="form.password"
             :type="showPassword ? 'text' : 'password'"
             :append-inner-icon="showPassword ? 'mdi-eye-off' : 'mdi-eye'"
+            id="login-password"
+            name="password"
+            autocomplete="current-password"
             label="管理密码"
             prepend-inner-icon="mdi-lock-outline"
             autofocus
