@@ -29,7 +29,13 @@ func TestSiblingsEligibleKeepsOnlyWorkerDiallersForEntryColo(t *testing.T) {
 // a stored SNI in another case or with padding is still a Worker host.
 func TestSiblingsEligibleAgreesWithIsCFWorkerHost(t *testing.T) {
 	id := uuid.New()
-	snis := []string{"Team.Sub.Example.Workers.Dev", "  edge.example.pages.dev  ", "example.workers.dev", "notexample.dev", "pages.dev.example.com", ""}
+	// workers.dev / notworkers.dev 是平台公共域名而非现役入口，保留它们才能测到
+	// 「裸平台域名」与「无点分隔的后缀」两条边界。
+	snis := []string{
+		"Team.Sub.Example.Workers.Dev", "  edge.example.pages.dev  ", "example.workers.dev",
+		"workers.dev", "notworkers.dev", "notexample.dev",
+		"pages.dev.example.com", "",
+	}
 	for _, sni := range snis {
 		rows := []siblingSNI{{ID: id, SNI: sni}}
 		got := len(siblingsEligible("entry_colo", rows)) == 1
