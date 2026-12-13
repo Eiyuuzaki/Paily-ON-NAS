@@ -4,7 +4,9 @@ import vuetify from 'vite-plugin-vuetify'
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd())
-  const apiBase = env.VITE_API_BASE || 'http://localhost:21380'
+  // 代理目标与前端 baseURL 分开：VITE_API_BASE 会被 request.ts 当作 axios baseURL，
+  // 设了它浏览器就会跨域直连后端被 CORS 拦下。dev 时指向远端 core 请用 VITE_PROXY_TARGET。
+  const apiBase = env.VITE_PROXY_TARGET || env.VITE_API_BASE || 'http://localhost:21380'
 
   return {
     plugins: [
