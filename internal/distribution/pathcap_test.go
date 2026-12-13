@@ -345,22 +345,22 @@ func TestDedupeSameServerSourcePriorityBeats443(t *testing.T) {
 	}
 }
 
-// TestRankPickBreaksScoreTieOnQuality guards the 2026-12-06 finding: score
-// clamps at 1.0, so 59 of 851 alive nodes tie there while spanning 44-279 ms and
-// 7-512 Mbps. The old tiebreak was the IP string, which put
-// 121.166.130.112 (90 ms / 8 Mbps) ahead of 43.133.86.248 (71 ms / 25 Mbps)
-// purely because "121" < "43" — a selection decided by address arithmetic.
-func TestRankPickBreaksScoreTieOnQuality(t *testing.T) {
+// TestRankPickBreaksScoreTieOnSpeed guards the 2026-12-13 finding: score
+// clamps at 1.0, so the top group hides throughput differences. The old
+// tiebreak compared latency first, which kept a much faster node behind a
+// lower-latency one. Throughput now goes first, latency remains second, and
+// neither may be replaced by address arithmetic.
+func TestRankPickBreaksScoreTieOnSpeed(t *testing.T) {
 	fast := pathEntry(t, "KR", "43.133.86.248", 443)
-	fast.Score, fast.EffLatencyMs, fast.SpeedKbps = 1.0, 71, 25000
+	fast.Score, fast.EffLatencyMs, fast.SpeedKbps = 1.0, 90, 250000
 
-	slow := pathEntry(t, "KR", "121.166.130.112", 443)
-	slow.Score, slow.EffLatencyMs, slow.SpeedKbps = 1.0, 90, 8000
+	slowLatency := pathEntry(t, "KR", "121.166.130.112", 443)
+	slowLatency.Score, slowLatency.EffLatencyMs, slowLatency.SpeedKbps = 1.0, 71, 8000
 
-	xs := []*cache.NodeCacheEntry{slow, fast}
+	xs := []*cache.NodeCacheEntry{slowLatency, fast}
 	rankPick(xs)
 	if xs[0].Server != "43.133.86.248" {
-		t.Fatalf("tie must break on latency, got first=%s", xs[0].Server)
+		t.Fatalf("tie must break on throughput before latency, got first=%s", xs[0].Server)
 	}
 }
 
@@ -376,6 +376,23 @@ func TestRankPickTieUsesSpeedWhenLatencyEqual(t *testing.T) {
 	rankPick(xs)
 	if xs[0].Server != "9.9.9.9" {
 		t.Fatalf("equal latency must rank by throughput, got first=%s", xs[0].Server)
+	}
+}
+
+// TestRankPickTieUsesLatencyWhenSpeedEqual: latency remains the second
+// tiebreak. Speed first must not turn an equal-throughput pair into an
+// unordered set.
+func TestRankPickTieUsesLatencyWhenSpeedEqual(t *testing.T) {
+	slower := pathEntry(t, "KR", "1.1.1.1", 443)
+	slower.Score, slower.EffLatencyMs, slower.SpeedKbps = 1.0, 180, 250000
+
+	faster := pathEntry(t, "KR", "9.9.9.9", 443)
+	faster.Score, faster.EffLatencyMs, faster.SpeedKbps = 1.0, 70, 250000
+
+	xs := []*cache.NodeCacheEntry{slower, faster}
+	rankPick(xs)
+	if xs[0].Server != "9.9.9.9" {
+		t.Fatalf("equal throughput must rank by latency, got first=%s", xs[0].Server)
 	}
 }
 
@@ -395,16 +412,16 @@ func TestRankPickScoreStillDominates(t *testing.T) {
 	}
 }
 
-// TestRankDisplaySharesTiebreak: rankDisplay is the other sort and must not
-// reintroduce the IP-string ordering.
+// TestRankDisplaySharesTiebreak: rankDisplay is the other sort and must use
+// the same speed-first tiebreak as distribution.
 func TestRankDisplaySharesTiebreak(t *testing.T) {
 	fast := pathEntry(t, "KR", "43.133.86.248", 443)
-	fast.Score, fast.EffLatencyMs, fast.SpeedKbps = 1.0, 71, 25000
+	fast.Score, fast.EffLatencyMs, fast.SpeedKbps = 1.0, 90, 250000
 
-	slow := pathEntry(t, "KR", "121.166.130.112", 443)
-	slow.Score, slow.EffLatencyMs, slow.SpeedKbps = 1.0, 90, 8000
+	slowLatency := pathEntry(t, "KR", "121.166.130.112", 443)
+	slowLatency.Score, slowLatency.EffLatencyMs, slowLatency.SpeedKbps = 1.0, 71, 8000
 
-	xs := []*cache.NodeCacheEntry{slow, fast}
+	xs := []*cache.NodeCacheEntry{slowLatency, fast}
 	rankDisplay(xs)
 	if xs[0].Server != "43.133.86.248" {
 		t.Fatalf("rankDisplay must use the same tiebreak, got first=%s", xs[0].Server)
