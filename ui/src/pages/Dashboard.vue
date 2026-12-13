@@ -1,24 +1,23 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, defineAsyncComponent } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { useDisplay } from 'vuetify'
 import { getStats } from '../api/stats'
-import { getPathCoverage, type PathCoverage } from '../api/observability'
+import {
+  getFailReasons,
+  getHealthTrend,
+  getPathCoverage,
+  type FailReasonsResponse,
+  type HealthTrendResponse,
+  type PathCoverage,
+} from '../api/observability'
 import { getExtAccess } from '../api/extaccess'
 import { getTrafficStats, type TrafficStatsResponse, type TrafficRange } from '../api/traffic'
-import { formatBytes } from '../utils/format'
 import { copyText } from '../utils/clipboard'
 import TrafficSetupGuide from '../components/TrafficSetupGuide.vue'
-import CFQuotaCard from '../components/CFQuotaCard.vue'
 import DashboardObservability from '../components/DashboardObservability.vue'
 import DashboardOverview from '../components/DashboardOverview.vue'
 import DashboardTraffic from '../components/DashboardTraffic.vue'
 import DashboardSubscriptions from '../components/DashboardSubscriptions.vue'
-import {
-  getFailReasons,
-  getHealthTrend,
-  type FailReasonsResponse,
-  type HealthTrendResponse,
-} from '../api/observability'
 import type { EChartsOption } from 'echarts'
 import { errMsg } from '../utils/error'
 import { notify } from '../utils/notify'
@@ -26,7 +25,6 @@ import { buildFailOption, buildTrendOption } from '../utils/observabilityOptions
 import { useOneShot } from '../utils/oneShot'
 
 const oneShot = useOneShot()
-const ObservabilityChart = defineAsyncComponent(() => import('../components/ObservabilityChart.vue'))
 
 // 宽屏用 dialog 承载接入指引（避免展开面板把同 grid 行的卡片拉长），
 // 窄屏是单列布局，用 accordion 就地展开。
@@ -64,8 +62,6 @@ const trafficLoading = ref(true)
 // 分开记录，才能让空状态说明自己是哪一种。
 const trafficError = ref('')
 const obsError = ref('')
-// axios 的 e.message 只是 "Request failed with status code NNN"，后端真正的原因在
-// response.data.error；和其他页面的 errMsg() 取法一致。
 
 const copiedKey = ref<string | null>(null)
 
@@ -99,8 +95,8 @@ async function loadExtToken() {
     extToken.value = info?.token ?? ''
     // 同一份响应里已经带了 public_host，之前只取了 token，公网链接便一直
     // 用硬编码域名——界面上改了「公网域名」这里也不会变。
-    publicHost.value = info.public_host ?? ''
-    lanPort.value = info.lan_port ?? lanPort.value
+    publicHost.value = info?.public_host ?? ''
+    lanPort.value = info?.lan_port ?? lanPort.value
   } catch (e) {
     console.warn('[Dashboard] extaccess token', e)
   }
@@ -158,11 +154,13 @@ const trafficSplit = computed(() => {
     else free += total
   }
   const sum = airport + free
+  // 只对一边四舍五入，另一边取补数，保证两段合计恰好 100%。
+  const airportPct = sum > 0 ? Math.round((airport / sum) * 100) : 0
   return {
     airport,
     free,
-    airportPct: sum > 0 ? Math.round((airport / sum) * 100) : 0,
-    freePct: sum > 0 ? Math.round((free / sum) * 100) : 0,
+    airportPct,
+    freePct: sum > 0 ? 100 - airportPct : 0,
     hasData: sum > 0,
   }
 })
@@ -227,9 +225,8 @@ async function fetchTraffic() {
   }
 }
 
-// 切换范围时重新拉取。用 v-btn-toggle 的 model-value 变化触发。
-function onRangeChange(v: unknown) {
-  if (!v) return
+// 切换范围时重新拉取。空值已在 DashboardTraffic 发事件前过滤。
+function onRangeChange() {
   fetchTraffic()
 }
 
@@ -273,15 +270,35 @@ const trendOption = computed<EChartsOption>(() => buildTrendOption(trendData.val
 // 通路验证覆盖率：回答「这个节点为什么没证据还在分发」。
 const coverage = ref<PathCoverage | null>(null)
 const coverageError = ref('')
+const coverageLoading = ref(true)
+let coverageSeq = 0
 async function fetchCoverage() {
+  const mySeq = ++coverageSeq
+  coverageLoading.value = true
   try {
     const res = await getPathCoverage()
+    if (mySeq !== coverageSeq) return
     coverage.value = res.data
+    coverageError.value = ''
   } catch (e) {
-    // 保留真实错误，便于定位（按项目约定 catch 里不能静默）
+    if (mySeq !== coverageSeq) return
+    console.warn('[Dashboard] coverage failed', e)
     coverageError.value = errMsg(e)
+  } finally {
+    if (mySeq === coverageSeq) coverageLoading.value = false
   }
 }
+
+// 刷新按钮覆盖页面上全部面板，避免用户以为整页已是最新而实际只刷了一半。
+function refreshAll() {
+  fetchStats()
+  fetchTraffic()
+  fetchObservability()
+  fetchCoverage()
+}
+const anyLoading = computed(
+  () => loading.value || trafficLoading.value || obsLoading.value || coverageLoading.value,
+)
 
 onMounted(() => {
   fetchStats()
@@ -304,8 +321,8 @@ onMounted(() => {
         icon="mdi-refresh"
         variant="flat"
         class="bg-surface-container-high"
-        :loading="loading"
-        @click="fetchStats(); fetchTraffic()"
+        :loading="anyLoading"
+        @click="refreshAll"
       />
     </div>
 
@@ -326,8 +343,7 @@ onMounted(() => {
       :traffic-range="trafficRange"
       :range-options="rangeOptions"
       :is-wide="isWide"
-      :traffic-help-open="trafficHelpOpen"
-      @update:range="(v: TrafficRange) => { trafficRange = v; onRangeChange(v) }"
+      @update:range="(v: TrafficRange) => { trafficRange = v; onRangeChange() }"
       @update:traffic-help-open="(v: boolean) => { trafficHelpOpen = v }"
     />
 
@@ -339,7 +355,7 @@ onMounted(() => {
       @copy="copyUrl"
     />
 
-        <!-- 可观测性：覆盖率 / 失败原因 / 健康趋势。数据与图表配置仍在页面，组件只负责呈现。 -->
+    <!-- 可观测性：覆盖率 / 失败原因 / 健康趋势。页面负责取数，图表配置在 utils/observabilityOptions.ts，组件只负责呈现。 -->
     <DashboardObservability
       :coverage="coverage"
       :coverage-error="coverageError"

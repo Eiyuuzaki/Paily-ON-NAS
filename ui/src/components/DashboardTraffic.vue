@@ -24,7 +24,6 @@ defineProps<{
   trafficRange: TrafficRange
   rangeOptions: { title: string; value: TrafficRange }[]
   isWide: boolean
-  trafficHelpOpen: boolean
 }>()
 
 const emit = defineEmits<{
@@ -175,44 +174,55 @@ const emit = defineEmits<{
   </div>
 </template>
 
+<style scoped src="../styles/dashboard-card.css"></style>
+
 <style scoped>
 /* ── 详情两列 ── */
 .detail-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  grid-template-columns: 1fr 1.4fr 1fr;
   gap: 16px;
   margin-top: 16px;
 }
-.card-head {
-  display: flex;
-  align-items: center;
-  padding: 16px 20px 0;
+@media (max-width: 1200px) {
+  .detail-grid {
+    grid-template-columns: 1fr 1.4fr;
+  }
+  .detail-grid > :nth-child(3) {
+    grid-column: 1 / -1;
+  }
 }
-.card-body {
-  padding: 16px 20px 20px;
+@media (max-width: 960px) {
+  .detail-grid {
+    grid-template-columns: 1fr;
+  }
 }
+/* ── 存活率环 ── */
 .ring-wrap {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 12px;
-  padding: 24px 20px 28px;
+  padding: 20px 20px 28px;
 }
 .ring-num {
-  font-weight: 600;
+  font-weight: 500;
+  color: rgb(var(--v-theme-on-surface));
 }
 .ring-caption {
+  margin-top: 14px;
   color: rgb(var(--v-theme-on-surface-variant));
 }
+
+/* ── 流量分段条 ── */
 .split-bar {
   display: flex;
-  height: 10px;
-  border-radius: 5px;
+  height: 12px;
+  border-radius: 6px;
   overflow: hidden;
-  background: rgba(var(--v-theme-on-surface), 0.12);
+  background: rgb(var(--v-theme-surface-container-high));
 }
 .split-seg {
-  height: 100%;
+  transition: width 0.4s ease;
 }
 .split-airport {
   background: rgb(var(--v-theme-primary));
@@ -223,8 +233,7 @@ const emit = defineEmits<{
 .split-legend {
   display: flex;
   gap: 32px;
-  margin-top: 16px;
-  flex-wrap: wrap;
+  margin-top: 20px;
 }
 .legend-item {
   display: flex;
@@ -232,10 +241,10 @@ const emit = defineEmits<{
   align-items: flex-start;
 }
 .dot {
-  width: 10px;
-  height: 10px;
+  width: 12px;
+  height: 12px;
   border-radius: 50%;
-  margin-top: 5px;
+  margin-top: 4px;
   flex-shrink: 0;
 }
 .dot-airport {
@@ -248,7 +257,8 @@ const emit = defineEmits<{
   color: rgb(var(--v-theme-on-surface-variant));
 }
 .legend-val {
-  font-weight: 600;
+  font-weight: 500;
+  color: rgb(var(--v-theme-on-surface));
   line-height: 1.2;
 }
 .legend-pct {
@@ -257,7 +267,7 @@ const emit = defineEmits<{
 .total-row {
   display: flex;
   justify-content: space-between;
-  gap: 16px;
+  color: rgb(var(--v-theme-on-surface));
 }
 .total-label {
   color: rgb(var(--v-theme-on-surface-variant));
@@ -267,20 +277,11 @@ const emit = defineEmits<{
 }
 .hint {
   margin-top: 12px;
-  color: rgb(var(--v-theme-on-surface-variant));
-  line-height: 1.6;
-}
-.range-toggle {
-  border: 1px solid rgba(var(--v-theme-outline-variant), 0.8);
+  padding: 10px 12px;
   border-radius: 8px;
-  overflow: hidden;
-}
-.range-toggle :deep(.v-btn) {
-  border-radius: 0 !important;
-  text-transform: none;
-  letter-spacing: 0;
-  min-width: 0;
-  padding-inline: 10px;
+  background: rgb(var(--v-theme-surface-container));
+  color: rgb(var(--v-theme-on-surface-variant));
+  line-height: 1.5;
 }
 .empty-state {
   display: flex;

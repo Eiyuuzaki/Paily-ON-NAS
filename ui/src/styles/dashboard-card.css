@@ -1,0 +1,24 @@
+/* 仪表盘卡片共用的头/体/范围切换样式。
+   组件通过 <style scoped src="../styles/dashboard-card.css"> 引入，仍保持 scoped，
+   不影响 About.vue 等页面自己的同名类（其 padding 为 22px）。 */
+.card-head {
+  display: flex;
+  align-items: center;
+  padding: 20px 20px 0;
+  color: rgb(var(--v-theme-on-surface));
+}
+.card-body {
+  padding: 16px 20px 20px;
+}
+.range-toggle {
+  border: 1px solid rgba(var(--v-theme-outline-variant), 0.8);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.range-toggle :deep(.v-btn) {
+  border-radius: 0 !important;
+  text-transform: none;
+  letter-spacing: 0;
+  min-width: 0;
+  padding-inline: 10px;
+}
