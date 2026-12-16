@@ -3,10 +3,10 @@ package source
 import (
 	"context"
 	"errors"
-	"strconv"
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
@@ -40,8 +40,14 @@ func CheckFetchDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool,
 		return false, nil
 	}
 
-	deadWindowDays := readConfigInt(db, "fetch_dead_window_days", 7)
-	windowDur := time.Duration(deadWindowDays) * 24 * time.Hour
+	limits, err := settings.Limits(ctx, db, map[string]int{"fetch_dead_window_days": 7})
+	if err != nil {
+		return false, err
+	}
+	if limits["fetch_dead_window_days"] == 0 {
+		return false, nil // disabled, not an observation window starting now
+	}
+	windowDur := time.Duration(limits["fetch_dead_window_days"]) * 24 * time.Hour
 	windowStart := time.Now().Add(-windowDur)
 
 	// Find the oldest fetch record to verify window coverage.
@@ -102,18 +108,4 @@ func CheckFetchDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool,
 	}
 
 	return false, nil
-}
-
-// readConfigInt reads a named key from the configs table.
-// Falls back to defaultVal if the record is missing or unparseable.
-func readConfigInt(db *gorm.DB, key string, defaultVal int) int {
-	var cfg model.Config
-	if err := db.Where("key = ?", key).First(&cfg).Error; err != nil {
-		return defaultVal
-	}
-	v, err := strconv.Atoi(cfg.Value)
-	if err != nil {
-		return defaultVal
-	}
-	return v
 }

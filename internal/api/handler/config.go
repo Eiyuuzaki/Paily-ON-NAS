@@ -16,6 +16,7 @@ import (
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog/log"
@@ -53,6 +54,16 @@ var numericConfigRules = []struct {
 	{"node_max_stale_hours", true},
 	{"cf_account_min_alive", true},
 	{"cf_per_worker_max", false},
+	{"node_alive_check_window_minutes", true},
+	{"node_alive_sparse_hours", true},
+	{"check_speed_refresh_hours", true},
+	{"check_speed_group_top", true},
+	{"check_unverified_min_score_pct", true},
+	{"check_rep_per_server", false},
+	{"check_rep_min_group", true},
+	{"check_dead_proof_rounds", false},
+	{"check_dead_probation_hours", true},
+	{"check_explore_slots", true},
 }
 
 // validateNumericConfigs rejects unparsable, negative, or (where required)
@@ -68,8 +79,8 @@ func validateNumericConfigs(incoming map[string]string) error {
 		if err != nil {
 			return fmt.Errorf("config %q must be an integer, got %q", rule.key, v)
 		}
-		if n < 0 {
-			return fmt.Errorf("config %q must not be negative: a negative window moves the cleanup cutoff into the future and would delete every row", rule.key)
+		if !settings.ValidLimit(rule.key, n) || (rule.key == "check_unverified_min_score_pct" && n > 100) {
+			return fmt.Errorf("config %q is outside its allowed range", rule.key)
 		}
 		if !rule.allowZero && n == 0 {
 			return fmt.Errorf("config %q must be greater than zero", rule.key)
@@ -102,6 +113,12 @@ func validateScoringValues(incoming map[string]string) error {
 			continue
 		}
 		value := strings.TrimSpace(raw)
+		if key == "score_jitter_aggregate" {
+			if value != "median" && value != "mean" {
+				return fmt.Errorf("config %q must be median or mean", key)
+			}
+			continue
+		}
 		if key == "score_curve" {
 			if value != "log" && value != "exp" {
 				return fmt.Errorf("config %q must be log or exp", key)
@@ -143,128 +160,89 @@ func validateScoringValues(incoming map[string]string) error {
 			return fmt.Errorf("config %q is outside its allowed range", key)
 		}
 	}
-	if err := validateScoringCrossFields(incoming); err != nil {
-		return err
-	}
 	return nil
 }
 
-func validateScoringCrossFields(incoming map[string]string) error {
-	read := func(key string) (float64, bool) {
-		raw, ok := incoming[key]
-		if !ok {
-			return 0, false
+// Check each affected group against a single locked snapshot. Never read a
+// missing peer from a second query that could fail or observe a different edit.
+func validateScoringConfig(previous, incoming map[string]string) error {
+	for _, group := range [][]string{
+		{"score_speed_mult_min", "score_speed_mult_max"},
+		{"grade_s_min", "grade_a_min", "grade_b_min", "grade_c_min"},
+		{"score_weight_latency", "score_weight_stability"},
+		{"score_unmeasured_max", "grade_s_min"},
+	} {
+		if !touchesGroup(incoming, group) {
+			continue
 		}
-		v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-		return v, err == nil && !math.IsNaN(v) && !math.IsInf(v, 0)
-	}
-	if lo, okLo := read("score_speed_mult_min"); okLo {
-		if hi, okHi := read("score_speed_mult_max"); okHi && lo > hi {
-			return fmt.Errorf("score_speed_mult_min must be <= score_speed_mult_max")
+		values := make(map[string]string, len(group))
+		for _, k := range group {
+			values[k] = effectiveValue(previous, incoming, k)
 		}
-	}
-	gradeKeys := []string{"grade_s_min", "grade_a_min", "grade_b_min", "grade_c_min"}
-	grades := make([]float64, len(gradeKeys))
-	allGrades := true
-	for i, key := range gradeKeys {
-		grades[i], allGrades = func() (float64, bool) { v, ok := read(key); return v, ok && allGrades }()
-	}
-	if allGrades {
-		for i := 0; i+1 < len(grades); i++ {
-			if grades[i] <= grades[i+1] {
-				return fmt.Errorf("grade thresholds must descend S>A>B>C")
-			}
+		if err := validateScoringValues(values); err != nil {
+			return err
 		}
-	}
-	if l, lok := read("score_weight_latency"); lok {
-		if s, sok := read("score_weight_stability"); sok && l+s <= 0 {
-			return fmt.Errorf("score latency/stability weights cannot both be zero")
+		if err := validateScoringCrossFields(values); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// validateScoringConfig checks the effective cap and grade threshold when either
-// setting changes, keeping separate PUT requests from creating an invalid pair.
-func validateScoringConfig(db *gorm.DB, incoming map[string]string) error {
-	_, capChanged := incoming["score_unmeasured_max"]
-	_, gradeChanged := incoming["grade_s_min"]
-	if !capChanged && !gradeChanged {
-		return nil
-	}
-	read := func(key string, fallback string) (string, error) {
-		if value, ok := incoming[key]; ok {
-			return value, nil
+func touchesGroup(incoming map[string]string, keys []string) bool {
+	for _, k := range keys {
+		if _, ok := incoming[k]; ok {
+			return true
 		}
-		var row model.Config
-		err := db.Where("key = ?", key).First(&row).Error
-		if err != nil {
-			return fallback, nil
-		}
-		return row.Value, nil
 	}
-	capRaw, err := read("score_unmeasured_max", model.DefaultConfigs["score_unmeasured_max"])
-	if err != nil {
-		return err
-	}
-	gradeRaw, err := read("grade_s_min", model.DefaultConfigs["grade_s_min"])
-	if err != nil {
-		return err
-	}
-	return validateUnmeasuredScoreCap(capRaw, gradeRaw)
+	return false
 }
 
-// windowConstraints lists pairs where the history (cleanup) window must be >=
-// the dead-evaluation window so the cleanup goroutine never deletes records
-// that the dead-evaluation logic still needs.
-var windowConstraints = [][2]string{
-	{"fetch_history_window_days", "fetch_dead_window_days"},
-	{"check_run_history_days", "node_dead_window_days"},
+func effectiveValue(previous, incoming map[string]string, key string) string {
+	if raw, ok := incoming[key]; ok {
+		return strings.TrimSpace(raw)
+	}
+	if raw, ok := previous[key]; ok {
+		return strings.TrimSpace(raw)
+	}
+	return model.DefaultConfigs[key]
 }
 
-// validateWindowConstraints checks that all history windows are >= their paired
-// dead-eval windows given the effective merged config (current DB values
-// overridden by the incoming update request).
-func validateWindowConstraints(db *gorm.DB, incoming map[string]string) error {
-	// Build effective values: start with DB values, override with incoming.
-	effective := make(map[string]int)
-	for _, pair := range windowConstraints {
-		for _, key := range pair {
-			if _, ok := effective[key]; ok {
-				continue
-			}
-			if v, inReq := incoming[key]; inReq {
-				n, err := strconv.Atoi(v)
-				// 0 is the documented way to disable these rules: all four window keys
-				// are marked allowZero in numericConfigRules. Rejecting 0 here made that
-				// impossible through PUT /api/v1/config, which is the only entry point -
-				// validateNumericConfigs accepted the value and this check then refused
-				// it, so the two validators disagreed about the same key.
-				if err != nil || n < 0 {
-					return fmt.Errorf("config %q must not be negative", key)
-				}
-				effective[key] = n
-			} else {
-				var cfg model.Config
-				if err := db.Where("key = ?", key).First(&cfg).Error; err == nil {
-					if n, err2 := strconv.Atoi(cfg.Value); err2 == nil {
-						effective[key] = n
-					}
-				}
-			}
+func validateScoringCrossFields(values map[string]string) error {
+	// The group has already passed validateScoringValues.
+	num := func(k string) float64 { n, _ := strconv.ParseFloat(strings.TrimSpace(values[k]), 64); return n }
+	if _, ok := values["score_unmeasured_max"]; ok {
+		return validateUnmeasuredScoreCap(values["score_unmeasured_max"], values["grade_s_min"])
+	}
+	if _, ok := values["score_speed_mult_min"]; ok && num("score_speed_mult_min") > num("score_speed_mult_max") {
+		return fmt.Errorf("score_speed_mult_min must be <= score_speed_mult_max")
+	}
+	if _, ok := values["score_weight_latency"]; ok && num("score_weight_latency")+num("score_weight_stability") <= 0 {
+		return fmt.Errorf("score latency/stability weights cannot both be zero")
+	}
+	if _, ok := values["grade_s_min"]; ok {
+		if !(num("grade_s_min") > num("grade_a_min") && num("grade_a_min") > num("grade_b_min") && num("grade_b_min") > num("grade_c_min")) {
+			return fmt.Errorf("grade thresholds must descend S>A>B>C")
 		}
 	}
+	return nil
+}
 
-	for _, pair := range windowConstraints {
-		histKey, deadKey := pair[0], pair[1]
-		histVal, histOK := effective[histKey]
-		deadVal, deadOK := effective[deadKey]
-		if histOK && deadOK && histVal < deadVal {
-			return fmt.Errorf(
-				"%s (%d) must be >= %s (%d): "+
-					"the cleanup window must cover the dead-evaluation window",
-				histKey, histVal, deadKey, deadVal,
-			)
+func validateWindowConstraints(previous, incoming map[string]string) error {
+	for _, pair := range [][]string{{"fetch_history_window_days", "fetch_dead_window_days"}, {"check_run_history_days", "node_dead_window_days"}} {
+		if !touchesGroup(incoming, pair) {
+			continue
+		}
+		hist, err := strconv.Atoi(effectiveValue(previous, incoming, pair[0]))
+		if err != nil || !settings.ValidLimit(pair[0], hist) {
+			return fmt.Errorf("invalid window %q", pair[0])
+		}
+		dead, err := strconv.Atoi(effectiveValue(previous, incoming, pair[1]))
+		if err != nil || !settings.ValidLimit(pair[1], dead) {
+			return fmt.Errorf("invalid window %q", pair[1])
+		}
+		if hist != 0 && hist < dead {
+			return fmt.Errorf("%s must cover %s", pair[0], pair[1])
 		}
 	}
 	return nil
@@ -310,6 +288,7 @@ var scoringRefreshKeys = map[string]struct{}{
 var cacheRefreshKeys = map[string]struct{}{
 	"node_max_stale_hours":   {},
 	"node_distribute_filter": {},
+	"default_sponsor_text":   {},
 }
 
 func changedConfigKeys(previous, incoming map[string]string) map[string]struct{} {
@@ -344,13 +323,13 @@ func refreshRuntimeConfig(ctx context.Context, changed map[string]struct{}, scor
 				return
 			}
 			log.Info().Int("updated", n).Msg("config: scoring refresh complete")
-			if hasCache && cache != nil {
+			if cache != nil {
 				cache.TriggerRebuild(ctx)
 			}
 		})
 		return
 	}
-	if hasCache && cache != nil {
+	if (hasCache || hasScoring) && cache != nil {
 		cache.TriggerRebuild(ctx)
 	}
 }
@@ -422,13 +401,26 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 		response.BadRequest(c, "invalid request body")
 		return
 	}
-	previous := make(map[string]string, len(req))
+	if req == nil {
+		response.BadRequest(c, "config must be an object")
+		return
+	}
+	// Older dashboards send back all keys they read. Ignore machine-owned
+	// rows rather than restoring a stale queue or quota snapshot.
+	for k := range req {
+		if k == "check_urgent_ids" || k == "cf_exhausted_ids" || k == "cf_retest_ids" || k == "cf_module" || strings.HasPrefix(k, "cf_usage_") {
+			delete(req, k)
+		}
+	}
+	var previous map[string]string
+	var changed map[string]struct{}
+	var rows []model.Config
 	// Validate and write inside one transaction: a half-applied batch would
 	// leave the cleanup window shorter than the dead-evaluation window, and the
 	// cleanup goroutine would then delete records the dead logic still needs.
 	var validationErr error
 	now := time.Now()
-	txErr := h.db.WithContext(c).Transaction(func(tx *gorm.DB) error {
+	txErr := h.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		var beforeRows []model.Config
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Find(&beforeRows).Error; err != nil {
 			return err
@@ -436,16 +428,9 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 		if expected := c.GetHeader("If-Match"); expected != "" && expected != configETag(beforeRows) {
 			return errConfigConflict
 		}
-		for key := range req {
-			var row model.Config
-			err := tx.Select("value").Where("key = ?", key).First(&row).Error
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				continue
-			}
-			if err != nil {
-				return fmt.Errorf("read existing config %q: %w", key, err)
-			}
-			previous[key] = row.Value
+		previous = make(map[string]string, len(beforeRows))
+		for _, row := range beforeRows {
+			previous[row.Key] = row.Value
 		}
 		if err := validateNumericConfigs(req); err != nil {
 			validationErr = err
@@ -455,21 +440,28 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 			validationErr = err
 			return err
 		}
-		if err := validateScoringConfig(tx, req); err != nil {
+		if err := validateScoringConfig(previous, req); err != nil {
 			validationErr = err
 			return err
 		}
-		if err := validateWindowConstraints(tx, req); err != nil {
+		if err := validateWindowConstraints(previous, req); err != nil {
 			validationErr = err
 			return err
 		}
-		for k, v := range req {
-			row := model.Config{Key: k, Value: v, UpdatedAt: now}
-			if err := tx.Save(&row).Error; err != nil {
+		changed = changedConfigKeys(previous, req)
+		for k := range changed {
+			row := model.Config{Key: k, Value: req[k], UpdatedAt: now, Description: model.ConfigDocs[k]}
+			if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "key"}},
+				DoUpdates: clause.AssignmentColumns([]string{"value", "updated_at"})}).Create(&row).Error; err != nil {
 				return err
 			}
 		}
-		return nil
+		if len(changed) == 0 {
+			rows = beforeRows
+			return nil
+		}
+		// The response and ETag must describe this commit, not a later edit.
+		return tx.Find(&rows).Error
 	})
 	if txErr != nil {
 		if errors.Is(txErr, errConfigConflict) {
@@ -483,13 +475,7 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 		response.InternalError(c, "failed to update config")
 		return
 	}
-	changed := changedConfigKeys(previous, req)
 	refreshRuntimeConfig(context.Background(), changed, h.scorer, h.cache)
-	var rows []model.Config
-	if err := h.db.Find(&rows).Error; err != nil {
-		response.InternalError(c, "failed to get configs")
-		return
-	}
 	cm := make(api.ConfigMap, len(rows))
 	for _, r := range rows {
 		cm[r.Key] = r.Value

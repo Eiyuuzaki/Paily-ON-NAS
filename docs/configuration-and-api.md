@@ -54,21 +54,22 @@ Paily 主服务的配置分为两层：
 | 分发 | `dist_allow_plaintext` | `0` | 允许明文 HTTP/SOCKS 进订阅（危险，默认关）。 |
 | 分发 | `dist_require_ipv4` | `0` | 只出有 A 记录的端点（面向纯 v4 客户端）。 |
 | 分发 | `distribute_per_egress_max` | `16` | 同一出口最多分发几个节点。**仍然生效**：`selector.go` 的 `capByEgress()` 在 `SelectWithPreset` 里按出口聚合后截断。此前本文与界面都标它已废弃，是错的（2026-12-05 核实代码调用链后更正）。与 `dist_per_path_max` 是两个维度：前者按出口，后者按 (服务器,路径)。 |
-| 分发 | `priority_ratio` | — | **旧参数**，读取后即丢弃，不再影响选点，界面隐藏。 |
+| 分发 | `priority_ratio` | — | 旧参数，已停止读取，界面隐藏。 |
 | 分发 | `ech_enabled` | `1` | 允许按节点实测证据添加 ECH。`0` 只停用自动添加，保留源节点自带配置。 |
 | 分发 | `ech_checker_tag` | `local` | 未指定订阅 `tag` 时，采用此测点的 ECH 对照证据；指定 `tag` 时使用对应测点。仅使用同节点、同配置、近 3 小时的最新实测结果。 |
-| 存活 | `node_alive_check_window_minutes` | `240` | 最新初筛的存活窗口，单位分钟。 |
-| 存活 | `check_dead_proof_rounds` | `4` | 未证明节点需连续失败多少轮才判死。 |
-| 存活 | `check_dead_sweep_slots` | `12` | 判死清扫节奏（每 N 轮扫一次，默认约一天）。 |
+| 存活 | `node_alive_check_window_minutes` | `240` | 以最新观测为终点，至多取最近 3 票，单位分钟；`0` 仅用本轮。 |
+| 存活 | `node_alive_sparse_hours` | `24` | 主窗口内仅 1 票时补前一次观测的最大跨度；`0` 禁止补票。见[节点池](node-pool.md)。 |
+| 存活 | `check_dead_proof_rounds` | `4` | 观察期内初筛记录不足该数的死节点每轮复测，不是判死票数。 |
 | 存活 | `check_dead_probation_hours` | `24` | 新节点的全测窗口：入库超过该小时数后，死节点按轮转档位探测，不再每轮全测。`0` 表示所有死节点都只按轮转。 |
-| 存活 | `check_rep_per_server` | `2` | 同一入口每轮探测的代表数（`0` = 全量）。 |
+| 存活 | `check_rep_per_server` | `2` | 同一入口每轮探测的代表数，最少为 1。 |
 | 存活 | `check_rep_min_group` | `3` | 活节点数不超过该值的小组不抽代表，全部实探。 |
 | 评分 | `score_decay_alpha` | `0.7` | 评分的时间衰减系数。 |
 | 评分 | `score_weight_latency` | `0.7` | 延迟权重。 |
 | 评分 | `score_weight_stability` | `0.3` | 稳定性权重。 |
 | 评分 | `score_weight_speed` | — | 旧兼容键，速度已改为倍率，不再生效。 |
-| 评分 | `score_speed_anchor_kbps` | `8000` | 拿满速度分所需的单流吞吐（kbps），1 MB/s 为满分基准。 |
-| 测活 | `check_speed_refresh_hours` | `24` | 测速结果的保鲜期；`needs_speed` 只对超过此时长的节点置真，0 表示每轮全测。 |
+| 评分 | `score_speed_anchor_kbps` | `32000` | 速度倍率上锚点，单位 kbps；不等同于速度门控阈值。 |
+| 测活 | `check_speed_refresh_hours` | `168` | 测速结果保鲜期，0 仅关闭保鲜期限制。 |
+| 测活 | `check_speed_group_top` | `2` | 每组参与测速的高分候选数，0 关闭分组限制。 |
 | 评分 | `score_latency_curve_k` | `0.3` | 延迟曲线参数。 |
 | 评分 | `score_jitter_linear_threshold_ms` | `200` | 抖动分段阈值，单位毫秒。 |
 | 评分 | `score_max_latency_ms` | `1500` | 延迟归一化锚点；改测量路径后必须同步。 |
@@ -79,10 +80,10 @@ Paily 主服务的配置分为两层：
 | 评分 | `grade_s_min` / `_a_min` / `_b_min` / `_c_min` | `0.85` / `0.78` / `0.60` / `0.35` | **等级阈值，按评分划级**（`scoring.go` → `gradeForScore`）。 |
 | 命名 | `node_name_template` | 见代码 | 节点命名表达式模板。 |
 | 命名 | `default_sponsor_text` | 空 | 没有出口标识规则命中时追加的文案。 |
-| 历史 | `fetch_dead_window_days` | `7` | 抓取失效判定窗口，单位天。 |
-| 历史 | `node_dead_window_days` | `4` | 节点测活失效判定窗口，单位天。 |
-| 历史 | `fetch_history_window_days` | `7` | 抓取历史基础保留天数。 |
-| 历史 | `check_run_history_days` | `7` | 测活历史基础保留天数。 |
+| 历史 | `fetch_dead_window_days` | `7` | 抓取失效判定天数；`0` 关闭该判定。 |
+| 历史 | `node_dead_window_days` | `4` | 节点测活失效判定天数；`0` 关闭该判定。 |
+| 历史 | `fetch_history_window_days` | `7` | 抓取历史基础保留天数；`0` 停止定期清理。 |
+| 历史 | `check_run_history_days` | `7` | 测活历史基础保留天数；`0` 停止定期清理。 |
 | 历史 | `cleanup_interval_minutes` | `30` | 清理间隔，单位分钟。 |
 | 历史 | `dist_profile_update_interval` | `24` | 节点画像重建间隔，单位小时。 |
 | 池子 | `ingress_max_per_endpoint` | `3` | 同一 `server:port` 最多准入的新节点数。 |
@@ -203,9 +204,25 @@ curl -X PUT http://127.0.0.1:21380/api/v1/config \
 
 `POST /api/v1/sources` 同时允许管理员 JWT 与 `service_secret`，用于管理界面手工建源和源提交器自动提交。其他普通管理资源不接受 `service_secret`。
 
+### 测活请求的空结果与错误
+
+`POST /api/v1/check/results` 每轮使用独立的 `X-Check-Run-Id`（UUID），同一轮重试复用。入库失败返回 500；已提交的重复轮次返回 200；正常提交或无有效节点返回 204。评分和缓存刷新异步完成。缺少测量字段或同轮重复提交同一节点返回 400。
+
+订阅鉴权配置暂时无法读取时，服务返回 503，不等同于已明确设置空令牌。格式配置读取失败不会用默认模板替换管理页内容。
+
+`GET /api/v1/check/pending` 返回当前可领取数，不含未到期的租约和暂缓任务。`GET /api/v1/check/nodes?mode=urgent` 必须携带 `X-Check-Run-Id` 和 `X-Check-Lease-Minutes`（1–1440，另留 1 分钟余量）。重试领取复用同一 ID。上报须携带原 ID、同一测点身份及 `X-Check-Urgent: 1`。仅确认已入库节点；未交回的任务在租约到期后重新可领，部分提交时遗漏的节点暂缓一分钟。过期或被替换的租约返回 409。队列读取或领取失败返回 500，常规拉取不消费急测任务。
+
+升级时暂停旧 Checker，备份数据库，先升级 Core 再启动配套 Checker。旧 `check_urgent_ids` 会迁入任务表，不能混跑新旧版本。若回退版本，先排空未完成工作，并保留数据库备份；仅回退二进制不会逆转队列迁移。已提交但未完成的轮次启动时及每分钟重试；重试不重复推进熔断计数。处理完成表示已请求刷新缓存，不等于已发布新快照。
+
+清理和判死需要可靠的时间窗口。读取失败或保留期格式无效时，跳过相应操作；缓存重建所需的配置或批次读取失败时，继续提供上一份快照。路径覆盖率的查询失败返回 500，不将错误显示为零轮记录。
+
+账号健康检查仅在确实没有对应账号时返回 404；读取账号、配额或健康门槛失败时返回 500，不覆盖上次健康状态。配额刷新读取失败不会被认作额度恢复。
+
 ### 可观测接口
 
-四个只读接口供管理面板展示池子健康状况，需要管理员 JWT。`hours` 参数取值 1–720，默认 48。
+下列只读接口需要管理员 JWT。支持 `hours` 的接口使用查询时间窗。`/health` 只证明进程存活。
+
+`GET /api/v1/observability/pipeline` 返回 `as_of`、`activity`（最近成功抓取、轮次提交、派生处理完成时间、积压和最早等待时间）及 `cache`（本进程快照版本、成功/失败时间、连续失败次数、过期标志、全局缓存条目数和各格式上次成功生成的条目数）。没有生成样本不表示零条目。条目数反映生成结果，不保证网络可达。未成功构建、连续失败或距上次成功超过 12 小时标记为过期；失败保留旧快照，单次触发最多尝试 4 次。
 
 | 接口 | 返回 |
 | --- | --- |

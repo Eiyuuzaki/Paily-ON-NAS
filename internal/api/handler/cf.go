@@ -297,8 +297,7 @@ func (h *CFHandler) DeleteAccount(c *gin.Context) {
 	response.OK(c, gin.H{"deleted": true})
 }
 
-// CheckAccount handles POST /api/v1/cf/accounts/{id}/check - probes the
-// worker root URL server-side and records health. A single safe GET.
+// CheckAccount derives account health from local node and quota records.
 func (h *CFHandler) CheckAccount(c *gin.Context) {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -306,15 +305,21 @@ func (h *CFHandler) CheckAccount(c *gin.Context) {
 		return
 	}
 	var row model.CFAccount
-	if err := h.db.WithContext(c).First(&row, "id = ?", id).Error; err != nil {
-		response.NotFound(c, "account not found")
+	db := h.db.WithContext(c.Request.Context())
+	if err := db.First(&row, "id = ?", id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.NotFound(c, "account not found")
+		} else {
+			log.Error().Err(err).Msg("cf: account lookup failed")
+			response.InternalError(c, "failed to read account")
+		}
 		return
 	}
 	// 健康判定 = 节点池聚合（语义正确：号是节点池的容器，节点活即号活）。
 	// 直连 WorkerURL 探测在 SNI 黑名单时代不可信（GFW 封 workers.dev/dpdns.org，
 	// 客户端走 ECH 能通但直连必 RST），只作辅助信号。
 	// 规则本身在 cfhealth 包里：checker 每轮用同一个函数刷新，避免两处口径漂移。
-	health, aliveCnt, totalCnt, err := cfhealth.ComputeAccount(h.db.WithContext(c), row.ID, row.WorkerURL)
+	health, aliveCnt, totalCnt, err := cfhealth.ComputeAccount(db, row.ID, row.WorkerURL)
 	if err != nil {
 		// 空 worker_url 会让 LIKE 变成 '%%'，把整池节点算到这个号头上——这是配置问题。
 		// 其余错误来自数据库，必须报 500，否则运维会去改配置而不是查库。
@@ -327,7 +332,7 @@ func (h *CFHandler) CheckAccount(c *gin.Context) {
 		return
 	}
 	now := time.Now()
-	if err := h.db.WithContext(c).Model(&row).
+	if err := db.Model(&row).
 		Updates(map[string]interface{}{"health": health, "last_check_at": now}).Error; err != nil {
 		response.InternalError(c, "failed to record health")
 		return
@@ -952,9 +957,10 @@ func StartUsageRefresher(ctx context.Context, db *gorm.DB, interval time.Duratio
 			// Publish once, after every reading is refreshed, so SQL readers see a
 			// consistent list rather than a half-updated fleet. Publishing a plain
 			// list is also what keeps the usage JSON out of the queries.
-			released, err := cfquota.StoreExhausted(db, cfquota.Exhausted(db))
+			released, err := cfquota.StoreExhausted(db.WithContext(ctx))
 			if err != nil {
 				log.Warn().Err(err).Msg("cf: publish exhausted set failed")
+				return
 			}
 			if len(released) > 0 {
 				// Put the fleet back now, and verify it afterwards.
@@ -967,20 +973,24 @@ func StartUsageRefresher(ctx context.Context, db *gorm.DB, interval time.Duratio
 				// them and letting the next round refute is the cheaper mistake:
 				// a broken node shows up for one round, whereas a held-back fleet
 				// is invisible for hours.
-				if err := releaseRecoveredNodes(ctx, db, released); err != nil {
-					log.Warn().Err(err).Msg("cf: release recovered nodes failed")
+				releaseErr := releaseRecoveredNodes(ctx, db, released)
+				if releaseErr != nil {
+					log.Warn().Err(releaseErr).Msg("cf: release recovered nodes failed")
 				}
 				// Also queue one full round so the restore is measured, not just
 				// assumed: the same round that confirms them can retire any that
 				// did not actually survive the outage.
-				if err := cfquota.StoreRetest(db, released); err != nil {
-					log.Warn().Err(err).Msg("cf: queue retest failed")
+				retestErr := cfquota.StoreRetest(db.WithContext(ctx), released)
+				if retestErr != nil {
+					log.Warn().Err(retestErr).Msg("cf: queue retest failed")
 				}
 				if rebuild != nil {
 					rebuild.TriggerRebuild(ctx)
 				}
-				log.Info().Int("accounts", len(released)).
-					Msg("cf: quota recovered, fleet restored and queued for retest")
+				if releaseErr == nil && retestErr == nil {
+					log.Info().Int("accounts", len(released)).
+						Msg("cf: quota recovered, fleet restored and queued for retest")
+				}
 			}
 		}
 		refresh()

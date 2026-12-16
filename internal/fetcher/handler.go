@@ -95,6 +95,14 @@ func (h *Handler) PostResults(c *gin.Context) {
 		return
 	}
 
+	// An explicitly empty snapshot clears mappings. Missing data is not a
+	// snapshot: don't let a malformed success remove an entire source.
+	for _, result := range req.Results {
+		if !validSnapshot(result) {
+			response.BadRequest(c, "invalid fetch result")
+			return
+		}
+	}
 	processed := len(req.Results)
 	c.JSON(http.StatusOK, gin.H{"processed": processed})
 
@@ -115,8 +123,9 @@ func (h *Handler) PostResults(c *gin.Context) {
 			}
 
 			// 1. Record fetch history.
-			if err := h.sourceSvc.AddFetchHistory(ctx, sourceID, r.Success, nodeCount); err != nil {
-				log.Error().Err(err).Str("source_id", sourceID.String()).Msg("failed to save fetch history")
+			historyErr := h.sourceSvc.AddFetchHistory(ctx, sourceID, r.Success, nodeCount)
+			if historyErr != nil {
+				log.Error().Err(historyErr).Str("source_id", sourceID.String()).Msg("failed to save fetch history")
 			}
 
 			// 2. Upsert nodes.
@@ -132,6 +141,11 @@ func (h *Handler) PostResults(c *gin.Context) {
 				}
 			}
 
+			// A missing success in the history can turn a healthy source into a
+			// dead one. Only evaluate against a successfully recorded round.
+			if historyErr != nil {
+				continue
+			}
 			// 3. Evaluate dead logic.
 			isDead, err := h.sourceSvc.EvaluateFetchDead(ctx, sourceID)
 			if err != nil {
@@ -154,6 +168,27 @@ func (h *Handler) PostResults(c *gin.Context) {
 		}
 		log.Info().Int("count", len(results)).Dur("elapsed", time.Since(start)).Msg("fetcher: processing results finished")
 	})
+}
+
+func validSnapshot(r api.FetchResult) bool {
+	if r.SourceId == (openapi_types.UUID{}) {
+		return false
+	}
+	if !r.Success {
+		return true
+	}
+	if r.Nodes == nil {
+		return r.NodeCount != nil && *r.NodeCount == 0
+	}
+	if r.NodeCount != nil && *r.NodeCount != len(*r.Nodes) {
+		return false
+	}
+	for _, entry := range *r.Nodes {
+		if len(entry) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // marshalNodes converts the generic map nodes from the API request into

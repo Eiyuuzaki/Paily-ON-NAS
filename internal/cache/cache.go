@@ -11,7 +11,6 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
 	"github.com/google/uuid"
-	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 )
 
@@ -90,25 +89,23 @@ type tagSubCache struct {
 // It implements checker.CacheRebuildPort (TriggerRebuild) and exposes
 // read accessors for the distribution layer.
 type AliveCache struct {
-	db  *gorm.DB
-	cfg *config.Config
-
 	mu        sync.RWMutex
 	tags      map[string]*tagSubCache // tag → sub-cache; "" = global view
 	rebuildCh chan struct{}           // capacity 1 debounce channel
+	status    RebuildStatus
 }
 
 const rebuildDebounce = 3 * time.Second
 
 // New returns an empty AliveCache wired to db and cfg.
-func New(db *gorm.DB, cfg *config.Config) *AliveCache {
+func New(ctx context.Context, db *gorm.DB, cfg *config.Config) *AliveCache {
 	c := &AliveCache{
-		db:        db,
-		cfg:       cfg,
 		tags:      make(map[string]*tagSubCache),
 		rebuildCh: make(chan struct{}, 1),
 	}
-	safe.Go("cache-rebuild-loop", c.rebuildLoop)
+	safe.Go("cache-rebuild-loop", func() {
+		c.rebuildLoop(ctx, rebuildDebounce, func(ctx context.Context) error { return Rebuild(ctx, db, cfg, c) })
+	})
 	return c
 }
 
@@ -127,44 +124,15 @@ func (c *AliveCache) TriggerRebuild(_ context.Context) {
 // rebuild requested after it. A healthy rebuild takes about a minute.
 const rebuildTimeout = 10 * time.Minute
 
-// rebuildLoop drains the debounce channel and calls Rebuild sequentially.
-func (c *AliveCache) rebuildLoop() {
-	for range c.rebuildCh {
-		timer := time.NewTimer(rebuildDebounce)
-	deferDrain:
-		for {
-			select {
-			case <-c.rebuildCh:
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				timer.Reset(rebuildDebounce)
-			case <-timer.C:
-				break deferDrain
-			}
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), rebuildTimeout)
-		err := Rebuild(ctx, c.db, c.cfg, c)
-		cancel()
-		if err != nil {
-			log.Warn().Err(err).Msg("cache: rebuild failed")
-		} else {
-			// One line per rebuild: the only way to tell an ingest-triggered
-			// reload apart from the 2-hour checker cycle when diagnosing why a
-			// new node is missing from subscriptions.
-			log.Info().Msg("cache: rebuilt")
-		}
-	}
-}
-
 // swap atomically replaces the entire tag cache map.
 func (c *AliveCache) swap(tags map[string]*tagSubCache) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.tags = tags
+	now := time.Now().UTC()
+	c.status.LastSuccess = &now
+	c.status.Version++
+	c.status.Failures = 0
 }
 
 // ForTag returns a snapshot of all alive entries for the given checker tag.

@@ -1,0 +1,38 @@
+package node
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtest"
+	"github.com/google/uuid"
+)
+
+func TestIncompleteReadDoesNotPruneMappings(t *testing.T) {
+	id := uuid.New()
+	active := dbtest.Step{SQL: "sources", Columns: "status priority", Rows: []dbtest.Row{{"active", int64(1)}}}
+	for name, steps := range map[string][]dbtest.Step{
+		"missing source":      {{SQL: "sources", Columns: "status priority"}},
+		"unreadable source":   {{SQL: "sources", Err: dbtest.ErrRead}},
+		"quota lookup failed": {active, {SQL: "configs", Err: dbtest.ErrRead}},
+		"hash lookup failed":  {active, {SQL: "configs", Columns: "key value"}, {SQL: "node_sources", Columns: "count", Rows: []dbtest.Row{{int64(0)}}}, {SQL: "archived_at", Err: dbtest.ErrRead}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := NewUpsertService(dbtest.Open(t, steps...))
+			if err := u.UpsertFromFetchResult(context.Background(), id, true, []json.RawMessage{json.RawMessage(`{"type":"http","server":"example.com","port":443}`)}); err == nil {
+				t.Fatal("unsafe snapshot treated as complete")
+			}
+		})
+	}
+}
+
+func TestFailedOrphanCleanupRollsBackDetachment(t *testing.T) {
+	src, node := uuid.New(), uuid.New()
+	db := dbtest.Open(t, dbtest.Step{SQL: "BEGIN", Write: true}, dbtest.Step{SQL: "node_sources", Columns: "node_id source_id", Rows: []dbtest.Row{{node.String(), src.String()}}},
+		dbtest.Step{SQL: "node_sources", Write: true}, dbtest.Step{SQL: "DELETE FROM nodes", Write: true}, dbtest.Step{SQL: "node_initial_checks", Write: true, Err: dbtest.ErrRead}, dbtest.Step{SQL: "ROLLBACK", Write: true})
+	if err := NewService(db).RemoveSourceMappings(context.Background(), src); !errors.Is(err, dbtest.ErrRead) {
+		t.Fatalf("missing cleanup error: %v", err)
+	}
+}

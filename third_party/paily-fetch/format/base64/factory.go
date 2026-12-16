@@ -38,6 +38,8 @@ type generator struct {
 
 var _ iformat.FormatGenerator = (*generator)(nil)
 
+func (g *generator) EntryCount() int { return g.inner.EntryCount() }
+
 func (g *generator) Push(n *node.ProxyNode, name string) {
 	g.inner.Push(n, name)
 }

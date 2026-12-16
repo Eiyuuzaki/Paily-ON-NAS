@@ -203,9 +203,10 @@ func main() {
 	scoringSvc := scoring.NewService(database)
 	// aliveCache must exist before the fetcher handler: the ingest path asks it
 	// to reload so freshly upserted nodes reach subscriptions immediately.
-	aliveCache := cache.New(database, cfg)
+	aliveCache := cache.New(ctx, database, cfg)
 	fetchHandler := fetcher.NewHandler(sourceSvc, upsertSvc, aliveCache, tasks)
 	checkerHandler := checker.NewHandler(database, sourceSvc, nodeSvc, scoringSvc, aliveCache, tasks)
+	checkerHandler.StartRecovery(ctx)
 
 	// Start periodic history cleanup goroutine.
 	cleanup.Start(ctx, database, aliveCache)
@@ -321,7 +322,9 @@ func main() {
 	sourceCreateMW := auth.AdminOrServiceMiddleware(cfg.Auth.JWTSecret, cfg.Auth.ServiceSecret)
 	tokenMgr := handler.NewSubscribeTokenManager(database, cfg.Auth.SubscribeToken)
 	subMW := auth.SubscribeTokenMiddleware(tokenMgr.Get, cfg.Auth.SubscribeRequireToken)
-	if tokenMgr.Get() == "" {
+	if tok, err := tokenMgr.Get(); err != nil {
+		log.Error().Err(err).Msg("subscription settings unavailable; refusing subscriptions until recovery")
+	} else if tok == "" && !cfg.Auth.SubscribeRequireToken {
 		fmt.Fprintln(os.Stderr, "warning: auth.subscribe_token is empty — /clash, /singbox and /base64 are unauthenticated and expose working node credentials; set it to require a token, and auth.subscribe_require_token=true to refuse requests while it is unset")
 	}
 
@@ -589,6 +592,7 @@ func main() {
 	// unverified node is still allowed through. Answers "why is this node still
 	// shipping without proof" without a SQL session.
 	engine.GET("/api/v1/observability/path-coverage", pathQualityHandler.Coverage)
+	engine.GET("/api/v1/observability/pipeline", srv.PipelineHealth)
 
 	// GET /api/v1/observability/health-trend?hours=48
 	engine.GET("/api/v1/observability/health-trend", func(c *gin.Context) {
@@ -723,7 +727,8 @@ func corsMiddleware(allowedOrigins []string) gin.HandlerFunc {
 
 		if allowed {
 			c.Header("Access-Control-Allow-Origin", origin)
-			c.Header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Api-Key, X-Request-ID")
+			c.Header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Api-Key, X-Request-ID, If-Match")
+			c.Header("Access-Control-Expose-Headers", "ETag")
 			c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		}
 

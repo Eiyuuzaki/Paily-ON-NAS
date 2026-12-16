@@ -158,34 +158,43 @@ func ComputeAccount(db *gorm.DB, accountID uuid.UUID, workerURL string) (health 
 	// into a subscription, and calling that "down" sends the operator after the
 	// wrong fault.
 	if accountID != uuid.Nil {
-		if _, spent := cfquota.Exhausted(db)[accountID]; spent {
+		spentAccounts, err := cfquota.Exhausted(db)
+		if err != nil {
+			return "", 0, 0, err
+		}
+		if _, spent := spentAccounts[accountID]; spent {
 			return Exhausted, alive, total, nil
 		}
 	}
 	if alive == 0 {
 		return Down, alive, total, nil
 	}
-	if alive < int64(minAlive(db)) {
+	threshold, err := minAlive(db)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	if alive < int64(threshold) {
 		return Degraded, alive, total, nil
 	}
 	return OK, alive, total, nil
 }
 
-// minAlive reads cf_account_min_alive, falling back to DefaultMinAlive when the
-// row is absent or unreadable. A config-table problem must never make a working
-// account look broken, so every failure path keeps the built-in default.
-func minAlive(db *gorm.DB) int {
+// Missing or invalid configuration uses the default; a failed lookup must
+// not overwrite the previous health with a verdict based on a guessed limit.
+func minAlive(db *gorm.DB) (int, error) {
 	var row model.Config
 	if err := db.First(&row, "key = ?", "cf_account_min_alive").Error; err != nil {
-		return DefaultMinAlive
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return DefaultMinAlive, nil
+		}
+		return 0, err
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(row.Value))
 	if err != nil || n < 0 {
-		log.Warn().Str("key", "cf_account_min_alive").Str("value", row.Value).
-			Msg("cfhealth: invalid int config; using default")
-		return DefaultMinAlive
+		log.Warn().Msg("cfhealth: invalid minimum alive count; using default")
+		return DefaultMinAlive, nil
 	}
-	return n
+	return n, nil
 }
 
 // RefreshAll recomputes health for every account in one pass.
@@ -204,6 +213,9 @@ func RefreshAll(ctx context.Context, db *gorm.DB) (int, error) {
 	for _, a := range accounts {
 		health, _, _, err := ComputeAccount(db.WithContext(ctx), a.ID, a.WorkerURL)
 		if err != nil {
+			if !errors.Is(err, ErrNoWorkerHost) {
+				return updated, err
+			}
 			// An empty worker_url is a configuration gap, not a cycle failure:
 			// log it and keep refreshing the remaining accounts.
 			log.Warn().Err(err).Str("account", a.Name).Msg("cfhealth: skip account")
@@ -212,8 +224,7 @@ func RefreshAll(ctx context.Context, db *gorm.DB) (int, error) {
 		if err := db.WithContext(ctx).Model(&model.CFAccount{}).
 			Where("id = ?", a.ID).
 			Updates(map[string]any{"health": health, "last_check_at": now}).Error; err != nil {
-			log.Warn().Err(err).Str("account", a.Name).Msg("cfhealth: update failed")
-			continue
+			return updated, err
 		}
 		updated++
 	}

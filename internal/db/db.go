@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/checkqueue"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/config"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/rs/zerolog/log"
@@ -64,6 +65,9 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 	}
 	if err := seedConfigs(db); err != nil {
 		return nil, fmt.Errorf("seed configs: %w", err)
+	}
+	if err := checkqueue.ImportPending(db); err != nil {
+		return nil, fmt.Errorf("migrate urgent queue: %w", err)
 	}
 	// Notes live in code (model.ConfigDocs) and are copied into the description
 	// column here, so a fresh deployment keeps every explanation.
@@ -138,6 +142,8 @@ func autoMigrate(db *gorm.DB) error {
 		&model.Config{},
 		&model.FormatConfig{},
 		&model.CheckerRun{},
+		&model.UrgentCheck{},
+		&model.CheckWork{},
 		&model.NodeTagScore{},
 		&model.NodeTimeHealth{},
 		&model.CFAccount{},

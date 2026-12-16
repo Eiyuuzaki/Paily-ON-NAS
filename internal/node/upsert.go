@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
@@ -73,11 +75,11 @@ func (u *UpsertService) UpsertFromFetchResult(
 	// source.  Those mappings would become permanent zombies because
 	// CheckNodeDead returns false early for dead sources.
 	var src model.Source
-	if err := u.db.WithContext(ctx).Select("status").First(&src, "id = ?", sourceID).Error; err == nil {
-		if src.Status == "dead" {
-			log.Debug().Str("source_id", sourceID.String()).Msg("node upsert: skipping dead source")
-			return nil
-		}
+	if err := u.db.WithContext(ctx).Select("status", "priority").First(&src, "id = ?", sourceID).Error; err != nil {
+		return fmt.Errorf("node upsert: read source: %w", err)
+	}
+	if src.Status != "active" {
+		return nil
 	}
 
 	if len(nodes) == 0 {
@@ -123,7 +125,13 @@ func (u *UpsertService) UpsertFromFetchResult(
 	// Free sources re-publish the same dead endpoints every round. Without a
 	// gate the pool grows without bound and the checker spends most of its
 	// budget re-probing nodes that have never once succeeded.
-	incoming = u.gateIncoming(ctx, sourceID, incoming)
+	if len(incoming) == 0 {
+		return errors.New("node upsert: no usable entries in non-empty snapshot")
+	}
+	incoming, err := u.gateIncoming(ctx, sourceID, src.Priority, incoming)
+	if err != nil {
+		return err
+	}
 
 	// Load existing mappings for this source.
 	var oldMappings []model.NodeSource
@@ -152,6 +160,8 @@ func (u *UpsertService) UpsertFromFetchResult(
 					return fmt.Errorf("refresh existing node: %w", err)
 				}
 				nodeID = existing.ID
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("read existing node: %w", err)
 			} else {
 				// New node: insert.
 				n := &model.Node{
@@ -186,78 +196,63 @@ func (u *UpsertService) UpsertFromFetchResult(
 			// loser hits the hash unique index and its whole transaction rolls
 			// back, so adopt the winner in a fresh transaction instead of
 			// dropping the mapping entirely.
+			var state interface{ SQLState() string }
+			if !errors.Is(err, gorm.ErrDuplicatedKey) && !(errors.As(err, &state) && state.SQLState() == "23505") {
+				return fmt.Errorf("node upsert: preserving old mappings after write failure: %w", err)
+			}
 			if id, ok := u.ensureMappingAfterConflict(ctx, sourceID, p.hash); ok {
 				newNodeIDs[id] = struct{}{}
 				continue
 			}
-			log.Warn().Err(err).Str("hash", p.hash).Msg("node upsert: transaction failed, skipping")
-			continue
+			return fmt.Errorf("node upsert: could not adopt concurrent insert: %w", err)
 		}
 		newNodeIDs[nodeID] = struct{}{}
 	}
 
-	// Remove stale mappings and orphaned nodes.
-	for _, old := range oldMappings {
-		if _, ok := newNodeIDs[old.NodeID]; ok {
-			continue
+	// Prune only after every upsert succeeded. A failed prune must also be
+	// retryable: never leave a detached node with partially deleted history.
+	stale := oldMappings[:0]
+	for _, m := range oldMappings {
+		if _, ok := newNodeIDs[m.NodeID]; !ok {
+			stale = append(stale, m)
 		}
-		u.db.WithContext(ctx).Delete(&model.NodeSource{},
-			"node_id = ? AND source_id = ?", old.NodeID, sourceID)
-		// Delete the node only if it is now truly orphaned. The DELETE
-		// WHERE NOT EXISTS is atomic — no concurrent caller can insert a
-		// new mapping in the gap between our count check and the delete.
-		u.db.WithContext(ctx).Exec(
-			"DELETE FROM nodes WHERE id = ? AND NOT EXISTS (SELECT 1 FROM node_sources WHERE node_id = ?)",
-			old.NodeID, old.NodeID,
-		)
 	}
-
-	return nil
-}
-
-// removeSourceMappings deletes all NodeSource rows for sourceID and removes orphaned nodes
-// along with all their associated check history.
-// Shared by UpsertService (empty result path) and Service.RemoveSourceMappings (source dead path).
-func removeSourceMappings(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) error {
-	var mappings []model.NodeSource
-	if err := db.WithContext(ctx).Where("source_id = ?", sourceID).Find(&mappings).Error; err != nil {
-		return fmt.Errorf("node cleanup: load mappings: %w", err)
-	}
-	if len(mappings) == 0 {
+	if len(stale) == 0 {
 		return nil
 	}
-	if err := db.WithContext(ctx).Delete(&model.NodeSource{}, "source_id = ?", sourceID).Error; err != nil {
-		return fmt.Errorf("node cleanup: delete mappings: %w", err)
-	}
+	return u.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error { return pruneMappings(tx, stale) })
+}
+
+func removeSourceMappings(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) error {
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var mappings []model.NodeSource
+		if err := tx.Where("source_id = ?", sourceID).Find(&mappings).Error; err != nil {
+			return err
+		}
+		return pruneMappings(tx, mappings)
+	})
+}
+
+func pruneMappings(tx *gorm.DB, mappings []model.NodeSource) error {
 	for _, m := range mappings {
-		// Only proceed with deeper cleanup if the node has become truly orphaned.
-		var count int64
-		if err := db.WithContext(ctx).Model(&model.NodeSource{}).Where("node_id = ?", m.NodeID).Count(&count).Error; err != nil {
-			// A failed count reads as zero. Acting on that would delete the check
-			// history of nodes that other sources still reference.
-			return fmt.Errorf("count node sources: %w", err)
+		result := tx.Delete(&model.NodeSource{}, "node_id = ? AND source_id = ?", m.NodeID, m.SourceID)
+		if result.Error != nil {
+			return fmt.Errorf("delete source mapping: %w", result.Error)
 		}
-		if count > 0 {
-			continue // node still referenced by another source, skip
+		if result.RowsAffected == 0 {
+			continue
 		}
-		// Clean up all check history before deleting the node. A failed delete
-		// stops here: the node then stays, instead of going away and leaving its
-		// history behind for good.
-		if err := db.WithContext(ctx).Delete(&model.NodeInitialCheck{}, "node_id = ?", m.NodeID).Error; err != nil {
-			return fmt.Errorf("delete initial checks: %w", err)
+		orphan := tx.Exec("DELETE FROM nodes WHERE id = ? AND NOT EXISTS (SELECT 1 FROM node_sources WHERE node_id = ?)", m.NodeID, m.NodeID)
+		if orphan.Error != nil {
+			return fmt.Errorf("delete orphan: %w", orphan.Error)
 		}
-		if err := db.WithContext(ctx).Delete(&model.NodeDeepCheck{}, "node_id = ?", m.NodeID).Error; err != nil {
-			return fmt.Errorf("delete deep checks: %w", err)
+		if orphan.RowsAffected == 0 {
+			continue
 		}
-		if err := db.WithContext(ctx).Delete(&model.NodeTagScore{}, "node_id = ?", m.NodeID).Error; err != nil {
-			return fmt.Errorf("delete tag scores: %w", err)
-		}
-		// Atomic guard: only delete the node if it is still orphaned.
-		if err := db.WithContext(ctx).Exec(
-			"DELETE FROM nodes WHERE id = ? AND NOT EXISTS (SELECT 1 FROM node_sources WHERE node_id = ?)",
-			m.NodeID, m.NodeID,
-		).Error; err != nil {
-			return fmt.Errorf("delete orphaned node: %w", err)
+		for _, table := range []any{&model.NodeInitialCheck{}, &model.NodeDeepCheck{}, &model.NodeTagScore{}, &model.NodeTimeHealth{}} {
+			if err := tx.Delete(table, "node_id = ?", m.NodeID).Error; err != nil {
+				return fmt.Errorf("delete orphan history: %w", err)
+			}
 		}
 	}
 	return nil
@@ -439,27 +434,22 @@ func endpointKey(server string, port int) string {
 // budget for a ~10% yield, and the checker pool becomes its backlog
 // (2026-11-15: kooker-jp 469 nodes/round, 40 alive). Higher-priority
 // sources — paid airports (1) and self-built (2) — are exempt.
-func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, incoming []parsedNode) []parsedNode {
-	if len(incoming) == 0 {
-		return incoming
+func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, sourcePriority int, incoming []parsedNode) ([]parsedNode, error) {
+	limits, err := settings.Limits(ctx, u.db, map[string]int{
+		"ingress_max_per_endpoint": 3, "ingress_zero_yield_quota": 20, "ingress_max_new_per_source": 40,
+		"ingress_backlog_soft": 50, "ingress_backlog_hard": 200, "ingress_backlog_soft_cap": 30, "ingress_backlog_hard_cap": 10,
+	})
+	if err != nil {
+		return nil, err
 	}
-	maxPerEndpoint := readCfgInt(u.db, "ingress_max_per_endpoint", 3)
-	zeroQuota := readCfgInt(u.db, "ingress_zero_yield_quota", 20)
-	if maxPerEndpoint <= 0 {
+	maxPerEndpoint := limits["ingress_max_per_endpoint"]
+	zeroQuota := limits["ingress_zero_yield_quota"]
+	if maxPerEndpoint == 0 {
 		maxPerEndpoint = 3
 	}
-
-	// Per-source cap: only priority-0 sources are throttled; paid airports
-	// and self-built pipelines are exempt. 0 disables the cap.
-	maxNewPerSource := readCfgInt(u.db, "ingress_max_new_per_source", 40)
-	sourcePriority := 0
-	var srcRow struct{ Priority int }
-	if err := u.db.WithContext(ctx).Model(&model.Source{}).
-		Select("priority").Where("id = ?", sourceID).Scan(&srcRow).Error; err == nil {
-		sourcePriority = srcRow.Priority
-	}
+	maxNewPerSource := limits["ingress_max_new_per_source"]
 	if sourcePriority > 0 {
-		maxNewPerSource = 0 // 0 = unlimited for exempt sources
+		maxNewPerSource = 0
 	}
 
 	// Backlog throttle (2026-11-22). The per-source cap above is flat, so a
@@ -473,21 +463,19 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, in
 	// admitted but never probed. A source that keeps up pays nothing, so it
 	// cannot be punished for growing, and a brand-new source starts at zero
 	// backlog and is therefore never throttled by accident.
-	backlogSoft := readCfgInt(u.db, "ingress_backlog_soft", 50)
-	backlogHard := readCfgInt(u.db, "ingress_backlog_hard", 200)
-	capSoft := readCfgInt(u.db, "ingress_backlog_soft_cap", 30)
-	capHard := readCfgInt(u.db, "ingress_backlog_hard_cap", 10)
+	backlogSoft := limits["ingress_backlog_soft"]
+	backlogHard := limits["ingress_backlog_hard"]
+	capSoft := limits["ingress_backlog_soft_cap"]
+	capHard := limits["ingress_backlog_hard_cap"]
 	backlog := 0
-	if backlogSoft > 0 {
+	if backlogSoft > 0 || backlogHard > 0 {
 		var pending int
 		if err := u.db.WithContext(ctx).Raw(
 			"SELECT count(*) FROM node_sources ns JOIN nodes n ON n.id = ns.node_id"+
 				" WHERE ns.source_id = ? AND n.archived_at IS NULL"+
 				" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c WHERE c.node_id = n.id)",
 			sourceID).Scan(&pending).Error; err != nil {
-			// A failed count reads as no backlog, which lifts the throttle for
-			// this source; say so instead of passing in silence.
-			log.Warn().Err(err).Msg("node upsert: backlog query failed; backlog throttle skipped")
+			return nil, fmt.Errorf("read source backlog: %w", err)
 		}
 		backlog = pending
 	}
@@ -517,9 +505,7 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, in
 	if err := u.db.WithContext(ctx).Model(&model.Node{}).
 		Select("hash, archived_at IS NOT NULL AS is_archived").
 		Where("hash IN ?", hashes).Scan(&rows).Error; err != nil {
-		// Without this answer every incoming node looks new, and refreshes can
-		// then be dropped by the new-node quota.
-		log.Warn().Err(err).Msg("node upsert: existing-hash lookup failed; refreshes may be quota-limited")
+		return nil, fmt.Errorf("read existing node hashes: %w", err)
 	} else {
 		for _, r := range rows {
 			if r.IsArchived {
@@ -541,7 +527,7 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, in
 	if err := u.db.WithContext(ctx).Model(&model.Node{}).
 		Where("archived_at IS NULL").
 		Select("server, port, count(*) as n").Group("server, port").Scan(&epRows).Error; err != nil {
-		log.Warn().Err(err).Msg("node upsert: endpoint pressure query failed; the endpoint cap sees an empty pool")
+		return nil, fmt.Errorf("read endpoint counts: %w", err)
 	}
 	epCount := make(map[string]int, len(epRows))
 	for _, r := range epRows {
@@ -554,7 +540,7 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, in
 	if err := u.db.WithContext(ctx).Model(&model.Node{}).
 		Where("archived_at IS NULL").
 		Select("protocol, count(*) as n").Group("protocol").Scan(&protoRows).Error; err != nil {
-		log.Warn().Err(err).Msg("node upsert: protocol pressure query failed; the protocol cap sees an empty pool")
+		return nil, fmt.Errorf("read protocol counts: %w", err)
 	}
 	protoCount := make(map[string]int, len(protoRows))
 	for _, r := range protoRows {
@@ -607,20 +593,7 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, in
 			Int("new_cap_applied", maxNewPerSource).
 			Msg("node upsert: ingress gate filtered")
 	}
-	return out
-}
-
-// readCfgInt reads an integer config value, falling back to def.
-func readCfgInt(db *gorm.DB, key string, def int) int {
-	var cfg model.Config
-	if err := db.Where("key = ?", key).First(&cfg).Error; err != nil {
-		return def
-	}
-	v, err := strconv.Atoi(cfg.Value)
-	if err != nil {
-		return def
-	}
-	return v
+	return out, nil
 }
 
 // isUnroutableServer reports whether a node's server address is structurally

@@ -75,9 +75,13 @@ func AdminOrServiceMiddleware(jwtSecret, serviceSecret string) gin.HandlerFunc {
 // once at startup (see main.go) rather than repeated per request, and
 // auth.subscribe_require_token turns the endpoints into 401s for deployments
 // that prefer to enforce it.
-func SubscribeTokenMiddleware(expected func() string, requireToken bool) gin.HandlerFunc {
+func SubscribeTokenMiddleware(expected func() (string, error), requireToken bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		exp := expected()
+		exp, err := expected()
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "subscription settings unavailable"})
+			return
+		}
 		if exp == "" {
 			if requireToken {
 				c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{

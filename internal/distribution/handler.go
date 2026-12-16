@@ -224,8 +224,6 @@ func (h *Handler) Distribute(
 		preset = string(*params.Preset)
 	}
 	maxDistribute := cfgInt(values, "dist_max_nodes", 200)
-	priorityRatio := cfgFloat(values, "priority_ratio", 0.6)
-	_ = priorityRatio // region-quota selection no longer uses the global priority ratio
 	// Selection knobs (per-egress cap, score floors, same-server dedupe) are
 	// published by applySelectionConfig when the snapshot refreshes, not here:
 	// rewriting process-wide state on every request made concurrent
@@ -431,6 +429,9 @@ func (h *Handler) Distribute(
 		c.Header("Subscription-Userinfo", ui)
 		c.Header("Profile-Update-Interval",
 			strconv.Itoa(cfgInt(values, "dist_profile_update_interval", 24)))
+	}
+	if counter, ok := gen.(interface{ EntryCount() int }); ok {
+		h.cache.RecordGeneration(string(formatName), counter.EntryCount())
 	}
 	c.Data(http.StatusOK, contentType, output)
 }

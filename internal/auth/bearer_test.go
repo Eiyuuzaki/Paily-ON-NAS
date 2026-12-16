@@ -17,7 +17,7 @@ const configured = "s3cret-value-here"
 func newSubscribeEngine(token func() string, require bool) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	r.GET("/:format", SubscribeTokenMiddleware(token, require), func(c *gin.Context) { c.String(http.StatusOK, "ok") })
+	r.GET("/:format", SubscribeTokenMiddleware(func() (string, error) { return token(), nil }, require), func(c *gin.Context) { c.String(http.StatusOK, "ok") })
 	return r
 }
 

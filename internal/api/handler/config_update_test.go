@@ -1,0 +1,78 @@
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtest"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/gin-gonic/gin"
+)
+
+func TestEffectiveSettingsRespectPartialUpdates(t *testing.T) {
+	if err := validateScoringValues(model.DefaultConfigs); err != nil {
+		t.Fatalf("dashboard could not save seeded config: %v", err)
+	}
+	for _, mode := range []string{"mean", "median", "fastest", "1"} {
+		err := validateScoringValues(map[string]string{"score_jitter_aggregate": mode})
+		if (err == nil) != (mode == "mean" || mode == "median") {
+			t.Errorf("%s: %v", mode, err)
+		}
+	}
+	for _, change := range []map[string]string{{"grade_b_min": "0.85"}, {"score_speed_mult_min": "1.9"}, {"score_weight_stability": "0"}, {"score_unmeasured_max": "0.87"}} {
+		if err := validateScoringConfig(map[string]string{"score_weight_latency": "0"}, change); err == nil {
+			t.Errorf("invalid partial edit accepted: %v", change)
+		}
+	}
+	for _, v := range []string{"0", " 7 ", "1"} {
+		if err := validateWindowConstraints(nil, map[string]string{"fetch_history_window_days": v}); (err != nil) != (v == "1") {
+			t.Errorf("history %s: %v", v, err)
+		}
+	}
+	for _, change := range []map[string]string{{"node_alive_check_window_minutes": "-1"}, {"check_unverified_min_score_pct": "101"}, {"node_dead_window_days": "106752"}, {"node_exhausted_archive_hours": "2562048"}} {
+		if err := validateNumericConfigs(change); err == nil {
+			t.Errorf("invalid limit accepted: %v", change)
+		}
+	}
+}
+
+func TestConfigUpdateKeepsSystemQueueAndDescription(t *testing.T) {
+	const body = `{"check_urgent_ids":"stale","dist_max_nodes":"40"}`
+	db := dbtest.Open(t, dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{SQL: "FOR UPDATE", Columns: "key value", Rows: []dbtest.Row{{"check_urgent_ids", "new"}, {"dist_max_nodes", "10"}}},
+		dbtest.Step{SQL: "ON CONFLICT", Write: true, Check: func(query string) {
+			_, update, ok := strings.Cut(query, "DO UPDATE SET")
+			if !ok || strings.Contains(update, "description") {
+				t.Error("saving a value must not erase its help")
+			}
+		}},
+		dbtest.Step{SQL: "configs", Columns: "key value", Rows: []dbtest.Row{{"check_urgent_ids", "new"}, {"dist_max_nodes", "40"}}}, dbtest.Step{SQL: "COMMIT", Write: true})
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPut, "/config", strings.NewReader(body))
+	(&ConfigHandler{db: db}).Update(c)
+	var values map[string]string
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &values) != nil || values["check_urgent_ids"] != "new" || values["dist_max_nodes"] != "40" || w.Header().Get("ETag") == "" {
+		t.Fatalf("save: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestScoringOnlyRefreshPublishesCache(t *testing.T) {
+	events := make(chan string, 2)
+	refreshRuntimeConfig(context.Background(), map[string]struct{}{"score_jitter_aggregate": {}}, fakeScoreRefresh{events: events}, fakeCacheRefresh{events: events})
+	for _, want := range []string{"score", "cache"} {
+		select {
+		case got := <-events:
+			if got != want {
+				t.Fatalf("got %s want %s", got, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("missing %s", want)
+		}
+	}
+}

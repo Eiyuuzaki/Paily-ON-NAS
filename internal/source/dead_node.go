@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
@@ -47,8 +48,14 @@ func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, 
 		return false, nil
 	}
 
-	deadWindowDays := readConfigInt(db, "node_dead_window_days", 4)
-	windowDur := time.Duration(deadWindowDays) * 24 * time.Hour
+	limits, err := settings.Limits(ctx, db, map[string]int{"node_dead_window_days": 4})
+	if err != nil {
+		return false, err
+	}
+	if limits["node_dead_window_days"] == 0 {
+		return false, nil // disabled, not an observation window starting now
+	}
+	windowDur := time.Duration(limits["node_dead_window_days"]) * 24 * time.Hour
 	windowStart := time.Now().Add(-windowDur)
 
 	// Collect all node IDs mapped to this source.

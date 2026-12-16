@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/distribution"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog/log"
@@ -73,35 +75,6 @@ type pathQualityItem struct {
 	jitterTotal            int64                          `json:"-"`
 }
 
-// coverageConfigInt reads an integer config value, falling back to def.
-//
-// The observability handlers live in this package but the checker owns the
-// config readers, so this is a local copy rather than an import cycle.
-func coverageConfigInt(db *gorm.DB, key string, def int) int {
-	var raw string
-	if err := db.Raw("SELECT value FROM configs WHERE key = ?", key).Scan(&raw).Error; err != nil {
-		return def
-	}
-	v, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil {
-		return def
-	}
-	return v
-}
-
-// coverageConfigFloat reads a float config, falling back to def on any problem.
-func coverageConfigFloat(db *gorm.DB, key string, def float64) float64 {
-	var raw string
-	if err := db.Raw("SELECT value FROM configs WHERE key = ?", key).Scan(&raw).Error; err != nil {
-		return def
-	}
-	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-	if err != nil {
-		return def
-	}
-	return v
-}
-
 // Coverage reports how much of the alive pool carries a data-path verdict.
 //
 // The number that matters is not "how many did this round probe" but "how many
@@ -153,17 +126,17 @@ func (h *PathQualityHandler) Coverage(c *gin.Context) {
 	}
 	q := fmt.Sprintf(`
 WITH latest AS (
-    SELECT DISTINCT ON (node_id) node_id, metadata, checked_at
-    FROM node_deep_checks
-    ORDER BY node_id, checked_at DESC
+    SELECT DISTINCT ON (node_id) node_id, metadata::jsonb->'path_ok' AS verdict, checked_at
+    FROM node_deep_checks WHERE source = 'direct'
+    ORDER BY node_id, checked_at DESC, id DESC
 )
 SELECT
     count(*) AS alive,
-    count(*) FILTER (WHERE jsonb_exists(l.metadata::jsonb, 'path_ok')) AS verified,
-    count(*) FILTER (WHERE l.metadata::jsonb->>'path_ok' = 'false') AS failed,
-    count(*) FILTER (WHERE NOT jsonb_exists(l.metadata::jsonb, 'path_ok')) AS unverified,
-    count(*) FILTER (WHERE NOT jsonb_exists(l.metadata::jsonb, 'path_ok')
-        AND n.score * 100 >= ?) AS unverified_high,
+    count(*) FILTER (WHERE jsonb_typeof(l.verdict) = 'boolean') AS verified,
+    count(*) FILTER (WHERE l.verdict = 'false'::jsonb) AS failed,
+    count(*) FILTER (WHERE jsonb_typeof(l.verdict) IS DISTINCT FROM 'boolean') AS unverified,
+    count(*) FILTER (WHERE jsonb_typeof(l.verdict) IS DISTINCT FROM 'boolean'
+        AND ? AND n.score * 100 >= ?) AS unverified_high,
     count(*) FILTER (WHERE l.checked_at > now() - interval '24 hours') AS checked_last_24h,
     count(*) FILTER (WHERE coalesce(n.region, '') <> ''
         AND (upper(n.region) IN (%s) OR n.score * 100 >= ?)) AS distributable
@@ -171,12 +144,21 @@ FROM nodes n
 LEFT JOIN latest l ON l.node_id = n.id
 WHERE n.alive AND n.archived_at IS NULL`, strings.Join(placeholders, ","))
 
-	minScore := coverageConfigInt(h.db, "check_unverified_min_score_pct", 70)
+	values, err := settings.Load(c.Request.Context(), h.db, "check_unverified_min_score_pct", "dist_other_min_score")
+	if err != nil {
+		log.Error().Err(err).Msg("path coverage: settings query failed")
+		response.InternalError(c, "failed to read coverage settings")
+		return
+	}
+	minScore := values.Int("check_unverified_min_score_pct", 70)
 	// The same knob the distributor applies to non-preferred regions (0.70 by
 	// default). This page used to hardcode 35%, so moving the floor left the
 	// number describing a rule nothing enforced.
-	otherFloor := coverageConfigFloat(h.db, "dist_other_min_score", distribution.DefaultOtherMinScore)
-	otherFloorPct := int(otherFloor*100 + 0.5)
+	otherFloor, err := strconv.ParseFloat(strings.TrimSpace(values["dist_other_min_score"]), 64)
+	if err != nil || math.IsNaN(otherFloor) || math.IsInf(otherFloor, 0) {
+		otherFloor = distribution.DefaultOtherMinScore
+	}
+	otherFloorPct := otherFloor * 100
 
 	// Scan into a flat row, not coverageResponse: GORM treats a struct field that
 	// is a slice as a has-many association and fails with "define a valid foreign
@@ -190,8 +172,8 @@ WHERE n.alive AND n.archived_at IS NULL`, strings.Join(placeholders, ","))
 		CheckedLast24h int64 `gorm:"column:checked_last_24h"`
 		Distributable  int64 `gorm:"column:distributable"`
 	}
-	args := make([]any, 0, 2+len(common))
-	args = append(args, minScore)
+	args := make([]any, 0, 3+len(common))
+	args = append(args, minScore > 0, minScore)
 	for _, r := range common {
 		args = append(args, r)
 	}
@@ -209,11 +191,13 @@ WHERE n.alive AND n.archived_at IS NULL`, strings.Join(placeholders, ","))
 	resp.Distributable = row.Distributable
 	resp.UnverifiedScore = minScore
 
-	var rounds []coverageRound
+	resp.RecentRounds = []coverageRound{}
 	if err := h.db.WithContext(c.Request.Context()).Raw(`
 SELECT id::text AS run_id, node_count AS nodes, completed_at::text AS completed_at
-FROM checker_runs ORDER BY completed_at DESC LIMIT 6`).Scan(&rounds).Error; err == nil {
-		resp.RecentRounds = rounds
+FROM checker_runs ORDER BY completed_at DESC LIMIT 6`).Scan(&resp.RecentRounds).Error; err != nil {
+		log.Error().Err(err).Msg("path coverage: recent rounds query failed")
+		response.InternalError(c, "failed to read recent rounds")
+		return
 	}
 
 	c.JSON(http.StatusOK, resp)

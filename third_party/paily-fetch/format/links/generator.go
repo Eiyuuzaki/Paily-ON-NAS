@@ -34,6 +34,7 @@ type linksEntry struct {
 // changes are free (no re-Push needed).
 type Generator struct {
 	entries []linksEntry
+	emitted int
 }
 
 var _ format.FormatGenerator = (*Generator)(nil)
@@ -81,8 +82,12 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 		}
 		out = append(out, link)
 	}
+	g.emitted = len(out)
 	return []byte(strings.Join(out, "\n")), nil
 }
+
+// EntryCount counts successfully encoded links after Generate.
+func (g *Generator) EntryCount() int { return g.emitted }
 
 // emitLink dispatches to the per-protocol emit function.
 // Returns (link, true) on success or ("", false) when the protocol has no link format.

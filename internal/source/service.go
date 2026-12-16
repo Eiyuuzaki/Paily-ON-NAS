@@ -195,11 +195,7 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, downloa
 			if err := tx.Model(&model.Source{}).
 				Where("id = ? AND priority = ?", id, 0).
 				Update("priority", 1).Error; err != nil {
-				// 优先级提升失败不影响额度本身的落库，只记录日志。
-				log.Error().Err(err).Str("source_id", id.String()).Msg("auto priority bump failed")
-			} else {
-				log.Info().Str("source_id", id.String()).
-					Msg("source recognised as airport (subscription-userinfo present), priority -> 1")
+				return fmt.Errorf("auto priority bump: %w", err)
 			}
 		}
 
@@ -219,30 +215,17 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, downloa
 			if dUpload > 0 || dDownload > 0 {
 				now := time.Now()
 				today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-				var daily model.SourceTrafficDaily
-				if err := tx.
-					Where("source_id = ? AND day = ?", id, today).
-					First(&daily).Error; err != nil {
-					// Today's row doesn't exist yet — create it.
-					daily = model.SourceTrafficDaily{
-						SourceID:  id,
-						Day:       today,
-						Upload:    dUpload,
-						Download:  dDownload,
-						UpdatedAt: now,
-					}
-					if err := tx.Create(&daily).Error; err != nil {
-						log.Error().Err(err).Str("source_id", id.String()).Msg("failed to create daily traffic row")
-					}
-				} else {
-					// Accumulate into today's row.
-					if err := tx.Model(&daily).Updates(map[string]any{
-						"upload":     daily.Upload + dUpload,
-						"download":   daily.Download + dDownload,
+				daily := model.SourceTrafficDaily{SourceID: id, Day: today, Upload: dUpload, Download: dDownload, UpdatedAt: now}
+				// The ledger and cumulative baseline must advance in the same commit.
+				if err := tx.Clauses(clause.OnConflict{
+					Columns: []clause.Column{{Name: "source_id"}, {Name: "day"}},
+					DoUpdates: clause.Assignments(map[string]any{
+						"upload":     gorm.Expr("source_traffic_daily.upload + EXCLUDED.upload"),
+						"download":   gorm.Expr("source_traffic_daily.download + EXCLUDED.download"),
 						"updated_at": now,
-					}).Error; err != nil {
-						log.Error().Err(err).Str("source_id", id.String()).Msg("failed to accumulate daily traffic")
-					}
+					}),
+				}).Create(&daily).Error; err != nil {
+					return fmt.Errorf("record daily usage: %w", err)
 				}
 			}
 		}
@@ -294,17 +277,19 @@ func (s *Service) MarkDead(ctx context.Context, id uuid.UUID) error {
 // race (e.g. fetcher and checker both evaluate the same source as dead), only
 // the one whose UPDATE actually changes a row proceeds to run cleanup.
 func (s *Service) MarkDeadAndClean(ctx context.Context, id uuid.UUID) error {
-	result := s.db.WithContext(ctx).Model(&model.Source{}).
-		Where("id = ? AND status != ?", id, "dead").
-		Updates(map[string]any{"status": "dead", "updated_at": time.Now()})
-	if result.Error != nil {
-		return result.Error
-	}
-	if result.RowsAffected == 0 {
-		// Already dead — another concurrent caller won the race; skip cleanup.
-		return nil
-	}
-	return s.cleanup.RemoveSourceMappings(ctx, id)
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		result := tx.Model(&model.Source{}).
+			Where("id = ? AND status = ? AND ignore_dead = ?", id, "active", false).
+			Updates(map[string]any{"status": "dead", "updated_at": time.Now()})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			// Another caller marked it dead or the operator enabled ignore_dead.
+			return nil
+		}
+		return s.cleanup.RemoveSourceMappingsTx(ctx, tx, id)
+	})
 }
 
 // EvaluateFetchDead delegates to CheckFetchDead with the service's db.
@@ -380,7 +365,7 @@ func (s *Service) AliveNodeCounts(ctx context.Context, sourceIDs []uuid.UUID) (m
 		SELECT ns.source_id, COUNT(*) AS count
 		FROM node_sources ns
 		INNER JOIN nodes n ON n.id = ns.node_id
-		WHERE ns.source_id IN (?) AND n.alive = true
+		WHERE ns.source_id IN (?) AND n.alive = true AND n.archived_at IS NULL
 		GROUP BY ns.source_id
 	`, sourceIDs).Scan(&rows).Error
 	if err != nil {

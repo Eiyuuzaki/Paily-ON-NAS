@@ -4,10 +4,10 @@ package cleanup
 
 import (
 	"context"
-	"strconv"
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
@@ -29,73 +29,79 @@ func Start(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) {
 }
 
 func run(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) {
-	// Initial run.
-	doCleanup(db, rebuild)
-
-	for {
-		intervalMinutes := readConfigInt(db, "cleanup_interval_minutes", 30)
-		// A non-positive duration makes time.NewTicker panic, and this runs in a
-		// background goroutine with no recover: one bad row would take the whole
-		// process down and it would come back in the same state. The config API
-		// rejects such values now; this guard covers rows written before that
-		// check existed or edited straight in SQL. Drop it once the API has been
-		// the only writer for a release.
-		if intervalMinutes <= 0 {
-			log.Warn().Int("value", intervalMinutes).Msg("cleanup: non-positive interval in config, falling back to 30m")
-			intervalMinutes = 30
+	for ctx.Err() == nil {
+		interval, err := doCleanup(ctx, db, rebuild)
+		if err != nil {
+			log.Error().Err(err).Msg("cleanup: settings unavailable; skipping this pass")
+			interval = 30 * time.Minute
 		}
-		ticker := time.NewTicker(time.Duration(intervalMinutes) * time.Minute)
 		select {
 		case <-ctx.Done():
-			ticker.Stop()
 			return
-		case <-ticker.C:
-			ticker.Stop()
-			doCleanup(db, rebuild)
+		case <-time.After(interval):
 		}
 	}
 }
 
-func doCleanup(db *gorm.DB, rebuild RebuildTrigger) {
-	ctx := context.Background()
+func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) (time.Duration, error) {
+	// Read all windows before the first deletion. A partial snapshot could
+	// prune records still required to establish whether a source is dead.
+	limits, err := settings.Limits(ctx, db, map[string]int{
+		"cleanup_interval_minutes": 30, "fetch_history_window_days": 7, "fetch_dead_window_days": 7,
+		"check_run_history_days": 7, "node_dead_window_days": 4, "node_never_alive_retention_days": 3,
+		"node_never_alive_min_checks": 5, "node_dead_retention_days": 7,
+		"node_exhausted_archive_hours": 48, "node_exhausted_min_checks": 20,
+	})
+	if err != nil {
+		return 0, err
+	}
+	interval := time.Duration(limits["cleanup_interval_minutes"]) * time.Minute
+	if interval <= 0 {
+		log.Warn().Msg("cleanup: non-positive interval in config, falling back to 30m")
+		interval = 30 * time.Minute
+	}
 	now := time.Now()
 
 	// ── Source fetch history ──────────────────────────────────────────────
-	fetchWindowDays := readConfigInt(db, "fetch_history_window_days", 7)
-	fetchDeadDays := readConfigInt(db, "fetch_dead_window_days", 7)
+	fetchWindowDays := limits["fetch_history_window_days"]
+	fetchDeadDays := limits["fetch_dead_window_days"]
 	effectiveFetchDays := maxInt(fetchWindowDays, fetchDeadDays) + 1
 	fetchCutoff := now.AddDate(0, 0, -effectiveFetchDays)
 
-	if rows, err := deleteOldUintRows[model.SourceFetchHistory](ctx, db, "fetched_at", fetchCutoff); err != nil {
-		log.Warn().Err(err).Msg("cleanup: delete fetch history failed")
-	} else if rows > 0 {
-		log.Info().Int64("rows", rows).Msg("cleanup: pruned source_fetch_histories")
+	if fetchWindowDays > 0 {
+		if rows, err := deleteOldUintRows[model.SourceFetchHistory](ctx, db, "fetched_at", fetchCutoff); err != nil {
+			log.Warn().Err(err).Msg("cleanup: delete fetch history failed")
+		} else if rows > 0 {
+			log.Info().Int64("rows", rows).Msg("cleanup: pruned source_fetch_histories")
+		}
 	}
 
 	// ── Checker runs (cascades to initial + deep checks) ──────────────────
 	// Retention must cover the node-dead evaluation window so the dead-source
 	// evaluator never sees incomplete history. Add one day as safety buffer.
-	runHistoryDays := readConfigInt(db, "check_run_history_days", 7)
-	nodeDeadDays := readConfigInt(db, "node_dead_window_days", 4)
-	effectiveRunDays := maxInt(runHistoryDays, nodeDeadDays) + 1
-	runCutoff := now.AddDate(0, 0, -effectiveRunDays)
+	runHistoryDays := limits["check_run_history_days"]
+	nodeDeadDays := limits["node_dead_window_days"]
+	if runHistoryDays > 0 {
+		effectiveRunDays := maxInt(runHistoryDays, nodeDeadDays) + 1
+		runCutoff := now.AddDate(0, 0, -effectiveRunDays)
 
-	if rows, err := deleteOldUintRows[model.NodeInitialCheck](ctx, db, "checked_at", runCutoff); err != nil {
-		log.Warn().Err(err).Msg("cleanup: delete node_initial_checks failed")
-	} else if rows > 0 {
-		log.Info().Int64("rows", rows).Msg("cleanup: pruned node_initial_checks")
-	}
+		if rows, err := deleteOldUintRows[model.NodeInitialCheck](ctx, db, "checked_at", runCutoff); err != nil {
+			log.Warn().Err(err).Msg("cleanup: delete node_initial_checks failed")
+		} else if rows > 0 {
+			log.Info().Int64("rows", rows).Msg("cleanup: pruned node_initial_checks")
+		}
 
-	if rows, err := deleteOldUintRows[model.NodeDeepCheck](ctx, db, "checked_at", runCutoff); err != nil {
-		log.Warn().Err(err).Msg("cleanup: delete node_deep_checks failed")
-	} else if rows > 0 {
-		log.Info().Int64("rows", rows).Msg("cleanup: pruned node_deep_checks")
-	}
+		if rows, err := deleteOldUintRows[model.NodeDeepCheck](ctx, db, "checked_at", runCutoff); err != nil {
+			log.Warn().Err(err).Msg("cleanup: delete node_deep_checks failed")
+		} else if rows > 0 {
+			log.Info().Int64("rows", rows).Msg("cleanup: pruned node_deep_checks")
+		}
 
-	if rows, err := deleteOldCheckerRuns(ctx, db, runCutoff); err != nil {
-		log.Warn().Err(err).Msg("cleanup: delete checker_runs failed")
-	} else if rows > 0 {
-		log.Info().Int64("rows", rows).Msg("cleanup: pruned checker_runs")
+		if rows, err := deleteOldCheckerRuns(ctx, db, runCutoff); err != nil {
+			log.Warn().Err(err).Msg("cleanup: delete checker_runs failed")
+		} else if rows > 0 {
+			log.Info().Int64("rows", rows).Msg("cleanup: pruned checker_runs")
+		}
 	}
 
 	// ── Never-alive nodes ─────────────────────────────────────────────
@@ -104,7 +110,7 @@ func doCleanup(db *gorm.DB, rebuild RebuildTrigger) {
 	// A node that has never once passed a check within the retention
 	// window is dead weight: free-list entries either work when first
 	// seen or they never do (observed: 95% of dead nodes never succeeded).
-	neverAliveDays := readConfigInt(db, "node_never_alive_retention_days", 3)
+	neverAliveDays := limits["node_never_alive_retention_days"]
 	if neverAliveDays > 0 {
 		archived, err := archiveNeverAliveNodes(ctx, db, now.AddDate(0, 0, -neverAliveDays))
 		if err != nil {
@@ -129,7 +135,7 @@ func doCleanup(db *gorm.DB, rebuild RebuildTrigger) {
 	// node that was actually given chances. It is deliberately the same rule as
 	// the ingress gate in spirit: free-list entries either work when first seen
 	// or they never do.
-	neverAliveMinChecks := readConfigInt(db, "node_never_alive_min_checks", 5)
+	neverAliveMinChecks := limits["node_never_alive_min_checks"]
 	if neverAliveMinChecks > 0 {
 		archived, err := archiveNeverAliveByChecks(ctx, db, neverAliveMinChecks)
 		if err != nil {
@@ -152,7 +158,7 @@ func doCleanup(db *gorm.DB, rebuild RebuildTrigger) {
 	// ~84 probe opportunities at the default cadence — if it is still
 	// dead, archive it. New nodes are unaffected: they have no success on
 	// record and remain under the never-alive proof window instead.
-	deadRetentionDays := readConfigInt(db, "node_dead_retention_days", 7)
+	deadRetentionDays := limits["node_dead_retention_days"]
 	if deadRetentionDays > 0 {
 		deadCutoff := now.AddDate(0, 0, -deadRetentionDays)
 		archived, err := archiveStaleDeadNodes(ctx, db, deadCutoff)
@@ -171,8 +177,8 @@ func doCleanup(db *gorm.DB, rebuild RebuildTrigger) {
 	// hash still blocks re-ingestion. The check-count floor separates a genuine
 	// failure from a node that has simply not been probed enough yet, and the
 	// success-exists guard keeps this rule disjoint from the never-alive one.
-	exhaustedHours := readConfigInt(db, "node_exhausted_archive_hours", 48)
-	exhaustedMinChecks := readConfigInt(db, "node_exhausted_min_checks", 20)
+	exhaustedHours := limits["node_exhausted_archive_hours"]
+	exhaustedMinChecks := limits["node_exhausted_min_checks"]
 	if exhaustedHours > 0 && exhaustedMinChecks > 0 {
 		exhaustedCutoff := now.Add(-time.Duration(exhaustedHours) * time.Hour)
 		n, err := archiveExhaustedNodes(ctx, db, exhaustedCutoff, exhaustedMinChecks)
@@ -193,6 +199,7 @@ func doCleanup(db *gorm.DB, rebuild RebuildTrigger) {
 	if err := refreshTimeHealth(ctx, db); err != nil {
 		log.Warn().Err(err).Msg("cleanup: refresh time health failed")
 	}
+	return interval, nil
 }
 
 // refreshTimeHealth recomputes node_time_health from the last 7 days of
@@ -207,7 +214,7 @@ func refreshTimeHealth(ctx context.Context, db *gorm.DB) error {
 	}
 	err := db.WithContext(ctx).Table("node_initial_checks").
 		Select("node_id, EXTRACT(hour FROM checked_at AT TIME ZONE 'UTC')::int AS hour, "+
-			"COUNT(*) FILTER (WHERE latency_ms > 0) AS alive_count, COUNT(*) AS total_count").
+			"COUNT(*) FILTER (WHERE latency_ms >= 0) AS alive_count, COUNT(*) AS total_count").
 		Where("checked_at > ?", time.Now().AddDate(0, 0, -7)).
 		Group("node_id, hour").
 		Scan(&rows).Error
@@ -235,9 +242,12 @@ func deleteOldUintRows[T any](ctx context.Context, db *gorm.DB, timeColumn strin
 	var total int64
 	for {
 		var ids []uint
-		if err := db.WithContext(ctx).
-			Model(new(T)).
-			Where(timeColumn+" < ?", cutoff).
+		q := db.WithContext(ctx).Model(new(T))
+		switch any(new(T)).(type) {
+		case *model.NodeInitialCheck, *model.NodeDeepCheck:
+			q = q.Where("check_run_id NOT IN (SELECT run_id FROM check_works WHERE finished_at IS NULL)")
+		}
+		if err := q.Where(timeColumn+" < ?", cutoff).
 			Order("id ASC").
 			Limit(deleteBatchSize).
 			Pluck("id", &ids).Error; err != nil {
@@ -263,7 +273,7 @@ func deleteOldCheckerRuns(ctx context.Context, db *gorm.DB, cutoff time.Time) (i
 		var ids []string
 		if err := db.WithContext(ctx).
 			Model(&model.CheckerRun{}).
-			Where("completed_at < ?", cutoff).
+			Where("completed_at < ? AND id NOT IN (SELECT run_id FROM check_works WHERE finished_at IS NULL)", cutoff).
 			Order("completed_at ASC").
 			Limit(deleteBatchSize).
 			Pluck("id", &ids).Error; err != nil {
@@ -272,11 +282,19 @@ func deleteOldCheckerRuns(ctx context.Context, db *gorm.DB, cutoff time.Time) (i
 		if len(ids) == 0 {
 			return total, nil
 		}
-		res := db.WithContext(ctx).Where("id IN ?", ids).Delete(&model.CheckerRun{})
-		if res.Error != nil {
-			return total, res.Error
+		var removed int64
+		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Where("run_id IN ? AND finished_at IS NOT NULL", ids).Delete(&model.CheckWork{}).Error; err != nil {
+				return err
+			}
+			res := tx.Where("id IN ?", ids).Delete(&model.CheckerRun{})
+			removed = res.RowsAffected
+			return res.Error
+		})
+		if err != nil {
+			return total, err
 		}
-		total += res.RowsAffected
+		total += removed
 		if len(ids) < deleteBatchSize {
 			return total, nil
 		}
@@ -290,22 +308,9 @@ func maxInt(a, b int) int {
 	return b
 }
 
-// readConfigInt reads an integer config value; falls back to def on any error.
-func readConfigInt(db *gorm.DB, key string, def int) int {
-	var cfg model.Config
-	if err := db.Where("key = ?", key).First(&cfg).Error; err != nil {
-		return def
-	}
-	v, err := strconv.Atoi(cfg.Value)
-	if err != nil {
-		return def
-	}
-	return v
-}
-
 // probeEvidenceWindow is how far back a check must exist for a node to count as
-// judged. Rotation retests a dead node at least once every twelve rounds (about
-// a day), so any window comfortably wider than that separates "measured and
+// judged. Rotation schedules a dead node after at most 24 hours, so a
+// window comfortably wider than that separates "measured and
 // found dead" from "we stopped looking".
 const probeEvidenceWindow = 48 * time.Hour
 

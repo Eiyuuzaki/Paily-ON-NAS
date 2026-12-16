@@ -28,6 +28,9 @@ type Generator struct {
 
 var _ format.FormatGenerator = (*Generator)(nil)
 
+// EntryCount counts output proxy leaves, not groups or input candidates.
+func (g *Generator) EntryCount() int { return len(g.items) }
+
 // Push appends a proxy entry to the internal list.
 // If name is non-empty it overrides the "name" field in the output entry;
 // otherwise the original n.Name() value is kept.

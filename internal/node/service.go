@@ -28,6 +28,11 @@ func (s *Service) RemoveSourceMappings(ctx context.Context, sourceID uuid.UUID) 
 	return removeSourceMappings(ctx, s.db, sourceID)
 }
 
+// RemoveSourceMappingsTx keeps the source status and mapping deletion atomic.
+func (s *Service) RemoveSourceMappingsTx(ctx context.Context, tx *gorm.DB, id uuid.UUID) error {
+	return removeSourceMappings(ctx, tx, id)
+}
+
 // NodeListFilter holds filter and pagination options for listing nodes.
 type NodeListFilter struct {
 	Alive        *bool
@@ -92,7 +97,7 @@ func (s *Service) List(ctx context.Context, f NodeListFilter) ([]model.Node, int
 			SELECT DISTINCT node_id FROM node_initial_checks
 			WHERE checker_tag = ? AND latency_ms != -1
 			AND check_run_id = (
-				SELECT id FROM checker_runs WHERE checker_tag = ? ORDER BY completed_at DESC LIMIT 1
+				SELECT id FROM checker_runs WHERE checker_tag = ? ORDER BY completed_at DESC, id DESC LIMIT 1
 			)
 		)`, tag, tag)
 	}
@@ -116,7 +121,7 @@ func (s *Service) List(ctx context.Context, f NodeListFilter) ([]model.Node, int
 	}
 
 	var nodes []model.Node
-	if err := q.Offset((page - 1) * limit).Limit(limit).Find(&nodes).Error; err != nil {
+	if err := q.Order("nodes.id ASC").Offset((page - 1) * limit).Limit(limit).Find(&nodes).Error; err != nil {
 		return nil, 0, err
 	}
 	return nodes, total, nil
@@ -173,7 +178,7 @@ func splitCSV(s string) []string {
 // When tag is non-nil, results are filtered to that checker tag.
 func (s *Service) GetInitialChecks(ctx context.Context, nodeID uuid.UUID, page, limit int, tag *string) ([]model.NodeInitialCheck, int64, error) {
 	page, limit = paging.Normalise(page, limit)
-	q := s.db.WithContext(ctx).Model(&model.NodeInitialCheck{}).Where("node_id = ?", nodeID).Order("checked_at DESC")
+	q := s.db.WithContext(ctx).Model(&model.NodeInitialCheck{}).Where("node_id = ?", nodeID).Order("checked_at DESC, id DESC")
 	if tag != nil && *tag != "" {
 		q = q.Where("checker_tag = ?", *tag)
 	}
@@ -192,7 +197,7 @@ func (s *Service) GetInitialChecks(ctx context.Context, nodeID uuid.UUID, page, 
 // When tag is non-nil, results are filtered to that checker tag.
 func (s *Service) GetDeepChecks(ctx context.Context, nodeID uuid.UUID, page, limit int, tag *string) ([]model.NodeDeepCheck, int64, error) {
 	page, limit = paging.Normalise(page, limit)
-	q := s.db.WithContext(ctx).Model(&model.NodeDeepCheck{}).Where("node_id = ?", nodeID).Order("checked_at DESC")
+	q := s.db.WithContext(ctx).Model(&model.NodeDeepCheck{}).Where("node_id = ?", nodeID).Order("checked_at DESC, id DESC")
 	if tag != nil && *tag != "" {
 		q = q.Where("checker_tag = ?", *tag)
 	}
@@ -210,7 +215,7 @@ func (s *Service) GetDeepChecks(ctx context.Context, nodeID uuid.UUID, page, lim
 // GetLatestDeepCheck returns the most recent deep check for a node, or nil if none exists.
 func (s *Service) GetLatestDeepCheck(ctx context.Context, nodeID uuid.UUID) (*model.NodeDeepCheck, error) {
 	var check model.NodeDeepCheck
-	err := s.db.WithContext(ctx).Where("node_id = ?", nodeID).Order("checked_at DESC").First(&check).Error
+	err := s.db.WithContext(ctx).Where("node_id = ?", nodeID).Order("checked_at DESC, id DESC").First(&check).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
 	}
@@ -228,12 +233,14 @@ func streamingNodeIDs(ctx context.Context, db *gorm.DB, services []string) ([]uu
 		NodeID          uuid.UUID
 		StreamingResult string
 	}
-	// Fetch the single most-recent streaming_result for every node that has had
-	// a deep check. Correlated MAX subquery is supported on both SQLite and PgSQL.
+	// Break timestamp ties by id, as in the detail and latest-check queries.
 	var rows []row
-	if err := db.WithContext(ctx).Table("node_deep_checks dc1").
-		Select("dc1.node_id, dc1.streaming_result").
-		Where("dc1.checked_at = (SELECT MAX(dc2.checked_at) FROM node_deep_checks dc2 WHERE dc2.node_id = dc1.node_id)").
+	if err := db.WithContext(ctx).Raw(`
+		SELECT node_id, streaming_result FROM (
+			SELECT node_id, streaming_result,
+			       row_number() OVER (PARTITION BY node_id ORDER BY checked_at DESC, id DESC) AS rn
+			FROM node_deep_checks
+		) ranked WHERE rn = 1`).
 		Scan(&rows).Error; err != nil {
 		return nil, err
 	}

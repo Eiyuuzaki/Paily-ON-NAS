@@ -51,6 +51,12 @@ cp config.example.yaml config.yaml
 
 ---
 
+## 升级前验证
+
+新旧版本的急测领取协议不同。备份数据库、暂停旧 Checker，先更新 Core 再启动匹配版本的 Checker。打包发布前确保 `.github/companions.lock` 的 `CHECK_REF` 指向已发布的配套提交，不能只重编 Core。队列迁移与回退限制见 [配置与 API](configuration-and-api.md)。
+
+将 PostgreSQL 16 的 `initdb`、`pg_ctl` 加入 PATH，以非管理员用户运行 `CHECKER_TEST_POSTGRES=1 go test -count=1 -run '^TestPostgresDelivery$' ./internal/checker`。该测试新建临时集群，不使用外部数据库连接串。
+
 ## 完整目录结构
 
 ```text

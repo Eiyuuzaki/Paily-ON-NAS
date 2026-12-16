@@ -17,6 +17,9 @@ type Generator struct {
 
 var _ format.FormatGenerator = (*Generator)(nil)
 
+// EntryCount excludes rejected types and template routing outbounds.
+func (g *Generator) EntryCount() int { return len(g.items) }
+
 // skipTypes are protocol types unsupported by sing-box, rejected unconditionally.
 var skipTypes = map[string]bool{
 	"ssr":         true,

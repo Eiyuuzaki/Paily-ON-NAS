@@ -207,7 +207,7 @@ docker compose down && rm -rf data/    # 彻底重置（连数据库一起删）
 | --- | --- |
 | [相对上游的改动](docs/changes-vs-upstream.md) | 死依赖、延迟筛选、优先级、流量统计、MD3 界面 |
 | [构建与部署](docs/build-and-deploy.md) | 手动构建、交叉编译、目录结构、踩坑记录 |
-| [配置与 API](docs/configuration-and-api.md) | 环境变量、运行时配置、**筛选表达式**、接口权限 |
+| [配置与 API](docs/configuration-and-api.md) | 环境变量、运行时配置、**筛选表达式**、接口权限、测活空结果与错误 |
 | [免责声明](docs/disclaimer.md) | 完整法律条款 |
 | [源管理](docs/source-management.md) | 订阅源格式、六类来源分层、去重、失效判定 |
 | [节点池](docs/node-pool.md) | 去重策略、入池闸门、软归档、多对多关联 |

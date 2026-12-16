@@ -80,8 +80,7 @@ func parseFetchedAt(s string) (time.Time, bool) {
 // once an account was recorded as over quota it stayed filtered indefinitely,
 // through the UTC reset and through any length of refresh failure, until
 // somebody edited the configs row by hand.
-func Exhausted(db *gorm.DB) map[uuid.UUID]struct{} {
-	out := make(map[uuid.UUID]struct{})
+func Exhausted(db *gorm.DB) (map[uuid.UUID]struct{}, error) {
 	var rows []struct {
 		ID    uuid.UUID
 		Value string
@@ -92,8 +91,9 @@ func Exhausted(db *gorm.DB) map[uuid.UUID]struct{} {
 		"SELECT a.id, c.value FROM cf_accounts a" +
 			" JOIN configs c ON c.key = 'cf_usage_' || a.id::text" +
 			" WHERE a.enabled = true").Scan(&rows).Error; err != nil {
-		return out
+		return nil, err
 	}
+	out := make(map[uuid.UUID]struct{})
 	dayStart := utcDayStart(time.Now())
 	for _, r := range rows {
 		var e entry
@@ -111,7 +111,7 @@ func Exhausted(db *gorm.DB) map[uuid.UUID]struct{} {
 			out[r.ID] = struct{}{}
 		}
 	}
-	return out
+	return out, nil
 }
 
 // IDsKey holds the exhausted account IDs as a plain comma-separated list.
@@ -126,8 +126,16 @@ const IDsKey = "cf_exhausted_ids"
 // StoreExhausted republishes the exhausted set for SQL readers and reports which
 // accounts left it since the previous publish - those are the accounts whose
 // quota just reset, and the ones that deserve an immediate full retest.
-func StoreExhausted(db *gorm.DB, set map[uuid.UUID]struct{}) ([]uuid.UUID, error) {
-	previous := ExhaustedSet(db)
+func StoreExhausted(db *gorm.DB) ([]uuid.UUID, error) {
+	// A failed read is not evidence that every account has recovered.
+	set, err := Exhausted(db)
+	if err != nil {
+		return nil, err
+	}
+	previous, err := ExhaustedSet(db)
+	if err != nil {
+		return nil, err
+	}
 	var released []uuid.UUID
 	for id := range previous {
 		if _, still := set[id]; !still {
@@ -138,22 +146,25 @@ func StoreExhausted(db *gorm.DB, set map[uuid.UUID]struct{}) ([]uuid.UUID, error
 	for id := range set {
 		ids = append(ids, id.String())
 	}
-	err := db.Exec(
+	err = db.Exec(
 		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) "+
 			"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
 		IDsKey, strings.Join(ids, ",")).Error
-	return released, err
+	if err != nil {
+		return nil, err
+	}
+	return released, nil
 }
 
 // ExhaustedSet reads back the published list. A missing or blank value yields an
 // empty set, which keeps every node in play: the filter may only ever remove
 // nodes, so a cold start must not hide the pool.
-func ExhaustedSet(db *gorm.DB) map[uuid.UUID]struct{} {
-	out := make(map[uuid.UUID]struct{})
+func ExhaustedSet(db *gorm.DB) (map[uuid.UUID]struct{}, error) {
 	var stored string
 	if err := db.Raw("SELECT value FROM configs WHERE key = ?", IDsKey).Scan(&stored).Error; err != nil {
-		return out
+		return nil, err
 	}
+	out := make(map[uuid.UUID]struct{})
 	for _, part := range strings.Split(stored, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
@@ -163,7 +174,7 @@ func ExhaustedSet(db *gorm.DB) map[uuid.UUID]struct{} {
 			out[id] = struct{}{}
 		}
 	}
-	return out
+	return out, nil
 }
 
 // RetestKey holds the accounts that just left the exhausted set. Their nodes are
@@ -174,19 +185,23 @@ func ExhaustedSet(db *gorm.DB) map[uuid.UUID]struct{} {
 // exactly one round.
 const RetestKey = "cf_retest_ids"
 
-// StoreRetest queues a one-round full retest for the given accounts.
+// StoreRetest appends recoveries so a later refresh cannot replace work
+// that has not been picked up yet. The probe query uses membership, not counts.
 func StoreRetest(db *gorm.DB, ids []uuid.UUID) error {
-	parts := make([]string, 0, len(ids))
-	for _, id := range ids {
-		parts = append(parts, id.String())
+	if len(ids) == 0 {
+		return nil
+	}
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = id.String()
 	}
 	return db.Exec(
 		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) "+
-			"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+			"ON CONFLICT (key) DO UPDATE SET value = concat_ws(',', NULLIF(configs.value,''), EXCLUDED.value), updated_at = now()",
 		RetestKey, strings.Join(parts, ",")).Error
 }
 
-// ClearRetest drops the queued retest after a round consumed it.
-func ClearRetest(db *gorm.DB) {
-	db.Exec("UPDATE configs SET value = '', updated_at = now() WHERE key = ?", RetestKey)
+// A concurrently appended recovery stays queued, even if that repeats a check.
+func ClearRetest(db *gorm.DB, snapshot string) error {
+	return db.Exec("UPDATE configs SET value = '', updated_at = now() WHERE key = ? AND value = ?", RetestKey, snapshot).Error
 }

@@ -57,6 +57,7 @@ var DefaultConfigs = map[string]string{
 	"grade_jitter_weight":             "2.0",
 	"grade_fail_cost_ms":              "3000",
 	"node_alive_check_window_minutes": "240",
+	"node_alive_sparse_hours":         "24",
 	"node_max_stale_hours":            "12",
 	"cf_account_min_alive":            "100",
 	"check_run_history_days":          "7",
@@ -126,13 +127,6 @@ var DefaultConfigs = map[string]string{
 	// disables. 8443 measured reachable on both custom-domain and workers.dev
 	// entries; 2053 is not, so it is not a default.
 	"dist_cf_port_variants": "8443",
-	// On-demand recheck queue (internal/checkqueue). Comma-separated node ids;
-	// consumed by exactly one round. Written by the API, never by hand.
-	//
-	// The poll interval is NOT here: it belongs to the checker process
-	// (schedule.urgent_poll_seconds / CHECK_URGENT_POLL_SECONDS). Seeding it in
-	// this table would look editable and change nothing.
-	"check_urgent_ids": "",
 	// ── Distribution rules (editable in the UI) ─────────────────────────
 	"cf_per_worker_max":     "4",
 	"dist_region_other_max": "16",

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -14,6 +13,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cfquota"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/config"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/filter"
 	sponsorPkg "github.com/Eiyuuzaki/paily-on-nas/internal/sponsor"
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
@@ -27,23 +27,6 @@ import (
 // (node_alive_check_window_minutes default 240m), so a node that the rotation
 // simply has not reached yet is never confused with one that stopped working.
 const defaultMaxStaleHours = 12
-
-// readConfigInt returns the integer stored under key, or fallback when the row
-// is absent or unparsable. A config-table hiccup must never empty the pool, so
-// every failure path falls back to the built-in default.
-func readConfigInt(db *gorm.DB, key string, fallback int) int {
-	var row model.Config
-	if err := db.First(&row, "key = ?", key).Error; err != nil {
-		return fallback
-	}
-	n, err := strconv.Atoi(strings.TrimSpace(row.Value))
-	if err != nil || n < 0 {
-		log.Warn().Str("key", key).Str("value", row.Value).
-			Msg("cache: invalid int config; using default")
-		return fallback
-	}
-	return n
-}
 
 // Rebuild reads alive nodes from db, partitions them by checker tag, and
 // atomically replaces the per-tag and global sub-caches inside c.
@@ -59,7 +42,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 
 	// A1. All alive nodes.
 	var nodes []model.Node
-	if err := db.WithContext(ctx).Where("alive = ?", true).Find(&nodes).Error; err != nil {
+	if err := db.WithContext(ctx).Where("alive = ? AND archived_at IS NULL", true).Find(&nodes).Error; err != nil {
 		return err
 	}
 	// A1b. Freshness gate.
@@ -76,7 +59,16 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	// a node stays in distribution only while its own measurement is young
 	// enough to still describe it. Nodes never probed are kept: a fresh ingest
 	// has no evidence yet and the checker picks it up shortly. 0 disables it.
-	if maxStaleHours := readConfigInt(db, "node_max_stale_hours", defaultMaxStaleHours); maxStaleHours > 0 {
+	values, err := settings.Load(ctx, db, "node_max_stale_hours", "node_distribute_filter")
+	if err != nil {
+		return err // keep the previous snapshot, including its distribution filter
+	}
+	maxStaleHours := values.Int("node_max_stale_hours", defaultMaxStaleHours)
+	if !settings.ValidLimit("node_max_stale_hours", maxStaleHours) {
+		log.Warn().Msg("cache: invalid stale window; using default")
+		maxStaleHours = defaultMaxStaleHours
+	}
+	if maxStaleHours > 0 {
 		cutoff := time.Now().Add(-time.Duration(maxStaleHours) * time.Hour)
 		kept := nodes[:0]
 		for i := range nodes {
@@ -110,7 +102,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	}
 	const batchSize = 10000
 
-	// A2. Latest completed checker_run per tag (correlated subquery – PG + SQLite).
+	// A2. Latest completed checker_run per tag.
 	type runRow struct {
 		ID         uuid.UUID `gorm:"column:id"`
 		CheckerTag string    `gorm:"column:checker_tag"`
@@ -119,12 +111,9 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	// A failed read would silently drop every tag that only exists through its
 	// runs, and a missing tag is an empty cache further down, not an error.
 	if err := db.WithContext(ctx).Raw(`
-		SELECT id, checker_tag
-		FROM checker_runs cr
-		WHERE completed_at = (
-			SELECT MAX(cr2.completed_at) FROM checker_runs cr2
-			WHERE cr2.checker_tag = cr.checker_tag
-		)
+		SELECT DISTINCT ON (checker_tag) id, checker_tag
+		FROM checker_runs
+		ORDER BY checker_tag, completed_at DESC, id DESC
 	`).Scan(&latestRuns).Error; err != nil {
 		return fmt.Errorf("latest checker runs: %w", err)
 	}
@@ -138,8 +127,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	for _, batch := range chunkUUIDs(nodeIDs, batchSize) {
 		var batchScores []model.NodeTagScore
 		if err := db.WithContext(ctx).Where("node_id IN ?", batch).Find(&batchScores).Error; err != nil {
-			log.Warn().Err(err).Int("batch_size", len(batch)).Msg("cache rebuild: failed to query tag scores")
-			continue
+			return fmt.Errorf("cache rebuild: query tag scores: %w", err)
 		}
 		tagScores = append(tagScores, batchScores...)
 	}
@@ -161,16 +149,12 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	for _, batch := range chunkUUIDs(nodeIDs, batchSize) {
 		var batchRows []latencyRow
 		if err := db.WithContext(ctx).Raw(`
-			SELECT node_id, checker_tag, latency_ms
-			FROM node_initial_checks ic
+			SELECT DISTINCT ON (node_id, checker_tag) node_id, checker_tag, latency_ms
+			FROM node_initial_checks
 			WHERE node_id IN ?
-			  AND checked_at = (
-				SELECT MAX(ic2.checked_at) FROM node_initial_checks ic2
-				WHERE ic2.node_id = ic.node_id AND ic2.checker_tag = ic.checker_tag
-			)
+			ORDER BY node_id, checker_tag, checked_at DESC, id DESC
 		`, batch).Scan(&batchRows).Error; err != nil {
-			log.Warn().Err(err).Int("batch_size", len(batch)).Msg("cache rebuild: failed to query latest initial checks")
-			continue
+			return fmt.Errorf("cache rebuild: query latest initial checks: %w", err)
 		}
 		latencyRows = append(latencyRows, batchRows...)
 	}
@@ -182,7 +166,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 		latestLatencyByTag[r.NodeID][r.CheckerTag] = r.LatencyMs
 	}
 
-	// A5. Latest deep check per (node, tag) – correlated subquery (PG + SQLite).
+	// A5. Latest deep check per (node, tag).
 	type deepRow struct {
 		NodeID          uuid.UUID `gorm:"column:node_id"`
 		CheckerTag      string    `gorm:"column:checker_tag"`
@@ -209,13 +193,13 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 				       node_id, checker_tag, streaming_result, metadata
 				FROM node_deep_checks
 				WHERE node_id IN ?
-				ORDER BY node_id, checker_tag, checked_at DESC
+				ORDER BY node_id, checker_tag, checked_at DESC, id DESC
 			), latest_speed AS (
 				SELECT DISTINCT ON (node_id, checker_tag)
 				       node_id, checker_tag, speed_kbps
 				FROM node_deep_checks
 				WHERE node_id IN ? AND speed_kbps > 0
-				ORDER BY node_id, checker_tag, checked_at DESC
+				ORDER BY node_id, checker_tag, checked_at DESC, id DESC
 			)
 			SELECT l.node_id, l.checker_tag, l.streaming_result,
 			       COALESCE(l.metadata, '{}') AS metadata,
@@ -224,8 +208,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 			LEFT JOIN latest_speed s
 			       ON s.node_id = l.node_id AND s.checker_tag = l.checker_tag
 		`, batch, batch).Scan(&batchRows).Error; err != nil {
-			log.Warn().Err(err).Int("batch_size", len(batch)).Msg("cache rebuild: failed to query latest deep checks")
-			continue
+			return fmt.Errorf("cache rebuild: query latest deep checks: %w", err)
 		}
 		deepRows = append(deepRows, batchRows...)
 	}
@@ -251,8 +234,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 			Joins("JOIN sources s ON s.id = ns.source_id").
 			Where("ns.node_id IN ?", batch).
 			Scan(&batchRows).Error; err != nil {
-			log.Warn().Err(err).Int("batch_size", len(batch)).Msg("cache rebuild: failed to query source details")
-			continue
+			return fmt.Errorf("cache rebuild: query source details: %w", err)
 		}
 		joinRows = append(joinRows, batchRows...)
 	}
@@ -272,16 +254,15 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	}
 
 	// A7. Distribution filter expression (empty = no filter).
-	var filterCfg model.Config
-	distributeFilterExpr := ""
-	if err := db.WithContext(ctx).First(&filterCfg, "key = ?", "node_distribute_filter").Error; err == nil {
-		distributeFilterExpr = filterCfg.Value
-	}
+	distributeFilterExpr := values["node_distribute_filter"]
 
 	sponsorSvc := sponsorPkg.NewService(db)
 	// Load the sponsor rules once for this rebuild: matching runs per tag × node,
 	// and each call used to re-read the table and the default text.
-	sponsorMatcher := sponsorSvc.Snapshot(ctx)
+	sponsorMatcher, err := sponsorSvc.Snapshot(ctx)
+	if err != nil {
+		return fmt.Errorf("cache rebuild: query sponsors: %w", err)
+	}
 
 	// A8. Pre-parse clash proxy JSON once per node – shared across all tags.
 	sharedProxy := make(map[uuid.UUID]*node.ProxyNode, len(nodes))
@@ -318,7 +299,10 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	// under the per-path cap) and gave two of them third-party treatment.
 	// The host list is the panel field deployments already maintain, so custom
 	// domain entries are covered without guessing from the hostname suffix.
-	workerHosts := loadWorkerHosts(db)
+	workerHosts, err := loadWorkerHosts(db.WithContext(ctx))
+	if err != nil {
+		return fmt.Errorf("cache rebuild: query worker hosts: %w", err)
+	}
 	workerEntryByNode := make(map[uuid.UUID]bool, len(nodes))
 	for i := range nodes {
 		n := &nodes[i]
@@ -345,7 +329,10 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	// writing that outage into the node's own health - rotation keys on time
 	// since last success, so a quota blip recorded as failure would keep the
 	// whole fleet out for hours after the quota reset.
-	exhaustedAccounts := cfquota.ExhaustedSet(db)
+	exhaustedAccounts, err := cfquota.ExhaustedSet(db.WithContext(ctx))
+	if err != nil {
+		return fmt.Errorf("cache rebuild: read exhausted accounts: %w", err)
+	}
 
 	newTags := make(map[string]*tagSubCache, len(tagSet)+1)
 	for tag := range tagSet {
@@ -596,17 +583,13 @@ func chainEntryCandidate(n *model.Node, raw map[string]any) bool {
 }
 
 // loadWorkerHosts collects the hostnames our Workers answer on: the node_hosts
-// field of every CF account. That field is where a custom domain is registered,
-// so it is the only list that sees every Worker we operate. A read failure must
-// not reclassify the pool, so it degrades to an empty set and isWorkerEntry's
-// pages.dev/workers.dev fallback still recognises first-party hosts.
-func loadWorkerHosts(db *gorm.DB) map[string]struct{} {
-	out := make(map[string]struct{}, 8)
+// field of every CF account. A failed read must not reclassify custom domains.
+func loadWorkerHosts(db *gorm.DB) (map[string]struct{}, error) {
 	var rows []model.CFAccount
 	if err := db.Select("node_hosts").Find(&rows).Error; err != nil {
-		log.Warn().Err(err).Msg("cache: worker host list unavailable; using suffix fallback")
-		return out
+		return nil, err
 	}
+	out := make(map[string]struct{}, 8)
 	for _, r := range rows {
 		for _, h := range strings.Split(r.NodeHosts, ",") {
 			h = strings.ToLower(strings.TrimSpace(h))
@@ -615,7 +598,7 @@ func loadWorkerHosts(db *gorm.DB) map[string]struct{} {
 			}
 		}
 	}
-	return out
+	return out, nil
 }
 
 // isWorkerEntry reports whether a node dials a Worker we operate.

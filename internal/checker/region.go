@@ -97,9 +97,9 @@ func shouldReplaceRegion(current, next string) bool {
 // daytime exit was HK, because their last probe was a night round).
 // overrideCFRegionFromEntryColo replaces the region of self-built Cloudflare
 // nodes with the country of the edge colo their entry IP actually lands on.
-func (h *Handler) overrideCFRegionFromEntryColo(ctx context.Context, ids []uuid.UUID, regionUpdates, regionSources map[uuid.UUID]string) {
+func (h *Handler) overrideCFRegionFromEntryColo(ctx context.Context, ids []uuid.UUID, regionUpdates, regionSources map[uuid.UUID]string) error {
 	if len(ids) == 0 {
-		return
+		return nil
 	}
 	type row struct {
 		ID   uuid.UUID
@@ -114,7 +114,7 @@ SELECT n.id,
 FROM nodes n
 LEFT JOIN entry_ips e ON e.ip = n.server
 WHERE n.id IN ?`, ids).Scan(&rows).Error; err != nil {
-		return
+		return err
 	}
 	for _, r := range rows {
 		// Gate on the SNI naming a Cloudflare-hosted Worker, not on the node's
@@ -145,6 +145,7 @@ WHERE n.id IN ?`, ids).Scan(&rows).Error; err != nil {
 		regionUpdates[r.ID] = region
 		regionSources[r.ID] = "entry_colo"
 	}
+	return nil
 }
 
 // shouldPropagateToSiblings reports whether a region observation may be written
@@ -210,14 +211,14 @@ var unsupportedAIRegions = []string{"CN", "HK", "MO", "RU", "IR", "KP", "CU", "S
 
 // gateAICapabilities clears access-chatgpt for nodes whose measured exit region
 // is not served by OpenAI. Runs after region updates so it sees the final value.
-func (h *Handler) gateAICapabilities(ctx context.Context) {
+func (h *Handler) gateAICapabilities(ctx context.Context) error {
 	// NOTE: GORM Exec does NOT expand a []string into an IN list the way Where
 	// does; "= ANY(?)" reached Postgres as ANY('CN','HK') and failed with
 	// "syntax error at or near ","" on every checker round (2026-11-21), so the
 	// gate never ran and nodes in OpenAI-blocked regions kept a stale
 	// access-chatgpt=true. Build the placeholder list explicitly instead.
 	if len(unsupportedAIRegions) == 0 {
-		return
+		return nil
 	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(unsupportedAIRegions)), ",")
 	args := make([]any, 0, len(unsupportedAIRegions))
@@ -230,18 +231,13 @@ SET streaming_result = (d.streaming_result::jsonb || '{"access-chatgpt": false}'
 WHERE d.checked_at > now() - interval '3 days'
   AND d.streaming_result::jsonb->>'access-chatgpt' = 'true'
   AND d.node_id IN (SELECT id FROM nodes WHERE region IN (` + placeholders + `))`
-	if err := h.db.WithContext(ctx).Exec(query, args...).Error; err != nil {
-		log.Warn().Err(err).Msg("checker: ai capability gate failed")
-	}
+	return h.db.WithContext(ctx).Exec(query, args...).Error
 }
 
 // loadCurrentRegionSources reads the region_source already stored for each node,
 // so applyRegionUpdates can refuse evidence weaker than what it already holds.
-func (h *Handler) loadCurrentRegionSources(ctx context.Context, ids []uuid.UUID) map[uuid.UUID]string {
+func (h *Handler) loadCurrentRegionSources(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]string, error) {
 	out := make(map[uuid.UUID]string, len(ids))
-	if len(ids) == 0 {
-		return out
-	}
 	type row struct {
 		ID     uuid.UUID
 		Source string
@@ -250,18 +246,17 @@ func (h *Handler) loadCurrentRegionSources(ctx context.Context, ids []uuid.UUID)
 	if err := h.db.WithContext(ctx).Model(&model.Node{}).
 		Select("id, region_source AS source").
 		Where("id IN ?", ids).Scan(&rows).Error; err != nil {
-		log.Warn().Err(err).Msg("checker: region source lookup failed; applying updates unguarded")
-		return out
+		return nil, err
 	}
 	for _, r := range rows {
 		out[r.ID] = r.Source
 	}
-	return out
+	return out, nil
 }
 
-func (h *Handler) applyRegionUpdates(ctx context.Context, regionUpdates map[uuid.UUID]string, regionSources map[uuid.UUID]string) {
+func (h *Handler) applyRegionUpdates(ctx context.Context, regionUpdates map[uuid.UUID]string, regionSources map[uuid.UUID]string) error {
 	if len(regionUpdates) == 0 {
-		return
+		return nil
 	}
 	// Propagate: join each measured (node -> region) to all alive nodes whose
 	// RAW dial target (raw.server) matches the measured node's raw server.
@@ -277,19 +272,18 @@ func (h *Handler) applyRegionUpdates(ctx context.Context, regionUpdates map[uuid
 	if err := h.db.WithContext(ctx).Model(&model.Node{}).
 		Select("id, COALESCE(raw::jsonb->>'server', server) AS raw_server").
 		Where("id IN ?", ids).Scan(&probes).Error; err != nil {
-		log.Warn().Err(err).Int("nodes", len(ids)).Msg("checker: region probe lookup failed")
-		return
+		return err
 	}
 	// Drop updates that would weaken the evidence already on the row.
-	currentSources := h.loadCurrentRegionSources(ctx, ids)
+	currentSources, err := h.loadCurrentRegionSources(ctx, ids)
+	if err != nil {
+		return err
+	}
 	for id, next := range regionSources {
 		if current, ok := currentSources[id]; ok && !shouldReplaceRegion(current, next) {
 			delete(regionUpdates, id)
 			delete(regionSources, id)
 		}
-	}
-	if len(regionUpdates) == 0 {
-		return
 	}
 	byRawServer := groupRegionObservations(probes, regionUpdates, regionSources)
 	for rawServer, value := range byRawServer {
@@ -321,8 +315,7 @@ func (h *Handler) applyRegionUpdates(ctx context.Context, regionUpdates map[uuid
 		if value.source == "entry_colo" {
 			siblings, err := h.siblingSNIs(ctx, rawServer)
 			if err != nil {
-				log.Warn().Err(err).Str("raw_server", rawServer).Msg("checker: sibling SNI lookup failed; entry_colo not propagated")
-				continue
+				return err
 			}
 			keep := siblingsEligible(value.source, siblings)
 			if len(keep) == 0 {
@@ -339,7 +332,8 @@ func (h *Handler) applyRegionUpdates(ctx context.Context, regionUpdates map[uuid
 			  AND (region IS DISTINCT FROM ? OR region_source IS DISTINCT FROM ?)`
 		args = append(args, value.region, value.source)
 		if err := h.db.WithContext(ctx).Exec(query, args...).Error; err != nil {
-			log.Warn().Err(err).Str("raw_server", rawServer).Msg("checker: region sibling update failed")
+			return err
 		}
 	}
+	return nil
 }

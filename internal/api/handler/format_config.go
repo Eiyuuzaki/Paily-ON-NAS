@@ -2,6 +2,8 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -22,9 +24,13 @@ type FormatConfigHandler struct {
 func (h *FormatConfigHandler) List(c *gin.Context) {
 	factories := format.All()
 
-	var entries []api.FormatConfigEntry
+	entries := make([]api.FormatConfigEntry, 0, len(factories))
 	for _, f := range factories {
-		entry := h.toEntry(f.Name(), f)
+		entry, err := h.toEntry(c, f.Name(), f)
+		if err != nil {
+			formatReadError(c, err)
+			return
+		}
 		entries = append(entries, entry)
 	}
 
@@ -38,7 +44,12 @@ func (h *FormatConfigHandler) Get(c *gin.Context, formatName string) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "unknown format: " + formatName})
 		return
 	}
-	c.JSON(http.StatusOK, h.toEntry(formatName, factory))
+	entry, err := h.toEntry(c, formatName, factory)
+	if err != nil {
+		formatReadError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, entry)
 }
 
 // Update persists a new config JSON for one format.
@@ -49,7 +60,7 @@ func (h *FormatConfigHandler) Update(c *gin.Context, formatName string) {
 	}
 
 	var req api.FormatConfigUpdateRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := c.ShouldBindJSON(&req); err != nil || req.Config == nil {
 		log.Warn().Err(err).Str("format", formatName).Msg("format-config: invalid request body")
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
@@ -68,41 +79,38 @@ func (h *FormatConfigHandler) Update(c *gin.Context, formatName string) {
 		Config:     string(raw),
 		UpdatedAt:  now,
 	}
-	if err := h.db.Save(&row).Error; err != nil {
+	if err := h.db.WithContext(c.Request.Context()).Save(&row).Error; err != nil {
 		log.Error().Err(err).Str("format", formatName).Msg("format-config: save failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save format config"})
 		return
 	}
 
-	factory, _ := format.Get(formatName)
-	c.JSON(http.StatusOK, h.toEntry(formatName, factory))
+	c.JSON(http.StatusOK, api.FormatConfigEntry{FormatName: formatName, Config: req.Config, UpdatedAt: &row.UpdatedAt})
 }
 
-// ── helpers ───────────────────────────────────────────────────────────────────
+func formatReadError(c *gin.Context, err error) {
+	log.Error().Err(err).Msg("format-config: failed to load config")
+	c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load format config"})
+}
 
-// toEntry builds an api.FormatConfigEntry by merging DB config with factory default.
-func (h *FormatConfigHandler) toEntry(formatName string, factory format.FormatFactory) api.FormatConfigEntry {
+// Only a missing row may use the factory template. Otherwise the editor
+// would replace a valid custom template after a failed read.
+func (h *FormatConfigHandler) toEntry(c *gin.Context, name string, factory format.FormatFactory) (api.FormatConfigEntry, error) {
+	entry := api.FormatConfigEntry{FormatName: name}
 	var row model.FormatConfig
-	if err := h.db.First(&row, "format_name = ?", formatName).Error; err == nil {
-		// Use stored config.
-		var m map[string]interface{}
-		if json.Unmarshal([]byte(row.Config), &m) == nil {
-			t := row.UpdatedAt
-			return api.FormatConfigEntry{
-				FormatName: formatName,
-				Config:     m,
-				UpdatedAt:  &t,
-			}
-		}
+	err := h.db.WithContext(c.Request.Context()).First(&row, "format_name = ?", name).Error
+	var data []byte
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		data = factory.DefaultConfig()
+	case err != nil:
+		return entry, err
+	default:
+		data = []byte(row.Config)
+		entry.UpdatedAt = &row.UpdatedAt
 	}
-	// Fall back to factory default.
-	var m map[string]interface{}
-	_ = json.Unmarshal(factory.DefaultConfig(), &m)
-	if m == nil {
-		m = map[string]interface{}{}
+	if err := json.Unmarshal(data, &entry.Config); err != nil || entry.Config == nil {
+		return entry, fmt.Errorf("invalid configuration for %s", name)
 	}
-	return api.FormatConfigEntry{
-		FormatName: formatName,
-		Config:     m,
-	}
+	return entry, nil
 }

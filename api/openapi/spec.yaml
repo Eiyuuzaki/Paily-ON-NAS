@@ -327,6 +327,9 @@ components:
     FetchResult:
       type: object
       required: [source_id, success]
+      description: >
+        Successful updates require nodes or an explicit zero node_count. If supplied,
+        node_count must match the length of nodes. Failed downloads preserve mappings.
       properties:
         source_id: { type: string, format: uuid }
         success: { type: boolean }
@@ -576,6 +579,53 @@ components:
         error: { type: string }
 
 paths:
+  /api/v1/observability/pipeline:
+    get:
+      operationId: PipelineHealth
+      tags: [observability]
+      security: [{ AdminJWT: [] }]
+      summary: Last successful fetch, check, processing, subscription and cache activity
+      responses:
+        "200":
+          description: Empty histories have null timestamps. Counts are not connectivity checks.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [as_of, activity, cache]
+                properties:
+                  as_of: { type: string, format: date-time }
+                  activity:
+                    type: object
+                    properties:
+                      last_fetch_success: { type: string, format: date-time, nullable: true }
+                      last_check_commit: { type: string, format: date-time, nullable: true }
+                      last_processed: { type: string, format: date-time, nullable: true }
+                      unfinished_rounds: { type: integer }
+                      oldest_unfinished: { type: string, format: date-time, nullable: true }
+                      urgent_ready: { type: integer }
+                      urgent_leased: { type: integer }
+                      oldest_urgent: { type: string, format: date-time, nullable: true }
+                  cache:
+                    type: object
+                    properties:
+                      version: { type: integer }
+                      last_success: { type: string, format: date-time, nullable: true }
+                      last_failure: { type: string, format: date-time, nullable: true }
+                      stale: { type: boolean }
+                      consecutive_failures: { type: integer }
+                      entries: { type: integer }
+                      subscriptions:
+                        type: object
+                        nullable: true
+                        additionalProperties:
+                          type: object
+                          properties:
+                            generated_at: { type: string, format: date-time }
+                            entries: { type: integer }
+        "401": { description: Unauthorized }
+        "500": { description: Pipeline state unavailable }
+
   /api/v1/observability/paths:
     get:
       operationId: ObservabilityPathQuality
@@ -684,38 +734,57 @@ paths:
       tags: [check]
       summary: Get the tiered probe set for checker
       description: >
-        Returns a subset, not every node: alive nodes every round;
-        nodes with fewer than check_dead_proof_rounds initial checks
-        every round; proven-dead nodes once per check_dead_sweep_slots
-        rounds (hash-bucket sweep).
+        Returns rotating representatives of alive nodes,
+        new nodes during probation and dead nodes on a time-based rotation.
+        Urgent requests require both headers. Reuse the same run ID on retry.
       security: [{ ServiceBearer: [] }]
+      parameters:
+        - { name: mode, in: query, schema: { type: string, enum: [urgent] } }
+        - { name: X-Check-Run-Id, in: header, schema: { type: string, format: uuid } }
+        - { name: X-Check-Lease-Minutes, in: header, schema: { type: integer, minimum: 1, maximum: 1440 } }
       responses:
+        "400": { description: Missing or invalid urgent lease parameters }
+        "409": { description: Run already committed }
         "200":
-          description: OK
+          description: Probe set, or leased tasks in urgent mode
+          headers:
+            X-Check-Run-Id: { description: Urgent lease owner, schema: { type: string, format: uuid } }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/CheckNodesResponse" }
         "401": { description: Unauthorized }
+        "500": { description: Unable to read the probe set or required settings }
 
   /api/v1/check/results:
     post:
       operationId: CheckPostResults
       tags: [check]
       summary: Submit check results from checker
+      description: >
+        Use a unique X-Check-Run-Id UUID for each round, reusing it on retries.
+        Initial and deep measurements are committed before acknowledging;
+        scoring and cache refresh are asynchronous. A node may occur only once.
       security: [{ ServiceBearer: [] }]
+      parameters:
+        - { name: X-Check-Run-Id, in: header, schema: { type: string, format: uuid } }
+        - { name: X-Check-Urgent, in: header, description: Required for leased results, schema: { type: string, enum: ["1"] } }
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: "#/components/schemas/CheckResultsRequest" }
       responses:
-        "200": { description: Accepted }
+        "200": { description: Previously committed duplicate }
+        "409": { description: Lease expired or run ID conflict }
+        "204": { description: Committed or no eligible measurements }
+        "413": { description: Submission exceeds size or result count limit }
         "400":
           description: Bad request
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
         "401": { description: Unauthorized }
+        "500": { description: Failed to validate or persist this round; retry with the same ID }
 
   # ── Sources ────────────────────────────────────────────────────────────────
   /api/v1/sources:

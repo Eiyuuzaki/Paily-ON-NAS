@@ -127,8 +127,8 @@ func TestBuildCheckRecordsValidates(t *testing.T) {
 	if initial[1].LatencyMs != maxCheckLatencyMs {
 		t.Fatalf("latency not clamped: got %d, want %d", initial[1].LatencyMs, maxCheckLatencyMs)
 	}
-	if deep[1].AvgLatencyMs != 0 {
-		t.Fatalf("avg latency not clamped: got %d, want 0", deep[1].AvgLatencyMs)
+	if deep[1].AvgLatencyMs != -1 {
+		t.Fatalf("invalid latency must not become a fast sample: got %d", deep[1].AvgLatencyMs)
 	}
 	if deep[1].JitterMs != maxCheckJitterMs {
 		t.Fatalf("jitter not clamped: got %d, want %d", deep[1].JitterMs, maxCheckJitterMs)

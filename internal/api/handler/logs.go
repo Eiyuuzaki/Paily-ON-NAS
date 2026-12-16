@@ -21,7 +21,7 @@ type LogHandler struct {
 func (h *LogHandler) FetchList(c *gin.Context, params api.LogFetchListParams) {
 	page, limit := handlerNormalise(params.Page, params.Limit)
 
-	q := h.db.Model(&model.SourceFetchHistory{}).Order("fetched_at DESC")
+	q := h.db.WithContext(c.Request.Context()).Model(&model.SourceFetchHistory{}).Order("fetched_at DESC, id DESC")
 	if params.SourceId != nil {
 		q = q.Where("source_id = ?", uuid.UUID(*params.SourceId))
 	}
@@ -62,7 +62,7 @@ func (h *LogHandler) FetchList(c *gin.Context, params api.LogFetchListParams) {
 func (h *LogHandler) CheckList(c *gin.Context, params api.LogCheckListParams) {
 	page, limit := handlerNormalise(params.Page, params.Limit)
 
-	q := h.db.Model(&model.NodeInitialCheck{}).Order("checked_at DESC")
+	q := h.db.WithContext(c.Request.Context()).Model(&model.NodeInitialCheck{}).Order("checked_at DESC, id DESC")
 	if params.NodeId != nil {
 		q = q.Where("node_id = ?", uuid.UUID(*params.NodeId))
 	}

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
-	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 )
 
@@ -226,7 +225,9 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 		// A counter or the dwell clock moving is itself a verdict: only skip the
 		// write when nothing about the decision changed and StateSince is known.
 		if found && cur.StateSince != nil && next == state && nextBad == cur.ConsBad && nextGood == cur.ConsGood && nextIncon == cur.InconclusiveStreak {
-			db.WithContext(ctx).Model(&model.WorkerHealth{}).Where("worker_id = ?", row.SNI).Update("updated_at", now)
+			if err := db.WithContext(ctx).Model(&model.WorkerHealth{}).Where("worker_id = ?", row.SNI).Update("updated_at", now).Error; err != nil {
+				return fmt.Errorf("workerhealth: refresh timestamp: %w", err)
+			}
 			continue
 		}
 		prevState := cur.State
@@ -249,9 +250,7 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 		}
 		reason := fmt.Sprintf("cf_med=%dms air_med=%dms cf_n=%d air_n=%d kind=%s streak=%d ttl=%v", cfMed, airMed, row.N, airN, kind, nextIncon, dwellExpired)
 		if err := db.WithContext(ctx).Create(&model.WorkerHealthHistory{WorkerID: row.SNI, FromState: prevState, ToState: string(next), Reason: reason, CfN: row.N, CfMedEff: cfMed, AirN: airN, CreatedAt: now}).Error; err != nil {
-			// The state row above is already saved, so a lost history row must not
-			// fail the transition. It must not pass unmentioned either.
-			log.Warn().Err(err).Str("worker", row.SNI).Msg("workerhealth: transition history not recorded")
+			return fmt.Errorf("workerhealth: record transition: %w", err)
 		}
 	}
 	return nil

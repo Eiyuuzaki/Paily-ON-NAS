@@ -1,0 +1,68 @@
+package checker
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/google/uuid"
+)
+
+// Anchor the vote at the node's latest measurement, not delivery time. Limit
+// each node to three recent votes. If the primary window has only one vote,
+// allow the immediate predecessor within a bounded horizon (e.g. a 6h cron
+// and a 4h primary window). A missing observation is never a negative vote.
+const recentVotes = `WITH ranked AS (
+    SELECT node_id, latency_ms, checked_at,
+           row_number() OVER w AS pos, first_value(checked_at) OVER w AS newest
+    FROM node_initial_checks WHERE node_id IN ?
+    WINDOW w AS (PARTITION BY node_id ORDER BY checked_at DESC, id DESC)
+)
+SELECT node_id, count(*) FILTER (WHERE latency_ms >= 0) AS ok_count,
+       count(*) FILTER (WHERE latency_ms < 0) AS bad_count
+FROM ranked WHERE pos <= 3 AND (
+    checked_at >= newest - ? * interval '1 minute'
+    OR (pos = 2 AND checked_at >= newest - ? * interval '1 hour'))
+GROUP BY node_id`
+
+const roundVotes = `SELECT node_id, count(*) FILTER (WHERE latency_ms >= 0) AS ok_count,
+       count(*) FILTER (WHERE latency_ms < 0) AS bad_count
+FROM node_initial_checks WHERE node_id IN ? AND check_run_id = ? GROUP BY node_id`
+
+// The caller supplies a transaction so partial verdicts never reach cleanup.
+func (h *Handler) batchAliveDecision(ctx context.Context, nodeIDs []uuid.UUID, runID uuid.UUID, minutes, sparseHours int) ([]uuid.UUID, error) {
+	type vote struct {
+		NodeID            uuid.UUID
+		OkCount, BadCount int
+	}
+	db := h.db.WithContext(ctx)
+	var dead []uuid.UUID
+	for _, batch := range chunkUUIDs(nodeIDs, 10000) {
+		var rows []vote
+		query, args := recentVotes, []any{batch, minutes, sparseHours}
+		if minutes == 0 {
+			query, args = roundVotes, []any{batch, runID}
+		}
+		if err := db.Raw(query, args...).Scan(&rows).Error; err != nil {
+			return nil, fmt.Errorf("alive votes: %w", err)
+		}
+		var alive []uuid.UUID
+		start := len(dead)
+		for _, row := range rows {
+			if row.OkCount > 0 && row.OkCount >= row.BadCount {
+				alive = append(alive, row.NodeID)
+			} else if row.BadCount > 0 {
+				dead = append(dead, row.NodeID)
+			}
+		}
+		for i, ids := range [][]uuid.UUID{alive, dead[start:]} {
+			if len(ids) == 0 {
+				continue
+			}
+			if err := db.Model(&model.Node{}).Where("archived_at IS NULL AND id IN ?", ids).Update("alive", i == 0).Error; err != nil {
+				return nil, fmt.Errorf("persist alive votes: %w", err)
+			}
+		}
+	}
+	return dead, nil
+}

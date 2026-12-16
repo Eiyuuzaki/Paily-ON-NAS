@@ -34,6 +34,7 @@ type Server struct {
 	config       *ConfigHandler
 	logs         *LogHandler
 	stats        *StatsHandler
+	aliveCache   *cache.AliveCache
 	cfg          *config.Config
 }
 
@@ -64,6 +65,7 @@ func New(
 		config:       &ConfigHandler{db: db, scorer: scoringSvc, cache: aliveCache},
 		logs:         &LogHandler{db: db},
 		stats:        &StatsHandler{db: db},
+		aliveCache:   aliveCache,
 		cfg:          cfg,
 	}
 }

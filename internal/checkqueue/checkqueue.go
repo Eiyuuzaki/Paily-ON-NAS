@@ -1,125 +1,186 @@
-// Package checkqueue holds the nodes the operator wants probed right now
-// rather than on the next rotation turn.
-//
-// GetNodes() decides what to probe from rotation tiers: a live node is probed
-// once every few rounds, a dead one on a cadence that stretches with its time
-// since last success. That is correct for steady state and wrong the moment a
-// human adds a node or a source — a brand-new entry has no measurement at all,
-// so it stays out of distribution until its rotation turn arrives, which can be
-// two hours. The only workaround used to be restarting the checker, which
-// re-probes the entire rotation and wastes the round.
-//
-// This queue is the narrow override: ids listed here are handed to the checker
-// on its next round regardless of rotation, then cleared. One enqueue therefore
-// means exactly one round — the same contract as cfquota.RetestKey.
+// Package checkqueue implements at-least-once urgent delivery. A claim is
+// fenced by the checker tag and the same run UUID used for HTTP retries.
 package checkqueue
 
 import (
+	"errors"
 	"strings"
+	"time"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
-// Key is the configs row that holds the queue as a comma-separated id list.
-//
-// A plain list, never JSON: configs carries blank values and Postgres is free
-// to evaluate a ::jsonb cast on rows the query would not have selected, which
-// turned an unrelated blank config into a failed query on 2026-11-21.
-const Key = "check_urgent_ids"
-
-// MaxQueue bounds the queue. A source with thousands of nodes is a bulk import,
-// not an urgent recheck; refusing at the edge is better than handing the checker
-// a round it cannot finish inside its interval.
 const MaxQueue = 2000
+const Key = "check_urgent_ids" // pre-lease installations only
+var ErrLease = errors.New("invalid or superseded urgent lease")
 
-// Enqueue merges ids into the queue, dropping duplicates, and reports how many
-// were newly added together with the resulting queue length. Ids already queued
-// are not counted twice, so repeated clicks do not grow the next round.
-func Enqueue(db *gorm.DB, ids []uuid.UUID) (added, total int, err error) {
-	existing := Pending(db)
-	merged, added := merge(existing, ids, MaxQueue)
-	if added == 0 {
-		return 0, len(existing), nil
+// Serialize capacity checks, claims and acknowledgements, including the
+// initially empty queue. Never hold this lock across HTTP or measurement.
+func lock(tx *gorm.DB) error {
+	if tx.Dialector.Name() != "postgres" {
+		return nil
 	}
-	if err := write(db, merged); err != nil {
-		return 0, len(existing), err
-	}
-	return added, len(merged), nil
+	return tx.Exec("SELECT pg_advisory_xact_lock(733921, 1)").Error
 }
 
-// merge appends the ids not already present, preserving order and stopping at
-// max. It is pure so the queue's contract — never duplicate, never exceed the
-// cap, keep what was already queued — can be tested without a database.
-func merge(existing, incoming []uuid.UUID, max int) (out []uuid.UUID, added int) {
-	seen := make(map[uuid.UUID]struct{}, len(existing)+len(incoming))
-	out = make([]uuid.UUID, 0, len(existing)+len(incoming))
-	for _, id := range existing {
-		if _, ok := seen[id]; ok {
-			continue
+func ImportPending(db *gorm.DB) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := lock(tx); err != nil {
+			return err
 		}
-		seen[id] = struct{}{}
-		out = append(out, id)
+		var old model.Config
+		res := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("key = ?", Key).Limit(1).Find(&old)
+		if res.Error != nil || res.RowsAffected == 0 {
+			return res.Error
+		}
+		var rows []model.UrgentCheck
+		for _, part := range strings.Split(old.Value, ",") {
+			if strings.TrimSpace(part) == "" {
+				continue
+			}
+			id, err := uuid.Parse(strings.TrimSpace(part))
+			if err != nil {
+				return errors.New("invalid identifier in legacy urgent queue")
+			}
+			rows = append(rows, model.UrgentCheck{NodeID: id, CreatedAt: old.UpdatedAt})
+		}
+		if len(rows) > 0 {
+			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(rows, 500).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Delete(&old).Error
+	})
+}
+
+func Enqueue(db *gorm.DB, ids []uuid.UUID) (int, int, error) {
+	var added, total int
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := lock(tx); err != nil {
+			return err
+		}
+		var existing []uuid.UUID
+		if err := tx.Model(&model.UrgentCheck{}).Pluck("node_id", &existing).Error; err != nil {
+			return err
+		}
+		merged, n := merge(existing, ids, MaxQueue)
+		total, added = len(merged), n
+		if n == 0 {
+			return nil
+		}
+		rows := make([]model.UrgentCheck, n)
+		for i, id := range merged[total-n:] {
+			rows[i].NodeID = id
+		}
+		return tx.CreateInBatches(rows, 500).Error
+	})
+	if err != nil {
+		return 0, 0, err
 	}
-	for _, id := range incoming {
-		if _, ok := seen[id]; ok {
-			continue
+	return added, total, nil
+}
+
+func merge(existing, incoming []uuid.UUID, max int) ([]uuid.UUID, int) {
+	seen := make(map[uuid.UUID]struct{}, len(existing))
+	out := make([]uuid.UUID, 0, len(existing))
+	for _, id := range existing {
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			out = append(out, id)
 		}
+	}
+	start := len(out)
+	for _, id := range incoming {
 		if len(out) >= max {
 			break
 		}
-		seen[id] = struct{}{}
-		out = append(out, id)
-		added++
-	}
-	return out, added
-}
-
-// Pending reads the queue. A missing or blank row yields an empty slice: the
-// queue may only ever add work, so a cold start must not fail a round.
-func Pending(db *gorm.DB) []uuid.UUID {
-	var stored string
-	if err := db.Raw("SELECT value FROM configs WHERE key = ?", Key).Scan(&stored).Error; err != nil {
-		return nil
-	}
-	parts := strings.Split(stored, ",")
-	out := make([]uuid.UUID, 0, len(parts))
-	seen := map[uuid.UUID]struct{}{}
-	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		id, err := uuid.Parse(part)
-		if err != nil {
-			continue
-		}
-		if _, ok := seen[id]; ok {
+		if _, ok := seen[id]; ok || id == uuid.Nil {
 			continue
 		}
 		seen[id] = struct{}{}
 		out = append(out, id)
 	}
-	return out
+	return out, len(out) - start
 }
 
-// Count reports the queue length.
-func Count(db *gorm.DB) int { return len(Pending(db)) }
+const available = "(lease_until IS NULL OR lease_until <= CURRENT_TIMESTAMP)"
 
-// Clear empties the queue after a round consumed it. Best effort by design: a
-// failed clear means the next round repeats the urgent set, which is harmless
-// and far better than dropping the queue on a transient write error.
-func Clear(db *gorm.DB) {
-	db.Exec("UPDATE configs SET value = '', updated_at = now() WHERE key = ?", Key)
+func Count(db *gorm.DB) (int, error) {
+	var n int64
+	err := db.Model(&model.UrgentCheck{}).Where(available).Count(&n).Error
+	return int(n), err
 }
 
-func write(db *gorm.DB, ids []uuid.UUID) error {
-	parts := make([]string, 0, len(ids))
-	for _, id := range ids {
-		parts = append(parts, id.String())
+// Caller retransmits the same run ID if the response was lost. A retry must
+// not absorb newer requests or extend the original deadline indefinitely.
+func Claim(db *gorm.DB, tag string, run uuid.UUID, duration time.Duration) ([]model.Node, error) {
+	var nodes []model.Node
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := lock(tx); err != nil {
+			return err
+		}
+		var held []uuid.UUID
+		if err := tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ? AND lease_until > CURRENT_TIMESTAMP", run, tag).Pluck("node_id", &held).Error; err != nil {
+			return err
+		}
+		if len(held) > 0 {
+			return tx.Where("id IN ? AND archived_at IS NULL", held).Order("id").Find(&nodes).Error
+		}
+		var used int64
+		if err := tx.Model(&model.CheckerRun{}).Where("id = ?", run).Count(&used).Error; err != nil {
+			return err
+		}
+		if used != 0 {
+			return ErrLease
+		}
+		// Retired/deleted IDs are terminal. Quota-limited nodes wait for reset
+		// without consuming a measurement or making the pending poll spin.
+		if err := tx.Exec(`DELETE FROM urgent_checks u WHERE ` + available + ` AND NOT EXISTS
+   (SELECT 1 FROM nodes n WHERE n.id=u.node_id AND n.archived_at IS NULL)`).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec(`UPDATE urgent_checks SET lease_until=CURRENT_TIMESTAMP + interval '5 minutes', run_id=NULL, checker_tag=''
+    WHERE ` + available + ` AND node_id IN (SELECT n.id FROM nodes n JOIN configs q ON q.key='cf_exhausted_ids'
+      WHERE strpos(',' || q.value || ',', ',' || n.cf_account_id::text || ',') > 0)`).Error; err != nil {
+			return err
+		}
+		var ids []uuid.UUID
+		if err := tx.Model(&model.UrgentCheck{}).Where(available).Order("created_at, node_id").Limit(MaxQueue).Pluck("node_id", &ids).Error; err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		if err := tx.Model(&model.UrgentCheck{}).Where("node_id IN ?", ids).Updates(map[string]any{
+			"run_id": run, "checker_tag": tag, "lease_until": gorm.Expr("CURRENT_TIMESTAMP + ? * interval '1 second'", int64(duration/time.Second)),
+		}).Error; err != nil {
+			return err
+		}
+		return tx.Where("id IN ? AND archived_at IS NULL", ids).Order("id").Find(&nodes).Error
+	})
+	if err != nil {
+		return nil, err
 	}
-	return db.Exec(
-		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) "+
-			"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-		Key, strings.Join(parts, ",")).Error
+	return nodes, nil
+}
+
+// Acknowledge runs inside the measurement transaction. Delete only observations
+// actually persisted, not skipped address families or subsequently queued IDs.
+func Acknowledge(tx *gorm.DB, tag string, run uuid.UUID, ids []uuid.UUID) error {
+	if err := lock(tx); err != nil {
+		return err
+	}
+	res := tx.Where("run_id = ? AND checker_tag = ? AND lease_until > CURRENT_TIMESTAMP AND node_id IN ?", run, tag, ids).Delete(&model.UrgentCheck{})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != int64(len(ids)) {
+		return ErrLease
+	}
+	return tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ?", run, tag).Updates(map[string]any{
+		"run_id": nil, "checker_tag": "", "lease_until": gorm.Expr("CURRENT_TIMESTAMP + interval '1 minute'"),
+	}).Error
 }

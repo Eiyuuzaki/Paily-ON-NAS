@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/filter"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/paging"
 	"github.com/google/uuid"
@@ -31,8 +32,12 @@ func NewService(db *gorm.DB) *Service {
 // Callers that match many nodes in one pass (a cache rebuild matches every node
 // per checker tag) should take a Snapshot instead: this method reloads the table
 // and the default text on every call.
-func (s *Service) Match(ctx context.Context, env filter.NodeFilterEnv) string {
-	return s.Snapshot(ctx).Match(env)
+func (s *Service) Match(ctx context.Context, env filter.NodeFilterEnv) (string, error) {
+	m, err := s.Snapshot(ctx)
+	if err != nil {
+		return "", err
+	}
+	return m.Match(env), nil
 }
 
 // Matcher is a sponsor list loaded once, for matching many nodes against the
@@ -44,14 +49,17 @@ type Matcher struct {
 }
 
 // Snapshot loads the sponsor rules and the default text once.
-func (s *Service) Snapshot(ctx context.Context) *Matcher {
+func (s *Service) Snapshot(ctx context.Context) (*Matcher, error) {
 	m := &Matcher{}
 	if err := s.db.WithContext(ctx).Order("priority asc").Find(&m.rules).Error; err != nil {
-		log.Warn().Err(err).Msg("sponsor: failed to load sponsors for snapshot")
-		m.rules = nil
+		return nil, err
 	}
-	m.defaultText = s.defaultText(ctx)
-	return m
+	values, err := settings.Load(ctx, s.db, "default_sponsor_text")
+	if err != nil {
+		return nil, err
+	}
+	m.defaultText = values["default_sponsor_text"]
+	return m, nil
 }
 
 // Match evaluates the snapshot against one node. It performs no I/O.
@@ -74,15 +82,6 @@ func (m *Matcher) Match(env filter.NodeFilterEnv) string {
 		return m.defaultText
 	}
 	return matched
-}
-
-// defaultText reads default_sponsor_text from the configs table.
-func (s *Service) defaultText(ctx context.Context) string {
-	var cfg model.Config
-	if err := s.db.WithContext(ctx).First(&cfg, "key = ?", "default_sponsor_text").Error; err != nil {
-		return ""
-	}
-	return cfg.Value
 }
 
 // List returns a paginated list of sponsors.

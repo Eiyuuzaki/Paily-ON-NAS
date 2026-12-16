@@ -2,9 +2,7 @@ package checker
 
 // probeSetQuery selects the nodes one check round should probe.
 //
-// Extracted from GetNodes, which had grown to 1,344 lines. The SQL is moved
-// verbatim: this is a pure relocation, and the placeholder order below must
-// keep matching the argument list at the call site.
+// The placeholder order must match the argument list in GetNodes.
 //
 // IMPORTANT: never write a bare question mark inside this string — not as a
 // JSONB operator, not in a comment. GORM's positional binder rewrites every
@@ -77,14 +75,11 @@ const probeSetQuery = `
 		    SELECT n.id FROM nodes n
 		    WHERE n.archived_at IS NULL AND n.alive = true
 		      AND coalesce(n.region, '') <> ''
+		      AND ?
 		      AND NOT EXISTS (
-		          -- jsonb_exists() rather than the single-character jsonb
-		          -- containment operator: this query is passed through GORM's
-		          -- positional binder, which rewrites every literal question mark
-		          -- into a placeholder and shifted the parameters, making the
-		          -- whole statement fail with a 500.
 		          SELECT 1 FROM node_deep_checks d
-		          WHERE d.node_id = n.id AND jsonb_exists(d.metadata::jsonb, 'path_ok')
+		          WHERE d.node_id = n.id AND d.source = 'direct'
+		            AND jsonb_typeof(d.metadata::jsonb->'path_ok') = 'boolean'
 		      )
 		      AND n.score * 100 >= ?
 		), dead_stats AS (
@@ -92,18 +87,15 @@ const probeSetQuery = `
 		           n.cf_account_id,
 		           n.created_at,
 		           count(c.*) AS checks,
+		           max(c.checked_at) AS last_checked,
 		           max(c.checked_at) FILTER (WHERE c.latency_ms >= 0) AS last_ok
 		    FROM nodes n
 		    LEFT JOIN node_initial_checks c ON c.node_id = n.id
 		    WHERE n.archived_at IS NULL AND n.alive = false
 		    GROUP BY n.id
 		), dead_due AS (
-		    -- Rotation: the longer a node has gone without a successful check, the
-		    -- less often it is worth a probe slot. This replaces the previous
-		    -- "retest every recently-failed node, capped at N" rule, which still
-		    -- spent a full probe per dead node per round until the 7-day archive
-		    -- window closed. A quota-exhausted CF fleet would burn ~84 rounds each
-		    -- that way; at the 12-slot tier it costs one probe per day instead.
+		    -- Due stays true until a real observation arrives, independent of
+		    -- cron phase, skipped runs or changes to the polling interval.
 		    SELECT id FROM dead_stats
 		    -- Probation only for entries that are actually new. Without the age
 		    -- bound the clause below never expires and every long-dead node with
@@ -116,13 +108,13 @@ const probeSetQuery = `
 		       OR EXISTS (SELECT 1 FROM configs r WHERE r.key = 'cf_retest_ids'
 		                  AND strpos(',' || r.value || ',',
 		                             ',' || dead_stats.cf_account_id::text || ',') > 0)
-		       OR mod(floor(extract(epoch from now()) / 7200)::int,
-		              CASE
-		                  WHEN last_ok IS NULL OR now() - last_ok > interval '24 hours' THEN 12
-		                  WHEN now() - last_ok > interval '6 hours' THEN 4
-		                  WHEN now() - last_ok > interval '2 hours' THEN 2
-		                  ELSE 1
-		              END) = 0
+		       OR last_checked IS NULL
+		       OR last_checked <= now() - CASE
+		            WHEN last_ok IS NULL OR last_checked - last_ok > interval '24 hours' THEN interval '24 hours'
+		            WHEN last_checked - last_ok > interval '6 hours' THEN interval '8 hours'
+		            WHEN last_checked - last_ok > interval '2 hours' THEN interval '4 hours'
+		            ELSE interval '2 hours'
+		          END
 		)
 		SELECT * FROM nodes n
 		WHERE n.archived_at IS NULL

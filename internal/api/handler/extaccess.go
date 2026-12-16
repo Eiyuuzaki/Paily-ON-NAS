@@ -27,72 +27,72 @@ const extAccessHostKey = "extaccess_public_host"
 // which the panel owns the value. Reads are cached for 10s so the hot
 // subscription path does not hit the database on every request.
 type SubscribeTokenManager struct {
-	db         *gorm.DB
-	yamlVal    string
-	mu         sync.RWMutex
-	cache      string
-	cachedAt   time.Time
-	cacheValid bool
+	db       *gorm.DB
+	yamlVal  string
+	mu       sync.RWMutex
+	cache    string
+	cachedAt time.Time
 }
 
 func NewSubscribeTokenManager(db *gorm.DB, yamlVal string) *SubscribeTokenManager {
 	return &SubscribeTokenManager{db: db, yamlVal: yamlVal}
 }
 
-// Get returns the active token: configs table first, yaml fallback second.
-// An explicitly stored empty value means open access — callers keep firing
-// their boot-time warning in that case.
-func (m *SubscribeTokenManager) Get() string {
+// Get distinguishes an explicitly open subscription from an unavailable
+// configuration store. Serialize cache misses with rotation, so an older read
+// cannot publish its result after Set has returned.
+func (m *SubscribeTokenManager) Get() (string, error) {
 	m.mu.RLock()
 	if time.Since(m.cachedAt) < 10*time.Second {
 		v := m.cache
 		m.mu.RUnlock()
-		return v
+		return v, nil
 	}
 	m.mu.RUnlock()
-
-	var stored string
-	res := m.db.Raw("SELECT value FROM configs WHERE key = ?", subscribeTokenKey).Scan(&stored)
-	if res.Error != nil {
-		log.Error().Err(res.Error).Msg("subscribe token: config read failed")
-		m.mu.RLock()
-		valid, cached := m.cacheValid, m.cache
-		m.mu.RUnlock()
-		if valid {
-			return cached
-		}
-		if m.yamlVal != "" {
-			return m.yamlVal
-		}
-		return "unavailable-paily-token"
-	}
-	if res.RowsAffected > 0 {
-		m.mu.Lock()
-		m.cache, m.cachedAt, m.cacheValid = stored, time.Now(), true
-		m.mu.Unlock()
-		return stored
-	}
-	// key missing: seed the table from the yaml value so the panel sees it.
-	if m.yamlVal != "" {
-		m.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-			subscribeTokenKey, m.yamlVal)
-	}
 	m.mu.Lock()
-	m.cache, m.cachedAt, m.cacheValid = m.yamlVal, time.Now(), true
-	m.mu.Unlock()
-	return m.yamlVal
+	defer m.mu.Unlock()
+	if time.Since(m.cachedAt) < 10*time.Second {
+		return m.cache, nil
+	}
+	var stored string
+	read := func() *gorm.DB {
+		return m.db.Raw("SELECT value FROM configs WHERE key = ?", subscribeTokenKey).Scan(&stored)
+	}
+	res := read()
+	if res.Error != nil {
+		return "", res.Error
+	}
+	if res.RowsAffected == 0 && m.yamlVal != "" {
+		// Another process may have set the token since the initial read.
+		result := m.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) ON CONFLICT (key) DO NOTHING", subscribeTokenKey, m.yamlVal)
+		if result.Error != nil {
+			return "", result.Error
+		}
+		if result.RowsAffected == 1 {
+			stored = m.yamlVal
+		} else {
+			res = read()
+			if res.Error != nil {
+				return "", res.Error
+			}
+			if res.RowsAffected == 0 {
+				return "", gorm.ErrRecordNotFound
+			}
+		}
+	}
+	m.cache, m.cachedAt = stored, time.Now()
+	return stored, nil
 }
 
-// Set stores a new token and refreshes the read cache immediately so the next
-// subscription request is judged against the new value.
+// Set publishes the new value only after a successful write.
 func (m *SubscribeTokenManager) Set(tok string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if err := m.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
 		subscribeTokenKey, tok).Error; err != nil {
 		return err
 	}
-	m.mu.Lock()
-	m.cache, m.cachedAt, m.cacheValid = tok, time.Now(), true
-	m.mu.Unlock()
+	m.cache, m.cachedAt = tok, time.Now()
 	return nil
 }
 
@@ -147,7 +147,11 @@ func NewExtAccessHandler(db *gorm.DB, mgr *SubscribeTokenManager) *ExtAccessHand
 // GET /api/v1/extaccess — full token included: the card copies URLs for the
 // admin, and the route is behind adminJWT.
 func (h *ExtAccessHandler) Root(c *gin.Context) {
-	tok := h.mgr.Get()
+	tok, err := h.mgr.Get()
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "subscription settings unavailable"})
+		return
+	}
 	host, err := h.mgr.publicHost()
 	if err != nil {
 		response.InternalError(c, "failed to read public host")
@@ -299,7 +303,11 @@ func (h *ExtAccessHandler) Test(c *gin.Context) {
 		response.InternalError(c, "failed to read public host")
 		return
 	}
-	tok := h.mgr.Get()
+	tok, err := h.mgr.Get()
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "subscription settings unavailable"})
+		return
+	}
 	client := &http.Client{Timeout: 20 * time.Second}
 	start := time.Now()
 	// Checked: an empty or unparsable host yields a nil request, and client.Do(nil)

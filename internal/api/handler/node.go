@@ -151,15 +151,13 @@ func (h *NodeHandler) Get(c *gin.Context, id openapi_types.UUID) {
 		tagScores[ts.CheckerTag] = ts.Score
 	}
 
-	// Query latest deep check per tag (correlated subquery).
+	// Restrict the window to the requested node and break timestamp ties consistently.
 	var deepByTagRows []model.NodeDeepCheck
 	if err := h.db.WithContext(ctx).Raw(`
-		SELECT * FROM node_deep_checks dc
-		WHERE node_id = ?
-		AND checked_at = (
-			SELECT MAX(dc2.checked_at) FROM node_deep_checks dc2
-			WHERE dc2.node_id = dc.node_id AND dc2.checker_tag = dc.checker_tag
-		)
+		SELECT * FROM (
+			SELECT dc.*, row_number() OVER (PARTITION BY checker_tag ORDER BY checked_at DESC, id DESC) AS rn
+			FROM node_deep_checks dc WHERE node_id = ?
+		) ranked WHERE rn = 1
 	`, nodeID).Scan(&deepByTagRows).Error; err != nil {
 		response.InternalError(c, "failed to load per-tag deep checks")
 		return
@@ -389,7 +387,9 @@ func latestInitialChecksBatch(ctx context.Context, db *gorm.DB, nodeIDs []uuid.U
 	}
 	m := make(map[uuid.UUID]*model.NodeInitialCheck, len(rows))
 	for i := range rows {
-		m[rows[i].NodeID] = &rows[i]
+		if prev := m[rows[i].NodeID]; prev == nil || prev.ID < rows[i].ID {
+			m[rows[i].NodeID] = &rows[i]
+		}
 	}
 	return m, nil
 }
@@ -413,7 +413,9 @@ func latestDeepChecksBatch(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID
 	}
 	m := make(map[uuid.UUID]*model.NodeDeepCheck, len(rows))
 	for i := range rows {
-		m[rows[i].NodeID] = &rows[i]
+		if prev := m[rows[i].NodeID]; prev == nil || prev.ID < rows[i].ID {
+			m[rows[i].NodeID] = &rows[i]
+		}
 	}
 	return m, nil
 }

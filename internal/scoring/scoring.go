@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -327,7 +328,7 @@ WHERE n.archived_at IS NULL AND n.alive AND d.source = 'direct'`
 	n := 0
 	for _, r := range rows {
 		if err := s.ComputeAndUpdateTagScore(ctx, r.NodeID, r.CheckerTag); err != nil {
-			continue
+			return n, err
 		}
 		n++
 	}
@@ -348,8 +349,11 @@ func RescoreAllOnStart() bool {
 // Each node is recalculated under its actual checker tags.
 func (s *Service) RecomputeUnmeasuredCappedScores(ctx context.Context) (int, error) {
 	// Refresh the DB-backed setting before deciding whether any rows need repair.
-	s.loadParams(ctx)
-	cap := currentUnmeasuredScoreCap()
+	params, err := s.loadParams(ctx)
+	if err != nil {
+		return 0, err
+	}
+	cap := params.unmeasuredCap
 	if cap <= 0 {
 		return 0, nil
 	}
@@ -358,7 +362,7 @@ func (s *Service) RecomputeUnmeasuredCappedScores(ctx context.Context) (int, err
 		CheckerTag string    `gorm:"column:checker_tag"`
 	}
 	var rows []row
-	err := s.db.WithContext(ctx).Raw("SELECT DISTINCT d.node_id, d.checker_tag FROM node_deep_checks d JOIN nodes n ON n.id = d.node_id WHERE n.archived_at IS NULL AND n.alive AND n.score > ? AND d.source = 'direct' AND NOT EXISTS (SELECT 1 FROM node_deep_checks measured WHERE measured.node_id = d.node_id AND measured.source = 'direct' AND measured.speed_kbps > 0)", cap).Scan(&rows).Error
+	err = s.db.WithContext(ctx).Raw("SELECT DISTINCT d.node_id, d.checker_tag FROM node_deep_checks d JOIN nodes n ON n.id = d.node_id WHERE n.archived_at IS NULL AND n.alive AND n.score > ? AND d.source = 'direct' AND NOT EXISTS (SELECT 1 FROM node_deep_checks measured WHERE measured.node_id = d.node_id AND measured.source = 'direct' AND measured.speed_kbps > 0)", cap).Scan(&rows).Error
 	if err != nil {
 		return 0, err
 	}
@@ -438,7 +442,9 @@ func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[stri
 	s.mu.Lock()
 	s.paramsExpireAt = time.Time{}
 	s.mu.Unlock()
-	s.loadParams(ctx)
+	if _, err := s.loadParams(ctx); err != nil {
+		return 0, err
+	}
 
 	query := `SELECT DISTINCT d.node_id, d.checker_tag
 FROM node_deep_checks d
@@ -487,9 +493,7 @@ WHERE n.archived_at IS NULL AND n.alive AND d.source = 'direct'`
 		safe.Go("scoring-refresh-worker", func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			unlock := s.lockNode(row.NodeID)
-			err := s.computeAndUpdateTagScore(ctx, row.NodeID, row.CheckerTag)
-			unlock()
+			err := s.ComputeAndUpdateTagScore(ctx, row.NodeID, row.CheckerTag)
 			countMu.Lock()
 			defer countMu.Unlock()
 			if err != nil {
@@ -543,7 +547,10 @@ func (s *Service) ComputeAndUpdateTagScore(ctx context.Context, nodeID uuid.UUID
 }
 
 func (s *Service) computeAndUpdateTagScore(ctx context.Context, nodeID uuid.UUID, checkerTag string) error {
-	params := s.loadParams(ctx)
+	params, err := s.loadParams(ctx)
+	if err != nil {
+		return err
+	}
 
 	// Fetch the last 20 deep checks for this node+tag, newest first.
 	var records []model.NodeDeepCheck
@@ -555,7 +562,7 @@ func (s *Service) computeAndUpdateTagScore(ctx context.Context, nodeID uuid.UUID
 		if !since.IsZero() {
 			q = q.Where("checked_at >= ?", since)
 		}
-		if err := q.Order("checked_at DESC").Limit(20).Find(&records).Error; err != nil {
+		if err := q.Order("checked_at DESC, id DESC").Limit(20).Find(&records).Error; err != nil {
 			return err
 		}
 		// Defence in depth: the query already filters on source, and this guard keeps
@@ -846,7 +853,10 @@ func speedMultiplier(kbps float64) float64 {
 // so a change to that window cannot make the explanation disagree with the
 // number beside it.
 func (s *Service) ExplainNode(ctx context.Context, nodeID uuid.UUID, checkerTag string) (Breakdown, error) {
-	params := s.loadParams(ctx)
+	params, err := s.loadParams(ctx)
+	if err != nil {
+		return Breakdown{}, err
+	}
 
 	// Same window and same direct-only rule as ComputeAndUpdateTagScore. Keeping
 	// the query here rather than sharing a helper is deliberate: the scorer also
@@ -885,6 +895,10 @@ func (s *Service) ExplainNode(ctx context.Context, nodeID uuid.UUID, checkerTag 
 	var stored model.NodeTagScore
 	if err := s.db.WithContext(ctx).Where("node_id = ? AND checker_tag = ?", nodeID, checkerTag).First(&stored).Error; err == nil {
 		breakdown.Stale = stored.ParamsFingerprint == "" || stored.ParamsFingerprint != paramsFingerprint(params)
+	} else if errors.Is(err, gorm.ErrRecordNotFound) {
+		breakdown.Stale = true
+	} else {
+		return Breakdown{}, err
 	}
 	return breakdown, nil
 }
@@ -1075,19 +1089,21 @@ func paramsFingerprint(p scoreParams) string {
 	return hex.EncodeToString(h[:])
 }
 
-func (s *Service) currentParamsFingerprint(ctx context.Context) string {
-	return paramsFingerprint(s.loadParams(ctx))
-}
-
-func (s *Service) loadParams(ctx context.Context) scoreParams {
-	now := time.Now()
+// A missing key uses the seed default. A failed read must never overwrite
+// the previous snapshot, its expiry, or a persisted score.
+func (s *Service) loadParams(ctx context.Context) (scoreParams, error) {
 	s.mu.RLock()
-	if now.Before(s.paramsExpireAt) {
+	if time.Now().Before(s.paramsExpireAt) {
 		params := s.params
 		s.mu.RUnlock()
-		return params
+		return params, nil
 	}
 	s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if time.Now().Before(s.paramsExpireAt) {
+		return s.params, nil
+	}
 
 	defaults := scoreParams{
 		alpha:             0.7,
@@ -1114,116 +1130,92 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 		gradeBMin:         defaultGradeBMin,
 		gradeCMin:         defaultGradeCMin,
 	}
-	keys := []string{
-		"score_decay_alpha",
-		"score_weight_latency",
-		"score_weight_stability",
-		"score_weight_speed",
-		"score_speed_anchor_kbps",
-		"score_speed_neutral_kbps",
-		"score_speed_mult_min",
-		"score_speed_mult_max",
-		"score_speed_unusable_kbps",
-		"score_speed_gate_kbps",
-		"score_speed_gate_penalty",
-		"score_unmeasured_max",
-		"score_latency_curve_k",
-		"score_jitter_linear_threshold_ms",
-		"score_max_latency_ms",
-		"score_max_jitter_ms",
-		"score_history_since",
-		"score_curve",
-		"score_jitter_aggregate",
-		"grade_jitter_weight",
-		"grade_fail_cost_ms",
-		"grade_s_min",
-		"grade_a_min",
-		"grade_b_min",
-		"grade_c_min",
+	keys := make([]string, 0, len(scoreAffectingKeys))
+	for key := range scoreAffectingKeys {
+		keys = append(keys, key)
 	}
 	var rows []model.Config
+	if err := s.db.WithContext(ctx).Where("key IN ?", keys).Find(&rows).Error; err != nil {
+		return scoreParams{}, fmt.Errorf("read scoring settings: %w", err)
+	}
 	params := defaults
-	// Default to median (outlier-robust); a "mean" row below rolls it back.
-	jitterAggregateMedian.Store(1)
-	if err := s.db.WithContext(ctx).Where("key IN ?", keys).Find(&rows).Error; err == nil {
-		for _, row := range rows {
-			// The cutoff is an RFC3339 timestamp, not a float: parse it before the
-			// numeric guard below, which would otherwise skip the row entirely.
-			if row.Key == "score_curve" {
-				switch strings.ToLower(strings.TrimSpace(row.Value)) {
-				case curveExp:
-					params.curve = curveExp
-				case curveLog:
-					params.curve = curveLog
-				}
-				continue
+	median := uint64(1)
+	for _, row := range rows {
+		// The cutoff is an RFC3339 timestamp, not a float: parse it before the
+		// numeric guard below, which would otherwise skip the row entirely.
+		if row.Key == "score_curve" {
+			switch strings.ToLower(strings.TrimSpace(row.Value)) {
+			case curveExp:
+				params.curve = curveExp
+			case curveLog:
+				params.curve = curveLog
 			}
-			if row.Key == "score_history_since" {
-				if ts, err := time.Parse(time.RFC3339, row.Value); err == nil {
-					params.historySince = ts
-				}
-				continue
+			continue
+		}
+		if row.Key == "score_history_since" {
+			if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(row.Value)); err == nil {
+				params.historySince = ts
 			}
-			if row.Key == "score_jitter_aggregate" {
-				if strings.EqualFold(strings.TrimSpace(row.Value), "mean") {
-					jitterAggregateMedian.Store(0)
-				} else {
-					jitterAggregateMedian.Store(1)
-				}
-				continue
+			continue
+		}
+		if row.Key == "score_jitter_aggregate" {
+			if strings.EqualFold(strings.TrimSpace(row.Value), "mean") {
+				median = 0
+			} else {
+				median = 1
 			}
-			v, err := strconv.ParseFloat(row.Value, 64)
-			if err != nil {
-				continue
-			}
-			switch row.Key {
-			case "score_decay_alpha":
-				params.alpha = v
-			case "score_weight_latency":
-				params.wLatency = v
-			case "score_weight_stability":
-				params.wStability = v
-			case "score_weight_speed":
-				params.wSpeed = v
-			case "score_speed_anchor_kbps":
-				params.speedAnchorKbps = v
-			case "score_speed_neutral_kbps":
-				params.speedNeutralKbps = v
-			case "score_speed_mult_min":
-				params.speedMultMin = v
-			case "score_speed_mult_max":
-				params.speedMultMax = v
-			case "score_speed_unusable_kbps":
-				params.speedUnusableKbps = v
-			case "score_speed_gate_kbps":
-				params.speedGateKbps = v
-			case "score_speed_gate_penalty":
-				params.speedGatePenalty = v
-			case "score_unmeasured_max":
-				params.unmeasuredCap = v
-			case "score_latency_curve_k":
-				params.latencyCurveK = v
-			case "score_jitter_linear_threshold_ms":
-				params.jitterThresholdMs = v
-			case "score_max_latency_ms":
-				params.latencyAnchorMs = v
-			case "score_max_jitter_ms":
-				params.jitterAnchorMs = v
-			case "grade_jitter_weight":
-				params.jitterWeight = v
-			case "grade_fail_cost_ms":
-				params.failCostMs = v
-			case "grade_s_min":
-				params.gradeSMin = v
-			case "grade_a_min":
-				params.gradeAMin = v
-			case "grade_b_min":
-				params.gradeBMin = v
-			case "grade_c_min":
-				params.gradeCMin = v
-			}
+			continue
+		}
+		v, err := strconv.ParseFloat(strings.TrimSpace(row.Value), 64)
+		if err != nil || math.IsInf(v, 0) || math.IsNaN(v) {
+			return scoreParams{}, fmt.Errorf("invalid scoring setting %q", row.Key)
+		}
+		switch row.Key {
+		case "score_decay_alpha":
+			params.alpha = v
+		case "score_weight_latency":
+			params.wLatency = v
+		case "score_weight_stability":
+			params.wStability = v
+		case "score_speed_anchor_kbps":
+			params.speedAnchorKbps = v
+		case "score_speed_neutral_kbps":
+			params.speedNeutralKbps = v
+		case "score_speed_mult_min":
+			params.speedMultMin = v
+		case "score_speed_mult_max":
+			params.speedMultMax = v
+		case "score_speed_unusable_kbps":
+			params.speedUnusableKbps = v
+		case "score_speed_gate_kbps":
+			params.speedGateKbps = v
+		case "score_speed_gate_penalty":
+			params.speedGatePenalty = v
+		case "score_unmeasured_max":
+			params.unmeasuredCap = v
+		case "score_latency_curve_k":
+			params.latencyCurveK = v
+		case "score_jitter_linear_threshold_ms":
+			params.jitterThresholdMs = v
+		case "score_max_latency_ms":
+			params.latencyAnchorMs = v
+		case "score_max_jitter_ms":
+			params.jitterAnchorMs = v
+		case "grade_jitter_weight":
+			params.jitterWeight = v
+		case "grade_fail_cost_ms":
+			params.failCostMs = v
+		case "grade_s_min":
+			params.gradeSMin = v
+		case "grade_a_min":
+			params.gradeAMin = v
+		case "grade_b_min":
+			params.gradeBMin = v
+		case "grade_c_min":
+			params.gradeCMin = v
 		}
 	}
+	jitterAggregateMedian.Store(median)
 
 	speedAnchorKbps.Store(math.Float64bits(params.speedAnchorKbps))
 	speedNeutralKbps.Store(math.Float64bits(params.speedNeutralKbps))
@@ -1236,9 +1228,7 @@ func (s *Service) loadParams(ctx context.Context) scoreParams {
 	speedGatePenalty.Store(math.Float64bits(params.speedGatePenalty))
 	unmeasuredCapVal.Store(math.Float64bits(params.unmeasuredCap))
 
-	s.mu.Lock()
 	s.params = params
-	s.paramsExpireAt = now.Add(scoreParamsTTL)
-	s.mu.Unlock()
-	return params
+	s.paramsExpireAt = time.Now().Add(scoreParamsTTL)
+	return params, nil
 }
