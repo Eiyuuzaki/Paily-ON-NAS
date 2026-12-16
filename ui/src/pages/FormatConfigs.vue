@@ -70,7 +70,7 @@ const tabs = reactive<Record<FormatName, TabState>>({
 
 async function loadTab(fmt: FormatName) {
   const t = tabs[fmt]
-  if (t.loaded) return
+  if (t.loaded || t.loading || t.saving) return
   t.loading = true
   try {
     const res = await getFormatConfig(fmt)
@@ -78,22 +78,30 @@ async function loadTab(fmt: FormatName) {
     Object.assign(t.config, res.data.config)
     if ((fmt === 'clash' || fmt === 'singbox') && !('template' in t.config)) t.config['template'] = ''
     t.loaded = true
+  } catch (error) {
+    console.warn('[FormatConfigs] load failed', error)
+    notify('格式配置加载失败，请重新加载', 'error')
   } finally {
     t.loading = false
   }
 }
 
 async function reloadTab(fmt: FormatName) {
+  if (tabs[fmt].loading || tabs[fmt].saving) return
   tabs[fmt].loaded = false
   await loadTab(fmt)
 }
 
 async function saveTab(fmt: FormatName) {
   const t = tabs[fmt]
+  if (!t.loaded || t.loading || t.saving) return
   t.saving = true
   try {
     await updateFormatConfig(fmt, { config: t.config })
     notify(`${formatLabels[fmt]} 配置已保存`)
+  } catch (error) {
+    console.warn('[FormatConfigs] save failed', error)
+    notify('格式配置保存失败', 'error')
   } finally {
     t.saving = false
   }
@@ -145,7 +153,7 @@ onMounted(() => { loadTab('clash'); loadExtToken() })
       <v-window v-model="activeTab">
         <v-window-item v-for="fmt in formats" :key="fmt" :value="fmt">
           <v-card-text :loading="tabs[fmt].loading" style="min-height: 240px">
-            <v-row dense>
+            <v-row density="compact">
               <v-col
                 v-for="key in Object.keys(tabs[fmt].config)"
                 :key="key"
@@ -203,8 +211,8 @@ onMounted(() => { loadTab('clash'); loadExtToken() })
                 {{ copied === fmt ? '已复制' : '复制' }}
               </v-btn>
               <v-spacer />
-              <v-btn variant="text" prepend-icon="mdi-refresh" @click="reloadTab(fmt)">重新加载</v-btn>
-              <v-btn color="primary" prepend-icon="mdi-content-save" :loading="tabs[fmt].saving" @click="saveTab(fmt)">
+              <v-btn variant="text" prepend-icon="mdi-refresh" :loading="tabs[fmt].loading" :disabled="tabs[fmt].saving" @click="reloadTab(fmt)">重新加载</v-btn>
+              <v-btn color="primary" prepend-icon="mdi-content-save" :loading="tabs[fmt].saving" :disabled="!tabs[fmt].loaded" @click="saveTab(fmt)">
                 保存
               </v-btn>
             </div>

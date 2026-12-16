@@ -48,7 +48,7 @@ Paily 管理界面是 Paily Connect 平台的 Web 控制台。它通过 HTTP API
 - Vue 3 + TypeScript
 - Vite
 - Vue Router + Pinia
-- Element Plus
+- Vuetify 4
 - Axios
 - ECharts
 
@@ -68,7 +68,7 @@ npm ci
 创建 `.env.development.local`，填入 Paily 主服务地址：
 
 ```dotenv
-VITE_API_BASE=http://localhost:21380
+VITE_PROXY_TARGET=http://localhost:21380
 ```
 
 启动开发服务器：
@@ -77,7 +77,7 @@ VITE_API_BASE=http://localhost:21380
 npm run dev
 ```
 
-开发服务器会把 `/api`、`/clash`、`/singbox` 和 `/base64` 请求代理到 `VITE_API_BASE`。
+开发服务器会把 `/api`、`/clash`、`/singbox` 和 `/base64` 请求代理到 `VITE_PROXY_TARGET`。本地代理模式不要同时设置 `VITE_API_BASE`，否则浏览器会绕过代理。
 
 ## 构建与部署
 
@@ -87,7 +87,9 @@ npm run dev
 npm run build
 ```
 
-构建产物位于 `dist/`，可部署到任意静态文件服务。构建时需要设置 `VITE_API_BASE`。
+构建产物位于 `dist/`。通过同源 Nginx 反代时保留 `VITE_API_BASE` 为空；仅跨域直连时才配置该变量。
+
+发布包必须包含完整的 `dist/`，包括 `release-manifest.json` 和所有懒加载页面、CSS、字体与公共资源。不要单独挑选入口文件打包。
 
 `VITE_API_BASE` 是 Paily 主服务基础地址，不包含 `/api/v1` 路径。
 

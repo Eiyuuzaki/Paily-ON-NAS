@@ -17,12 +17,12 @@ const rules = {
 }
 
 async function handleLogin() {
-  errorMsg.value = ''
-  const { valid } = await formRef.value.validate()
-  if (!valid) return
-
+  if (loading.value) return
   loading.value = true
+  errorMsg.value = ''
   try {
+    const { valid } = await formRef.value.validate()
+    if (!valid) return
     await authStore.login(form.password)
     router.push('/dashboard')
   } catch (e: any) {
@@ -46,7 +46,7 @@ async function handleLogin() {
       </div>
 
       <v-card-text class="pb-2">
-        <v-form ref="formRef" :model="form" :rules="rules" @submit.prevent="handleLogin">
+        <v-form ref="formRef" @submit.prevent="handleLogin">
           <v-text-field
             v-model="form.password"
             :type="showPassword ? 'text' : 'password'"
@@ -58,7 +58,7 @@ async function handleLogin() {
             prepend-inner-icon="mdi-lock-outline"
             autofocus
             @click:append-inner="showPassword = !showPassword"
-            @keyup.enter="handleLogin"
+            :rules="rules.password"
           />
 
           <v-alert
@@ -76,7 +76,7 @@ async function handleLogin() {
             color="primary"
             :loading="loading"
             class="mt-2"
-            @click="handleLogin"
+            type="submit"
           >
             登录
           </v-btn>

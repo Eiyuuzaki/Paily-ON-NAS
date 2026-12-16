@@ -35,7 +35,7 @@ const emit = defineEmits<{ (e: 'update:hours', value: number): void }>()
         <template v-if="coverage">
           <div class="d-flex flex-wrap ga-6">
             <div>
-              <div class="text-caption text-disabled">已验证</div>
+              <div class="text-caption text-disabled">已测通路（含失败）</div>
               <div class="md3-headline-small">{{ coverage.verified }}</div>
               <div class="text-caption text-disabled">共 {{ coverage.alive }} 存活</div>
             </div>
@@ -44,19 +44,19 @@ const emit = defineEmits<{ (e: 'update:hours', value: number): void }>()
               <div class="md3-headline-small" :class="coverage.unverified > 0 ? 'text-warning' : ''">
                 {{ coverage.unverified }}
               </div>
-              <div class="text-caption text-disabled">无证据仍在分发</div>
+              <div class="text-caption text-disabled">最近一次复筛无通路结果</div>
             </div>
             <div>
               <div class="text-caption text-disabled">通路失败</div>
               <div class="md3-headline-small" :class="coverage.failed > 0 ? 'text-error' : ''">
                 {{ coverage.failed }}
               </div>
-              <div class="text-caption text-disabled">已从订阅剔除</div>
+              <div class="text-caption text-disabled">已测通路中的失败数</div>
             </div>
             <div>
               <div class="text-caption text-disabled">强制补测门槛</div>
-              <div class="md3-headline-small">{{ coverage.unverified_min_score_pct }}%</div>
-              <div class="text-caption text-disabled">未验证且分数高于此值会被塞进下一轮</div>
+              <div class="md3-headline-small">{{ coverage.unverified_min_score_pct > 0 ? `${coverage.unverified_min_score_pct}%` : '已关闭' }}</div>
+              <div v-if="coverage.unverified_min_score_pct > 0" class="text-caption text-disabled">达到门槛的未验证节点 {{ coverage.unverified_high }} 个</div>
             </div>
           </div>
           <v-progress-linear
@@ -71,7 +71,7 @@ const emit = defineEmits<{ (e: 'update:hours', value: number): void }>()
             · 24 小时内测过 {{ coverage.checked_last_24h }} 个
           </div>
         </template>
-        <div v-else class="obs-empty">加载中…</div>
+        <div v-else-if="!coverageError" class="obs-empty">加载中…</div>
       </div>
     </v-card>
 

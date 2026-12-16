@@ -9,6 +9,8 @@ export default defineConfig(({ mode }) => {
   const apiBase = env.VITE_PROXY_TARGET || env.VITE_API_BASE || 'http://localhost:21380'
 
   return {
+    // Package the dependency graph, including lazy routes, with the release.
+    build: { manifest: 'release-manifest.json' },
     plugins: [
       vue(),
       // 按需自动引入 Vuetify 组件与样式，控制包体

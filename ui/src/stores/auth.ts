@@ -5,7 +5,8 @@ const ACCESS_TOKEN_KEY = 'paily_access_token'
 const REFRESH_TOKEN_KEY = 'paily_refresh_token'
 
 export const useAuthStore = defineStore('auth', {
-  state: (): { accessToken: string; refreshToken: string } => ({
+  state: () => ({
+    session: 0,
     accessToken: '',
     refreshToken: '',
   }),
@@ -16,7 +17,10 @@ export const useAuthStore = defineStore('auth', {
 
   actions: {
     async login(password: string): Promise<void> {
+      const loginSession = this.session
       const res = await apiLogin(password)
+      if (this.session !== loginSession) throw new Error('Session changed')
+      this.session++
       this.accessToken = res.data.token
       this.refreshToken = res.data.refresh_token
       localStorage.setItem(ACCESS_TOKEN_KEY, this.accessToken)
@@ -25,12 +29,15 @@ export const useAuthStore = defineStore('auth', {
 
     async refreshAccessToken(): Promise<void> {
       if (!this.refreshToken) throw new Error('No refresh token')
+      const session = this.session
       const res = await apiRefresh(this.refreshToken)
+      if (session !== this.session) throw new Error('Session changed')
       this.accessToken = res.data.token
       localStorage.setItem(ACCESS_TOKEN_KEY, this.accessToken)
     },
 
     logout(): void {
+      this.session++
       this.accessToken = ''
       this.refreshToken = ''
       localStorage.removeItem(ACCESS_TOKEN_KEY)

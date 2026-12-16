@@ -7,8 +7,14 @@ const request = axios.create({
   timeout: 10000,
 })
 
-request.interceptors.request.use((config: InternalAxiosRequestConfig) => {
+type SessionRequest = InternalAxiosRequestConfig & { _session?: number; _retry?: boolean }
+
+request.interceptors.request.use((config: SessionRequest) => {
   const authStore = useAuthStore()
+  if (config._session !== undefined && config._session !== authStore.session) {
+    throw new axios.CanceledError('Session changed')
+  }
+  config._session = authStore.session
   if (authStore.accessToken) {
     config.headers.Authorization = `Bearer ${authStore.accessToken}`
   }
@@ -17,35 +23,39 @@ request.interceptors.request.use((config: InternalAxiosRequestConfig) => {
 
 // 刷新接口自身也可能返回 401。若它也进入下面的自动刷新分支，就会无限递归，
 // 所以这里显式跳过，并用 single-flight 锁合并并发刷新。
-const REFRESH_PATH = '/api/v1/auth/refresh'
-let refreshInFlight: Promise<void> | null = null
+const authPaths = new Set(['/api/v1/auth/login', '/api/v1/auth/refresh'])
+let refreshInFlight: { session: number; promise: Promise<void> } | undefined
 
 request.interceptors.response.use(
   (response: AxiosResponse) => response,
-  async (error: any) => {
-    const cfg = error.config
-    const isRefreshCall = typeof cfg?.url === 'string' && cfg.url.includes(REFRESH_PATH)
-    if (error.response?.status === 401 && cfg && !cfg._retry && !isRefreshCall) {
+  async (error: unknown) => {
+    if (!axios.isAxiosError(error) || axios.isCancel(error)) throw error
+    const cfg = error.config as SessionRequest | undefined
+    if (error.response?.status === 401 && cfg && !cfg._retry && !authPaths.has(cfg.url ?? '')) {
+      const auth = useAuthStore()
+      const session = cfg._session
+      if (session !== auth.session) throw error
       cfg._retry = true
-      try {
-        if (!refreshInFlight) {
-          refreshInFlight = useAuthStore().refreshAccessToken().finally(() => {
-            refreshInFlight = null
+      // A late 401 may refer to the old access token, even after a refresh completed.
+      if (!auth.accessToken || cfg.headers.Authorization === `Bearer ${auth.accessToken}`) {
+        if (refreshInFlight?.session !== session) {
+          const promise = auth.refreshAccessToken().finally(() => {
+            if (refreshInFlight?.session === session) refreshInFlight = undefined
           })
+          refreshInFlight = { session, promise }
         }
-        await refreshInFlight
-        cfg.headers.Authorization = `Bearer ${useAuthStore().accessToken}`
-        return request(cfg)
-      } catch {
-        useAuthStore().logout()
-        // logout() 只清 token，而 router.beforeEach 只在【导航时】生效，
-        // 当前页面不会重新导航 —— 用户会停在原页，所有请求持续 401，
-        // 表现为"数据一直加载不出来"，而不是"登录过期"。
-        if (!window.location.pathname.startsWith('/login')) {
-          window.location.replace('/login')
+        try {
+          await refreshInFlight.promise
+        } catch {
+          if (session === auth.session) {
+            auth.logout()
+            if (!window.location.pathname.startsWith('/login')) window.location.replace('/login')
+          }
+          throw error
         }
-        return Promise.reject(error)
       }
+      if (session !== auth.session) throw error
+      return request(cfg)
     }
     const msg = error.response?.data?.error || '请求失败'
     // 通过全局事件提示，避免依赖具体 UI 库（AdminLayout 里监听渲染 snackbar）

@@ -175,7 +175,7 @@ onMounted(load)
       <v-alert v-if="testError" type="warning" variant="tonal" density="compact" class="mb-3">
         测试请求失败：{{ testError }}
       </v-alert>
-      <v-row dense>
+      <v-row density="compact">
         <v-col cols="12" md="6">
           <v-text-field
             v-model="tokenDraft"

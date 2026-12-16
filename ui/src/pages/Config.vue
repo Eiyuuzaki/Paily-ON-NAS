@@ -8,7 +8,7 @@ import { notify } from '../utils/notify'
 // Keys with friendly labels; all others rendered generically
 const KEY_LABELS: Record<string, string> = {
   dist_max_nodes: '最大分发节点数',
-  dead_latency_ms: '初筛 dead 延迟阈值 (ms)',
+  score_jitter_aggregate: '抖动聚合方式（median 或 mean）',
   fetch_dead_window_days: '来源拉取 dead 判断窗口（天）',
   node_dead_window_days: '节点全 dead 判断窗口（天）',
   fetch_history_window_days: '抓取历史保留天数',
@@ -38,8 +38,9 @@ const KEY_LABELS: Record<string, string> = {
   score_max_jitter_ms: '抖动归一化锚点 (ms)',
   node_distribute_filter: '分发过滤器（expr-lang，返回 true 则不分发）',
   node_alive_check_window_minutes: '存活联合评价窗口（分钟，0=单次提交即决定）',
+  node_alive_sparse_hours: '单票补样上限（小时，0=不补）',
   check_run_history_days: 'Checker 提交记录最大历史天数',
-  check_rep_per_server: '每入口每轮探测代表数（0=全量）',
+  check_rep_per_server: '每入口每轮探测代表数（至少 1）',
   check_rep_min_group: '小源全测阈值（活节点数≤此值不抽代表）',
   ingress_max_new_per_source: '免费源每轮新节点上限（0=不限）',
   ingress_backlog_soft: '积压限流·起始积压（未测节点数）',
@@ -61,7 +62,7 @@ const KEY_LABELS: Record<string, string> = {
   check_dead_probation_hours: '新节点全测窗口（小时，超龄后按轮转档位探测）',
   node_never_alive_min_checks: '从未存活节点归档阈值（已测次数，0=不按次数归档）',
   dist_cf_port_variants: '自建 Worker 端口冗余（逗号分隔，如 8443；空=关闭）',
-  check_urgent_ids: '按需测活队列（系统维护，勿手改）',
+  check_unverified_min_score_pct: '强制补测门槛（百分比，0=关闭）',
   ingress_max_per_endpoint: '入池·同一端点最大新节点数',
   ingress_zero_yield_quota: '入池·零产出协议配额',
   node_never_alive_retention_days: '从未存活节点保留天数（0=不归档）',
@@ -81,10 +82,14 @@ const DIST_KEYS = ['cf_per_worker_max', 'dist_region_other_max', 'dist_allow_pai
 // Internal/technical keys that should not appear as editable fields.
 // grade_*_ms / priority_ratio / *_check_history_days are inert: the grade band is
 // cut from the score (scoring/grade.go) so nothing reads the millisecond edges,
-// priority_ratio is read and immediately discarded, and the two history keys were
+// priority_ratio is no longer read, and the two history keys were
 // superseded by check_run_history_days. grade_*_min is the opposite case: it is
 // what actually decides the band, so it must stay visible.
-const HIDE_KEYS = ['cf_module', 'grade_s_ms', 'grade_a_ms', 'grade_b_ms', 'grade_c_ms', 'priority_ratio', 'initial_check_history_days', 'deep_check_history_days']
+const HIDE_KEYS = [
+  'cf_module', 'cf_exhausted_ids', 'cf_retest_ids', 'check_urgent_ids',
+  'dead_latency_ms', 'score_weight_speed', 'grade_s_ms', 'grade_a_ms', 'grade_b_ms', 'grade_c_ms',
+  'priority_ratio', 'initial_check_history_days', 'deep_check_history_days',
+]
 const HIDE_PREFIX = ['cf_usage_']
 const FALLBACK_OPTS = [
   { title: '不足即补（推荐）', value: 'short' },
@@ -100,7 +105,6 @@ function confirmPlaintext() { localConfig['dist_allow_plaintext'] = '1'; showPla
 
 const DEFAULTS: Record<string, string> = {
   dist_max_nodes: '200',
-  dead_latency_ms: '3000',
   fetch_dead_window_days: '7',
   node_dead_window_days: '4',
   fetch_history_window_days: '7',
@@ -122,6 +126,7 @@ const DEFAULTS: Record<string, string> = {
   filename_singbox: 'Paily Connect.json',
   filename_base64: 'Paily Connect.txt',
   node_alive_check_window_minutes: '240',
+  node_alive_sparse_hours: '24',
   check_run_history_days: '7',
   cf_per_worker_max: '4',
   dist_region_other_max: '16',
@@ -132,6 +137,7 @@ const DEFAULTS: Record<string, string> = {
 }
 
 async function loadConfig() {
+  if (loading.value || saving.value) return
   loading.value = true
   try {
     // 说明与值并行加载：说明失败不应挡住配置页本身。
@@ -168,11 +174,11 @@ function validate(): boolean {
   const ih = Number(localConfig['check_run_history_days'])
   const nd = Number(localConfig['node_dead_window_days'])
 
-  if (!isNaN(fh) && !isNaN(fd) && fh < fd) {
+  if (fh > 0 && fh < fd) {
     notify('抓取历史保留天数必须 ≥ 来源死亡判定天数', 'error')
     return false
   }
-  if (!isNaN(ih) && !isNaN(nd) && ih < nd) {
+  if (ih > 0 && ih < nd) {
     notify('Checker 提交历史保留天数必须 ≥ 节点死亡判定天数', 'error')
     return false
   }
@@ -180,7 +186,7 @@ function validate(): boolean {
 }
 
 async function saveConfig() {
-  if (!validate()) return
+  if (loading.value || saving.value || !serverKeys.value.length || !validate()) return
   saving.value = true
   try {
     // 后端 PUT /config 绑定 map[string]string：滑杆是 v-model.number，
@@ -226,8 +232,8 @@ onMounted(loadConfig)
         <p class="page-sub">配置写入后按类型异步刷新评分或缓存，刷新失败会记录日志</p>
       </div>
       <div class="d-flex ga-2">
-        <v-btn variant="tonal" prepend-icon="mdi-refresh" :loading="loading" @click="loadConfig">重新加载</v-btn>
-        <v-btn color="primary" prepend-icon="mdi-content-save" :loading="saving" @click="saveConfig">保存全部</v-btn>
+        <v-btn variant="tonal" prepend-icon="mdi-refresh" :loading="loading" :disabled="saving" @click="loadConfig">重新加载</v-btn>
+        <v-btn color="primary" prepend-icon="mdi-content-save" :loading="saving" :disabled="loading || !serverKeys.length" @click="saveConfig">保存全部</v-btn>
       </div>
     </div>
 
@@ -247,7 +253,7 @@ onMounted(loadConfig)
 
     <v-sheet color="surface-container" rounded="lg" class="mb-4 pa-4">
       <div class="text-subtitle-1 mb-2">分发规则</div>
-      <v-row dense>
+      <v-row density="compact">
         <v-col cols="12" sm="6">
           <v-text-field v-model="localConfig['cf_per_worker_max']" type="number" variant="filled" hide-details :label="KEY_LABELS['cf_per_worker_max']" />
         </v-col>
@@ -267,6 +273,11 @@ onMounted(loadConfig)
       </div>
       <v-divider class="my-3" />
       <div class="d-flex align-center justify-space-between">
+        <div class="text-body-2">{{ KEY_LABELS['dist_require_ipv4'] }}</div>
+        <v-switch v-model="localConfig['dist_require_ipv4']" true-value="1" false-value="0" color="primary" hide-details density="compact" class="flex-grow-0 ml-4" />
+      </div>
+      <v-divider class="my-3" />
+      <div class="d-flex align-center justify-space-between">
         <div>
           <div class="text-body-2">{{ KEY_LABELS['dist_allow_plaintext'] }}</div>
           <div class="text-caption text-medium-emphasis">不加密，可被窃听/篡改，默认关闭</div>
@@ -277,7 +288,7 @@ onMounted(loadConfig)
 
     <v-card flat rounded="xl" :loading="loading">
       <v-card-text>
-        <v-row dense>
+        <v-row density="compact">
           <v-col v-for="key in normalKeys" :key="key" cols="12" md="6" lg="4">
             <v-text-field
               v-if="!RATIO_KEYS.includes(key)"
