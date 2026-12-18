@@ -123,11 +123,17 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 		return
 	}
 
-	// Aggregate traffic by source.
-	trafficBySource := make(map[uuid.UUID]*model.SourceTrafficStat)
-
-	// next is the baseline for the next poll; it replaces lastCounters below.
+	// Baselines and deltas are computed without touching the database; the
+	// per-node source attribution then runs as ONE batched query. The old
+	// per-proxy Pluck turned a thousand-proxy poll into a thousand round trips.
 	next := make(map[string][2]int64, len(proxies))
+	type nodeDelta struct {
+		nodeID   uuid.UUID
+		up, down int64
+	}
+	var deltas []nodeDelta
+	nodeIDs := make([]uuid.UUID, 0, len(proxies))
+	seenNode := make(map[uuid.UUID]struct{}, len(proxies))
 	for _, proxy := range proxies {
 		if !individualProxyTypes[proxy.Type] {
 			continue // skip proxy groups
@@ -146,53 +152,57 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 		if !ok {
 			continue
 		}
-		// Get source IDs for this node, prefer highest priority.
-		var sourceIDs []uuid.UUID
-		var sources []model.Source
+		deltas = append(deltas, nodeDelta{nodeID: nodeID, up: up, down: down})
+		if _, dup := seenNode[nodeID]; !dup {
+			seenNode[nodeID] = struct{}{}
+			nodeIDs = append(nodeIDs, nodeID)
+		}
+	}
+
+	// Attribute every delta to the node's highest-priority source in one
+	// query. On failure the poll returns WITHOUT advancing the baselines, so
+	// the next round re-counts the same bytes instead of losing them.
+	sourceByNode := make(map[uuid.UUID][]uuid.UUID, len(nodeIDs))
+	if len(nodeIDs) > 0 {
+		var rows []struct {
+			NodeID   uuid.UUID `gorm:"column:node_id"`
+			SourceID uuid.UUID `gorm:"column:source_id"`
+		}
 		if err := r.db.WithContext(ctx).
 			Table("node_sources ns").
-			Select("ns.source_id").
+			Select("ns.node_id, ns.source_id").
 			Joins("JOIN sources s ON s.id = ns.source_id").
-			Where("ns.node_id = ?", nodeID).
-			Pluck("ns.source_id", &sourceIDs).Error; err != nil {
-			// Silent here meant the bytes of that proxy vanished from every source.
-			log.Warn().Err(err).Str("node_id", nodeID.String()).Msg("traffic reporter: source lookup failed")
-			continue
+			Where("ns.node_id IN ?", nodeIDs).
+			Order("s.priority DESC").
+			Scan(&rows).Error; err != nil {
+			log.Warn().Err(err).Msg("traffic reporter: source attribution failed")
+			return
 		}
-
-		if len(sourceIDs) == 0 {
-			continue
-		}
-
-		// If multiple sources, attribute to the highest priority one.
-		if len(sourceIDs) > 1 {
-			if err := r.db.WithContext(ctx).
-				Where("id IN ?", sourceIDs).
-				Order("priority DESC").
-				Find(&sources).Error; err != nil {
-				log.Warn().Err(err).Str("node_id", nodeID.String()).Msg("traffic reporter: source priority lookup failed")
-				continue
-			}
-			if len(sources) > 0 {
-				sourceIDs = sourceIDs[:0]
-				sourceIDs = append(sourceIDs, sources[0].ID)
-			}
-		}
-
-		for _, sid := range sourceIDs {
-			if trafficBySource[sid] == nil {
-				trafficBySource[sid] = &model.SourceTrafficStat{
-					SourceID: sid,
-					Upload:   0,
-					Download: 0,
-				}
-			}
-			// Period value: delta between polls, not mihomo's cumulative counter.
-			trafficBySource[sid].Upload += up
-			trafficBySource[sid].Download += down
+		for _, row := range rows {
+			sourceByNode[row.NodeID] = append(sourceByNode[row.NodeID], row.SourceID)
 		}
 	}
 	r.lastCounters = next
+
+	// Aggregate traffic by source.
+	trafficBySource := make(map[uuid.UUID]*model.SourceTrafficStat)
+	for _, d := range deltas {
+		srcs, ok := sourceByNode[d.nodeID]
+		if !ok || len(srcs) == 0 {
+			continue
+		}
+		sid := srcs[0]
+		if trafficBySource[sid] == nil {
+			trafficBySource[sid] = &model.SourceTrafficStat{
+				SourceID: sid,
+				Upload:   0,
+				Download: 0,
+			}
+		}
+		// Period value: delta between polls, not mihomo's cumulative counter.
+		trafficBySource[sid].Upload += d.up
+		trafficBySource[sid].Download += d.down
+	}
 
 	if len(trafficBySource) == 0 {
 		log.Debug().Msg("traffic reporter: no traffic to store")
