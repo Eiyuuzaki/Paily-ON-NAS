@@ -87,25 +87,38 @@ func (u *UpsertService) UpsertFromFetchResult(
 		return removeSourceMappings(ctx, u.db, sourceID)
 	}
 
+	// Parse every node exactly once. The hostname guard below and the ingest
+	// loop MUST read the server from the same parsed map: a struct-based
+	// pre-scan matches JSON keys case-insensitively while the ingest map lookup
+	// is case-sensitive, so a feed carrying both "server" and "Server" could
+	// aim the guard at the public name while the ingest stored the private one.
+	type parsedFields struct {
+		fields map[string]interface{}
+	}
+	parsed := make([]parsedFields, 0, len(nodes))
+	for _, raw := range nodes {
+		var fields map[string]interface{}
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			log.Warn().Err(err).Msg("node upsert: skipping unparseable node")
+			continue
+		}
+		parsed = append(parsed, parsedFields{fields: fields})
+	}
+
 	// Hostname servers get the same reserved-range gate that literal IPs have
 	// via isUnroutableServer below: a feed can point a legal-looking name at
 	// loopback, RFC1918 or CGNAT space, and the probe would turn whatever
 	// answers there into a distributed "node". Names are resolved once per
 	// batch with bounded workers and a short per-name timeout; resolution
-	// failures fail open (the dialer treats them as junk anyway and the source
-	// re-feeds the node on its next pull), while a name that does resolve into
-	// reserved space is skipped before it can reach the probe queue.
+	// failures fail closed — the source re-feeds the node on its next pull,
+	// while a name that does resolve into reserved space is skipped before it
+	// can reach the probe queue.
 	var reserved map[string]bool
 	{
 		var hosts []string
 		seenHost := make(map[string]struct{})
-		var probe struct {
-			Server string `json:"server"`
-		}
-		for _, raw := range nodes {
-			probe.Server = ""
-			_ = json.Unmarshal(raw, &probe)
-			s := strings.TrimSpace(probe.Server)
+		for _, p := range parsed {
+			s := strings.TrimSpace(strField(p.fields, "server"))
 			if s == "" || net.ParseIP(s) != nil {
 				continue
 			}
@@ -118,14 +131,10 @@ func (u *UpsertService) UpsertFromFetchResult(
 		reserved = reservedHosts(ctx, hosts)
 	}
 
-	// Parse incoming nodes.
-	incoming := make([]parsedNode, 0, len(nodes))
-	for _, raw := range nodes {
-		var fields map[string]interface{}
-		if err := json.Unmarshal(raw, &fields); err != nil {
-			log.Warn().Err(err).Msg("node upsert: skipping unparseable node")
-			continue
-		}
+	// Build incoming nodes from the same parsed fields.
+	incoming := make([]parsedNode, 0, len(parsed))
+	for _, p := range parsed {
+		fields := p.fields
 		proto := strings.ToLower(strField(fields, "type"))
 		srv := strField(fields, "server")
 		// A server in a reserved range cannot be dialled by anyone, ever. Such
@@ -174,6 +183,18 @@ func (u *UpsertService) UpsertFromFetchResult(
 	var oldMappings []model.NodeSource
 	if err := u.db.WithContext(ctx).Where("source_id = ?", sourceID).Find(&oldMappings).Error; err != nil {
 		return fmt.Errorf("node upsert: load old mappings: %w", err)
+	}
+
+	if len(incoming) == 0 {
+		// The gate ate every entry in this snapshot (endpoint pressure, per-path
+		// quota). Pruning here would wipe the source's mappings over nodes the
+		// feed still publishes — a credential rotation at a saturated endpoint
+		// would zero the source until its next pull re-feeds the nodes. Keep the
+		// old mappings; a feed whose entries genuinely vanish prunes when a
+		// snapshot that passes the gate arrives.
+		log.Warn().Int("snapshot", len(parsed)).Int("kept_mappings", len(oldMappings)).
+			Msg("node upsert: gate rejected every entry; keeping existing mappings")
+		return nil
 	}
 
 	// Upsert each incoming node.
@@ -634,18 +655,19 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, so
 }
 
 // reservedHosts resolves every hostname in the batch and returns the names
-// that point into reserved space. Workers are bounded and each lookup carries
-// its own short timeout, so a feed full of unresolvable names costs one round
-// of fast failures instead of stalling the ingest; any resolution error fails
-// open by design.
+// that must be skipped: either a resolved address lands in reserved space, or
+// the name could not be resolved at all (fail closed — the source re-feeds the
+// node on its next pull, while a transient DNS outage must not open a probe
+// window into reserved space). Workers are bounded and each lookup carries its
+// own short timeout.
 func reservedHosts(ctx context.Context, hosts []string) map[string]bool {
 	out := make(map[string]bool, len(hosts))
 	if len(hosts) == 0 {
 		return out
 	}
 	type verdict struct {
-		host    string
-		reserve bool
+		host string
+		skip bool
 	}
 	sem := make(chan struct{}, 32)
 	results := make(chan verdict, len(hosts))
@@ -659,12 +681,15 @@ func reservedHosts(ctx context.Context, hosts []string) map[string]bool {
 			rctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 			defer cancel()
 			addrs, err := net.DefaultResolver.LookupHost(rctx, host)
-			if err != nil {
+			if err != nil || len(addrs) == 0 {
+				// Fail closed: an unresolvable name gets skipped rather than
+				// probed blind. The source re-feeds it on the next pull.
+				results <- verdict{host: host, skip: true}
 				return
 			}
 			for _, a := range addrs {
 				if isUnroutableServer(a) {
-					results <- verdict{host: host, reserve: true}
+					results <- verdict{host: host, skip: true}
 					return
 				}
 			}
@@ -675,7 +700,7 @@ func reservedHosts(ctx context.Context, hosts []string) map[string]bool {
 		close(results)
 	}()
 	for v := range results {
-		if v.reserve {
+		if v.skip {
 			out[v.host] = true
 		}
 	}
@@ -702,7 +727,37 @@ func isUnroutableServer(srv string) bool {
 		ip.IsLinkLocalUnicast() ||
 		ip.IsLinkLocalMulticast() ||
 		ip.IsInterfaceLocalMulticast() ||
-		isCGNAT(ip)
+		ip.IsMulticast() ||
+		isCGNAT(ip) ||
+		isReservedV4(ip) ||
+		isSiteLocalV6(ip)
+}
+
+// isReservedV4 reports IPv4 ranges the dialer must never reach beyond the
+// stdlib checks: the 240.0.0.0/4 reserved block (including 255.255.255.255
+// broadcast) and 198.18.0.0/15, the benchmark range some intranets route.
+func isReservedV4(ip net.IP) bool {
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	if v4[0] >= 240 {
+		return true
+	}
+	return v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)
+}
+
+// isSiteLocalV6 reports fec0::/10, the IPv6 site-local range that was
+// deprecated but still routes inside some intranets.
+func isSiteLocalV6(ip net.IP) bool {
+	if ip.To4() != nil {
+		return false
+	}
+	v6 := ip.To16()
+	if v6 == nil {
+		return false
+	}
+	return v6[0] == 0xfe && v6[1]&0xc0 == 0xc0
 }
 
 // isCGNAT reports whether ip falls in 100.64.0.0/10, the carrier-grade NAT range
