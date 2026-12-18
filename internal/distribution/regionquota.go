@@ -21,16 +21,21 @@ type rawProxy struct {
 	SkipCertVerify bool   `json:"skip-cert-verify"`
 }
 
-func parseRaw(raw string) rawProxy {
+// parseRaw decodes the clash JSON subset. ok=false means the raw text could
+// not be parsed at all; the returned struct is the partial decode.
+func parseRaw(raw string) (rawProxy, bool) {
 	var p rawProxy
 	if raw != "" {
-		_ = json.Unmarshal([]byte(raw), &p)
+		if err := json.Unmarshal([]byte(raw), &p); err != nil {
+			return p, false
+		}
 	}
-	return p
+	return p, true
 }
 
 func isCFNode(raw string) bool {
-	return strings.HasPrefix(parseRaw(raw).Name, "CF-")
+	p, _ := parseRaw(raw)
+	return strings.HasPrefix(p.Name, "CF-")
 }
 
 // isCFEntry reports whether a node dials one of our own Workers, which puts it
@@ -49,24 +54,39 @@ func isCFEntry(e *cache.NodeCacheEntry) bool {
 }
 
 // isPlaintext reports whether the node's wire protocol carries no encryption
-// on the hop the client dials. Judged per protocol: http/socks never encrypt;
-// ss/ssr/hysteria/tuic/anytls/ssh encrypt by construction (their raw configs
-// carry no tls field — flagging them here would strip every working node);
-// everything else (vless/vmess/trojan and unknowns) is plaintext exactly when
-// the raw config says tls=false.
+// on the hop the client dials. Judged per protocol:
+//
+//   - http/socks/socks5 never encrypt, with or without a tls field;
+//   - ss/ssr/trojan/hysteria/hysteria2/hy2/tuic/anytls/ssh/naive/wireguard
+//     encrypt by construction (their clash configs carry no tls field — the
+//     round-trip regression where trojan and wireguard were flagged plaintext
+//     silently stripped them from every allowPlaintext=0 deployment);
+//   - vless/vmess (and unknown protocols) carry TLS only when the raw config
+//     says so; reality also sets tls=true;
+//   - a raw JSON that fails to parse cannot distinguish encrypted from
+//     plaintext, so it counts as plaintext.
 func isPlaintext(e *cache.NodeCacheEntry) bool {
+	parsed, ok := parseRaw(e.Raw)
+	if !ok {
+		return true
+	}
 	switch e.Protocol {
 	case "http", "socks", "socks5":
 		return true
-	case "ss", "ssr", "hysteria", "hysteria2", "hy2", "tuic", "anytls", "ssh", "naive":
+	case "ss", "ssr", "trojan", "hysteria", "hysteria2", "hy2", "tuic",
+		"anytls", "ssh", "naive", "wireguard":
 		return false
 	default:
-		return !parseRaw(e.Raw).TLS
+		return !parsed.TLS
 	}
 }
 
 func isSkipCert(e *cache.NodeCacheEntry) bool {
-	return e.Raw != "" && parseRaw(e.Raw).SkipCertVerify
+	if e.Raw == "" {
+		return false
+	}
+	p, _ := parseRaw(e.Raw)
+	return p.SkipCertVerify
 }
 
 func rankPick(xs []*cache.NodeCacheEntry) {
