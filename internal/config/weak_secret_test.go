@@ -22,9 +22,9 @@ func TestValidateRejectsUnderscorePlaceholders(t *testing.T) {
 	cases := map[string]struct {
 		mutate func(*AuthConfig)
 	}{
-		"admin placeholder": {func(a *AuthConfig) { a.AdminPassword = "CHANGE_ME_admin_password" }},
+		"admin placeholder":   {func(a *AuthConfig) { a.AdminPassword = "CHANGE_ME_admin_password" }},
 		"service placeholder": {func(a *AuthConfig) { a.ServiceSecret = "CHANGE_ME_service_secret" }},
-		"mixed case":     {func(a *AuthConfig) { a.AdminPassword = "Change_Me_Admin_Password" }},
+		"mixed case":          {func(a *AuthConfig) { a.AdminPassword = "Change_Me_Admin_Password" }},
 		"hyphen spelling": {func(a *AuthConfig) {
 			a.AdminPassword = "change-me-admin-password"
 		}},

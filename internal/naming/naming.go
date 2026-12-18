@@ -436,7 +436,7 @@ func seqID(region string, seq int) string {
 // used to run (a thousand-node subscription meant five thousand round trips).
 type NameConfig struct {
 	GradeS, GradeA, GradeB, GradeC float64
-	Template                      string
+	Template                       string
 }
 
 // LoadNameConfig reads the naming inputs in one query and refreshes the
