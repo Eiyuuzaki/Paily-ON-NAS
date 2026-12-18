@@ -76,7 +76,7 @@ WITH latest AS (
     SELECT DISTINCT ON (n.id) n.server AS server, d.avg_latency_ms AS lat
     FROM nodes n
     JOIN node_deep_checks d ON d.node_id = n.id
-    WHERE n.archived_at IS NULL AND d.checked_at > now() - (? * interval '1 second')
+    WHERE n.archived_at IS NULL AND n.alive = true AND d.checked_at > now() - (? * interval '1 second')
     ORDER BY n.id, d.checked_at DESC
 )
 SELECT server,
@@ -159,6 +159,9 @@ func Discover(ctx context.Context, db *gorm.DB, opt ScanOptions) (found int, pro
 	sem := make(chan struct{}, opt.Concurrency)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
+	// First DB write failure of the sweep, surfaced at the end instead of
+	// silently returning success over stale or missing entry rows.
+	var firstErr error
 	now := time.Now()
 	stats := map[string]int{}
 	target := targetColoSet(opt.TargetColos)
@@ -200,7 +203,7 @@ func Discover(ctx context.Context, db *gorm.DB, opt ScanOptions) (found int, pro
 			}
 			mu.Unlock()
 
-			_ = db.WithContext(ctx).Exec(`
+			if err := db.WithContext(ctx).Exec(`
 INSERT INTO entry_ips (ip, colo, scan_rtt_ms, success_rate, samples, source, measured_at)
 VALUES (?, ?, ?, 1, 0, 'scan', ?)
 ON CONFLICT (ip) DO UPDATE
@@ -208,7 +211,13 @@ SET colo = EXCLUDED.colo,
     scan_rtt_ms = EXCLUDED.scan_rtt_ms,
     source = 'scan',
     measured_at = EXCLUDED.measured_at`,
-				ip, colo, int(rtt), now).Error
+				ip, colo, int(rtt), now).Error; err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+			}
 		})
 	}
 	wg.Wait()
@@ -219,9 +228,14 @@ SET colo = EXCLUDED.colo,
 	// the HKG survivors serially and keep the median: serial is also the only
 	// honest way to time them, since concurrent probes depress the numbers they
 	// are supposed to compare.
-	verifyStable(ctx, db, survivors, opt)
+	if err := verifyStable(ctx, db, survivors, opt); err != nil {
+		return found, probed, err
+	}
 
 	log.Info().Interface("colos", stats).Int("found_hkg", found).Int("probed", probed).Msg("entryip: discovery done")
+	if firstErr != nil {
+		return found, probed, fmt.Errorf("entryip: discovery write failed: %w", firstErr)
+	}
 	return found, probed, nil
 }
 
@@ -243,9 +257,9 @@ SET colo = EXCLUDED.colo,
 // Serial on purpose: concurrent dials compete for the same uplink, which flattens
 // the very differences this is meant to expose. Rounds are spaced for the same
 // reason — back-to-back probes reuse one path and agree with themselves.
-func verifyStable(ctx context.Context, db *gorm.DB, cands []string, opt ScanOptions) {
+func verifyStable(ctx context.Context, db *gorm.DB, cands []string, opt ScanOptions) error {
 	if len(cands) == 0 {
-		return
+		return nil
 	}
 	rounds := opt.StabilityRounds
 	if rounds <= 0 {
@@ -276,10 +290,13 @@ func verifyStable(ctx context.Context, db *gorm.DB, cands []string, opt ScanOpti
 		// A flapping address keeps its row — it is still a real measurement — but is
 		// stamped with the share of rounds it held, so nothing downstream can mistake
 		// it for a solid entry.
-		_ = db.WithContext(ctx).Exec(
+		if err := db.WithContext(ctx).Exec(
 			"UPDATE entry_ips SET scan_rtt_ms = ?, success_rate = ?, samples = ?, measured_at = now() WHERE ip = ?",
-			int(rtt), float64(hits)/float64(rounds), rounds, ip).Error
+			int(rtt), float64(hits)/float64(rounds), rounds, ip).Error; err != nil {
+			return fmt.Errorf("entryip: verify update %s: %w", ip, err)
+		}
 	}
+	return nil
 }
 
 // targetColoSet turns the wanted colos into a lookup set. An empty list means HKG,
