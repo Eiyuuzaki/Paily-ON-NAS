@@ -52,22 +52,26 @@ func TestTransitions(t *testing.T) {
 // Classification thresholds calibrated on the 44-round replay.
 func TestClassify(t *testing.T) {
 	cases := []struct {
-		cfMed float64
-		cfN   int
-		air   int
-		airN  int
-		want  RoundKind
+		cfMed   float64
+		cfValid int
+		cfTotal int
+		air     int
+		airN    int
+		want    RoundKind
 	}{
-		{164, 30, 137, 10, RoundGood},          // ratio 1.2-ish: 164/137=1.20 -> good
-		{498, 30, 337, 10, RoundNormal},        // ratio 1.48 -> normal
-		{1203, 30, 147, 10, RoundBad},          // ratio 8.2 -> bad
-		{1500, 30, 3, 3, RoundInconclusive},    // airport under-sampled
-		{1500, 10, 300, 10, RoundInconclusive}, // CF under-sampled
+		{164, 30, 30, 137, 10, RoundGood},          // ratio 1.2-ish: 164/137=1.20 -> good
+		{498, 30, 30, 337, 10, RoundNormal},        // ratio 1.48 -> normal
+		{1203, 30, 30, 147, 10, RoundBad},          // ratio 8.2 -> bad
+		{1500, 3, 30, 3, 3, RoundInconclusive},     // airport under-sampled
+		{1500, 10, 30, 300, 10, RoundInconclusive}, // CF under-sampled
+		{0, 0, 30, 300, 10, RoundBad},              // every CF sample failed: decisive, not thin
+		{0, 0, 0, 300, 10, RoundInconclusive},      // no cohort rows at all: absent evidence
 	}
 	for _, c := range cases {
-		got := Classify(float64(c.cfMed), c.cfN, c.air, c.airN)
+		got := Classify(float64(c.cfMed), c.cfValid, c.cfTotal, c.air, c.airN)
 		if got != c.want {
-			t.Errorf("Classify(cf=%v,cfN=%d,air=%d,airN=%d)=%s want %s", c.cfMed, c.cfN, c.air, c.airN, got, c.want)
+			t.Errorf("Classify(cf=%v,valid=%d,total=%d,air=%d,airN=%d)=%s want %s",
+				c.cfMed, c.cfValid, c.cfTotal, c.air, c.airN, got, c.want)
 		}
 	}
 }

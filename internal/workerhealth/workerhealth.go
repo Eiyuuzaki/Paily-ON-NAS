@@ -47,8 +47,27 @@ const (
 	RoundInconclusive RoundKind = "inconclusive"
 )
 
-func Classify(cfMed float64, cfN, airMed, airN int) RoundKind {
-	if cfN < MinCfSamples || airN < MinAirSamples || airMed <= 0 {
+// Classify scores one run's cohorts. cfValid counts samples that actually
+// measured a latency; cfTotal counts every sample in the cohort, failed ones
+// included. The two are told apart because they mean different things:
+//
+//   - cfTotal > 0 with cfValid == 0 is FAILURE EVIDENCE — every probe the
+//     Worker served failed. That is a decisive RoundBad: it keeps an open
+//     breaker open (the inconclusive decay must not revive a dead Worker
+//     after two thin rounds) and starts punishing a healthy one.
+//   - cfValid > 0 but under MinCfSamples is THIN evidence — RoundInconclusive,
+//     which the decay machinery steps toward healthy as designed.
+//
+// An absent cohort (cfTotal == 0) and a thin airport control group are both
+// inconclusive: absent evidence must not punish.
+func Classify(cfMed float64, cfValid, cfTotal, airMed, airValid int) RoundKind {
+	if airValid < MinAirSamples || airMed <= 0 {
+		return RoundInconclusive
+	}
+	if cfTotal > 0 && cfValid == 0 {
+		return RoundBad
+	}
+	if cfValid < MinCfSamples {
 		return RoundInconclusive
 	}
 	ratio := float64(cfMed) / float64(airMed)
@@ -209,9 +228,10 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 		// latency. N includes failed probes; when every CF sample failed, Med is
 		// nil, cfMed is 0 and the ratio would read 0 — a verdict of RoundGood
 		// that reopens the breaker and feeds dead Workers back into
-		// distribution. Valid counts the median's real contributors, so an
-		// all-failed cohort lands in RoundInconclusive instead.
-		kind := Classify(float64(cfMed), row.Valid, airMed, airValid)
+		// distribution. Valid counts the median's real contributors; cfTotal
+		// carries the failure evidence, so an all-failed cohort is a decisive
+		// RoundBad instead of an inconclusive one that the decay would revive.
+		kind := Classify(float64(cfMed), row.Valid, row.N, airMed, airValid)
 		var cur model.WorkerHealth
 		found := true
 		if err := db.WithContext(ctx).Where("worker_id = ?", row.SNI).First(&cur).Error; err != nil {
