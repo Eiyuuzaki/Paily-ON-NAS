@@ -345,7 +345,10 @@ func (h *Handler) applyRegionUpdates(ctx context.Context, regionUpdates map[uuid
 		if !has {
 			continue // refused by the evidence-rank pre-filter above
 		}
-		source := regionSources[id]
+		// The source label comes from the normalized observation ("unknown"
+		// when the round carried none), never from the raw map, so a conflicted
+		// group cannot write an empty region_source (round 3 finding C2').
+		source := grouped.measured[id].source
 		if err := h.db.WithContext(ctx).Exec(`
 			UPDATE nodes SET region = ?, region_source = ?, updated_at = NOW()
 			WHERE id = ? AND (region IS DISTINCT FROM ? OR region_source IS DISTINCT FROM ?)`,
