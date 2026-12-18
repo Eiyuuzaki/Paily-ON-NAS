@@ -19,6 +19,7 @@ type rawProxy struct {
 	Name           string `json:"name"`
 	TLS            bool   `json:"tls"`
 	SkipCertVerify bool   `json:"skip-cert-verify"`
+	Cipher         string `json:"cipher"`
 }
 
 // parseRaw decodes the clash JSON subset. ok=false means the raw text could
@@ -73,7 +74,11 @@ func isPlaintext(e *cache.NodeCacheEntry) bool {
 	switch e.Protocol {
 	case "http", "socks", "socks5":
 		return true
-	case "ss", "ssr", "trojan", "hysteria", "hysteria2", "hy2", "tuic",
+	case "ss", "ssr":
+		// Encrypted by cipher, but a missing or "none" cipher ships raw bytes.
+		c, ok := parseRaw(e.Raw)
+		return !ok || c.Cipher == "" || strings.EqualFold(c.Cipher, "none")
+	case "trojan", "hysteria", "hysteria2", "hy2", "tuic",
 		"anytls", "ssh", "naive", "wireguard":
 		return false
 	default:
