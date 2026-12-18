@@ -323,6 +323,25 @@ func (h *ExtAccessHandler) Test(c *gin.Context) {
 		response.InternalError(c, "failed to read public host")
 		return
 	}
+	// The stored host predates the current validation, so the probe re-checks
+	// it instead of trusting the config row (round 3 finding: SetHost was
+	// tightened but Test kept reading whatever was stored). A host that no
+	// longer passes — or that resolves into reserved space — reports as a
+	// failed probe rather than fetching from it with the token attached.
+	if host, err = normalizePublicHost(host); err != nil {
+		response.OK(c, gin.H{"ok": false, "http_code": 0, "latency_ms": 0,
+			"error": "stored host invalid: " + err.Error()})
+		return
+	}
+	if addrs, rerr := net.DefaultResolver.LookupHost(c.Request.Context(), host); rerr == nil {
+		for _, a := range addrs {
+			if node.IsUnroutableServer(a) {
+				response.OK(c, gin.H{"ok": false, "http_code": 0, "latency_ms": 0,
+					"error": "stored host resolves into a reserved address range"})
+				return
+			}
+		}
+	}
 	tok, err := h.mgr.Get()
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "subscription settings unavailable"})

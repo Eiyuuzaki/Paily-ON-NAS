@@ -726,6 +726,12 @@ func sortRegionsByNamingOrder(regions []string) {
 // last region absorbing the residue overshot the target or handed the last
 // region a negative quota once regions grew past a handful (six equal regions
 // at target 4 assigned five before the last region even ran).
+//
+// In float64 the base sum can still exceed targetCount by one for
+// astronomically large inputs (targetCount ≈ 9.007e15); the left-over loop
+// then hands out nothing and the total lands one above — unreachable at
+// production scale (~200), noted so "never exceeds" is not read as an
+// unconditional float guarantee.
 func computeQuotas(regionMap map[string][]*cache.NodeCacheEntry, regions []string, targetCount int) map[string]int {
 	total := 0
 	for _, r := range regions {

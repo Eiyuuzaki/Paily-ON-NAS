@@ -60,6 +60,11 @@ func attemptRebuild(parent context.Context, rebuild func(context.Context) error)
 
 // Coalesce triggers for a bounded interval: an endless stream of updates must
 // not postpone the first attempt. A trigger during a rebuild stays queued.
+//
+// After the trigger the loop keeps retrying with a capped exponential backoff
+// until a rebuild succeeds. Stopping after four attempts waited on the NEXT
+// trigger, so a persistent failure with no incoming updates left the cache
+// stale forever (audit: 缓存重试停摆).
 func (c *AliveCache) rebuildLoop(ctx context.Context, delay time.Duration, rebuild func(context.Context) error) {
 	for {
 		select {
@@ -67,11 +72,12 @@ func (c *AliveCache) rebuildLoop(ctx context.Context, delay time.Duration, rebui
 			return
 		case <-c.rebuildCh:
 		}
-		for attempt := 0; attempt < 4; attempt++ {
+		for attempt := 0; ; attempt++ {
+			backoff := delay << min(attempt, 6)
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(delay << attempt):
+			case <-time.After(backoff):
 			}
 			select {
 			case <-c.rebuildCh:

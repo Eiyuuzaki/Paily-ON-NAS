@@ -163,22 +163,27 @@ func rankDisplay(xs []*cache.NodeCacheEntry) {
 // Under selfSignedFallback "none" the bucket never ships, so it cannot be the
 // region's survivor; treating it as one there stripped the secure bucket of its
 // keep-one fallback and emptied regions that had a perfectly usable secure exit.
+// regionAlreadyServed reports whether the region's third-party pool already
+// holds an entry that the score FLOOR would keep. Only floor-level entries
+// count as served (round 3 finding 分发 N4): a region whose best merely clears
+// the fallback bar is NOT served — the keep-one floor pass must run for it, or
+// the floor cuts its sub-floor entries with no keep-one and the region ships
+// nothing although a usable exit exists.
 func regionAlreadyServed(skipOther []*cache.NodeCacheEntry, selfSignedFallback string) bool {
 	if len(skipOther) == 0 || selfSignedFallback == "none" {
 		return false
 	}
 	floor := currentOtherMinScore()
-	fallback := currentOtherFallbackMin()
+	if floor <= 0 {
+		return true
+	}
 	best := 0.0
 	for _, e := range skipOther {
 		if e.Score > best {
 			best = e.Score
 		}
 	}
-	if floor <= 0 {
-		return true
-	}
-	return best >= floor || (fallback > 0 && best >= fallback)
+	return best >= floor
 }
 
 func capPerEgressLimit(entries []*cache.NodeCacheEntry, limit int) []*cache.NodeCacheEntry {
@@ -194,14 +199,21 @@ func capPerEgressLimit(entries []*cache.NodeCacheEntry, limit int) []*cache.Node
 		}
 		groups[k] = append(groups[k], e)
 	}
-	out := make([]*cache.NodeCacheEntry, 0, len(entries))
 	for _, k := range order {
-		g := groups[k]
-		rankPick(g)
-		if len(g) > limit {
-			g = g[:limit]
+		rankPick(groups[k])
+	}
+	// Round-robin the ranked groups instead of concatenating them (round 3
+	// finding 分发 N3): the caller truncates the combined list to the region
+	// quota, and a group sorted late used to lose every entry — including its
+	// region-best — while earlier groups spent the whole budget.
+	out := make([]*cache.NodeCacheEntry, 0, len(entries))
+	for round := 0; round < limit; round++ {
+		for _, k := range order {
+			g := groups[k]
+			if round < len(g) {
+				out = append(out, g[round])
+			}
 		}
-		out = append(out, g...)
 	}
 	return out
 }

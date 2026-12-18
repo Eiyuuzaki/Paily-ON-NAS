@@ -72,6 +72,11 @@ func (h *SearchHandler) NodeSearch(c *gin.Context) {
 		matched = nodes
 	} else {
 		for _, n := range nodes {
+			// A disconnected client must not keep the whole pool evaluated:
+			// check the request context between rows (audit M32 residual).
+			if c.Request.Context().Err() != nil {
+				return
+			}
 			lat := latencyMap[n.ID.String()]
 			if _, ok := latencyMap[n.ID.String()]; !ok {
 				lat = -1
@@ -154,6 +159,9 @@ func (h *SearchHandler) SourceSearch(c *gin.Context) {
 		matched = sources
 	} else {
 		for _, s := range sources {
+			if c.Request.Context().Err() != nil {
+				return
+			}
 			env := filter.SourceFilterEnv{
 				ID:         s.ID.String(),
 				Identifier: s.Identifier,
@@ -219,11 +227,13 @@ func (h *SearchHandler) SourceGetNodes(c *gin.Context, id openapi_types.UUID, pa
 	}
 
 	var nodes []model.Node
+	start, end := pageBounds(page, limit, int(total))
 	if err := h.db.WithContext(c.Request.Context()).
 		Joins("JOIN node_sources ON node_sources.node_id = nodes.id").
 		Where("node_sources.source_id = ?", sourceID).
 		Where("archived_at IS NULL").
-		Offset((page - 1) * limit).Limit(limit).
+		Order("nodes.created_at DESC, nodes.id DESC").
+		Offset(start).Limit(end - start).
 		Find(&nodes).Error; err != nil {
 		response.InternalError(c, "failed to query nodes")
 		return
