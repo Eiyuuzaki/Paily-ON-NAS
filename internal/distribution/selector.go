@@ -721,23 +721,53 @@ func sortRegionsByNamingOrder(regions []string) {
 	})
 }
 
-// computeQuotas distributes targetCount proportionally across regions.
-// The last region absorbs rounding excess so the total equals targetCount.
+// computeQuotas distributes targetCount proportionally across regions using
+// largest-remainder (Hamilton) allocation. The old round-per-region with the
+// last region absorbing the residue overshot the target or handed the last
+// region a negative quota once regions grew past a handful (six equal regions
+// at target 4 assigned five before the last region even ran).
 func computeQuotas(regionMap map[string][]*cache.NodeCacheEntry, regions []string, targetCount int) map[string]int {
 	total := 0
 	for _, r := range regions {
 		total += len(regionMap[r])
 	}
 	quotas := make(map[string]int, len(regions))
-	assigned := 0
-	for i, r := range regions {
-		if i == len(regions)-1 {
-			quotas[r] = targetCount - assigned
-		} else {
-			q := int(math.Round(float64(targetCount) * float64(len(regionMap[r])) / float64(total)))
-			quotas[r] = q
-			assigned += q
+	if total == 0 || targetCount <= 0 {
+		return quotas
+	}
+	type share struct {
+		region string
+		base   int
+		rem    float64
+	}
+	shares := make([]share, 0, len(regions))
+	baseSum := 0
+	for _, r := range regions {
+		exact := float64(targetCount) * float64(len(regionMap[r])) / float64(total)
+		base := int(exact)
+		shares = append(shares, share{region: r, base: base, rem: exact - float64(base)})
+		baseSum += base
+	}
+	// Hand the leftover slots to the largest fractional remainders, ties broken
+	// by region name so repeated runs agree with each other.
+	sorted := make([]share, len(shares))
+	copy(sorted, shares)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].rem != sorted[j].rem {
+			return sorted[i].rem > sorted[j].rem
 		}
+		return sorted[i].region < sorted[j].region
+	})
+	left := targetCount - baseSum
+	for _, s := range sorted {
+		if left <= 0 {
+			continue
+		}
+		quotas[s.region]++
+		left--
+	}
+	for _, s := range shares {
+		quotas[s.region] += s.base
 	}
 	return quotas
 }

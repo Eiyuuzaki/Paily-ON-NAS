@@ -48,12 +48,21 @@ func isCFEntry(e *cache.NodeCacheEntry) bool {
 	return e.WorkerEntry || isCFNode(e.Raw)
 }
 
+// isPlaintext reports whether the node's wire protocol carries no encryption
+// on the hop the client dials. Judged per protocol: http/socks never encrypt;
+// ss/ssr/hysteria/tuic/anytls/ssh encrypt by construction (their raw configs
+// carry no tls field — flagging them here would strip every working node);
+// everything else (vless/vmess/trojan and unknowns) is plaintext exactly when
+// the raw config says tls=false.
 func isPlaintext(e *cache.NodeCacheEntry) bool {
-	p := e.Protocol
-	if p != "http" && p != "socks" && p != "socks5" {
+	switch e.Protocol {
+	case "http", "socks", "socks5":
+		return true
+	case "ss", "ssr", "hysteria", "hysteria2", "hy2", "tuic", "anytls", "ssh", "naive":
 		return false
+	default:
+		return !parseRaw(e.Raw).TLS
 	}
-	return !parseRaw(e.Raw).TLS
 }
 
 func isSkipCert(e *cache.NodeCacheEntry) bool {

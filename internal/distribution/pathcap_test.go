@@ -17,12 +17,16 @@ func pathEntry(t *testing.T, region, server string, port int) *cache.NodeCacheEn
 		"server": server,
 		"port":   port,
 		"uuid":   fmt.Sprintf("00000000-0000-0000-0000-%012d", port),
+		"tls":    true,
 	}
 	n, err := node.New(raw)
 	if err != nil {
 		t.Fatalf("node.New: %v", err)
 	}
-	return &cache.NodeCacheEntry{ProxyNode: n, Region: region, Server: server, Protocol: "vmess", Score: 0.5}
+	// Raw must carry the clash JSON: isPlaintext reads the TLS flag out of it,
+	// and an empty raw reads as a plaintext node.
+	b, _ := json.Marshal(n.ClashMap())
+	return &cache.NodeCacheEntry{ProxyNode: n, Raw: string(b), Region: region, Server: server, Protocol: "vmess", Score: 0.5}
 }
 
 // disableScoreFloor pins the third-party score floor off for the duration of a
@@ -149,6 +153,7 @@ func TestOtherScoreFloorLeavesCFAlone(t *testing.T) {
 			"port":       24000 + i,
 			"uuid":       fmt.Sprintf("00000000-0000-0000-0000-%012d", 24000+i),
 			"servername": "example.test",
+			"tls":        true,
 		}
 		n, err := node.New(raw)
 		if err != nil {
@@ -269,7 +274,7 @@ func bucketEntry(t *testing.T, name, server string, skipCert bool, score float64
 	t.Helper()
 	raw := map[string]any{
 		"name": name, "type": "vmess", "server": server, "port": 443,
-		"uuid": "00000000-0000-0000-0000-000000000001",
+		"uuid": "00000000-0000-0000-0000-000000000001", "tls": true,
 	}
 	if skipCert {
 		raw["skip-cert-verify"] = true
