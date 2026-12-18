@@ -20,7 +20,6 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/entryip"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/naming"
 	"github.com/google/uuid"
-	"github.com/rs/zerolog/log"
 )
 
 type regionProbeRow struct {
@@ -28,13 +27,33 @@ type regionProbeRow struct {
 	RawServer string
 }
 
+type regionObservation struct {
+	region, source string
+}
+
 type pathRegion struct {
 	region, source string
 	conflict       bool
 }
 
-func groupRegionObservations(probes []regionProbeRow, regions, sources map[uuid.UUID]string) map[string]pathRegion {
-	grouped := make(map[string]pathRegion, len(probes))
+// groupedRegions carries one verdict per raw server plus every node's own
+// observation. A conflicted group (observations disagree on the region) still
+// writes each measured node's own verdict individually — what it skips is only
+// the sibling propagation, which has no honest value to spread.
+type groupedRegions struct {
+	byServer map[string]pathRegion
+	measured map[uuid.UUID]regionObservation
+}
+
+func groupRegionObservations(probes []regionProbeRow, regions, sources map[uuid.UUID]string) groupedRegions {
+	out := groupedRegions{
+		byServer: make(map[string]pathRegion, len(probes)),
+		measured: make(map[uuid.UUID]regionObservation, len(probes)),
+	}
+	type candidate struct {
+		region, source string
+	}
+	byServerCands := make(map[string][]candidate, len(probes))
 	for _, p := range probes {
 		region := regions[p.ID]
 		if p.RawServer == "" || region == "" {
@@ -44,17 +63,30 @@ func groupRegionObservations(probes []regionProbeRow, regions, sources map[uuid.
 		if source == "" {
 			source = "unknown"
 		}
-		previous, ok := grouped[p.RawServer]
-		if !ok {
-			grouped[p.RawServer] = pathRegion{region: region, source: source}
-			continue
-		}
-		if previous.region != region || previous.source != source {
-			previous.conflict = true
-			grouped[p.RawServer] = previous
-		}
+		out.measured[p.ID] = regionObservation{region: region, source: source}
+		byServerCands[p.RawServer] = append(byServerCands[p.RawServer], candidate{region: region, source: source})
 	}
-	return grouped
+	for server, cands := range byServerCands {
+		// The verdict is the strongest-rank observation. The same region from a
+		// weaker source is agreement, not conflict — the verdict keeps the
+		// strongest evidence's source label (round 2 finding N1).
+		winner := cands[0]
+		conflict := false
+		for _, c := range cands[1:] {
+			if c.region != winner.region {
+				conflict = true
+				if regionSourceRank(c.source) > regionSourceRank(winner.source) {
+					winner = c
+				}
+				continue
+			}
+			if regionSourceRank(c.source) > regionSourceRank(winner.source) {
+				winner.source = c.source
+			}
+		}
+		out.byServer[server] = pathRegion{region: winner.region, source: winner.source, conflict: conflict}
+	}
+	return out
 }
 
 // regionSourceRank orders exit-region evidence by how directly it observes the
@@ -112,7 +144,7 @@ SELECT n.id,
        coalesce(n.raw::jsonb->>'servername', n.raw::jsonb->>'sni', '') AS sni,
        coalesce(e.colo,'') AS colo
 FROM nodes n
-LEFT JOIN entry_ips e ON e.ip = n.server
+LEFT JOIN entry_ips e ON e.ip = COALESCE(n.raw::jsonb->>'server', n.server)
 WHERE n.id IN ?`, ids).Scan(&rows).Error; err != nil {
 		return err
 	}
@@ -258,43 +290,77 @@ func (h *Handler) applyRegionUpdates(ctx context.Context, regionUpdates map[uuid
 	if len(regionUpdates) == 0 {
 		return nil
 	}
-	// Propagate: join each measured (node -> region) to all alive nodes whose
-	// RAW dial target (raw.server) matches the measured node's raw server.
-	// The server COLUMN is a rotation label that may diverge from the raw
-	// dial target (2026-11-15: 1053 nodes with column != raw.server) — the
-	// checker dials raw, so exit geo follows raw, and grouping by column
-	// painted JP-named nodes with US verdicts from unrelated US-v6 nodes.
 	ids := make([]uuid.UUID, 0, len(regionUpdates))
 	for id := range regionUpdates {
 		ids = append(ids, id)
 	}
-	var probes []regionProbeRow
+	// The SNI rides along because evidence-strength corrections need it: an
+	// entry_colo label on a node whose SNI names none of our Workers predates
+	// the tightened gate and must not block a native correction.
+	var probes []struct {
+		ID        uuid.UUID
+		RawServer string
+		SNI       string
+	}
 	if err := h.db.WithContext(ctx).Model(&model.Node{}).
-		Select("id, COALESCE(raw::jsonb->>'server', server) AS raw_server").
+		Select(`id, COALESCE(raw::jsonb->>'server', server) AS raw_server,
+		        coalesce(nullif(raw::jsonb->>'servername',''), nullif(raw::jsonb->>'sni',''), '') AS sni`).
 		Where("id IN ?", ids).Scan(&probes).Error; err != nil {
 		return err
 	}
-	// Drop updates that would weaken the evidence already on the row.
+	// Drop updates that would weaken the evidence already on the row. A stored
+	// entry_colo on a non-Worker SNI is stale bookkeeping from before the
+	// tightened gate (round 2 finding N4): its rank is zero, so a native
+	// measurement corrects it instead of being refused.
+	sniByID := make(map[uuid.UUID]string, len(probes))
+	for _, p := range probes {
+		sniByID[p.ID] = p.SNI
+	}
 	currentSources, err := h.loadCurrentRegionSources(ctx, ids)
 	if err != nil {
 		return err
 	}
 	for id, next := range regionSources {
-		if current, ok := currentSources[id]; ok && !shouldReplaceRegion(current, next) {
+		current, ok := currentSources[id]
+		if !ok {
+			continue
+		}
+		currentRank := regionSourceRank(current)
+		if current == "entry_colo" && !naming.IsCFWorkerHost(sniByID[id]) {
+			currentRank = 0
+		}
+		if currentRank > regionSourceRank(next) {
 			delete(regionUpdates, id)
 			delete(regionSources, id)
 		}
 	}
-	byRawServer := groupRegionObservations(probes, regionUpdates, regionSources)
-	for rawServer, value := range byRawServer {
-		if value.conflict {
-			log.Warn().Str("raw_server", rawServer).Msg("checker: conflicting region observations; skip sibling propagation")
+	grouped := groupRegionObservations(probesAsRows(probes), regionUpdates, regionSources)
+
+	// 1. Every measured node gets its own verdict, conflicted groups included.
+	//    Skipping the write here is what kept revived nodes region-less (round 2
+	//    finding N1): the node's own observation outranks whatever the group
+	//    disagreed about.
+	for id := range grouped.measured {
+		next, has := regionUpdates[id]
+		if !has {
+			continue // refused by the evidence-rank pre-filter above
+		}
+		source := regionSources[id]
+		if err := h.db.WithContext(ctx).Exec(`
+			UPDATE nodes SET region = ?, region_source = ?, updated_at = NOW()
+			WHERE id = ? AND (region IS DISTINCT FROM ? OR region_source IS DISTINCT FROM ?)`,
+			next, source, id, next, source).Error; err != nil {
+			return err
+		}
+	}
+
+	// 2. Sibling propagation runs only for groups whose observations AGREE on
+	//    the region. Conflicted groups have no honest verdict to spread: their
+	//    measured nodes were written individually above.
+	for rawServer, value := range grouped.byServer {
+		if value.conflict || value.region == "" {
 			continue
 		}
-		// No alive = true guard here: this now runs after the alive decision, so
-		// every node in the round already carries its verdict, and gating again
-		// would only drop the region of a node this same round just revived.
-		//
 		// entry_colo must not be inherited by a sibling that does not itself dial a
 		// Cloudflare-hosted Worker. The colo was measured where a Worker terminated
 		// the request, and only there does edge == exit; a sibling whose SNI is an
@@ -307,11 +373,17 @@ func (h *Handler) applyRegionUpdates(ctx context.Context, regionUpdates map[uuid
 		// Asking once per server ("does any sibling dial a Worker?") passed the
 		// plain-domain sibling through whenever it shared the IP with a Worker
 		// node, which is exactly the 2026-12-05 layout above.
+		//
+		// The evidence-rank condition (round 2 finding N2) stops a weaker
+		// observation from downgrading a sibling that already holds stronger
+		// evidence — native_egress must not erase a Worker sibling's entry_colo.
 		query := `
 			UPDATE nodes SET region = ?, region_source = ?, updated_at = NOW()
 			WHERE archived_at IS NULL
-			  AND COALESCE(raw::jsonb->>'server', server) = ?`
-		args := []any{value.region, value.source, rawServer}
+			  AND COALESCE(raw::jsonb->>'server', server) = ?
+			  AND CASE region_source WHEN 'entry_colo' THEN 4 WHEN 'native_egress' THEN 3
+			      WHEN 'legacy_egress' THEN 1 ELSE 0 END <= ?`
+		args := []any{value.region, value.source, rawServer, regionSourceRank(value.source)}
 		if value.source == "entry_colo" {
 			siblings, err := h.siblingSNIs(ctx, rawServer)
 			if err != nil {
@@ -336,4 +408,18 @@ func (h *Handler) applyRegionUpdates(ctx context.Context, regionUpdates map[uuid
 		}
 	}
 	return nil
+}
+
+// probesAsRows adapts the enriched probe rows to the shape the observation
+// grouping expects.
+func probesAsRows(probes []struct {
+	ID        uuid.UUID
+	RawServer string
+	SNI       string
+}) []regionProbeRow {
+	rows := make([]regionProbeRow, 0, len(probes))
+	for _, p := range probes {
+		rows = append(rows, regionProbeRow{ID: p.ID, RawServer: p.RawServer})
+	}
+	return rows
 }

@@ -9,9 +9,12 @@ func TestGroupRegionObservationsUsesCurrentRegionAndSource(t *testing.T) {
 	id := uuid.New()
 	rows := []regionProbeRow{{ID: id, RawServer: "worker.example"}}
 	got := groupRegionObservations(rows, map[uuid.UUID]string{id: "HK"}, map[uuid.UUID]string{id: "native_egress"})
-	v := got["worker.example"]
+	v := got.byServer["worker.example"]
 	if v.region != "HK" || v.source != "native_egress" || v.conflict {
 		t.Fatalf("unexpected observation: %+v", v)
+	}
+	if got.measured[id].region != "HK" || got.measured[id].source != "native_egress" {
+		t.Fatalf("measured observation missing: %+v", got.measured[id])
 	}
 }
 
@@ -19,8 +22,27 @@ func TestGroupRegionObservationsMarksConflictingSiblingEvidence(t *testing.T) {
 	a, b := uuid.New(), uuid.New()
 	rows := []regionProbeRow{{ID: a, RawServer: "worker.example"}, {ID: b, RawServer: "worker.example"}}
 	got := groupRegionObservations(rows, map[uuid.UUID]string{a: "HK", b: "US"}, map[uuid.UUID]string{a: "native_egress", b: "native_egress"})
-	if !got["worker.example"].conflict {
-		t.Fatalf("expected conflicting path evidence, got %+v", got["worker.example"])
+	if !got.byServer["worker.example"].conflict {
+		t.Fatalf("expected conflicting path evidence, got %+v", got.byServer["worker.example"])
+	}
+	// A conflicted group still carries each node's own observation: the measured
+	// writes happen individually, only sibling propagation is skipped.
+	if got.measured[a].region != "HK" || got.measured[b].region != "US" {
+		t.Fatalf("measured observations missing under conflict: %+v", got.measured)
+	}
+}
+
+// The same region observed through different evidence kinds is agreement, not
+// conflict: the group verdict keeps the strongest evidence's source label
+// (round 2 finding N1).
+func TestGroupRegionObservationsResolvesSameRegionByRank(t *testing.T) {
+	a, b := uuid.New(), uuid.New()
+	rows := []regionProbeRow{{ID: a, RawServer: "worker.example"}, {ID: b, RawServer: "worker.example"}}
+	got := groupRegionObservations(rows, map[uuid.UUID]string{a: "HK", b: "HK"},
+		map[uuid.UUID]string{a: "native_egress", b: "entry_colo"})
+	v := got.byServer["worker.example"]
+	if v.conflict || v.region != "HK" || v.source != "entry_colo" {
+		t.Fatalf("same-region observations must resolve by rank, got %+v", v)
 	}
 }
 
@@ -72,7 +94,7 @@ func TestGroupRegionObservationsDefaultsMissingSourceToUnknown(t *testing.T) {
 	id := uuid.New()
 	rows := []regionProbeRow{{ID: id, RawServer: "worker.example"}}
 	got := groupRegionObservations(rows, map[uuid.UUID]string{id: "US"}, nil)
-	if got["worker.example"].source != "unknown" {
-		t.Fatalf("want unknown source, got %+v", got["worker.example"])
+	if got.byServer["worker.example"].source != "unknown" {
+		t.Fatalf("want unknown source, got %+v", got.byServer["worker.example"])
 	}
 }
