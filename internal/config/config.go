@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
@@ -105,8 +106,15 @@ func Load(cfgFile string) (*Config, error) {
 	v.SetDefault("auth.subscribe_require_token", false)
 
 	if err := v.ReadInConfig(); err != nil {
-		// A missing config file is only fatal when the path was specified
-		// explicitly; otherwise fall back to defaults + env vars.
+		// A config file that does not EXIST is only fatal when the path was
+		// specified explicitly; otherwise fall back to defaults + env vars. A
+		// file that exists but fails to parse or read must stop startup either
+		// way: silently continuing could point the service at the wrong
+		// database.
+		var nf viper.ConfigFileNotFoundError
+		if !errors.As(err, &nf) {
+			return nil, fmt.Errorf("config: %w", err)
+		}
 		if cfgFile != "" {
 			return nil, fmt.Errorf("config: read %q: %w", cfgFile, err)
 		}
