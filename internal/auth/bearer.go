@@ -77,6 +77,10 @@ func AdminOrServiceMiddleware(jwtSecret, serviceSecret string) gin.HandlerFunc {
 // that prefer to enforce it.
 func SubscribeTokenMiddleware(expected func() (string, error), requireToken bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
+		// The subscription URL carries the token in its query string; a browser
+		// that opens it (or any copy of it) must not leak the token via Referer
+		// on navigation the page might trigger.
+		c.Header("Referrer-Policy", "no-referrer")
 		exp, err := expected()
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "subscription settings unavailable"})
