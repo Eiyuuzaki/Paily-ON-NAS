@@ -200,21 +200,39 @@ func shouldPropagateToSiblings(source string, siblingDialsWorker bool) bool {
 }
 
 // siblingSNI is one unarchived node on a shared raw dial target, with the
-// hostname it presents in the TLS handshake.
+// hostname it presents in the TLS handshake and the evidence label its region
+// currently carries.
 type siblingSNI struct {
-	ID  uuid.UUID `gorm:"column:id"`
-	SNI string    `gorm:"column:sni"`
+	ID           uuid.UUID `gorm:"column:id"`
+	SNI          string    `gorm:"column:sni"`
+	RegionSource string    `gorm:"column:region_source"`
 }
 
-// siblingsEligible keeps the siblings that may inherit a region observed on
-// their raw server. Only entry_colo is conditional, and it is conditional per
-// sibling: the verdict describes the exit of a node only when that node itself
-// dials a Cloudflare-hosted Worker. Every other source is exit-measured and
-// reaches the whole server.
-func siblingsEligible(source string, rows []siblingSNI) []uuid.UUID {
+// siblingsForWrite keeps the siblings that may receive a region write of the
+// given source. Two gates apply per sibling:
+//
+//   - shouldPropagateToSiblings: entry_colo only reaches siblings that
+//     themselves dial a Worker of ours, and
+//   - the evidence rank of what the sibling already holds. A stored entry_colo
+//     on a sibling whose SNI names none of our Workers predates the tightened
+//     gate and ranks zero, so a native measurement can correct it (round 3
+//     finding C1') instead of the stale label blocking every correction until
+//     the sibling is measured itself.
+//
+// Both predicates live in Go on purpose: restating the Worker test in SQL
+// would let it drift from naming.IsCFWorkerHost.
+func siblingsForWrite(source string, rows []siblingSNI) []uuid.UUID {
+	writeRank := regionSourceRank(source)
 	keep := make([]uuid.UUID, 0, len(rows))
 	for _, r := range rows {
-		if shouldPropagateToSiblings(source, naming.IsCFWorkerHost(r.SNI)) {
+		if !shouldPropagateToSiblings(source, naming.IsCFWorkerHost(r.SNI)) {
+			continue
+		}
+		rank := regionSourceRank(r.RegionSource)
+		if r.RegionSource == "entry_colo" && !naming.IsCFWorkerHost(r.SNI) {
+			rank = 0
+		}
+		if rank <= writeRank {
 			keep = append(keep, r.ID)
 		}
 	}
@@ -231,7 +249,8 @@ func siblingsEligible(source string, rows []siblingSNI) []uuid.UUID {
 func (h *Handler) siblingSNIs(ctx context.Context, rawServer string) ([]siblingSNI, error) {
 	var rows []siblingSNI
 	err := h.db.WithContext(ctx).Model(&model.Node{}).
-		Select("id, COALESCE(raw::jsonb->>'servername', raw::jsonb->>'sni', '') AS sni").
+		Select(`id, COALESCE(raw::jsonb->>'servername', raw::jsonb->>'sni', '') AS sni,
+		        COALESCE(region_source, '') AS region_source`).
 		Where("archived_at IS NULL AND COALESCE(raw::jsonb->>'server', server) = ?", rawServer).
 		Scan(&rows).Error
 	return rows, err
@@ -364,47 +383,31 @@ func (h *Handler) applyRegionUpdates(ctx context.Context, regionUpdates map[uuid
 		if value.conflict || value.region == "" {
 			continue
 		}
-		// entry_colo must not be inherited by a sibling that does not itself dial a
-		// Cloudflare-hosted Worker. The colo was measured where a Worker terminated
-		// the request, and only there does edge == exit; a sibling whose SNI is an
-		// ordinary domain forwards on and exits elsewhere (2026-12-05:
-		// Altare-SG-NRT-XHTTP inherited JP from CF-TG3-NRT-07 while its real egress
-		// was 172.241.7.161 / colo SIN). Such a sibling keeps whatever
-		// native_egress measured for it.
-		// The gate is per sibling, not per server: the UPDATE below is limited to
-		// the siblings that pass shouldPropagateToSiblings for their OWN SNI.
-		// Asking once per server ("does any sibling dial a Worker?") passed the
-		// plain-domain sibling through whenever it shared the IP with a Worker
-		// node, which is exactly the 2026-12-05 layout above.
-		//
-		// The evidence-rank condition (round 2 finding N2) stops a weaker
-		// observation from downgrading a sibling that already holds stronger
-		// evidence — native_egress must not erase a Worker sibling's entry_colo.
+		// Per-sibling eligibility is computed in Go for EVERY write: the
+		// entry_colo sibling gate (2026-12-05 Altare layout) and the evidence-
+		// rank guard (round 2 finding N2) both need the sibling's own SNI and
+		// stored label, and the Worker predicate must not be restated in SQL.
+		// The UPDATE is limited to the sibling IDs that pass both gates, so a
+		// stale entry_colo on a non-Worker sibling no longer blocks a native
+		// correction (round 3 finding C1').
+		siblings, err := h.siblingSNIs(ctx, rawServer)
+		if err != nil {
+			return err
+		}
+		keep := siblingsForWrite(value.source, siblings)
+		if len(keep) == 0 {
+			continue
+		}
 		query := `
 			UPDATE nodes SET region = ?, region_source = ?, updated_at = NOW()
 			WHERE archived_at IS NULL
 			  AND COALESCE(raw::jsonb->>'server', server) = ?
-			  AND CASE region_source WHEN 'entry_colo' THEN 4 WHEN 'native_egress' THEN 3
-			      WHEN 'legacy_egress' THEN 1 ELSE 0 END <= ?`
-		args := []any{value.region, value.source, rawServer, regionSourceRank(value.source)}
-		if value.source == "entry_colo" {
-			siblings, err := h.siblingSNIs(ctx, rawServer)
-			if err != nil {
-				return err
-			}
-			keep := siblingsEligible(value.source, siblings)
-			if len(keep) == 0 {
-				continue
-			}
-			// GORM's Exec does not expand a slice into an IN list; build the
-			// placeholders explicitly (the trap gateAICapabilities documents).
-			query += ` AND id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(keep)), ",") + `)`
-			for _, id := range keep {
-				args = append(args, id)
-			}
-		}
-		query += `
+			  AND id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(keep)), ",") + `)
 			  AND (region IS DISTINCT FROM ? OR region_source IS DISTINCT FROM ?)`
+		args := []any{value.region, value.source, rawServer}
+		for _, id := range keep {
+			args = append(args, id)
+		}
 		args = append(args, value.region, value.source)
 		if err := h.db.WithContext(ctx).Exec(query, args...).Error; err != nil {
 			return err
