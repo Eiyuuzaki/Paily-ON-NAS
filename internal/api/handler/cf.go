@@ -749,6 +749,7 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 	if err != nil {
 		return nil, fmt.Errorf("call CF accounts API: %w", err)
 	}
+	defer resp.Body.Close()
 	var accts struct {
 		Result []struct {
 			ID string `json:"id"`

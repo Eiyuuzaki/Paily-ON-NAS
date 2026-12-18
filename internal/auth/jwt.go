@@ -61,7 +61,10 @@ func ParseRefreshToken(secret, tokenStr string) error {
 func parseToken(secret, tokenStr string, expected tokenType) error {
 	c := &claims{}
 	tok, err := jwt.ParseWithClaims(tokenStr, c, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+		// Tokens are minted with HS256 only; accepting any HMAC member would
+		// let a header claim HS384/512 and bypass nothing today, but pinning
+		// the algorithm keeps parse and mint in lockstep.
+		if t.Method != jwt.SigningMethodHS256 {
 			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 		}
 		return []byte(secret), nil
