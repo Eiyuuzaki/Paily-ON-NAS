@@ -207,66 +207,54 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 		// Cold start or a zero-delta poll: nothing to persist, and advancing the
 		// baselines loses nothing. Saving them here is what lets a freshly
 		// restarted core ever begin counting — skipping the save (the round-2
-		// regression) left every poll reading first sightings forever.
+		// regression) left every poll reading first sightings forever. A
+		// successful empty sample also clears the previous cycle's rows, so the
+		// panel stops showing traffic that is no longer flowing (audit M39); a
+		// FAILED fetch returns before this point and keeps the old snapshot.
 		log.Debug().Msg("traffic reporter: no traffic to store")
+		if err := r.db.WithContext(ctx).Where("1 = 1").Delete(&model.SourceTrafficStat{}).Error; err != nil {
+			log.Warn().Err(err).Msg("traffic reporter: failed to clear stale stats")
+		}
 		r.lastCounters = next
 		return
 	}
 
-	// Store stats (replace old records for this cycle).
+	// Snapshot rebuild per full cycle (audit M39): one transaction replaces the
+	// whole table, so a source that went quiet this cycle stops showing stale
+	// bytes. All-or-nothing on purpose — a failed rebuild persists nothing and
+	// every old baseline is kept, so the next poll re-counts the same deltas.
+	//
+	// This snapshot is intentionally separate from source_traffic_daily: the
+	// latter is the airport subscription-userinfo ledger, while this is
+	// mihomo bytes through this host. Mixing them would double-count.
 	now := time.Now()
-	stored := make(map[uuid.UUID]struct{}, len(trafficBySource))
-	for sid, stats := range trafficBySource {
-		stats.RecordedAt = now
-
-		// This snapshot is intentionally separate from source_traffic_daily: the
-		// latter is the airport subscription-userinfo ledger, while this is
-		// mihomo bytes through this host. Mixing them would double-count.
-
-		// 覆写快照。Delete and Create go together: done separately, a failed
-		// Create left the source with no row at all until the next poll.
-		if err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			if err := tx.Where("source_id = ?", sid).
-				Delete(&model.SourceTrafficStat{}).Error; err != nil {
+	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("1 = 1").Delete(&model.SourceTrafficStat{}).Error; err != nil {
+			return err
+		}
+		for _, stats := range trafficBySource {
+			stats.RecordedAt = now
+			if err := tx.Create(stats).Error; err != nil {
 				return err
 			}
-			return tx.Create(stats).Error
-		}); err != nil {
-			log.Warn().Err(err).Str("source_id", sid.String()).Msg("traffic reporter: failed to store stat")
-			continue
 		}
-		stored[sid] = struct{}{}
-
-		// Do not write source_traffic_daily here. If measured-traffic history is
-		// needed later, it needs a separate ledger with a distinct meaning.
+		return nil
+	})
+	if err != nil {
+		log.Warn().Err(err).Msg("traffic reporter: snapshot rebuild failed; baselines kept")
+		return
 	}
 
-	// Advance each baseline only for bytes that were actually persisted. A
-	// source whose store failed keeps its old baseline, so the next poll
-	// re-counts the same delta instead of losing the failed cycle's bytes
-	// (traffic C1). A proxy that vanished from this poll keeps its baseline
-	// for one generation, so its pending bytes survive a single missing sample
-	// and are counted when it returns.
+	// Advance the baselines for every sampled proxy; a proxy that vanished from
+	// this poll keeps its baseline for one generation, so its pending bytes
+	// survive a single missing sample and are counted when it returns (audit
+	// R1's companion fix).
 	newLast := make(map[string][2]int64, len(r.lastCounters)+len(next))
 	for key, old := range r.lastCounters {
 		newLast[key] = old
 	}
 	for key, candidate := range next {
-		keepOld := false
-		if nodeID, ok := nodeMap[key]; ok {
-			if srcs, attributed := sourceByNode[nodeID]; attributed && len(srcs) > 0 {
-				if _, done := stored[srcs[0]]; !done {
-					if _, existed := r.lastCounters[key]; existed {
-						keepOld = true
-					}
-				}
-			}
-		}
-		if keepOld {
-			newLast[key] = r.lastCounters[key]
-		} else {
-			newLast[key] = candidate
-		}
+		newLast[key] = candidate
 	}
 	r.lastCounters = newLast
 
