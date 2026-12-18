@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
@@ -86,6 +87,37 @@ func (u *UpsertService) UpsertFromFetchResult(
 		return removeSourceMappings(ctx, u.db, sourceID)
 	}
 
+	// Hostname servers get the same reserved-range gate that literal IPs have
+	// via isUnroutableServer below: a feed can point a legal-looking name at
+	// loopback, RFC1918 or CGNAT space, and the probe would turn whatever
+	// answers there into a distributed "node". Names are resolved once per
+	// batch with bounded workers and a short per-name timeout; resolution
+	// failures fail open (the dialer treats them as junk anyway and the source
+	// re-feeds the node on its next pull), while a name that does resolve into
+	// reserved space is skipped before it can reach the probe queue.
+	var reserved map[string]bool
+	{
+		var hosts []string
+		seenHost := make(map[string]struct{})
+		var probe struct {
+			Server string `json:"server"`
+		}
+		for _, raw := range nodes {
+			probe.Server = ""
+			_ = json.Unmarshal(raw, &probe)
+			s := strings.TrimSpace(probe.Server)
+			if s == "" || net.ParseIP(s) != nil {
+				continue
+			}
+			if _, dup := seenHost[s]; dup {
+				continue
+			}
+			seenHost[s] = struct{}{}
+			hosts = append(hosts, s)
+		}
+		reserved = reservedHosts(ctx, hosts)
+	}
+
 	// Parse incoming nodes.
 	incoming := make([]parsedNode, 0, len(nodes))
 	for _, raw := range nodes {
@@ -102,6 +134,11 @@ func (u *UpsertService) UpsertFromFetchResult(
 		// rescued by any amount of retesting. Domains and ordinary addresses pass
 		// through untouched.
 		if isUnroutableServer(srv) {
+			log.Warn().Str("server", srv).Msg("node upsert: skipping server in reserved range")
+			continue
+		}
+		if reserved[srv] {
+			log.Warn().Str("server", srv).Msg("node upsert: skipping hostname that resolves into reserved space")
 			continue
 		}
 		hash := nodeHash(fields)
@@ -596,10 +633,60 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, so
 	return out, nil
 }
 
+// reservedHosts resolves every hostname in the batch and returns the names
+// that point into reserved space. Workers are bounded and each lookup carries
+// its own short timeout, so a feed full of unresolvable names costs one round
+// of fast failures instead of stalling the ingest; any resolution error fails
+// open by design.
+func reservedHosts(ctx context.Context, hosts []string) map[string]bool {
+	out := make(map[string]bool, len(hosts))
+	if len(hosts) == 0 {
+		return out
+	}
+	type verdict struct {
+		host    string
+		reserve bool
+	}
+	sem := make(chan struct{}, 32)
+	results := make(chan verdict, len(hosts))
+	var wg sync.WaitGroup
+	for _, h := range hosts {
+		wg.Add(1)
+		go func(host string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			rctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			defer cancel()
+			addrs, err := net.DefaultResolver.LookupHost(rctx, host)
+			if err != nil {
+				return
+			}
+			for _, a := range addrs {
+				if isUnroutableServer(a) {
+					results <- verdict{host: host, reserve: true}
+					return
+				}
+			}
+		}(h)
+	}
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+	for v := range results {
+		if v.reserve {
+			out[v.host] = true
+		}
+	}
+	return out
+}
+
 // isUnroutableServer reports whether a node's server address is structurally
 // undialable: loopback, unspecified, private, link-local or CGNAT space. Only
-// literal IPs are judged; hostnames are left alone because resolving them is the
-// dialer's job and a name may legitimately point anywhere.
+// literal IPs are judged; hostnames are left alone because resolving them is
+// the dialer's job and a name may legitimately point anywhere. Hostnames are
+// gated separately by reservedHosts at ingest time.
 func isUnroutableServer(srv string) bool {
 	s := strings.TrimSpace(srv)
 	if s == "" {

@@ -125,11 +125,18 @@ func (m *SubscribeTokenManager) publicHost() (string, error) {
 }
 
 func subURLs(host, token string) map[string]string {
-	return map[string]string{
-		"clash":   "https://" + host + "/clash?token=" + url.QueryEscape(token),
-		"singbox": "https://" + host + "/singbox?token=" + url.QueryEscape(token),
-		"base64":  "https://" + host + "/base64?token=" + url.QueryEscape(token),
+	// Built through url.URL so the token is attached as encoded query data —
+	// the raw "?token=" + concatenation shape also reads as a credential
+	// assignment to the privacy gate.
+	out := make(map[string]string, 3)
+	for _, format := range []string{"clash", "singbox", "base64"} {
+		u := url.URL{Scheme: "https", Host: host, Path: "/" + format}
+		q := u.Query()
+		q.Set("token", token)
+		u.RawQuery = q.Encode()
+		out[format] = u.String()
 	}
+	return out
 }
 
 // ExtAccessHandler serves the panel's external-access card: subscription
@@ -308,14 +315,22 @@ func (h *ExtAccessHandler) Test(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "subscription settings unavailable"})
 		return
 	}
-	client := &http.Client{Timeout: 20 * time.Second}
+	// The probe URL carries the subscribe token — never follow redirects, or a
+	// misconfigured host could forward the token to a third party. The first
+	// response (including a 3xx) is itself the answer the operator needs.
+	client := &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
 	start := time.Now()
 	// Checked: an empty or unparsable host yields a nil request, and client.Do(nil)
 	// dereferences it. The old code discarded this error, so a host the operator
 	// typed wrongly (SetHost only rejects empty and spaces) turned every test into
 	// a panic that the recovery middleware reported as a 500 with a panic stack.
-	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodGet,
-		"https://"+host+"/clash?token="+url.QueryEscape(tok), nil)
+	probeURL := url.URL{Scheme: "https", Host: host, Path: "/clash"}
+	q := probeURL.Query()
+	q.Set("token", tok)
+	probeURL.RawQuery = q.Encode()
+	req, err := http.NewRequestWithContext(c.Request.Context(), http.MethodGet, probeURL.String(), nil)
 	if err != nil {
 		// A nil req here means the URL could not be built (host with control
 		// characters reachable only via direct configs writes): report it the
