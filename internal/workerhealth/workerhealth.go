@@ -156,10 +156,11 @@ type Aggregates struct {
 //     half_open — or to reach open even once the aliases were fixed.
 func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 	type cfRow struct {
-		SNI  string   `gorm:"column:sni"`
-		N    int      `gorm:"column:n"`
-		Ents int      `gorm:"column:ents"`
-		Med  *float64 `gorm:"column:med"`
+		SNI   string   `gorm:"column:sni"`
+		N     int      `gorm:"column:n"`
+		Valid int      `gorm:"column:valid"`
+		Ents  int      `gorm:"column:ents"`
+		Med   *float64 `gorm:"column:med"`
 	}
 	var cfs []cfRow
 	// Scope: the cohort must be "served by a backend the project operates", not
@@ -177,19 +178,21 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 	// "self-built" resolves exactly as distribution.originPrefixResolver does it:
 	// a source whose origin is self-built, or the CF apex subscription. The
 	// breaker and the [自建] label must never disagree about who a Worker serves.
-	q1 := "WITH dc AS (SELECT node_id, avg_latency_ms, jitter_ms FROM node_deep_checks WHERE check_run_id = ? AND source = 'direct'), nd AS (SELECT n.id, n.server, coalesce(nullif(n.raw::jsonb->>'servername',''),'') AS sni, bool_or(s.origin = 'self-built' OR s.identifier = 'cf-apex-sub') AS is_worker FROM nodes n JOIN dc x ON x.node_id = n.id LEFT JOIN node_sources ns ON ns.node_id = n.id LEFT JOIN sources s ON s.id = ns.source_id WHERE n.archived_at IS NULL GROUP BY n.id, n.server, (n.raw::jsonb->>'servername')) SELECT nd.sni AS sni, count(*) AS n, count(DISTINCT nd.server) AS ents, percentile_disc(0.5) WITHIN GROUP (ORDER BY CASE WHEN dc.avg_latency_ms > 0 THEN dc.avg_latency_ms + 2*dc.jitter_ms END) AS med FROM dc JOIN nd ON nd.id = dc.node_id WHERE nd.is_worker AND nd.sni <> '' AND (nd.server ~ '^[0-9]{1,3}([.][0-9]{1,3}){3}$' OR nd.server LIKE '%:%') GROUP BY nd.sni"
+	q1 := "WITH dc AS (SELECT node_id, avg_latency_ms, jitter_ms FROM node_deep_checks WHERE check_run_id = ? AND source = 'direct'), nd AS (SELECT n.id, n.server, coalesce(nullif(n.raw::jsonb->>'servername',''),'') AS sni, bool_or(s.origin = 'self-built' OR s.identifier = 'cf-apex-sub') AS is_worker FROM nodes n JOIN dc x ON x.node_id = n.id LEFT JOIN node_sources ns ON ns.node_id = n.id LEFT JOIN sources s ON s.id = ns.source_id WHERE n.archived_at IS NULL GROUP BY n.id, n.server, (n.raw::jsonb->>'servername')) SELECT nd.sni AS sni, count(*) AS n, count(CASE WHEN dc.avg_latency_ms > 0 THEN 1 END) AS valid, count(DISTINCT nd.server) AS ents, percentile_disc(0.5) WITHIN GROUP (ORDER BY CASE WHEN dc.avg_latency_ms > 0 THEN dc.avg_latency_ms + 2*dc.jitter_ms END) AS med FROM dc JOIN nd ON nd.id = dc.node_id WHERE nd.is_worker AND nd.sni <> '' AND (nd.server ~ '^[0-9]{1,3}([.][0-9]{1,3}){3}$' OR nd.server LIKE '%:%') GROUP BY nd.sni"
 	if err := db.WithContext(ctx).Raw(q1, runID).Scan(&cfs).Error; err != nil {
 		return fmt.Errorf("workerhealth: cf aggregate: %w", err)
 	}
 	var air struct {
-		N   int      `gorm:"column:n"`
-		Med *float64 `gorm:"column:med"`
+		N     int      `gorm:"column:n"`
+		Valid int      `gorm:"column:valid"`
+		Med   *float64 `gorm:"column:med"`
 	}
-	q2 := "WITH dc AS (SELECT node_id, avg_latency_ms, jitter_ms FROM node_deep_checks WHERE check_run_id = ? AND source = 'direct'), nd AS (SELECT n.id, bool_or(s.origin = 'self-built' OR s.identifier = 'cf-apex-sub') AS is_worker, bool_or(s.origin IN ('paid-airport','public-airport')) AS is_airport FROM nodes n JOIN dc x ON x.node_id = n.id LEFT JOIN node_sources ns ON ns.node_id = n.id LEFT JOIN sources s ON s.id = ns.source_id WHERE n.archived_at IS NULL GROUP BY n.id) SELECT count(*) AS n, percentile_disc(0.5) WITHIN GROUP (ORDER BY CASE WHEN dc.avg_latency_ms > 0 THEN dc.avg_latency_ms + 2*dc.jitter_ms END) AS med FROM dc JOIN nd ON nd.id = dc.node_id WHERE nd.is_airport AND NOT nd.is_worker"
+	q2 := "WITH dc AS (SELECT node_id, avg_latency_ms, jitter_ms FROM node_deep_checks WHERE check_run_id = ? AND source = 'direct'), nd AS (SELECT n.id, bool_or(s.origin = 'self-built' OR s.identifier = 'cf-apex-sub') AS is_worker, bool_or(s.origin IN ('paid-airport','public-airport')) AS is_airport FROM nodes n JOIN dc x ON x.node_id = n.id LEFT JOIN node_sources ns ON ns.node_id = n.id LEFT JOIN sources s ON s.id = ns.source_id WHERE n.archived_at IS NULL GROUP BY n.id) SELECT count(*) AS n, count(CASE WHEN dc.avg_latency_ms > 0 THEN 1 END) AS valid, percentile_disc(0.5) WITHIN GROUP (ORDER BY CASE WHEN dc.avg_latency_ms > 0 THEN dc.avg_latency_ms + 2*dc.jitter_ms END) AS med FROM dc JOIN nd ON nd.id = dc.node_id WHERE nd.is_airport AND NOT nd.is_worker"
 	if err := db.WithContext(ctx).Raw(q2, runID).Scan(&air).Error; err != nil {
 		return fmt.Errorf("workerhealth: airport aggregate: %w", err)
 	}
 	airMed, airN := 0, air.N
+	airValid := air.Valid
 	if air.Med != nil {
 		airMed = int(*air.Med)
 	}
@@ -202,7 +205,13 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 		if row.Med != nil {
 			cfMed = int(*row.Med)
 		}
-		kind := Classify(float64(cfMed), row.N, airMed, airN)
+		// The min-sample gates must count samples that actually measured a
+		// latency. N includes failed probes; when every CF sample failed, Med is
+		// nil, cfMed is 0 and the ratio would read 0 — a verdict of RoundGood
+		// that reopens the breaker and feeds dead Workers back into
+		// distribution. Valid counts the median's real contributors, so an
+		// all-failed cohort lands in RoundInconclusive instead.
+		kind := Classify(float64(cfMed), row.Valid, airMed, airValid)
 		var cur model.WorkerHealth
 		found := true
 		if err := db.WithContext(ctx).Where("worker_id = ?", row.SNI).First(&cur).Error; err != nil {
@@ -248,7 +257,7 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 		if err := db.WithContext(ctx).Save(&cur).Error; err != nil {
 			return fmt.Errorf("workerhealth: upsert %s: %w", row.SNI, err)
 		}
-		reason := fmt.Sprintf("cf_med=%dms air_med=%dms cf_n=%d air_n=%d kind=%s streak=%d ttl=%v", cfMed, airMed, row.N, airN, kind, nextIncon, dwellExpired)
+		reason := fmt.Sprintf("cf_med=%dms air_med=%dms cf_n=%d cf_valid=%d air_n=%d air_valid=%d kind=%s streak=%d ttl=%v", cfMed, airMed, row.N, row.Valid, airN, airValid, kind, nextIncon, dwellExpired)
 		if err := db.WithContext(ctx).Create(&model.WorkerHealthHistory{WorkerID: row.SNI, FromState: prevState, ToState: string(next), Reason: reason, CfN: row.N, CfMedEff: cfMed, AirN: airN, CreatedAt: now}).Error; err != nil {
 			return fmt.Errorf("workerhealth: record transition: %w", err)
 		}
