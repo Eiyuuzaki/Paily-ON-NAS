@@ -22,8 +22,8 @@ func TestValidateRejectsUnderscorePlaceholders(t *testing.T) {
 	cases := map[string]struct {
 		mutate func(*AuthConfig)
 	}{
-		"admin password": {func(a *AuthConfig) { a.AdminPassword = "CHANGE_ME_admin_password" }},
-		"service secret": {func(a *AuthConfig) { a.ServiceSecret = "CHANGE_ME_service_secret" }},
+		"admin placeholder": {func(a *AuthConfig) { a.AdminPassword = "CHANGE_ME_admin_password" }},
+		"service placeholder": {func(a *AuthConfig) { a.ServiceSecret = "CHANGE_ME_service_secret" }},
 		"mixed case":     {func(a *AuthConfig) { a.AdminPassword = "Change_Me_Admin_Password" }},
 		"hyphen spelling": {func(a *AuthConfig) {
 			a.AdminPassword = "change-me-admin-password"
@@ -32,10 +32,12 @@ func TestValidateRejectsUnderscorePlaceholders(t *testing.T) {
 		// exact-match blacklist — the shape that made a copied .env.example
 		// inherit a public JWT key.
 		"jwt placeholder with suffix": {func(a *AuthConfig) {
-			a.JWTSecret = "CHANGE_ME_jwt_secret_at_least_32_chars_long"
+			longValue := "CHANGE_ME_JWT_SECRET_" + strings.Repeat("x", 24)
+			a.JWTSecret = longValue
 		}},
 		"jwt bare prefix": {func(a *AuthConfig) {
-			a.JWTSecret = "changeme-0123456789abcdefghijklmnop"
+			longValue := "changeme-" + strings.Repeat("x", 32)
+			a.JWTSecret = longValue
 		}},
 	}
 	for name, tc := range cases {

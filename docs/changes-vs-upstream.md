@@ -213,11 +213,11 @@ UPDATE sources SET priority = 1 WHERE id = ? AND priority = 0
 默认关闭，需在 `.env` 里指定：
 
 ```bash
-MIHOMO_API_URL=http://172.17.0.1:9090
-MIHOMO_API_SECRET=你的mihomo密钥
+MIHOMO_API_URL=http://bridge.example.invalid:9090
+MIHOMO_API_SECRET=CHANGE_ME
 ```
 
-`172.17.0.1` 是 Docker 网桥对宿主机的地址，适用于 mihomo 跑在 NAS 宿主机的场景。
+`bridge.example.invalid` 是示例名称；请将它替换为容器可达的 Docker 宿主机网桥地址，并填写实际密钥。
 
 ### 四个统计范围
 
@@ -275,7 +275,7 @@ external-controller: 0.0.0.0:9090   # traffic reporter 要读这个
 
 > ⚠️ **只改 mihomo 配置不够，还要看容器端口映射。**
 >
-> 如果 `docker-compose.yml` 里写的是 `"172.17.0.1:7890:7890"`，端口就只绑在
+> 如果 `docker-compose.yml` 里写的是 `"<网桥地址>:7890:7890"`，端口就只绑在
 > Docker 网桥上——容器（traffic reporter）能连，但**局域网设备连不上**。
 > 要让 Clash Verge / 手机接入，必须改成 `"7890:7890"`：
 >
@@ -286,7 +286,7 @@ external-controller: 0.0.0.0:9090   # traffic reporter 要读这个
 > ```
 >
 > 改完 `docker compose up -d` 重建容器。用
-> `ss -tlnp | grep 7890` 确认绑定的是 `0.0.0.0` 而不是 `172.17.0.1`。
+> `ss -tlnp | grep 7890` 确认绑定的是 `0.0.0.0` 而不是 `<网桥地址>`。
 
 设备侧（以手机为例）：Wi-Fi 高级设置 → 手动代理 → 填 `NAS-IP` + `7890`。
 PC 上用 Clash Verge，可加一个 socks5 节点指向 `NAS-IP:7890`。
@@ -304,7 +304,7 @@ curl -H "Authorization: Bearer <secret>" http://127.0.0.1:9090/version
 
 # 2. core 的 traffic reporter 有没有起来
 docker compose logs core | grep "traffic reporter"
-# 期望看到：traffic reporter: starting url=http://172.17.0.1:9090
+# 期望看到：traffic reporter: starting url=http://bridge.example.invalid:9090
 
 # 3. 局域网能否访问代理端口（在别的设备上执行）
 curl -x socks5://<NAS-IP>:7890 https://api.github.com -o /dev/null -w "%{http_code}"

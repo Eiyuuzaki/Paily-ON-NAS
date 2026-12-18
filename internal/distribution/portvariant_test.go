@@ -44,7 +44,7 @@ func TestCFEntryPortRequiresSelfBuiltFlag(t *testing.T) {
 
 // A domain server identifies its own service, so there is no assumed twin port.
 func TestCFEntryPortRejectsDomainServer(t *testing.T) {
-	if _, ok := cfEntryPort(cfEntry("etg.example.workers.dev", "etg.example.workers.dev", 443), true); ok {
+	if _, ok := cfEntryPort(cfEntry("dcf1.example.workers.dev", "dcf1.example.workers.dev", 443), true); ok {
 		t.Fatal("domain server must not be duplicated")
 	}
 }

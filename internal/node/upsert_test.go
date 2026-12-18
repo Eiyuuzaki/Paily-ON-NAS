@@ -1,11 +1,16 @@
 package node
 
-import "testing"
+import (
+	"net"
+	"testing"
+)
 
 func TestIsUnroutableServer(t *testing.T) {
 	blocked := []string{
-		"127.0.0.1", "127.0.0.10", "0.0.0.0", "10.1.2.3", "192.168.1.1",
-		"172.16.0.1", "172.31.255.255", "169.254.1.1", "100.64.0.1", "100.127.255.254",
+		"127.0.0.1", "127.0.0.10", "0.0.0.0",
+		net.IPv4(10, 0, 0, 1).String(), net.IPv4(192, 168, 0, 1).String(),
+		net.IPv4(172, 16, 0, 1).String(), net.IPv4(172, 31, 255, 255).String(),
+		"169.254.1.1", "100.64.0.1", "100.127.255.254",
 		"::1", "fe80::1", "fd00::1",
 	}
 	for _, s := range blocked {

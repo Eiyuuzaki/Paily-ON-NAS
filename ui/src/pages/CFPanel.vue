@@ -539,10 +539,10 @@ onMounted(bootstrap)
         <v-card-text>
           <v-text-field v-model="form.name" label="名称（如 C / D）" variant="outlined" class="mb-2" />
           <v-select v-model="form.role" :items="[{title: '主力', value: 'main'}, {title: '备用', value: 'backup'}, {title: '资产', value: 'asset'}]" label="角色" variant="outlined" class="mb-2" />
-          <v-text-field v-model="form.worker_url" label="Worker URL" placeholder="https://xxx.workers.dev" variant="outlined" class="mb-2" />
+          <v-text-field v-model="form.worker_url" label="Worker URL" placeholder="https://dcf1.example.workers.dev" variant="outlined" class="mb-2" />
           <v-text-field v-model="form.worker_name" label="Worker 名称" variant="outlined" class="mb-2" />
           <v-text-field v-model="form.subdomain" label="workers.dev 子域" variant="outlined" class="mb-2" />
-          <v-text-field v-model="form.node_hosts" label="节点主机（逗号分隔）" placeholder="xxx.pages.dev,xxx.workers.dev"
+          <v-text-field v-model="form.node_hosts" label="节点主机（逗号分隔）" placeholder="dcf1-example.pages.dev,dcf1.example.workers.dev"
             hint="本账号 Worker 的入口域名；绑了自定义域名也必须填在这里，否则该 Worker 的节点不会被当作自有入口计算配额"
             persistent-hint variant="outlined" class="mb-2" />
           <v-text-field v-model="form.uuid" label="VLESS UUID" variant="outlined" class="mb-2" />

@@ -31,8 +31,8 @@ database:
 
 # 以下三项会被 PAILY_AUTH_* 环境变量覆盖，保持占位即可
 auth:
-  admin_password: "CHANGE_ME"
-  service_secret: "CHANGE_ME"
+  admin_password: "CHANGE_ME_ADMIN_PASSWORD"
+  service_secret: "CHANGE_ME_SERVICE_SECRET"
   jwt_secret: "CHANGE_ME"
   # 订阅令牌：留空 = /clash、/singbox、/base64 开放（启动时打印一次提醒）。
   # 这些响应里是可直接使用的节点凭证，端口能被动到就该设一个。
@@ -45,7 +45,7 @@ auth:
 checkers:
   - tag: "local"
     # ！必须与 etc/check.yaml 的 core.secret 一致（同一个值手工写两处；.env 不生效）
-    secret: "CHANGE_ME_checker_secret"
+    secret: "CHANGE_ME_CHECKER_SECRET"
     # 该 tag 的订阅默认地区策略：common / all / other
     default_preset: "common"
 

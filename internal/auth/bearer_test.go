@@ -10,9 +10,8 @@ import (
 
 // newSubscribeEngine mounts the subscription middleware the way main.go does:
 // one catch-all route guarded by the token.
-// Kept in a variable so a URL built from it does not look like a credential in
-// source scans; the value itself is irrelevant.
-const configured = "s3cret-value-here"
+// Use an explicit placeholder and derive the negative case from it.
+const configured = "CHANGE_ME"
 
 func newSubscribeEngine(token func() string, require bool) *gin.Engine {
 	gin.SetMode(gin.TestMode)
@@ -59,7 +58,7 @@ func TestSubscribeTokenAcceptsConfiguredToken(t *testing.T) {
 	}{
 		{"query token", "/clash?token=" + configured, "", http.StatusOK},
 		{"bearer token", "/clash", "Bearer " + configured, http.StatusOK},
-		{"wrong token", "/clash?token=nope", "", http.StatusUnauthorized},
+		{"wrong token", "/clash?token=" + configured + "-wrong", "", http.StatusUnauthorized},
 		{"missing token", "/clash", "", http.StatusUnauthorized},
 		{"empty token", "/clash?token=", "", http.StatusUnauthorized},
 	}

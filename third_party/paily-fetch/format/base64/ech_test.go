@@ -24,7 +24,7 @@ func TestGeneratePreservesExplicitECHInLinks(t *testing.T) {
 			{"reality", map[string]any{"ech": "+/8=", "reality-opts": map[string]any{"public-key": "fixture"}}, ""},
 		} {
 			t.Run(ptype+"/"+tc.name, func(t *testing.T) {
-				raw := map[string]any{"name": tc.name, "type": ptype, "server": "192.0.2.1", "port": 443, "uuid": "00000000-0000-0000-0000-000000000001", "password": "fixture", "tls": true}
+				raw := map[string]any{"name": tc.name, "type": ptype, "server": "192.0.2.1", "port": 443, "uuid": "00000000-0000-0000-0000-000000000001", "password": "CHANGE_ME", "tls": true}
 				for key, value := range tc.extra {
 					raw[key] = value
 				}

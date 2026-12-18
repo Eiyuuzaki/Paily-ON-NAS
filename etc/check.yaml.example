@@ -13,7 +13,7 @@ core:
   # 容器网络内的主服务地址
   url: "http://core:21380"
   # ！必须与 etc/core.yaml 的 checkers[].secret 一致
-  secret: "CHANGE_ME_checker_secret"
+  secret: "CHANGE_ME_CHECKER_SECRET"
 
 schedule:
   # 六字段 Cron：秒 分 时 日 月 周

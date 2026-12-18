@@ -32,7 +32,7 @@ func NodeHost(raw, server string) string {
 
 // MatchHost resolves which account serves host using the account-declared
 // NodeHosts lists. Matching is case-insensitive, on the whole host or on a
-// dot-separated suffix ("example.workers.dev" covers "a.example.workers.dev");
+// dot-separated suffix ("example.workers.dev" covers "dcf1.example.workers.dev");
 // the longest matching pattern wins. An address, an empty host, or a tie between
 // two different accounts yields false — attributing a node to the wrong owner is
 // worse than leaving it unattributed, because the quota filter drops an owner's

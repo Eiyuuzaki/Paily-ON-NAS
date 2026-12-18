@@ -39,8 +39,8 @@ func TestMatchHost(t *testing.T) {
 	a := fixtureUUID("000000000001")
 	b := fixtureUUID("000000000002")
 	accounts := []model.CFAccount{
-		{ID: a, NodeHosts: "one.pages.dev, .svc.example.workers.dev"},
-		{ID: b, NodeHosts: "two.pages.dev"},
+		{ID: a, NodeHosts: "example.pages.dev, .example.workers.dev"},
+		{ID: b, NodeHosts: "dcf1-example.pages.dev"},
 	}
 	cases := []struct {
 		name string
@@ -48,14 +48,14 @@ func TestMatchHost(t *testing.T) {
 		want uuid.UUID
 		ok   bool
 	}{
-		{"exact", "one.pages.dev", a, true},
-		{"case-insensitive", "ONE.Pages.Dev", a, true},
-		{"dot suffix", "x.svc.example.workers.dev", a, true},
-		{"other account", "two.pages.dev", b, true},
+		{"exact", "example.pages.dev", a, true},
+		{"case-insensitive", "ExAmPlE.Pages.Dev", a, true},
+		{"dot suffix", "dcf1.example.workers.dev", a, true},
+		{"other account", "dcf1-example.pages.dev", b, true},
 		{"unrelated", "elsewhere.example", uuid.Nil, false},
 		{"ip", "104.28.1.1", uuid.Nil, false},
 		{"empty", "", uuid.Nil, false},
-		{"suffix must be on a dot boundary", "notone.pages.dev.example", uuid.Nil, false},
+		{"suffix must be on a dot boundary", "example.pages.dev.example", uuid.Nil, false},
 	}
 	for _, c := range cases {
 		got, ok := MatchHost(c.host, accounts)

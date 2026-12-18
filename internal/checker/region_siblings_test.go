@@ -13,7 +13,7 @@ import (
 func TestSiblingsEligibleKeepsOnlyWorkerDiallersForEntryColo(t *testing.T) {
 	worker, plain := uuid.New(), uuid.New()
 	rows := []siblingSNI{
-		{ID: worker, SNI: "edge.pages.dev"},
+		{ID: worker, SNI: "example.pages.dev"},
 		{ID: plain, SNI: "relay.example.com"},
 	}
 
@@ -32,7 +32,7 @@ func TestSiblingsEligibleAgreesWithIsCFWorkerHost(t *testing.T) {
 	// workers.dev / notworkers.dev 是平台公共域名而非现役入口，保留它们才能测到
 	// 「裸平台域名」与「无点分隔的后缀」两条边界。
 	snis := []string{
-		"Team.Sub.Example.Workers.Dev", "  edge.example.pages.dev  ", "example.workers.dev",
+		"Example.DCF1.Example.Workers.Dev", "  dcf1-example.pages.dev  ", "example.workers.dev",
 		"workers.dev", "notworkers.dev", "notexample.dev",
 		"pages.dev.example.com", "",
 	}

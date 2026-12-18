@@ -3,8 +3,8 @@
 //
 // The reporter runs as a background goroutine started from main.go.
 // It requires:
-//   - MIHOMO_API_URL:   e.g. "http://172.17.0.1:9090"
-//   - MIHOMO_API_SECRET: e.g. "admin"
+//   - MIHOMO_API_URL:   e.g. "http://bridge.example.invalid:9090"
+//   - MIHOMO_API_SECRET: CHANGE_ME
 package traffic
 
 import (

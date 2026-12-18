@@ -19,11 +19,11 @@ func TestIsCFWorkerHost(t *testing.T) {
 		want bool
 	}{
 		{"pages project", "dcf1-example.pages.dev", true},
-		{"pages preview alias", "4de3650e.dcf1-example.pages.dev", true},
+		{"pages preview alias", "example.dcf1-example.pages.dev", true},
 		{"workers script", "dcf1.example.workers.dev", true},
-		{"uppercase is normalised", "DCF1.EXAMPLE.PAGES.DEV", true},
-		{"custom domain transit", "myapp-g9bt.go.altare.global", false},
-		{"cloudflare apex", "www.cloudflare.com", false},
+		{"uppercase is normalised", "DCF1-EXAMPLE.PAGES.DEV", true},
+		{"custom domain transit", "relay.example.invalid", false},
+		{"cloudflare apex", "www.example.com", false},
 		{"empty", "", false},
 		{"lookalike suffix", "evil-pages.dev.attacker.com", false},
 	}

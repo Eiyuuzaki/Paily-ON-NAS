@@ -4,7 +4,7 @@ info:
   version: "1.0.0"
   description: >
     Proxy node aggregation, filtering and distribution service.
-    Fetcher and Checker authenticate with Bearer service-secret.
+    Fetcher and Checker authenticate using the service credential (Bearer scheme).
     Admin endpoints accept either a Bearer JWT (obtained via /api/v1/auth/login)
     or the shared service-secret Bearer token.
 

@@ -27,7 +27,7 @@ func TestGeneratePreservesExplicitECH(t *testing.T) {
 		{"reality", map[string]any{"ech": "+/8=", "reality-opts": map[string]any{"public-key": "fixture"}}, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			raw := map[string]any{"name": tc.name, "type": "trojan", "server": "192.0.2.1", "port": 443, "password": "fixture", "tls": nil}
+			raw := map[string]any{"name": tc.name, "type": "trojan", "server": "192.0.2.1", "port": 443, "password": "CHANGE_ME", "tls": nil}
 			for key, value := range tc.extra {
 				raw[key] = value
 			}

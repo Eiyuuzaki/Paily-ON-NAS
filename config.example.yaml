@@ -37,17 +37,17 @@ database:
 auth:
   # 管理员密码，可使用明文或 bcrypt 哈希；请使用高强度随机值。
   # 环境变量：PAILY_AUTH_ADMIN_PASSWORD
-  admin_password: "change-me-admin-password"
+  admin_password: "CHANGE_ME_ADMIN_PASSWORD"
   # 服务间共享的 Bearer 密钥，供 Paily Fetch、Paily 测活后端和源提交器使用。
   # 环境变量：PAILY_AUTH_SERVICE_SECRET
-  service_secret: "change-me-service-secret"
+  service_secret: "CHANGE_ME_SERVICE_SECRET"
   # JWT 签名密钥，至少 32 字符。环境变量：PAILY_AUTH_JWT_SECRET
   jwt_secret: "CHANGE_ME"
 
 # 测活后端列表。每个 tag 使用独立且随机的密钥。
 checkers:
   - tag: "local"
-    secret: "change-me-checker-secret"
+    secret: "CHANGE_ME_CHECKER_SECRET"
     # 该 tag 的订阅未显式指定 preset 时使用的默认预设，可选 common、all、other。
     # 留空则回退到全局 default_preset。
     default_preset: "common"

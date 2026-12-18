@@ -44,8 +44,8 @@ external-controller: 0.0.0.0:9090</pre>
       </p>
 
       <h4 class="guide-h">1. 编辑 NAS 上的 <code>/mnt/data/paily/.env</code></h4>
-      <pre class="guide-code">MIHOMO_API_URL=http://172.17.0.1:9090
-MIHOMO_API_SECRET=你的mihomo密钥</pre>
+      <pre class="guide-code">MIHOMO_API_URL=http://bridge.example.invalid:9090
+MIHOMO_API_SECRET=CHANGE_ME</pre>
 
       <h4 class="guide-h">2. 重启 core 让配置生效</h4>
       <pre class="guide-code">cd /mnt/data/paily
@@ -58,8 +58,8 @@ docker compose up -d --no-deps core</pre>
       </p>
 
       <div class="guide-note">
-        <code>172.17.0.1</code> 是 Docker 网桥到宿主机的地址，适用于 mihomo 跑在
-        NAS 本身的情况。secret 不一致会导致 reporter 一直 401，仪表盘永远为空。
+        将 <code>bridge.example.invalid</code> 换成容器可达的宿主机网桥地址，
+        并填写与 mihomo 一致的密钥。密钥不一致时，接口会返回 401。
       </div>
     </template>
   </div>

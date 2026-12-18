@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # 发布 Release 需要
+  contents: read
 
 jobs:
   # ── 1. 校验：能否编译、是否通过 vet ─────────────────────────────────────────
@@ -189,6 +189,8 @@ jobs:
     needs: [build, build-companions]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
