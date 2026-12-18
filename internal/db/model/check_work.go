@@ -7,12 +7,20 @@ import (
 )
 
 // UrgentCheck stays in the queue until the owning run commits an observation.
+//
+// Version is the request counter for the row: Enqueue bumps it when the node
+// is re-requested while a lease is active, Claim stamps the version it leased
+// into ClaimedVersion, and Acknowledge deletes only rows whose version still
+// matches — a re-request made during the lease survives the old run's
+// acknowledgement and is measured by the next claim (round 3 finding M1).
 type UrgentCheck struct {
-	NodeID     uuid.UUID  `gorm:"type:uuid;primaryKey"`
-	CreatedAt  time.Time  `gorm:"not null;index"`
-	RunID      *uuid.UUID `gorm:"type:uuid;index"`
-	CheckerTag string     `gorm:"not null;default:''"`
-	LeaseUntil *time.Time `gorm:"index"`
+	NodeID         uuid.UUID  `gorm:"type:uuid;primaryKey"`
+	CreatedAt      time.Time  `gorm:"not null;index"`
+	RunID          *uuid.UUID `gorm:"type:uuid;index"`
+	CheckerTag     string     `gorm:"not null;default:''"`
+	LeaseUntil     *time.Time `gorm:"index"`
+	Version        int        `gorm:"not null;default:0"`
+	ClaimedVersion int        `gorm:"not null;default:0"`
 }
 
 // CheckWork is the transactional outbox. Old checker_runs predate the outbox

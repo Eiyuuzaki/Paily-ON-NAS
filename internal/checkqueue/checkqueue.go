@@ -66,7 +66,34 @@ func Enqueue(db *gorm.DB, ids []uuid.UUID) (int, int, error) {
 		if err := tx.Model(&model.UrgentCheck{}).Pluck("node_id", &existing).Error; err != nil {
 			return err
 		}
-		merged, n := merge(existing, ids, MaxQueue)
+		incoming := make(map[uuid.UUID]struct{}, len(ids))
+		for _, id := range ids {
+			incoming[id] = struct{}{}
+		}
+		// A re-request for a node that is already queued — leased or waiting —
+		// bumps the row's version instead of being dropped: if the row is
+		// leased, the old run's acknowledgement must not swallow the newer
+		// request (round 3 finding M1).
+		var requeued []uuid.UUID
+		for _, id := range existing {
+			if _, want := incoming[id]; want {
+				requeued = append(requeued, id)
+				delete(incoming, id)
+			}
+		}
+		if len(requeued) > 0 {
+			if err := tx.Model(&model.UrgentCheck{}).Where("node_id IN ?", requeued).
+				Updates(map[string]any{"version": gorm.Expr("version + 1"), "created_at": time.Now()}).Error; err != nil {
+				return err
+			}
+		}
+		fresh := make([]uuid.UUID, 0, len(incoming))
+		for _, id := range ids {
+			if _, isNew := incoming[id]; isNew {
+				fresh = append(fresh, id)
+			}
+		}
+		merged, n := merge(existing, fresh, MaxQueue)
 		total, added = len(merged), n
 		if n == 0 {
 			return nil
@@ -156,6 +183,9 @@ func Claim(db *gorm.DB, tag string, run uuid.UUID, duration time.Duration) ([]mo
 		}
 		if err := tx.Model(&model.UrgentCheck{}).Where("node_id IN ?", ids).Updates(map[string]any{
 			"run_id": run, "checker_tag": tag, "lease_until": gorm.Expr("CURRENT_TIMESTAMP + ? * interval '1 second'", int64(duration/time.Second)),
+			// The lease stamps the request version it saw: an Enqueue during the
+			// lease bumps the version, and the acknowledgement spares those rows.
+			"claimed_version": gorm.Expr("version"),
 		}).Error; err != nil {
 			return err
 		}
@@ -169,15 +199,28 @@ func Claim(db *gorm.DB, tag string, run uuid.UUID, duration time.Duration) ([]mo
 
 // Acknowledge runs inside the measurement transaction. Delete only observations
 // actually persisted, not skipped address families or subsequently queued IDs.
+//
+// A row re-requested during the lease carries a version above the one this run
+// leased: the acknowledgement spares it so the newer request is measured by the
+// next claim (round 3 finding M1). The lease is still valid as long as SOME of
+// the ids remain ours — a full miss means the lease expired or moved on and the
+// results are refused as before.
 func Acknowledge(tx *gorm.DB, tag string, run uuid.UUID, ids []uuid.UUID) error {
 	if err := lock(tx); err != nil {
 		return err
 	}
-	res := tx.Where("run_id = ? AND checker_tag = ? AND lease_until > CURRENT_TIMESTAMP AND node_id IN ?", run, tag, ids).Delete(&model.UrgentCheck{})
+	res := tx.Where(`run_id = ? AND checker_tag = ? AND lease_until > CURRENT_TIMESTAMP
+	  AND node_id IN ? AND version = claimed_version`, run, tag, ids).Delete(&model.UrgentCheck{})
 	if res.Error != nil {
 		return res.Error
 	}
-	if res.RowsAffected != int64(len(ids)) {
+	var ours int64
+	if err := tx.Model(&model.UrgentCheck{}).
+		Where("run_id = ? AND checker_tag = ? AND lease_until > CURRENT_TIMESTAMP AND node_id IN ?", run, tag, ids).
+		Count(&ours).Error; err != nil {
+		return err
+	}
+	if res.RowsAffected == 0 && ours == 0 {
 		return ErrLease
 	}
 	return tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ?", run, tag).Updates(map[string]any{

@@ -18,6 +18,9 @@ func TestEnqueueKeepsOutstandingClaims(t *testing.T) {
 	first, second := id(1), id(2)
 	db := dbtest.Open(t, append(startQueue(),
 		dbtest.Step{SQL: "urgent_checks", Columns: "node_id", Rows: []dbtest.Row{{first.String()}}},
+		// first is already queued (an outstanding claim): the re-request bumps
+		// its version instead of being dropped (round 3 finding M1).
+		dbtest.Step{SQL: "UPDATE \"urgent_checks\"", Write: true},
 		dbtest.Step{SQL: "INSERT INTO", Write: true}, dbtest.Step{SQL: "COMMIT", Write: true})...)
 	added, total, err := Enqueue(db, []uuid.UUID{first, second})
 	if err != nil || added != 1 || total != 2 {
@@ -40,6 +43,9 @@ func TestExpiredOrReplacedLeaseCannotAcknowledge(t *testing.T) {
 	node, run := id(1), id(2)
 	db := dbtest.Open(t, append(startQueue(),
 		dbtest.Step{SQL: "lease_until >", Args: dbtest.Row{run.String(), "one", node.String()}, Write: true, NoMatch: true},
+		// The version-aware delete matched nothing; the lease check counts rows
+		// still held by this run before refusing.
+		dbtest.Step{SQL: "count(*)", Columns: "count", Rows: []dbtest.Row{{int64(0)}}},
 		dbtest.Step{SQL: "ROLLBACK", Write: true})...)
 	err := db.Transaction(func(tx *gorm.DB) error { return Acknowledge(tx, "one", run, []uuid.UUID{node}) })
 	if !errors.Is(err, ErrLease) {
