@@ -169,17 +169,26 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 	}
 	for _, id := range deep {
 		if err := h.scoring.ComputeAndUpdateTagScore(ctx, id, run.CheckerTag); err != nil {
-			return fmt.Errorf("score: %w", err)
+			// One node's scoring failure (malformed measurement, transient DB
+			// hiccup) must not wedge the queue head on itself forever: the round
+			// restarts from the top and would fail on the same node every time
+			// (audit: 恢复队首阻塞). Log it, keep going.
+			log.Warn().Err(err).Str("node_id", id.String()).Msg("checker: tag score update failed; node skipped this round")
+			continue
 		}
 	}
 	if err := h.handleDeadNodes(ctx, dead); err != nil {
 		return err
 	}
+	// CF account assignment and health refresh spend Worker quota and are the
+	// last enrichment steps. A persistent failure here (quota exhausted) must
+	// not wedge the queue head: the essential phases — breaker, alive decision,
+	// region, scoring, dead handling — have already run, and re-running the
+	// round would re-apply non-idempotent scoring. Log loudly and finish.
 	if _, err := cfhealth.AssignAccounts(ctx, db); err != nil {
-		return err
-	}
-	if _, err := cfhealth.RefreshAll(ctx, db); err != nil {
-		return err
+		log.Warn().Err(err).Msg("checker: cf account assignment failed; finishing round without it")
+	} else if _, err := cfhealth.RefreshAll(ctx, db); err != nil {
+		log.Warn().Err(err).Msg("checker: cf health refresh failed; finishing round without it")
 	}
 	h.cache.TriggerRebuild(ctx)
 	res := db.Model(&model.CheckWork{}).Where("run_id = ? AND finished_at IS NULL", run.ID).Updates(map[string]any{"finished_at": time.Now(), "payload": nil})
