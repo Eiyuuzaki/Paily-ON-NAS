@@ -64,7 +64,7 @@ func TestClassify(t *testing.T) {
 		{1203, 30, 30, 147, 10, RoundBad},          // ratio 8.2 -> bad
 		{1500, 3, 30, 3, 3, RoundInconclusive},     // airport under-sampled
 		{1500, 10, 30, 300, 10, RoundInconclusive}, // CF under-sampled
-		{0, 0, 30, 300, 10, RoundBad},              // every CF sample failed: decisive, not thin
+		{0, 0, 30, 3, 3, RoundBad},                 // every CF sample failed: decisive even with a thin airport
 		{0, 0, 0, 300, 10, RoundInconclusive},      // no cohort rows at all: absent evidence
 	}
 	for _, c := range cases {

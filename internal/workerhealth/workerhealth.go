@@ -58,14 +58,17 @@ const (
 //   - cfValid > 0 but under MinCfSamples is THIN evidence — RoundInconclusive,
 //     which the decay machinery steps toward healthy as designed.
 //
-// An absent cohort (cfTotal == 0) and a thin airport control group are both
+// The all-failed check runs BEFORE the airport gate (round 3 finding: the
+// airport cohort being thin must not swallow decisive CF failure evidence —
+// that is the path a dead Worker rode the decay back to healthy). An absent
+// CF cohort (cfTotal == 0) and a thin airport control group are both
 // inconclusive: absent evidence must not punish.
 func Classify(cfMed float64, cfValid, cfTotal, airMed, airValid int) RoundKind {
-	if airValid < MinAirSamples || airMed <= 0 {
-		return RoundInconclusive
-	}
 	if cfTotal > 0 && cfValid == 0 {
 		return RoundBad
+	}
+	if airValid < MinAirSamples || airMed <= 0 {
+		return RoundInconclusive
 	}
 	if cfValid < MinCfSamples {
 		return RoundInconclusive
@@ -264,7 +267,11 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 		cur.ConsBad = nextBad
 		cur.ConsGood = nextGood
 		cur.InconclusiveStreak = nextIncon
-		if next != state || cur.StateSince == nil {
+		// A decisive RoundBad refreshes the dwell clock too: the 12h TTL must
+		// not expire on stale evidence while fresh bad rounds keep arriving
+		// (round 3 finding: Open > 12h + one thin round rode the TTL back to
+		// half_open even though the latest round measured RoundBad).
+		if next != state || kind == RoundBad || cur.StateSince == nil {
 			cur.StateSince = &now
 		}
 		switch {
