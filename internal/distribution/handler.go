@@ -25,6 +25,24 @@ import (
 	"gorm.io/gorm"
 )
 
+type clashDistributionGenerator interface {
+	PushWithRegion(n *node.ProxyNode, name, region string)
+	EnableRegionMainSelection()
+	AddRegionMember(name, region string)
+	PushFallback(n *node.ProxyNode, name string, servers []string)
+}
+
+type fallbackSpec struct {
+	primary string
+	backup  string
+	name    string
+}
+
+var (
+	prismaFallbackSpec  = fallbackSpec{primary: "167.179.74.253", backup: "167.179.70.109", name: "Prisma"}
+	enzonicFallbackSpec = fallbackSpec{primary: "104.17.154.52", backup: "104.17.185.115", name: "Enzonic"}
+)
+
 // Handler implements the GET /{format} distribution endpoint.
 type Handler struct {
 	cache *cache.AliveCache
@@ -334,6 +352,13 @@ func (h *Handler) Distribute(
 	rg, hasRegion := gen.(interface {
 		PushWithRegion(n *node.ProxyNode, name, region string)
 	})
+	clashGen, regionMain := gen.(clashDistributionGenerator)
+	if string(formatName) != "clash" {
+		regionMain = false
+	}
+	if regionMain {
+		clashGen.EnableRegionMainSelection()
+	}
 	rendered := 0
 	for i, sn := range selected {
 		proxy, err := proxyWithRequiredECH(proxyWithChain(sn.Entry.ProxyNode, chainPlan[i]), proofs[sn.Entry.ID])
@@ -359,10 +384,18 @@ func (h *Handler) Distribute(
 				}
 			}
 		}
-		if hasRegion {
+		fallback, hasFallback := fallbackSpecForEntry(sn.Entry)
+		logicalFallback := regionMain && clashGen != nil && hasFallback
+		if logicalFallback {
+			clashGen.PushFallback(proxy, name, fallbackServers(sn.Entry, fallback))
+			clashGen.AddRegionMember(name, sn.Entry.Region)
+		} else if hasRegion {
 			rg.PushWithRegion(proxy, name, sn.Entry.Region)
 		} else {
 			gen.Push(proxy, name)
+		}
+		if logicalFallback {
+			continue
 		}
 		// Same Worker, another TLS port: a port-level block on 443 then
 		// costs one member of the group instead of the whole pool.
@@ -619,9 +652,31 @@ func nodeMatchesUnlocks(e *cache.NodeCacheEntry, unlocks []string) bool {
 	return true
 }
 
-// withV6Tag marks an IPv6-only dialable entry inside the origin bracket, e.g.
-// [自建] → [自建·V6]. The marker exists because a client with IPv6 disabled dies
-// on these nodes instantly, and the name is the only place a user can see why.
+// isPrismaEntry identifies the Prisma self-built node without hardcoding credentials.
+func fallbackSpecForEntry(e *cache.NodeCacheEntry) (fallbackSpec, bool) {
+	if e == nil {
+		return fallbackSpec{}, false
+	}
+	sponsor := strings.TrimSpace(e.SponsorText)
+	server := strings.ToLower(e.Server + " " + e.Raw)
+	switch {
+	case strings.EqualFold(sponsor, "Prisma") || strings.Contains(server, ".prisma.build"):
+		return prismaFallbackSpec, true
+	case strings.EqualFold(sponsor, "Enzonic") || strings.Contains(server, "enzonic.dev"):
+		return enzonicFallbackSpec, true
+	default:
+		return fallbackSpec{}, false
+	}
+}
+
+func fallbackServers(e *cache.NodeCacheEntry, spec fallbackSpec) []string {
+	servers := []string{spec.primary, spec.backup}
+	if e != nil && e.Server != "" && e.Server != spec.primary && e.Server != spec.backup {
+		servers = append(servers, e.Server)
+	}
+	return servers
+}
+
 func withV6Tag(prefix string, e *cache.NodeCacheEntry) string {
 	if e == nil || !strings.Contains(e.Server, ":") {
 		return prefix

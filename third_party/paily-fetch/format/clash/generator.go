@@ -18,12 +18,20 @@ import (
 //
 // All clash-supported proxy types are accepted; no skip conditions apply.
 type Generator struct {
-	items       []map[string]any
-	regionNames map[string][]string
+	items             []map[string]any
+	exposedNames      []string
+	regionNames       map[string][]string
+	fallbackGroups    []fallbackGroup
+	regionMainEnabled bool
 	// smartGroups maps a region to the member names that belong to its
 	// "·智能" load-balance group (one member per CF account). Kept separate
 	// from regionNames so those nodes still appear in the normal region group.
 	smartGroups map[string][]string
+}
+
+type fallbackGroup struct {
+	name    string
+	members []string
 }
 
 var _ format.FormatGenerator = (*Generator)(nil)
@@ -37,15 +45,71 @@ func (g *Generator) EntryCount() int { return len(g.items) }
 // FormatConfig is not used by the clash format and may be nil.
 func (g *Generator) Push(n *node.ProxyNode, name string) {
 	entry := maps.Clone(n.ClashMap())
-	if name != "" {
-		entry["name"] = name
+	resolvedName := name
+	if resolvedName == "" {
+		resolvedName = n.Name()
 	}
+	entry["name"] = resolvedName
 	if _, native := entry["ech-opts"]; !native {
 		if ech, ok := node.ExplicitECH(entry); ok && len(ech.Config) > 0 {
 			entry["ech-opts"] = map[string]any{"enable": true, "config": base64.StdEncoding.EncodeToString(ech.Config)}
 		}
 	}
 	g.items = append(g.items, entry)
+	g.exposedNames = append(g.exposedNames, resolvedName)
+}
+
+// EnableRegionMainSelection makes the first select group point at generated
+// region groups and adds a separate all-nodes group.
+func (g *Generator) EnableRegionMainSelection() {
+	g.regionMainEnabled = true
+}
+
+// AddRegionMember registers a logical proxy name in its generated region group.
+func (g *Generator) AddRegionMember(name, region string) {
+	if region == "" || region == "CN" || name == "" {
+		return
+	}
+	if g.regionNames == nil {
+		g.regionNames = make(map[string][]string)
+	}
+	g.regionNames[region] = append(g.regionNames[region], name)
+}
+
+// PushFallback emits internal proxy leaves and exposes one logical fallback
+// group name to the rest of the generated configuration.
+func (g *Generator) PushFallback(n *node.ProxyNode, name string, servers []string) {
+	if len(servers) == 0 {
+		g.Push(n, name)
+		return
+	}
+	items := make([]map[string]any, 0, len(servers))
+	members := make([]string, 0, len(servers))
+	for i, server := range servers {
+		entry := maps.Clone(n.ClashMap())
+		entry["server"] = server
+		memberName := fallbackMemberName(name, i)
+		entry["name"] = memberName
+		if _, native := entry["ech-opts"]; !native {
+			if ech, ok := node.ExplicitECH(entry); ok && len(ech.Config) > 0 {
+				entry["ech-opts"] = map[string]any{"enable": true, "config": base64.StdEncoding.EncodeToString(ech.Config)}
+			}
+		}
+		items = append(items, entry)
+		members = append(members, memberName)
+	}
+	g.items = append(g.items, items...)
+	g.exposedNames = append(g.exposedNames, name)
+	g.fallbackGroups = append(g.fallbackGroups, fallbackGroup{name: name, members: members})
+}
+
+func fallbackMemberName(name string, index int) string {
+	labels := []string{"主力", "备用", "域名兜底"}
+	label := "入口"
+	if index >= 0 && index < len(labels) {
+		label = labels[index]
+	}
+	return name + " · " + label
 }
 
 func (g *Generator) PushWithRegion(n *node.ProxyNode, name, region string) {
@@ -126,12 +190,20 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 	// Replace the proxies list.
 	doc["proxies"] = g.items
 
-	// Append every pushed node's name to each proxy-group's proxies list.
+	// Append exposed node names to ordinary groups. Region mode replaces the
+	// first select group's members with region groups and adds an all-nodes tab.
 	names := g.proxyNames()
-	if groups, ok := doc["proxy-groups"].([]any); ok {
-		for _, grp := range groups {
+	groups, groupsOK := doc["proxy-groups"].([]any)
+	regionGroupNames := g.regionGroupNames()
+	if groupsOK {
+		for i, grp := range groups {
 			gm, ok := grp.(map[string]any)
 			if !ok {
+				continue
+			}
+			if g.regionMainEnabled && i == 0 && gm["type"] == "select" {
+				existing, _ := gm["proxies"].([]any)
+				gm["proxies"] = append(existing, namesToAny(regionGroupNames)...)
 				continue
 			}
 			existing, _ := gm["proxies"].([]any)
@@ -140,6 +212,24 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 			}
 			gm["proxies"] = existing
 		}
+		if g.regionMainEnabled {
+			groups = append(groups, map[string]any{
+				"name":    "全部节点",
+				"type":    "select",
+				"proxies": namesToAny(names),
+			})
+			for _, fallback := range g.fallbackGroups {
+				groups = append(groups, map[string]any{
+					"name":     fallback.name,
+					"type":     "fallback",
+					"url":      "https://www.gstatic.com/generate_204",
+					"interval": 3600,
+					"lazy":     true,
+					"proxies":  namesToAny(fallback.members),
+				})
+			}
+		}
+		doc["proxy-groups"] = groups
 	}
 
 	// Auto-generate region groups (url-test) from tracked nodes.
@@ -157,11 +247,15 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 			}
 			sorted := append([]string(nil), names...)
 			sort.Strings(sorted)
+			interval := 300
+			if g.regionMainEnabled {
+				interval = 21600
+			}
 			gm := map[string]any{
 				"name":      regionFlag(code) + " " + code + " 节点",
 				"type":      "url-test",
 				"url":       "https://cp.cloudflare.com/generate_204", // 夜间 gstatic 被 GFW 掐，区域组健康检查改 CF 自家（11-18）
-				"interval":  300,
+				"interval":  interval,
 				"tolerance": 50,
 				// lazy: an unselected region group must not probe its members.
 				// Without it, every client walks all 31 groups every 5 minutes and
@@ -227,13 +321,30 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 	return data, nil
 }
 
-// proxyNames returns the "name" field of every pushed proxy item, in order.
-func (g *Generator) proxyNames() []string {
-	names := make([]string, 0, len(g.items))
-	for _, item := range g.items {
-		if n, ok := item["name"].(string); ok && n != "" {
-			names = append(names, n)
+func (g *Generator) regionGroupNames() []string {
+	codes := make([]string, 0, len(g.regionNames))
+	for code := range g.regionNames {
+		codes = append(codes, code)
+	}
+	sort.Strings(codes)
+	names := make([]string, 0, len(codes))
+	for _, code := range codes {
+		if len(g.regionNames[code]) > 0 {
+			names = append(names, regionFlag(code)+" "+code+" 节点")
 		}
 	}
 	return names
+}
+
+func namesToAny(names []string) []any {
+	out := make([]any, 0, len(names))
+	for _, name := range names {
+		out = append(out, name)
+	}
+	return out
+}
+
+// proxyNames returns the logical names exposed to ordinary proxy groups.
+func (g *Generator) proxyNames() []string {
+	return append([]string(nil), g.exposedNames...)
 }
