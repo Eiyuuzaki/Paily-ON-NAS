@@ -14,7 +14,7 @@ func TestIsUnroutableServer(t *testing.T) {
 		"::1", "fe80::1", "fd00::1",
 	}
 	for _, s := range blocked {
-		if !isUnroutableServer(s) {
+		if !IsUnroutableServer(s) {
 			t.Errorf("%s should be unroutable", s)
 		}
 	}
@@ -24,7 +24,7 @@ func TestIsUnroutableServer(t *testing.T) {
 		"100.63.255.255", "100.128.0.1",
 	}
 	for _, s := range allowed {
-		if isUnroutableServer(s) {
+		if IsUnroutableServer(s) {
 			t.Errorf("%s should be routable", s)
 		}
 	}

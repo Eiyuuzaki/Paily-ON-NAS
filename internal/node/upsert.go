@@ -136,13 +136,20 @@ func (u *UpsertService) UpsertFromFetchResult(
 	for _, p := range parsed {
 		fields := p.fields
 		proto := strings.ToLower(strField(fields, "type"))
-		srv := strField(fields, "server")
+		// The guard resolved the trimmed name, so the ingest must store and
+		// hash the same trimmed value: a whitespace-wrapped variant would read
+		// as a different node and slip the reserved-space gate (round 3
+		// finding N1).
+		srv := strings.TrimSpace(strField(fields, "server"))
+		if _, has := fields["server"]; has {
+			fields["server"] = srv
+		}
 		// A server in a reserved range cannot be dialled by anyone, ever. Such
 		// entries are junk in the source feed, not candidate nodes: keeping them
 		// spends probe budget forever, pollutes the alive ratio, and cannot be
 		// rescued by any amount of retesting. Domains and ordinary addresses pass
 		// through untouched.
-		if isUnroutableServer(srv) {
+		if IsUnroutableServer(srv) {
 			log.Warn().Str("server", srv).Msg("node upsert: skipping server in reserved range")
 			continue
 		}
@@ -574,7 +581,10 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, so
 		}
 	}
 
-	// Current pool pressure, keyed the way the rules reason about it.
+	// Current pool pressure, keyed the way the rules reason about it. Nodes
+	// mapped to THIS source are excluded: their slots free up the moment the
+	// replacement snapshot passes the gate, and counting them made a
+	// self-replacing source trip its own endpoint cap (round 3 finding N3).
 	var epRows []struct {
 		Server string
 		Port   int
@@ -583,7 +593,7 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, so
 	// Retired nodes are not current pressure: counting them let dead entries
 	// hold endpoint slots against live nodes for good.
 	if err := u.db.WithContext(ctx).Model(&model.Node{}).
-		Where("archived_at IS NULL").
+		Where("archived_at IS NULL AND id NOT IN (SELECT node_id FROM node_sources WHERE source_id = ?)", sourceID).
 		Select("server, port, count(*) as n").Group("server, port").Scan(&epRows).Error; err != nil {
 		return nil, fmt.Errorf("read endpoint counts: %w", err)
 	}
@@ -688,7 +698,7 @@ func reservedHosts(ctx context.Context, hosts []string) map[string]bool {
 				return
 			}
 			for _, a := range addrs {
-				if isUnroutableServer(a) {
+				if IsUnroutableServer(a) {
 					results <- verdict{host: host, skip: true}
 					return
 				}
@@ -707,12 +717,12 @@ func reservedHosts(ctx context.Context, hosts []string) map[string]bool {
 	return out
 }
 
-// isUnroutableServer reports whether a node's server address is structurally
-// undialable: loopback, unspecified, private, link-local or CGNAT space. Only
-// literal IPs are judged; hostnames are left alone because resolving them is
-// the dialer's job and a name may legitimately point anywhere. Hostnames are
-// gated separately by reservedHosts at ingest time.
-func isUnroutableServer(srv string) bool {
+// IsUnroutableServer reports whether a node's server address is structurally
+// undialable: loopback, unspecified, private, link-local, CGNAT or multicast
+// space. Only literal IPs are judged; hostnames are left alone because
+// resolving them is the dialer's job and a name may legitimately point
+// anywhere. Hostnames are gated separately by reservedHosts at ingest time.
+func IsUnroutableServer(srv string) bool {
 	s := strings.TrimSpace(srv)
 	if s == "" {
 		return false
