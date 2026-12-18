@@ -655,21 +655,38 @@ func nodeMatchesUnlocks(e *cache.NodeCacheEntry, unlocks []string) bool {
 	return true
 }
 
-// isPrismaEntry identifies the Prisma self-built node without hardcoding credentials.
+// fallbackHostBoundary reports whether host is the entry domain itself or a
+// subdomain of it. A lookalike suffix (enzonic.dev.example.net) must not match.
+func fallbackHostBoundary(host, domain string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	domain = strings.ToLower(domain)
+	return host == domain || strings.HasSuffix(host, "."+domain)
+}
+
+// fallbackSpecForEntry identifies the Prisma and Enzonic self-built nodes by
+// their sponsor label or by the parsed dial-hostname — never by a substring
+// scan of the raw JSON, where any unrelated field mentioning the domain (or a
+// lookalike suffix) would hijack an ordinary node into the fallback branch.
 func fallbackSpecForEntry(e *cache.NodeCacheEntry) (fallbackSpec, bool) {
 	if e == nil {
 		return fallbackSpec{}, false
 	}
-	sponsor := strings.TrimSpace(e.SponsorText)
-	server := strings.ToLower(e.Server + " " + e.Raw)
-	switch {
-	case strings.EqualFold(sponsor, "Prisma") || strings.Contains(server, ".prisma.build"):
-		return prismaFallbackSpec, true
-	case strings.EqualFold(sponsor, "Enzonic") || strings.Contains(server, "enzonic.dev"):
-		return enzonicFallbackSpec, true
-	default:
-		return fallbackSpec{}, false
+	if sponsor := strings.TrimSpace(e.SponsorText); sponsor != "" {
+		switch {
+		case strings.EqualFold(sponsor, "Prisma"):
+			return prismaFallbackSpec, true
+		case strings.EqualFold(sponsor, "Enzonic"):
+			return enzonicFallbackSpec, true
+		}
 	}
+	host := strings.ToLower(e.Server)
+	switch {
+	case fallbackHostBoundary(host, "r8lvhgnrg1wqauptn4lzw25n.nrt.prisma.build"):
+		return prismaFallbackSpec, true
+	case fallbackHostBoundary(host, "rin-node.enzonic.dev"):
+		return enzonicFallbackSpec, true
+	}
+	return fallbackSpec{}, false
 }
 
 func fallbackServers(e *cache.NodeCacheEntry, spec fallbackSpec) []string {
