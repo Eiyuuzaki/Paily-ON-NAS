@@ -204,7 +204,12 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 	}
 
 	if len(trafficBySource) == 0 {
+		// Cold start or a zero-delta poll: nothing to persist, and advancing the
+		// baselines loses nothing. Saving them here is what lets a freshly
+		// restarted core ever begin counting — skipping the save (the round-2
+		// regression) left every poll reading first sightings forever.
 		log.Debug().Msg("traffic reporter: no traffic to store")
+		r.lastCounters = next
 		return
 	}
 
@@ -239,21 +244,29 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 	// Advance each baseline only for bytes that were actually persisted. A
 	// source whose store failed keeps its old baseline, so the next poll
 	// re-counts the same delta instead of losing the failed cycle's bytes
-	// (traffic C1: the old code advanced every baseline before persisting).
-	newLast := make(map[string][2]int64, len(next))
+	// (traffic C1). A proxy that vanished from this poll keeps its baseline
+	// for one generation, so its pending bytes survive a single missing sample
+	// and are counted when it returns.
+	newLast := make(map[string][2]int64, len(r.lastCounters)+len(next))
+	for key, old := range r.lastCounters {
+		newLast[key] = old
+	}
 	for key, candidate := range next {
-		nodeID, ok := nodeMap[key]
-		srcs, attributed := sourceByNode[nodeID]
-		if ok && attributed && len(srcs) > 0 {
-			if _, done := stored[srcs[0]]; !done {
-				if old, existed := r.lastCounters[key]; existed {
-					newLast[key] = old
-					continue
+		keepOld := false
+		if nodeID, ok := nodeMap[key]; ok {
+			if srcs, attributed := sourceByNode[nodeID]; attributed && len(srcs) > 0 {
+				if _, done := stored[srcs[0]]; !done {
+					if _, existed := r.lastCounters[key]; existed {
+						keepOld = true
+					}
 				}
-				continue // first sighting of an unattributable proxy: no baseline to keep
 			}
 		}
-		newLast[key] = candidate
+		if keepOld {
+			newLast[key] = r.lastCounters[key]
+		} else {
+			newLast[key] = candidate
+		}
 	}
 	r.lastCounters = newLast
 
