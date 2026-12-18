@@ -431,17 +431,51 @@ func seqID(region string, seq int) string {
 	return fmt.Sprintf("%02d", seq)
 }
 
-// configFloat reads a float64 config value; returns def on any error.
-func configFloat(db *gorm.DB, key string, def float64) float64 {
-	var cfg model.Config
-	if err := db.First(&cfg, "key = ?", key).Error; err != nil {
-		return def
+// NameConfig carries the per-generation naming inputs. One load per
+// subscription generation replaces the five per-node config queries Render
+// used to run (a thousand-node subscription meant five thousand round trips).
+type NameConfig struct {
+	GradeS, GradeA, GradeB, GradeC float64
+	Template                      string
+}
+
+// LoadNameConfig reads the naming inputs in one query and refreshes the
+// entry-colo cache, falling back to the same defaults configFloat carried on
+// any error.
+func LoadNameConfig(ctx context.Context, db *gorm.DB) *NameConfig {
+	cfg := &NameConfig{
+		GradeS:   0.85,
+		GradeA:   0.78,
+		GradeB:   0.60,
+		GradeC:   0.35,
+		Template: defaultTemplate,
 	}
-	var f float64
-	if _, err := fmt.Sscanf(cfg.Value, "%f", &f); err != nil {
-		return def
+	refreshEntryColo(db)
+	var rows []model.Config
+	if err := db.WithContext(ctx).
+		Where("key IN ?", []string{"grade_s_min", "grade_a_min", "grade_b_min", "grade_c_min", "node_name_template"}).
+		Find(&rows).Error; err != nil {
+		return cfg
 	}
-	return f
+	grades := map[string]*float64{
+		"grade_s_min": &cfg.GradeS,
+		"grade_a_min": &cfg.GradeA,
+		"grade_b_min": &cfg.GradeB,
+		"grade_c_min": &cfg.GradeC,
+	}
+	for _, r := range rows {
+		if target, ok := grades[r.Key]; ok {
+			var f float64
+			if _, err := fmt.Sscanf(r.Value, "%f", &f); err == nil {
+				*target = f
+			}
+			continue
+		}
+		if r.Key == "node_name_template" && r.Value != "" {
+			cfg.Template = r.Value
+		}
+	}
+	return cfg
 }
 
 // Render generates a display name for a node using the configured expr template.
@@ -451,13 +485,8 @@ func configFloat(db *gorm.DB, key string, def float64) float64 {
 //   - unlockFlags: pre-assembled unlock flag string (e.g. "Netflix|Disney+")
 //   - filterMode: "select" or "mark"
 //   - preset: distribution preset ("common"/"all"/"other"); non-common uses full region name
-//   - db: used to read grade thresholds and the name template from the config table
-func Render(ctx context.Context, entry *cache.NodeCacheEntry, seqNo int, unlockFlags, filterMode, preset string, db *gorm.DB) string {
-	refreshEntryColo(db)
-	gradeS := configFloat(db, "grade_s_min", 0.85)
-	gradeA := configFloat(db, "grade_a_min", 0.78)
-	gradeB := configFloat(db, "grade_b_min", 0.60)
-	gradeC := configFloat(db, "grade_c_min", 0.35)
+//   - cfg: naming inputs loaded once per generation via LoadNameConfig
+func Render(ctx context.Context, entry *cache.NodeCacheEntry, seqNo int, unlockFlags, filterMode, preset string, cfg *NameConfig) string {
 
 	region := strings.ToUpper(entry.Region)
 	if region == "" {
@@ -478,7 +507,7 @@ func Render(ctx context.Context, entry *cache.NodeCacheEntry, seqNo int, unlockF
 		Node: nodeFields{
 			Region:         regionDisplay,
 			RegionFlag:     flagFor(region),
-			Grade:          nodeGrade(entry, gradeS, gradeA, gradeB, gradeC),
+			Grade:          nodeGrade(entry, cfg.GradeS, cfg.GradeA, cfg.GradeB, cfg.GradeC),
 			Confidence:     entry.Confidence,
 			Score:          entry.Score,
 			Seq:            seqID(region, seqNo),
@@ -497,20 +526,10 @@ func Render(ctx context.Context, entry *cache.NodeCacheEntry, seqNo int, unlockF
 		FilterMode:  filterMode,
 	}
 
-	tmpl := template(db)
-	name, err := filter.EvalString(tmpl, env)
+	name, err := filter.EvalString(cfg.Template, env)
 	if err != nil {
 		// Fallback: use a minimal safe name to avoid returning empty string.
 		return fmt.Sprintf("%s %s", region, seqID(region, seqNo))
 	}
 	return name
-}
-
-// template loads the node_name_template config value, falling back to the default.
-func template(db *gorm.DB) string {
-	var cfg model.Config
-	if err := db.First(&cfg, "key = ?", "node_name_template").Error; err != nil || cfg.Value == "" {
-		return defaultTemplate
-	}
-	return cfg.Value
 }

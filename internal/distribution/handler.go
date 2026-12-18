@@ -359,6 +359,9 @@ func (h *Handler) Distribute(
 	if regionMain {
 		clashGen.EnableRegionMainSelection()
 	}
+	// Naming inputs are loaded once per generation: Render used to run five
+	// config queries per node (thousands of round trips on a big subscription).
+	nameCfg := naming.LoadNameConfig(c.Request.Context(), h.db)
 	rendered := 0
 	for i, sn := range selected {
 		proxy, err := proxyWithRequiredECH(proxyWithChain(sn.Entry.ProxyNode, chainPlan[i]), proofs[sn.Entry.ID])
@@ -373,7 +376,7 @@ func (h *Handler) Distribute(
 		}
 		rendered++
 		unlockFlags := assembleUnlockFlags(sn.Entry, requestedUnlocks, filterMode)
-		name := withV6Tag(originPrefix(sn.Entry), sn.Entry) + " " + naming.Render(c.Request.Context(), sn.Entry, sn.SeqNo, unlockFlags, filterMode, preset, h.db)
+		name := withV6Tag(originPrefix(sn.Entry), sn.Entry) + " " + naming.Render(c.Request.Context(), sn.Entry, sn.SeqNo, unlockFlags, filterMode, preset, nameCfg)
 
 		// Smart balance: keep the best node per (region, account-SNI).
 		if len(smartRegions) > 0 && smartRegions[sn.Entry.Region] {

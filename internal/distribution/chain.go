@@ -97,9 +97,13 @@ func proxyWithChain(orig *node.ProxyNode, entryName string) *node.ProxyNode {
 	return clone
 }
 
-// chainRenderFunc builds the naming.Render callback used for entry names.
+// chainRenderFunc builds the naming.Render callback used for entry names. The
+// naming inputs are loaded once per generation: Render used to run five config
+// queries per node, which multiplied into thousands of round trips on a
+// thousand-node subscription.
 func chainRenderFunc(ctx context.Context, db *gorm.DB, preset, filterMode string) func(*cache.NodeCacheEntry, int, string) string {
+	cfg := naming.LoadNameConfig(ctx, db)
 	return func(e *cache.NodeCacheEntry, seq int, flags string) string {
-		return naming.Render(ctx, e, seq, flags, filterMode, preset, db)
+		return naming.Render(ctx, e, seq, flags, filterMode, preset, cfg)
 	}
 }
