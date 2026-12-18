@@ -182,7 +182,6 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 			sourceByNode[row.NodeID] = append(sourceByNode[row.NodeID], row.SourceID)
 		}
 	}
-	r.lastCounters = next
 
 	// Aggregate traffic by source.
 	trafficBySource := make(map[uuid.UUID]*model.SourceTrafficStat)
@@ -211,6 +210,7 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 
 	// Store stats (replace old records for this cycle).
 	now := time.Now()
+	stored := make(map[uuid.UUID]struct{}, len(trafficBySource))
 	for sid, stats := range trafficBySource {
 		stats.RecordedAt = now
 
@@ -230,10 +230,32 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 			log.Warn().Err(err).Str("source_id", sid.String()).Msg("traffic reporter: failed to store stat")
 			continue
 		}
+		stored[sid] = struct{}{}
 
 		// Do not write source_traffic_daily here. If measured-traffic history is
 		// needed later, it needs a separate ledger with a distinct meaning.
 	}
+
+	// Advance each baseline only for bytes that were actually persisted. A
+	// source whose store failed keeps its old baseline, so the next poll
+	// re-counts the same delta instead of losing the failed cycle's bytes
+	// (traffic C1: the old code advanced every baseline before persisting).
+	newLast := make(map[string][2]int64, len(next))
+	for key, candidate := range next {
+		nodeID, ok := nodeMap[key]
+		srcs, attributed := sourceByNode[nodeID]
+		if ok && attributed && len(srcs) > 0 {
+			if _, done := stored[srcs[0]]; !done {
+				if old, existed := r.lastCounters[key]; existed {
+					newLast[key] = old
+					continue
+				}
+				continue // first sighting of an unattributable proxy: no baseline to keep
+			}
+		}
+		newLast[key] = candidate
+	}
+	r.lastCounters = newLast
 
 	log.Info().
 		Int("sources", len(trafficBySource)).
