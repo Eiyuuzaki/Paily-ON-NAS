@@ -7,31 +7,37 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
 )
 
-// warpConfig is the persisted shape of an optional WARP (WireGuard) exit.
+// warpConfig is the persisted shape of the optional WARP (MASQUE/QUIC) exit.
 //
-// WARP is a standalone fallback exit, not a pool node: it never passes the
-// checker, carries no score, and is emitted verbatim when enabled. Measured
-// 2026-11-22 from this line: colo stays LAX/SJC no matter which endpoint or
-// account is used, and the exit IP is a Cloudflare segment that consumer
-// services already flag as VPN. It is therefore offered as a last-resort exit
-// for reachability, not as a replacement for a clean VPS or a CF Worker.
+// The exit is a standalone last-resort fallback, not a pool node: it never
+// passes the checker and carries no score. Measured 2026-12-18 from this line:
+// every endpoint (162.159.198.1/.2 and the 2606:4700:102::/128 pair) lands in
+// LAX with a Cloudflare exit segment that consumer services already flag as
+// VPN; the IPv6 pair fails the QUIC TLS handshake. MASQUE reaches blocked
+// targets end-to-end where the former WireGuard line did not, so it replaces
+// the WireGuard fallback. It is offered for reachability only, never as a
+// replacement for a clean VPS or a CF Worker.
 type warpConfig struct {
 	Server     string `json:"server"`
 	Port       int    `json:"port"`
 	PrivateKey string `json:"private-key"`
 	PublicKey  string `json:"public-key"`
 	IP         string `json:"ip"`
-	IPv6       string `json:"ipv6"`
-	Reserved   []int  `json:"reserved"`
+	URI        string `json:"uri"`
+	SNI        string `json:"sni"`
+	Network    string `json:"network"`
+	Congestion string `json:"congestion-controller"`
+	IPStack    string `json:"ip-stack"`
 	MTU        int    `json:"mtu"`
 	Name       string `json:"name"`
 	Region     string `json:"region"`
 }
 
 // validWARPEndpoint reports whether the stored config can produce a dialable
-// WireGuard outbound. Every field checked here is required by the protocol;
-// a half-written config would render a node the client cannot dial, which is
-// worse than emitting nothing.
+// MASQUE outbound. The private key is a base64-encoded EC DER blob from the
+// WARP MASQUE registration; a 44-char WireGuard key decodes to a bare scalar
+// and fails ASN.1 parsing. A half-written config would render a node the
+// client cannot dial, which is worse than emitting nothing.
 func validWARPEndpoint(c warpConfig) bool {
 	return strings.TrimSpace(c.Server) != "" &&
 		c.Port > 0 && c.Port <= 65535 &&
@@ -40,29 +46,36 @@ func validWARPEndpoint(c warpConfig) bool {
 		strings.TrimSpace(c.IP) != ""
 }
 
-// clashMap renders the config as a mihomo/clash proxy entry.
+// clashMap renders the config as a mihomo/clash MASQUE proxy entry.
 //
-// "ip" must be a bare address: mihomo parses it with netip.ParsePrefix and
-// rejects a CIDR suffix, which cost one debugging round on 2026-11-22.
+// "ip" must carry the /32 prefix: mihomo's MASQUE adapter parses it as a
+// prefixed address, unlike the WireGuard adapter that rejected the suffix.
 func (c warpConfig) clashMap() map[string]any {
 	m := map[string]any{
-		"name":        c.Name,
-		"type":        "wireguard",
-		"server":      c.Server,
-		"port":        c.Port,
-		"private-key": c.PrivateKey,
-		"public-key":  c.PublicKey,
-		"ip":          c.IP,
-		"udp":         true,
-		"mtu":         c.MTU,
+		"name":               c.Name,
+		"type":               "masque",
+		"server":             c.Server,
+		"port":               c.Port,
+		"private-key":        c.PrivateKey,
+		"public-key":         c.PublicKey,
+		"ip":                 c.IP,
+		"network":            c.Network,
+		"udp":                true,
+		"remote-dns-resolve": true,
+		"handshake-timeout":  5,
+		"mtu":                c.MTU,
 	}
-	if c.IPv6 != "" {
-		m["ipv6"] = c.IPv6
+	if c.URI != "" {
+		m["uri"] = c.URI
 	}
-	// Cloudflare's WARP servers require the reserved triple that wgcf writes
-	// into the profile; omitting it leaves the handshake unanswered.
-	if len(c.Reserved) == 3 {
-		m["reserved"] = []any{c.Reserved[0], c.Reserved[1], c.Reserved[2]}
+	if c.SNI != "" {
+		m["sni"] = c.SNI
+	}
+	if c.Congestion != "" {
+		m["congestion-controller"] = c.Congestion
+	}
+	if c.IPStack != "" {
+		m["ip-stack"] = map[string]any{"mode": c.IPStack}
 	}
 	return m
 }
@@ -90,6 +103,9 @@ func loadWARPNode(values map[string]string) *node.ProxyNode {
 	if c.MTU <= 0 {
 		c.MTU = 1280
 	}
+	if c.Network == "" {
+		c.Network = "h3"
+	}
 	if !validWARPEndpoint(c) {
 		return nil
 	}
@@ -101,7 +117,7 @@ func loadWARPNode(values map[string]string) *node.ProxyNode {
 }
 
 // warpRegion returns the region label used for subscription grouping. The
-// measured landing zone of this line is the US west coast (LAX/SJC), so that is
+// measured landing zone of this line is the US west coast (LAX), so that is
 // the fallback when the config does not state one.
 func warpRegion(values map[string]string) string {
 	raw := cfgString(values, "warp_config", "")
@@ -114,9 +130,9 @@ func warpRegion(values map[string]string) string {
 
 // pushWARP appends the WARP exit to the generator when the feature is enabled.
 //
-// sing-box drops wireguard unconditionally (its generator lists the type as
-// unsupported), so a subscription in that format simply will not carry the
-// exit. That is the intended degradation: no format is broken by enabling it.
+// sing-box and links generators skip masque, so a subscription in those
+// formats simply will not carry the exit. That is the intended degradation: no
+// format is broken by enabling it.
 func pushWARP(values map[string]string, gen interface {
 	Push(*node.ProxyNode, string)
 }) {
