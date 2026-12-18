@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/node"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
@@ -291,6 +293,17 @@ func (h *ExtAccessHandler) SetHost(c *gin.Context) {
 	if err != nil {
 		response.BadRequest(c, err.Error())
 		return
+	}
+	// A name that RESOLVES into reserved space would point the server-side test
+	// probe (and the token it carries) at loopback or the intranet. Unresolvable
+	// names still pass: a not-yet-deployed domain is a documented use case.
+	if addrs, err := net.DefaultResolver.LookupHost(c.Request.Context(), host); err == nil {
+		for _, a := range addrs {
+			if node.IsUnroutableServer(a) {
+				response.BadRequest(c, "host resolves into a reserved address range")
+				return
+			}
+		}
 	}
 	if err := h.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
 		extAccessHostKey, host).Error; err != nil {
