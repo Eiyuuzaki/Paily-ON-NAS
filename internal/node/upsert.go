@@ -61,6 +61,12 @@ func (u *UpsertService) ensureMappingAfterConflict(ctx context.Context, sourceID
 // Dead sources are silently skipped so that an in-flight fetch result (submitted
 // after checker already condemned the source) cannot resurrect zombie nodes that
 // would otherwise never be cleaned up (CheckNodeDead short-circuits on dead sources).
+// sourceUpsertLocks serialises upserts per source (round 3 finding V2): two
+// in-flight results for the same source interleave per-node transactions and
+// the loser's prune can delete mappings the winner just created. In-process
+// for now; a second core instance would need a per-source advisory lock.
+var sourceUpsertLocks sync.Map
+
 func (u *UpsertService) UpsertFromFetchResult(
 	ctx context.Context,
 	sourceID uuid.UUID,
@@ -70,6 +76,9 @@ func (u *UpsertService) UpsertFromFetchResult(
 	if !success {
 		return nil
 	}
+	lock, _ := sourceUpsertLocks.LoadOrStore(sourceID, &sync.Mutex{})
+	lock.(*sync.Mutex).Lock()
+	defer lock.(*sync.Mutex).Unlock()
 
 	// Guard: if this source is already dead, reject the submission so that
 	// in-flight fetcher results cannot re-create node mappings for a condemned
@@ -113,7 +122,7 @@ func (u *UpsertService) UpsertFromFetchResult(
 	// failures fail closed — the source re-feeds the node on its next pull,
 	// while a name that does resolve into reserved space is skipped before it
 	// can reach the probe queue.
-	var reserved map[string]bool
+	var reserved map[string]string
 	{
 		var hosts []string
 		seenHost := make(map[string]struct{})
@@ -153,8 +162,8 @@ func (u *UpsertService) UpsertFromFetchResult(
 			log.Warn().Str("server", srv).Msg("node upsert: skipping server in reserved range")
 			continue
 		}
-		if reserved[srv] {
-			log.Warn().Str("server", srv).Msg("node upsert: skipping hostname that resolves into reserved space")
+		if reserved[srv] != "" {
+			log.Warn().Str("server", srv).Str("class", reserved[srv]).Msg("node upsert: skipping hostname refused by the DNS guard")
 			continue
 		}
 		hash := nodeHash(fields)
@@ -162,7 +171,7 @@ func (u *UpsertService) UpsertFromFetchResult(
 			log.Warn().Msg("node upsert: skipping node with incomplete identity")
 			continue
 		}
-		auth := nodeAuth(proto, fields)
+		auth := normalizeCredential(nodeAuth(proto, fields))
 		compact, _ := json.Marshal(fields)
 		incoming = append(incoming, parsedNode{
 			hash:     hash,
@@ -186,9 +195,18 @@ func (u *UpsertService) UpsertFromFetchResult(
 		return err
 	}
 
-	// Load existing mappings for this source.
-	var oldMappings []model.NodeSource
-	if err := u.db.WithContext(ctx).Where("source_id = ?", sourceID).Find(&oldMappings).Error; err != nil {
+	// Load existing mappings for this source, with each node's dial host so the
+	// prune pass can tell "the feed dropped it" from "DNS failed this round"
+	// (round 3 finding N2: a transient resolver outage must not delete a node's
+	// mapping and history).
+	var oldMappings []struct {
+		NodeID uuid.UUID `gorm:"column:node_id"`
+		Host   string    `gorm:"column:host"`
+	}
+	if err := u.db.WithContext(ctx).Raw(`
+		SELECT ns.node_id, COALESCE(n.raw::jsonb->>'server', n.server, '') AS host
+		FROM node_sources ns JOIN nodes n ON n.id = ns.node_id
+		WHERE ns.source_id = ?`, sourceID).Scan(&oldMappings).Error; err != nil {
 		return fmt.Errorf("node upsert: load old mappings: %w", err)
 	}
 
@@ -276,10 +294,20 @@ func (u *UpsertService) UpsertFromFetchResult(
 
 	// Prune only after every upsert succeeded. A failed prune must also be
 	// retryable: never leave a detached node with partially deleted history.
-	stale := oldMappings[:0]
+	//
+	// A stale candidate whose dial host failed DNS this round is NOT pruned:
+	// the guard skipped it for a transient reason, and deleting its mapping
+	// (and, once orphaned, its whole check history) would cost the node its
+	// accumulated measurements for a resolver hiccup. Reserved-resolving and
+	// feed-absent nodes prune as before.
+	stale := make([]model.NodeSource, 0, len(oldMappings))
 	for _, m := range oldMappings {
 		if _, ok := newNodeIDs[m.NodeID]; !ok {
-			stale = append(stale, m)
+			if reserved[strings.TrimSpace(m.Host)] == "failed" {
+				log.Info().Str("host", m.Host).Msg("node upsert: keeping mapping of DNS-failed node for retry")
+				continue
+			}
+			stale = append(stale, model.NodeSource{NodeID: m.NodeID, SourceID: sourceID})
 		}
 	}
 	if len(stale) == 0 {
@@ -328,8 +356,13 @@ func pruneMappings(tx *gorm.DB, mappings []model.NodeSource) error {
 //
 //	canonical = "type|server|port_int|auth_credential"
 //	digest    = hex(sha256(canonical)[:16])  — 32-char hex string
+//
+// The protocol type is lower-cased first: feeds that spell the same protocol
+// "VLESS" and "vless" across pulls must hash to one identity (round 3 finding
+// C5), and nodeAuth's switch is case-sensitive by construction.
 func nodeHash(clash map[string]any) string {
 	ptype, _ := clash["type"].(string)
+	ptype = strings.ToLower(ptype)
 	server, _ := clash["server"].(string)
 	port := clashPort(clash)
 	if ptype == "" || server == "" || port == 0 {
@@ -664,20 +697,20 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, so
 	return out, nil
 }
 
-// reservedHosts resolves every hostname in the batch and returns the names
-// that must be skipped: either a resolved address lands in reserved space, or
-// the name could not be resolved at all (fail closed — the source re-feeds the
-// node on its next pull, while a transient DNS outage must not open a probe
-// window into reserved space). Workers are bounded and each lookup carries its
-// own short timeout.
-func reservedHosts(ctx context.Context, hosts []string) map[string]bool {
-	out := make(map[string]bool, len(hosts))
+// reservedHosts resolves every hostname in the batch and classifies it:
+// "reserved" for names that resolve into reserved space (dangerous — prune
+// their old mappings), "failed" for names the resolver could not answer
+// (transient — keep their old mappings and let the source re-feed, round 3
+// finding N2). A host absent from the map passed the guard. Workers are
+// bounded and each lookup carries its own short timeout.
+func reservedHosts(ctx context.Context, hosts []string) map[string]string {
+	out := make(map[string]string, len(hosts))
 	if len(hosts) == 0 {
 		return out
 	}
 	type verdict struct {
-		host string
-		skip bool
+		host  string
+		class string
 	}
 	sem := make(chan struct{}, 32)
 	results := make(chan verdict, len(hosts))
@@ -692,14 +725,15 @@ func reservedHosts(ctx context.Context, hosts []string) map[string]bool {
 			defer cancel()
 			addrs, err := net.DefaultResolver.LookupHost(rctx, host)
 			if err != nil || len(addrs) == 0 {
-				// Fail closed: an unresolvable name gets skipped rather than
-				// probed blind. The source re-feeds it on the next pull.
-				results <- verdict{host: host, skip: true}
+				// Fail closed: an unresolvable name is skipped rather than
+				// probed blind, but its class tells the prune pass to keep the
+				// existing mapping for a retry.
+				results <- verdict{host: host, class: "failed"}
 				return
 			}
 			for _, a := range addrs {
 				if IsUnroutableServer(a) {
-					results <- verdict{host: host, skip: true}
+					results <- verdict{host: host, class: "reserved"}
 					return
 				}
 			}
@@ -710,8 +744,8 @@ func reservedHosts(ctx context.Context, hosts []string) map[string]bool {
 		close(results)
 	}()
 	for v := range results {
-		if v.skip {
-			out[v.host] = true
+		if v.class != "" {
+			out[v.host] = v.class
 		}
 	}
 	return out
