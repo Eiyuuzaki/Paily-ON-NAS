@@ -20,21 +20,20 @@ import (
 // Path A — date-window-based full dead:
 //
 //	windowStart = now - node_dead_window_days
-//	IF oldest check record for mapped nodes *created after the source*
-//	   predates windowStart (the source has itself been observed for a
-//	   full window)
+//	lowerBound = max(source.created_at, current mappings' created_at)
+//	IF oldest check record for mapped nodes since lowerBound
+//	   predates windowStart (this source-and-mapping-set has been observed
+//	   for a full window)
 //	AND every record within [windowStart, now] has latency_ms == -1 → dead
 //
-// The "after source creation" bound is essential. Free-node sources overlap
-// heavily, so a newly added source maps to nodes that already carry days of
-// failed check history belonging to other sources. Without the bound, the
-// window-coverage precondition is satisfied on day zero and a brand-new source
-// is condemned within one round for failures that happened before it existed
-// (observed: sources killed 1.5–2h after creation, never given a trial).
+// 9-S10: bound evidence to "since this source-and-mapping-set existed".
+// New sources can share nodes carrying old failures, and an old source
+// can acquire new mappings to nodes with pre-association failures. Neither
+// history is evidence that this source's current mapping set was observed.
 //
 // Path B — expiry / long-silence:
 //
-//	IF source.created_at <= now - node_dead_window_days       // source is old enough
+//	IF lowerBound <= now - node_dead_window_days // current mapping set is old enough
 //	AND (no initial_check records for mapped nodes
 //	     OR latest_checked_at <= now - node_dead_window_days) → dead
 //
@@ -58,17 +57,27 @@ func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, 
 	windowDur := time.Duration(limits["node_dead_window_days"]) * 24 * time.Hour
 	windowStart := time.Now().Add(-windowDur)
 
-	// Collect all node IDs mapped to this source (ids only: the mapping
-	// rows themselves are never read here).
-	var nodeIDs []uuid.UUID
+	// 9-S10: load IDs and association times together so evidence predating
+	// the current mapping set cannot condemn an old source with new mappings.
+	var mappings []model.NodeSource
 	if err := db.WithContext(ctx).Model(&model.NodeSource{}).
-		Where("source_id = ?", sourceID).Pluck("node_id", &nodeIDs).Error; err != nil {
+		Select("node_id", "created_at").
+		Where("source_id = ?", sourceID).Find(&mappings).Error; err != nil {
 		return false, err
 	}
+	lowerBound := src.CreatedAt
+	nodeIDs := make([]uuid.UUID, 0, len(mappings))
+	for _, mapping := range mappings {
+		nodeIDs = append(nodeIDs, mapping.NodeID)
+		// Zero timestamps from pre-backfill mappings do not move the bound.
+		if mapping.CreatedAt.After(lowerBound) {
+			lowerBound = mapping.CreatedAt
+		}
+	}
 	if len(nodeIDs) == 0 {
-		// No nodes mapped yet; use Path B via pure time check.
+		// No mappings: lowerBound is still the source's creation time.
 		threshold := time.Now().Add(-windowDur)
-		if src.CreatedAt.Before(threshold) || src.CreatedAt.Equal(threshold) {
+		if lowerBound.Before(threshold) || lowerBound.Equal(threshold) {
 			return true, nil
 		}
 		return false, nil
@@ -76,15 +85,14 @@ func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, 
 
 	const batchSize = 10000
 
-	// Find the oldest check made since this source existed (to verify window
-	// coverage). Records predating src.CreatedAt belong to other sources that
-	// happen to share these nodes and must not count as observation of this one.
+	// Find the oldest check since this source-and-mapping-set
+	// existed, so shared nodes' pre-association failures cannot satisfy coverage.
 	var oldest model.NodeInitialCheck
 	oldestErr := gorm.ErrRecordNotFound
 	for _, batch := range chunkUUIDs(nodeIDs, batchSize) {
 		var candidate model.NodeInitialCheck
 		err := db.WithContext(ctx).
-			Where("node_id IN ? AND checked_at >= ?", batch, src.CreatedAt).
+			Where("node_id IN ? AND checked_at >= ?", batch, lowerBound).
 			Order("checked_at ASC").
 			First(&candidate).Error
 		if err != nil {
@@ -102,13 +110,13 @@ func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, 
 		return false, oldestErr
 	}
 
-	// Find the latest check for Path B (also bounded to this source's lifetime).
+	// Find the latest check for Path B, bounded to the current mapping set.
 	var latest model.NodeInitialCheck
 	latestErr := gorm.ErrRecordNotFound
 	for _, batch := range chunkUUIDs(nodeIDs, batchSize) {
 		var candidate model.NodeInitialCheck
 		err := db.WithContext(ctx).
-			Where("node_id IN ? AND checked_at >= ?", batch, src.CreatedAt).
+			Where("node_id IN ? AND checked_at >= ?", batch, lowerBound).
 			Order("checked_at DESC").
 			First(&candidate).Error
 		if err != nil {
@@ -163,16 +171,16 @@ func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, 
 	}
 
 	// Path B: expiry / long-silence check.
-	srcOldEnough := !src.CreatedAt.After(windowStart)
-	if !srcOldEnough {
+	setOldEnough := !lowerBound.After(windowStart)
+	if !setOldEnough {
 		return false, nil
 	}
 	if errors.Is(latestErr, gorm.ErrRecordNotFound) {
-		// Old source, never checked.
+		// No checks since the current mapping set existed.
 		return true, nil
 	}
 	if !latest.CheckedAt.After(windowStart) {
-		// Old source, last check was too long ago.
+		// Current mapping set's last check was too long ago.
 		return true, nil
 	}
 

@@ -644,6 +644,8 @@ func (h *Handler) handleDeadNodes(ctx context.Context, deadIDs []uuid.UUID) erro
 	}
 
 	for sourceID := range affectedSources {
+		// C-M2: this is only a pre-filter; MarkDeadAndClean re-evaluates the
+		// verdict inside its transaction under sourcelock before marking dead.
 		dead, err := sourcePkg.CheckNodeDead(ctx, h.db, sourceID)
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {

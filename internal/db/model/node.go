@@ -81,8 +81,9 @@ type Node struct {
 
 // NodeSource is the many-to-many join table between nodes and sources.
 type NodeSource struct {
-	NodeID   uuid.UUID `gorm:"type:uuid;primaryKey"`
-	SourceID uuid.UUID `gorm:"type:uuid;primaryKey"`
+	NodeID    uuid.UUID `gorm:"type:uuid;primaryKey"`
+	SourceID  uuid.UUID `gorm:"type:uuid;primaryKey"`
+	CreatedAt time.Time
 }
 
 // NodeInitialCheck records each initial latency check for a node.

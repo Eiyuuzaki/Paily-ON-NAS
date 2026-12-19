@@ -138,16 +138,24 @@ func (s *Service) List(ctx context.Context, f ListFilter) ([]model.Source, int64
 	}
 	switch f.SortBy {
 	case "node_count":
-		// Correlated subquery: pick node_count from the latest successful fetch
-		// for each source. Written as a raw ORDER clause so GORM does not
-		// inject an extra direction keyword after the closing parenthesis.
-		q = q.Order(gorm.Expr(
-			"(SELECT node_count FROM source_fetch_histories" +
-				" WHERE source_id = sources.id AND success = true" +
-				" ORDER BY fetched_at DESC LIMIT 1) " + dir,
-		))
+		// Astra-07: ORDER BY id DESC matches LatestFetchNodeCounts' MAX(id)
+		// for this autoincrement PK, including fetched_at ties. Raw columns
+		// keep GORM from quoting the subquery or silently dropping an Expr.
+		const subquery = "(SELECT node_count FROM source_fetch_histories" +
+			" WHERE source_id = sources.id AND success = true" +
+			" ORDER BY id DESC LIMIT 1)"
+		// NULLs sort last in both directions on PostgreSQL and SQLite.
+		q = q.Order(clause.OrderBy{Columns: []clause.OrderByColumn{
+			{Column: clause.Column{Name: "(" + subquery + " IS NULL)", Raw: true}},
+			{Column: clause.Column{Name: subquery, Raw: true}, Desc: dir == "DESC"},
+			{Column: clause.Column{Name: "id"}},
+		}})
 	default:
-		q = q.Order("created_at DESC")
+		// Astra-07: timestamps can tie; id keeps pagination deterministic.
+		q = q.Order(clause.OrderBy{Columns: []clause.OrderByColumn{
+			{Column: clause.Column{Name: "created_at"}, Desc: true},
+			{Column: clause.Column{Name: "id"}},
+		}})
 	}
 
 	var sources []model.Source
@@ -390,6 +398,9 @@ func (s *Service) MarkDead(ctx context.Context, id uuid.UUID) error {
 // The status flip is guarded by a conditional UPDATE so that if two callers
 // race (e.g. fetcher and checker both evaluate the same source as dead), only
 // the one whose UPDATE actually changes a row proceeds to run cleanup.
+// C-M2: the node-dead verdict is re-evaluated under sourcelock inside the
+// transaction. Check-evidence writes do not take sourcelock, so this narrows
+// their race window to the transaction duration rather than closing it absolutely.
 func (s *Service) MarkDeadAndClean(ctx context.Context, id uuid.UUID) (bool, error) {
 	// The per-source lock is shared with node.UpsertFromFetchResult: an
 	// in-flight upsert that read status=active before this flip must finish
@@ -399,6 +410,16 @@ func (s *Service) MarkDeadAndClean(ctx context.Context, id uuid.UUID) (bool, err
 	defer unlock()
 	changed := false
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		dead, err := CheckNodeDead(ctx, tx, id)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if !dead {
+			return nil
+		}
 		result := tx.Model(&model.Source{}).
 			Where("id = ? AND status = ? AND ignore_dead = ?", id, "active", false).
 			Updates(map[string]any{"status": "dead", "updated_at": time.Now()})
@@ -428,6 +449,10 @@ func (s *Service) MarkFetchDeadAndClean(ctx context.Context, id uuid.UUID) (bool
 	changed := false
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		dead, err := CheckFetchDead(ctx, tx, id)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// C-M2: like the node path, a concurrently deleted source is a no-op.
+			return nil
+		}
 		if err != nil {
 			return err
 		}
