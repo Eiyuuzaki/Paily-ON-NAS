@@ -312,6 +312,13 @@ func main() {
 	// ── HTTP engine ──────────────────────────────────────────────────────────
 	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
+	// Do not trust forwarded client IP headers by default: login throttling
+	// keys on ClientIP, and Gin's default trusts every proxy, letting an
+	// attacker rotate a forged X-Forwarded-For past the throttle. Deployments
+	// behind a reverse proxy list its network in server.trusted_proxies.
+	if err := engine.SetTrustedProxies(cfg.Server.TrustedProxies); err != nil {
+		log.Fatal().Err(err).Msg("failed to configure trusted proxies")
+	}
 	engine.Use(middleware.Logger(cfg.Server.Verbose))
 	engine.Use(middleware.Recovery())
 	engine.Use(corsMiddleware(cfg.Server.CORSOrigins))

@@ -16,6 +16,11 @@ server:
   # 环境变量：PAILY_SERVER_CORS_ORIGINS
   cors_origins:
     - "http://localhost:5173"
+  # 可信反向代理；默认空，不信任任何代理，ClientIP 使用连接的 RemoteAddr
+  # （登录节流按此计数，伪造 X-Forwarded-For 无法绕过）。经反代部署时填写
+  # 代理网段 CIDR 或具体 IP，例如 172.16.0.0/12；非法条目会启动失败。
+  # 环境变量：PAILY_SERVER_TRUSTED_PROXIES，多个值用逗号分隔。
+  trusted_proxies: []
   # 是否记录全部请求；默认 false，只记录错误与警告。
   # 环境变量：PAILY_SERVER_VERBOSE
   verbose: false

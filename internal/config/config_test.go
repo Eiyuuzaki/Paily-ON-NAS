@@ -47,3 +47,16 @@ func TestSubscribeTokenReadsFromEnv(t *testing.T) {
 		t.Fatalf("auth.subscribe_token not read from env, got %q", cfg.Auth.SubscribeToken)
 	}
 }
+
+func TestValidateTrustedProxiesRejectsInvalidCIDR(t *testing.T) {
+	err := validateTrustedProxies([]string{"172.16.0.0/12", "192.0.2.0/33"})
+	if err == nil {
+		t.Fatal("expected invalid trusted proxy CIDR to fail validation")
+	}
+}
+
+func TestValidateTrustedProxiesAcceptsIPAndCIDR(t *testing.T) {
+	if err := validateTrustedProxies([]string{"172.16.0.0/12", "192.0.2.10", "2001:db8::1"}); err != nil {
+		t.Fatalf("valid trusted proxies returned error: %v", err)
+	}
+}
