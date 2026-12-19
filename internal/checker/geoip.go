@@ -43,24 +43,31 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 		return
 	}
 
-	// Resolve hostnames → IPs
-	ipToNode := make(map[string]uuid.UUID, len(nodes))
+	// Resolve hostnames → IPs. One IP can back several node rows: keep the
+	// full list so every node on a shared IP is backfilled (P1-C).
+	ipToNodes := make(map[string][]uuid.UUID, len(nodes))
 	var ips []string
+	seenIP := make(map[string]struct{}, len(nodes))
+	recordIP := func(ip string, id uuid.UUID) {
+		ipToNodes[ip] = append(ipToNodes[ip], id)
+		if _, ok := seenIP[ip]; !ok {
+			seenIP[ip] = struct{}{}
+			ips = append(ips, ip)
+		}
+	}
 	for _, n := range nodes {
 		if !n.Alive {
 			continue
 		}
 		if net.ParseIP(n.Server) != nil {
-			ipToNode[n.Server] = n.ID
-			ips = append(ips, n.Server)
+			recordIP(n.Server, n.ID)
 			continue
 		}
 		addrs, err := net.DefaultResolver.LookupHost(ctx, n.Server)
 		if err != nil || len(addrs) == 0 {
 			continue
 		}
-		ipToNode[addrs[0]] = n.ID
-		ips = append(ips, addrs[0])
+		recordIP(addrs[0], n.ID)
 	}
 	if len(ips) == 0 {
 		return
@@ -77,7 +84,7 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 		batch := ips[start:end]
 		body, _ := json.Marshal(batch)
 		req, err := http.NewRequestWithContext(ctx, "POST",
-			"http://ip-api.com/batch?fields=query,countryCode",
+			"https://ip-api.com/batch?fields=query,countryCode",
 			bytes.NewReader(body))
 		if err != nil {
 			return
@@ -85,6 +92,10 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := client.Do(req)
 		if err != nil {
+			return
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
 			return
 		}
 		var results []geoipEntry
@@ -97,7 +108,7 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 			if r.CountryCode == "" {
 				continue
 			}
-			if nodeID, ok := ipToNode[r.Query]; ok {
+			for _, nodeID := range ipToNodes[r.Query] {
 				if _, exists := regionUpdates[nodeID]; !exists {
 					regionUpdates[nodeID] = r.CountryCode
 					regionSources[nodeID] = "inbound_mmdb"

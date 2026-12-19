@@ -63,13 +63,17 @@ func enrichRegionFromEgress(ctx context.Context, egressIPs map[uuid.UUID]string,
 		batch := order[start:end]
 		body, _ := json.Marshal(batch)
 		req, err := http.NewRequestWithContext(ctx, "POST",
-			"http://ip-api.com/batch?fields=query,countryCode", bytes.NewReader(body))
+			"https://ip-api.com/batch?fields=query,countryCode", bytes.NewReader(body))
 		if err != nil {
 			return
 		}
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := client.Do(req)
 		if err != nil {
+			return
+		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
 			return
 		}
 		var results []geoipEntry
