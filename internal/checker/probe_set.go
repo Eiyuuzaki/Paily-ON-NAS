@@ -119,9 +119,8 @@ const probeSetQuery = `
 		       -- Recovery must not depend on the rotation tier: a fleet that sat
 		       -- out an outage has no recent success to schedule on, so waiting
 		       -- for its turn would stretch recovery across many hours.
-		       OR EXISTS (SELECT 1 FROM configs r WHERE r.key = 'cf_retest_ids'
-		                  AND strpos(',' || r.value || ',',
-		                             ',' || dead_stats.cf_account_id::text || ',') > 0)
+		       OR dead_stats.cf_account_id::text =
+		                  ANY(string_to_array(?::text, ','))
 		       OR last_checked IS NULL
 		       OR last_checked <= now() - CASE
 		            WHEN last_ok IS NULL OR last_checked - last_ok > interval '24 hours' THEN interval '24 hours'

@@ -108,7 +108,8 @@ func TestSuccessfulEmptyRankingPreservesFirstRound(t *testing.T) {
 		dbtest.Step{SQL: "configs", Columns: "key value"},
 		dbtest.Step{SQL: "WITH eg AS", Columns: "id", Rows: []dbtest.Row{{sampleID}}},
 		dbtest.Step{SQL: "node_deep_checks", Columns: "node_id"},
-		dbtest.Step{SQL: "ranked AS", Columns: "id"})
+		dbtest.Step{SQL: "ranked AS", Columns: "id"},
+		dbtest.Step{SQL: "INSERT INTO configs", Write: true})
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"needs_speed":true`) {
 		t.Fatalf("first round: %d %s", w.Code, w.Body.String())
 	}

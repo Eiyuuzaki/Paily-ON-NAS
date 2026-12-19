@@ -1125,6 +1125,45 @@ func releaseRecoveredNodes(ctx context.Context, db *gorm.DB, ids []uuid.UUID) er
 		"{"+strings.Join(parts, ",")+"}").Error
 }
 
+// publishUsageQuota commits publication, optimistic recovery and retest together.
+// Astra-03: a failed step must leave the raw previous set available for retry.
+//
+// The optimistic restore puts a recovered fleet back before the retest
+// measures it: an ended outage is positive evidence about the account, and
+// the nodes behind it were working when the outage began, so waiting for a
+// round to re-prove it would keep a working fleet out of the subscription
+// for up to a cycle after the quota already came back. Restoring them and
+// letting the next round refute is the cheaper mistake: a broken node shows
+// up for one round, whereas a held-back fleet is invisible for hours. The
+// restore stays bounded to nodes with a successful probe in the last week
+// (releaseRecoveredNodes): longer-dead nodes were not the outage's doing.
+func publishUsageQuota(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) error {
+	var published cfquota.PublishResult
+	if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var err error
+		published, err = cfquota.PublishExhausted(tx)
+		if err != nil {
+			return err
+		}
+		// Astra-03: restore only after retest has been queued in this transaction.
+		// Neither the optimistic restore nor its verification may commit alone.
+		return releaseRecoveredNodes(ctx, tx, published.Released)
+	}); err != nil {
+		return err
+	}
+	// A-35: both removal from and admission to distribution change its cache.
+	if len(published.Released) > 0 || len(published.Added) > 0 {
+		if rebuild != nil {
+			rebuild.TriggerRebuild(ctx)
+		}
+		if len(published.Released) > 0 {
+			log.Info().Int("accounts", len(published.Released)).
+				Msg("cf: quota recovered, fleet restored and queued for retest")
+		}
+	}
+	return nil
+}
+
 func StartUsageRefresher(ctx context.Context, db *gorm.DB, interval time.Duration, rebuild RebuildTrigger) {
 	safe.Go("cf-usage-refresher", func() {
 		h := &CFHandler{db: db}
@@ -1148,42 +1187,9 @@ func StartUsageRefresher(ctx context.Context, db *gorm.DB, interval time.Duratio
 			// Publish once, after every reading is refreshed, so SQL readers see a
 			// consistent list rather than a half-updated fleet. Publishing a plain
 			// list is also what keeps the usage JSON out of the queries.
-			released, err := cfquota.StoreExhausted(db.WithContext(ctx))
-			if err != nil {
+			if err := publishUsageQuota(ctx, db, rebuild); err != nil {
 				log.Warn().Err(err).Msg("cf: publish exhausted set failed")
 				return
-			}
-			if len(released) > 0 {
-				// Put the fleet back now, and verify it afterwards.
-				//
-				// An ended outage is positive evidence about the account, and the
-				// nodes behind it were working when the outage began; their only
-				// recorded fault belongs to the account, so waiting for a round to
-				// re-prove it would keep a working fleet out of the subscription
-				// for up to a cycle after the quota already came back. Restoring
-				// them and letting the next round refute is the cheaper mistake:
-				// a broken node shows up for one round, whereas a held-back fleet
-				// is invisible for hours. The restore is bounded to nodes with a
-				// successful probe in the last week (releaseRecoveredNodes):
-				// longer-dead nodes were not the outage's doing.
-				releaseErr := releaseRecoveredNodes(ctx, db, released)
-				if releaseErr != nil {
-					log.Warn().Err(releaseErr).Msg("cf: release recovered nodes failed")
-				}
-				// Also queue one full round so the restore is measured, not just
-				// assumed: the same round that confirms them can retire any that
-				// did not actually survive the outage.
-				retestErr := cfquota.StoreRetest(db.WithContext(ctx), released)
-				if retestErr != nil {
-					log.Warn().Err(retestErr).Msg("cf: queue retest failed")
-				}
-				if rebuild != nil {
-					rebuild.TriggerRebuild(ctx)
-				}
-				if releaseErr == nil && retestErr == nil {
-					log.Info().Int("accounts", len(released)).
-						Msg("cf: quota recovered, fleet restored and queued for retest")
-				}
 			}
 		}
 		refresh()

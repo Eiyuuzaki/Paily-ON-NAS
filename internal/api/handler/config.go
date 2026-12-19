@@ -400,7 +400,8 @@ func isMachineConfigKey(k string) bool {
 	// (its doc says to modify it there): a generic PUT restoring a stale
 	// dashboard copy would silently revert the public host (reaudit RA-9).
 	return k == "check_urgent_ids" || k == "cf_exhausted_ids" || k == "cf_exhausted_day" || k == "cf_retest_ids" ||
-		k == "cf_module" || k == "subscribe_token" || k == "extaccess_public_host" || strings.HasPrefix(k, "cf_usage_")
+		k == "cf_module" || k == "subscribe_token" || k == "extaccess_public_host" || strings.HasPrefix(k, "cf_usage_") ||
+		strings.HasPrefix(k, "cf_retest_claim_")
 }
 
 func configETag(rows []model.Config) string {

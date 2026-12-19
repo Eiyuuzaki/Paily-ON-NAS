@@ -1,0 +1,30 @@
+package checker
+
+import (
+	"context"
+
+	"github.com/Eiyuuzaki/paily-on-nas/internal/cfquota"
+	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
+)
+
+func (h *Handler) claimRoundRetest(ctx context.Context, tag, snapshot string) {
+	// B-L10: delivery remains useful when recording its claim fails.
+	// The queue is untouched, so unconsumed recoveries can repeat next round.
+	if err := cfquota.ClaimRetest(h.db.WithContext(ctx), tag, snapshot); err != nil {
+		log.Warn().Err(err).Str("tag", tag).
+			Msg("checker: retest claim failed; next round may repeat it")
+	}
+}
+
+func (h *Handler) consumeRoundRetest(ctx context.Context, tag string, urgent bool, nodeIDs []uuid.UUID) {
+	// B-L10: urgent delivery does not claim the ordinary retest snapshot.
+	// Consumption is best effort after persistence, never part of its ACK.
+	if urgent {
+		return
+	}
+	if err := cfquota.ConsumeRetest(h.db.WithContext(ctx), tag, nodeIDs); err != nil {
+		log.Warn().Err(err).Str("tag", tag).
+			Msg("checker: retest consume failed; next round may repeat it")
+	}
+}

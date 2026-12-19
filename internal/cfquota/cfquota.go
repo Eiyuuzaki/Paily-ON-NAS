@@ -81,6 +81,10 @@ func parseFetchedAt(s string) (time.Time, bool) {
 // through the UTC reset and through any length of refresh failure, until
 // somebody edited the configs row by hand.
 func Exhausted(db *gorm.DB) (map[uuid.UUID]struct{}, error) {
+	return exhaustedAt(db, time.Now())
+}
+
+func exhaustedAt(db *gorm.DB, now time.Time) (map[uuid.UUID]struct{}, error) {
 	var rows []struct {
 		ID    uuid.UUID
 		Value string
@@ -94,7 +98,6 @@ func Exhausted(db *gorm.DB) (map[uuid.UUID]struct{}, error) {
 		return nil, err
 	}
 	out := make(map[uuid.UUID]struct{})
-	now := time.Now()
 	dayStart := utcDayStart(now)
 	for _, r := range rows {
 		var e entry
@@ -135,69 +138,89 @@ const IDsKey = "cf_exhausted_ids"
 // unknown is not exhausted.
 const DayKey = "cf_exhausted_day"
 
-// StoreExhausted republishes the exhausted set for SQL readers and reports which
-// accounts left it since the previous publish - those are the accounts whose
-// quota just reset, and the ones that deserve an immediate full retest.
-func StoreExhausted(db *gorm.DB) ([]uuid.UUID, error) {
-	// A failed read is not evidence that every account has recovered.
-	set, err := Exhausted(db)
-	if err != nil {
-		return nil, err
+// PublishResult describes the account-set changes committed by the caller.
+type PublishResult struct {
+	Released []uuid.UUID
+	Added    []uuid.UUID
+}
+
+// PublishExhausted publishes and queues recoveries inside the caller's transaction.
+// Astra-03: the caller must restore nodes in that same transaction before commit.
+func PublishExhausted(tx *gorm.DB) (PublishResult, error) {
+	// Astra-03: serialize publishers before reading either baseline. Upsert
+	// locks alone arrive too late to protect a concurrent release diff.
+	if tx.Dialector.Name() == "postgres" {
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext('cfquota.publish'))").Error; err != nil {
+			return PublishResult{}, err
+		}
 	}
-	// The release diff reads the RAW previous list, not the day-gated one:
-	// at the first publish after midnight the gated set is empty, and the
-	// accounts that just reset would lose their retest event.
-	previous, err := readPublishedIDs(db)
+	now := time.Now()
+	set, err := exhaustedAt(tx, now)
 	if err != nil {
-		return nil, err
+		return PublishResult{}, err
 	}
-	var released []uuid.UUID
+	previous, err := readPublishedIDs(tx)
+	if err != nil {
+		return PublishResult{}, err
+	}
+	var previousDay string
+	if err := tx.Raw("SELECT value FROM configs WHERE key = ?", DayKey).Scan(&previousDay).Error; err != nil {
+		return PublishResult{}, err
+	}
+	day := now.UTC().Format("2006-01-02")
+	result := PublishResult{}
+	// A-35: additions use the effective previous set. Readers already ignore
+	// yesterday's list, so an account republished today is newly filtered.
+	for id := range set {
+		_, was := previous[id]
+		if strings.TrimSpace(previousDay) != day || !was {
+			result.Added = append(result.Added, id)
+		}
+	}
+	// Astra-03: releases use the RAW previous list, not the day-gated set.
+	// At the first publish after midnight the effective set is empty;
+	// diffing against it would permanently lose the quota-reset retest.
+	var candidates []uuid.UUID
 	for id := range previous {
 		if _, still := set[id]; !still {
-			released = append(released, id)
+			candidates = append(candidates, id)
 		}
 	}
-	ids := make([]string, 0, len(set))
-	for id := range set {
-		ids = append(ids, id.String())
-	}
-	day := time.Now().UTC().Format("2006-01-02")
-	err = db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Exec(
-			"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) "+
-				"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-			IDsKey, strings.Join(ids, ",")).Error; err != nil {
-			return err
+	if len(candidates) > 0 {
+		// D-02: deleted accounts must not revive orphan nodes or enter retest.
+		// KEY SHARE keeps an existing account from disappearing before commit.
+		query := "SELECT id FROM cf_accounts WHERE id IN ? ORDER BY id"
+		if tx.Dialector.Name() == "postgres" {
+			query += " FOR KEY SHARE"
 		}
-		return tx.Exec(
-			"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) "+
-				"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-			DayKey, day).Error
-	})
-	if err != nil {
-		return nil, err
+		var existing []struct{ ID uuid.UUID }
+		if err := tx.Raw(query, candidates).Scan(&existing).Error; err != nil {
+			return PublishResult{}, err
+		}
+		for _, row := range existing {
+			result.Released = append(result.Released, row.ID)
+		}
 	}
-	return released, nil
+	if err := putConfig(tx, IDsKey, formatIDs(set)); err != nil {
+		return PublishResult{}, err
+	}
+	if err := putConfig(tx, DayKey, day); err != nil {
+		return PublishResult{}, err
+	}
+	if err := storeRetest(tx, result.Released); err != nil {
+		return PublishResult{}, err
+	}
+	return result, nil
 }
 
 // readPublishedIDs returns the published list exactly as stored, with no
-// date validity applied. StoreExhausted's release diff is its only caller.
+// date validity applied. Publication and the day-gated reader share its parser.
 func readPublishedIDs(db *gorm.DB) (map[uuid.UUID]struct{}, error) {
 	var stored string
 	if err := db.Raw("SELECT value FROM configs WHERE key = ?", IDsKey).Scan(&stored).Error; err != nil {
 		return nil, err
 	}
-	out := make(map[uuid.UUID]struct{})
-	for _, part := range strings.Split(stored, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		if id, err := uuid.Parse(part); err == nil {
-			out[id] = struct{}{}
-		}
-	}
-	return out, nil
+	return parseIDs(stored), nil
 }
 
 // ExhaustedSet reads back the published list. A missing or blank value yields an
@@ -219,13 +242,14 @@ func ExhaustedSet(db *gorm.DB) (map[uuid.UUID]struct{}, error) {
 // due for one full probe round regardless of the rotation tier, so recovery is a
 // single event instead of an eight-hour trickle: rotation schedules by time
 // since last success, and a fleet that sat out an outage has nothing recent to
-// schedule on. GetNodes clears the key after using it, which is what makes it
-// exactly one round.
+// schedule on. GetNodes records a claim without removing work; successful
+// ordinary submissions consume only the claimed accounts they measured or
+// accounts that can no longer be probed (audit B-L10).
 const RetestKey = "cf_retest_ids"
 
-// StoreRetest appends recoveries so a later refresh cannot replace work
+// storeRetest appends recoveries so a later refresh cannot replace work
 // that has not been picked up yet. The probe query uses membership, not counts.
-func StoreRetest(db *gorm.DB, ids []uuid.UUID) error {
+func storeRetest(db *gorm.DB, ids []uuid.UUID) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -237,9 +261,4 @@ func StoreRetest(db *gorm.DB, ids []uuid.UUID) error {
 		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) "+
 			"ON CONFLICT (key) DO UPDATE SET value = concat_ws(',', NULLIF(configs.value,''), EXCLUDED.value), updated_at = now()",
 		RetestKey, strings.Join(parts, ",")).Error
-}
-
-// A concurrently appended recovery stays queued, even if that repeats a check.
-func ClearRetest(db *gorm.DB, snapshot string) error {
-	return db.Exec("UPDATE configs SET value = '', updated_at = now() WHERE key = ? AND value = ?", RetestKey, snapshot).Error
 }

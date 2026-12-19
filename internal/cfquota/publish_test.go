@@ -7,34 +7,150 @@ import (
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtest"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
+
+// Astra-03: the test wrapper mirrors the caller-owned publication transaction.
+func publishForAuditTest(db *gorm.DB) (PublishResult, error) {
+	var result PublishResult
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		result, err = PublishExhausted(tx)
+		return err
+	})
+	if err != nil {
+		return PublishResult{}, err
+	}
+	return result, nil
+}
+
+func recoveryPublishSteps(account, previous string) []dbtest.Step {
+	return []dbtest.Step{
+		{SQL: "BEGIN", Write: true},
+		{SQL: "pg_advisory_xact_lock", Write: true},
+		{SQL: "FROM cf_accounts a", Columns: "id value"},
+		{
+			SQL:     "SELECT value FROM configs",
+			Columns: "value",
+			Rows:    []dbtest.Row{{previous}},
+		},
+		{
+			SQL:     "SELECT value FROM configs",
+			Columns: "value",
+			Rows:    []dbtest.Row{{"2000-01-01"}},
+		},
+		{
+			SQL:     "FOR KEY SHARE",
+			Columns: "id",
+			Rows:    []dbtest.Row{{account}},
+		},
+		{
+			SQL:   "INSERT INTO configs",
+			Write: true,
+			Args:  dbtest.Row{IDsKey, ""},
+		},
+		{SQL: "INSERT INTO configs", Write: true},
+		{
+			SQL:   "INSERT INTO configs",
+			Write: true,
+			Args:  dbtest.Row{RetestKey, account},
+		},
+		{SQL: "COMMIT", Write: true},
+	}
+}
 
 func TestQuotaRecoveryRequiresSuccessfulReadAndPublish(t *testing.T) {
 	account := uuid.NewString()
-	current := dbtest.Step{SQL: "FROM cf_accounts", Columns: "id value"}
-	previous := dbtest.Step{SQL: "SELECT value FROM configs", Columns: "value", Rows: []dbtest.Row{{account}}}
-	for name, steps := range map[string][]dbtest.Step{
-		"usage query":   {{SQL: current.SQL, Err: dbtest.ErrRead}},
-		"previous list": {current, {SQL: previous.SQL, Err: dbtest.ErrRead}},
-		"publish failure": {current, previous,
-			{SQL: "BEGIN", Write: true},
-			{SQL: "INSERT INTO configs", Write: true, Err: dbtest.ErrRead},
-			{SQL: "ROLLBACK", Write: true}},
+	for _, tc := range []struct {
+		name  string
+		index int
+	}{
+		{"usage query", 2},
+		{"previous list", 3},
+		{"previous day", 4},
+		{"account existence", 5},
+		{"IDs publication", 6},
+		{"day publication", 7},
+		{"retest enqueue", 8},
 	} {
-		t.Run(name, func(t *testing.T) {
-			released, err := StoreExhausted(dbtest.Open(t, steps...))
-			if !errors.Is(err, dbtest.ErrRead) || len(released) != 0 {
-				t.Fatalf("recovery on failed publication: %v, %v", released, err)
+		t.Run(tc.name, func(t *testing.T) {
+			all := recoveryPublishSteps(account, account)
+			steps := append([]dbtest.Step(nil), all[:tc.index+1]...)
+			steps[tc.index].Err = dbtest.ErrRead
+			steps = append(steps, dbtest.Step{SQL: "ROLLBACK", Write: true})
+
+			result, err := publishForAuditTest(dbtest.Open(t, steps...))
+			if !errors.Is(err, dbtest.ErrRead) ||
+				len(result.Released) != 0 || len(result.Added) != 0 {
+				t.Fatalf("recovery on failed publication: %+v, %v", result, err)
 			}
 		})
 	}
-	db := dbtest.Open(t, current, previous,
+}
+
+// Astra-03: a failed enqueue rolls back the publication baseline. The scripted
+// second transaction exposes the unchanged previous list, as PostgreSQL must.
+func TestRetestEnqueueFailureRegeneratesReleaseOnRetry(t *testing.T) {
+	account := uuid.NewString()
+	first := recoveryPublishSteps(account, account)
+	first = first[:9]
+	first[8].Err = dbtest.ErrRead
+	first = append(first, dbtest.Step{SQL: "ROLLBACK", Write: true})
+	steps := append(first, recoveryPublishSteps(account, account)...)
+	db := dbtest.Open(t, steps...)
+
+	if result, err := publishForAuditTest(db); !errors.Is(err, dbtest.ErrRead) ||
+		len(result.Released) != 0 {
+		t.Fatalf("failed enqueue acknowledged: %+v, %v", result, err)
+	}
+
+	result, err := publishForAuditTest(db)
+	if err != nil || len(result.Released) != 1 ||
+		result.Released[0].String() != account {
+		t.Fatalf("retry lost recovery diff: %+v, %v", result, err)
+	}
+}
+
+// D-02: the raw list may retain a deleted account, but neither the returned
+// release set nor the retest append may contain it.
+func TestReleasedExcludesDeletedAccounts(t *testing.T) {
+	existing := uuid.NewString()
+	deleted := uuid.NewString()
+	db := dbtest.Open(t, recoveryPublishSteps(existing, existing+","+deleted)...)
+
+	result, err := publishForAuditTest(db)
+	if err != nil || len(result.Released) != 1 ||
+		result.Released[0].String() != existing {
+		t.Fatalf("deleted account released: %+v, %v", result, err)
+	}
+}
+
+func TestOnlyDeletedPreviousAccountsDoNotQueueRetest(t *testing.T) {
+	deleted := uuid.NewString()
+	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{SQL: "pg_advisory_xact_lock", Write: true},
+		dbtest.Step{SQL: "FROM cf_accounts a", Columns: "id value"},
+		dbtest.Step{
+			SQL: "SELECT value FROM configs", Columns: "value",
+			Rows: []dbtest.Row{{deleted}},
+		},
+		dbtest.Step{
+			SQL: "SELECT value FROM configs", Columns: "value",
+			Rows: []dbtest.Row{{"2000-01-01"}},
+		},
+		dbtest.Step{SQL: "FOR KEY SHARE", Columns: "id"},
+		dbtest.Step{
+			SQL: "INSERT INTO configs", Write: true,
+			Args: dbtest.Row{IDsKey, ""},
+		},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
-		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
-		dbtest.Step{SQL: "COMMIT", Write: true})
-	if released, err := StoreExhausted(db); err != nil || len(released) != 1 || released[0].String() != account {
-		t.Fatalf("valid recovery lost: %v, %v", released, err)
+		dbtest.Step{SQL: "COMMIT", Write: true},
+	)
+
+	result, err := publishForAuditTest(db)
+	if err != nil || len(result.Released) != 0 || len(result.Added) != 0 {
+		t.Fatalf("deleted-only publication: %+v, %v", result, err)
 	}
 }
 
@@ -43,7 +159,10 @@ func TestQuotaRecoveryRequiresSuccessfulReadAndPublish(t *testing.T) {
 func TestExhaustedSetIgnoresStaleDay(t *testing.T) {
 	account := uuid.NewString()
 	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
-	db := dbtest.Open(t, dbtest.Step{SQL: "SELECT value FROM configs", Columns: "value", Rows: []dbtest.Row{{yesterday}}})
+	db := dbtest.Open(t, dbtest.Step{
+		SQL: "SELECT value FROM configs", Columns: "value",
+		Rows: []dbtest.Row{{yesterday}},
+	})
 	set, err := ExhaustedSet(db)
 	if err != nil || len(set) != 0 {
 		t.Fatalf("stale-day list filtered accounts: %v, %v", set, err)
@@ -51,8 +170,15 @@ func TestExhaustedSetIgnoresStaleDay(t *testing.T) {
 
 	today := time.Now().UTC().Format("2006-01-02")
 	db = dbtest.Open(t,
-		dbtest.Step{SQL: "SELECT value FROM configs", Columns: "value", Rows: []dbtest.Row{{today}}},
-		dbtest.Step{SQL: "SELECT value FROM configs", Columns: "value", Rows: []dbtest.Row{{account}}})
+		dbtest.Step{
+			SQL: "SELECT value FROM configs", Columns: "value",
+			Rows: []dbtest.Row{{today}},
+		},
+		dbtest.Step{
+			SQL: "SELECT value FROM configs", Columns: "value",
+			Rows: []dbtest.Row{{account}},
+		},
+	)
 	set, err = ExhaustedSet(db)
 	if err != nil || len(set) != 1 {
 		t.Fatalf("same-day list lost: %v, %v", set, err)
