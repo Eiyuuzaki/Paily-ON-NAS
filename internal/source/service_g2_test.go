@@ -60,7 +60,7 @@ func TestAddFetchHistoryWritesAfterParentLock(t *testing.T) {
 	}
 }
 
-func TestSourceDeleteRemovesDailyTrafficAfterLockingParent(t *testing.T) {
+func TestSourceDeleteRetainsDailyTrafficAfterLockingParent(t *testing.T) {
 	sourceID := uuid.New()
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
@@ -75,7 +75,8 @@ func TestSourceDeleteRemovesDailyTrafficAfterLockingParent(t *testing.T) {
 			},
 		},
 		dbtest.Step{SQL: "source_fetch_histories", Write: true},
-		dbtest.Step{SQL: "source_traffic_daily", Write: true},
+		// No source_traffic_daily step: the usage ledger is retained and
+		// labeled source_deleted by the traffic endpoint (friend item 21).
 		dbtest.Step{SQL: "sources", Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)

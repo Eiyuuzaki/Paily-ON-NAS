@@ -306,7 +306,7 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, downloa
 		}
 
 		// ── 额度差值 → source_traffic_daily ────────────────────────────────────────
-		// subscription-userinfo 是累计值；两次 fetch 的差值 = 该时段的真实流量。
+		// subscription-userinfo 是累计值；两次 fetch 的差值是来源上报的用量增量。
 		// 首次观测（旧值为全零）无法归因历史用量，跳过不记。
 		// 同期回退报告已在上方整体忽略；新计费期（reset）按新累计值入账。
 		if prev.Total > 0 || prev.Upload > 0 || prev.Download > 0 {
@@ -367,9 +367,10 @@ func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
 		if err := tx.Where("source_id = ?", id).Delete(&model.SourceFetchHistory{}).Error; err != nil {
 			return fmt.Errorf("delete fetch history: %w", err)
 		}
-		if err := tx.Where("source_id = ?", id).Delete(&model.SourceTrafficDaily{}).Error; err != nil {
-			return fmt.Errorf("delete source traffic: %w", err)
-		}
+		// SourceTrafficDaily is intentionally retained: it is the historical
+		// subscription-usage ledger, and deleting a source must not rewrite
+		// past totals. The traffic endpoint labels rows whose source no
+		// longer exists with source_deleted=true and priority=null.
 		return tx.Delete(&model.Source{}, "id = ?", id).Error
 	})
 }

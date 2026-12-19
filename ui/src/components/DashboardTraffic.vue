@@ -5,6 +5,8 @@ import { formatBytes } from '../utils/format'
 import type { TrafficRange, TrafficStatsResponse } from '../api/traffic'
 
 export interface TrafficSplit {
+  unknown: number
+  unknownPct: number
   airport: number
   free: number
   airportPct: number
@@ -18,7 +20,6 @@ defineProps<{
   ratioColor: 'success' | 'warning' | 'error'
   traffic: TrafficStatsResponse | null
   trafficSplit: TrafficSplit
-  trafficConfigured: boolean
   trafficLoading: boolean
   trafficError: string
   trafficRange: TrafficRange
@@ -58,7 +59,7 @@ const emit = defineEmits<{
     <v-card rounded="xl" flat class="bg-surface-container-low">
       <div class="card-head">
         <v-icon icon="mdi-swap-vertical-bold" size="20" class="mr-2" style="color: rgb(var(--v-theme-on-surface-variant))" />
-        <span class="md3-title-medium">实际流量统计</span>
+        <span class="md3-title-medium">订阅用量增量</span>
         <!--
           宽屏：用图标按钮把接入指引收进 dialog，避免展开面板把卡片撑高。
           窄屏本来就是单列，用下方 accordion 更直接。
@@ -99,9 +100,9 @@ const emit = defineEmits<{
 
       <div class="card-body">
         <v-alert v-if="trafficError" type="error" variant="tonal" density="compact" class="mb-2">
-          流量统计加载失败：{{ trafficError }}
+          用量统计加载失败：{{ trafficError }}
         </v-alert>
-        <template v-if="trafficLoading">
+        <template v-else-if="trafficLoading">
           <v-skeleton-loader type="list-item-two-line" />
         </template>
 
@@ -109,13 +110,14 @@ const emit = defineEmits<{
           <div class="split-bar">
             <div class="split-seg split-airport" :style="{ width: trafficSplit.airportPct + '%' }" />
             <div class="split-seg split-free" :style="{ width: trafficSplit.freePct + '%' }" />
+            <div class="split-seg unknown" :style="{ width: trafficSplit.unknownPct + '%' }" />
           </div>
 
           <div class="split-legend">
             <div class="legend-item">
               <span class="dot dot-airport" />
               <div>
-                <div class="md3-label-medium legend-name">机场节点</div>
+                <div class="md3-label-medium legend-name">优先级 ≥ 1</div>
                 <div class="md3-title-large legend-val">{{ formatBytes(trafficSplit.airport) }}</div>
                 <div class="md3-body-small legend-pct">{{ trafficSplit.airportPct }}%</div>
               </div>
@@ -123,9 +125,17 @@ const emit = defineEmits<{
             <div class="legend-item">
               <span class="dot dot-free" />
               <div>
-                <div class="md3-label-medium legend-name">公益节点</div>
+                <div class="md3-label-medium legend-name">优先级 0</div>
                 <div class="md3-title-large legend-val">{{ formatBytes(trafficSplit.free) }}</div>
                 <div class="md3-body-small legend-pct">{{ trafficSplit.freePct }}%</div>
+              </div>
+            </div>
+            <div v-if="trafficSplit.unknown" class="legend-item">
+              <span class="dot unknown" />
+              <div>
+                <div class="md3-label-medium legend-name">来源已删除或未知</div>
+                <div class="md3-title-large legend-val">{{ formatBytes(trafficSplit.unknown) }}</div>
+                <div class="md3-body-small legend-pct">{{ trafficSplit.unknownPct }}%</div>
               </div>
             </div>
           </div>
@@ -139,32 +149,30 @@ const emit = defineEmits<{
           </div>
 
           <div class="hint md3-body-small">
-            仅统计经过 NAS mihomo 的流量。若手机等设备直连节点（订阅模式），这部分流量不计入。
+            按抓取日累计订阅源上报的用量增量，可能包含设备直连。按当前来源优先级分组。
           </div>
         </template>
 
         <div v-else-if="!trafficLoading" class="empty-state">
           <v-icon icon="mdi-chart-timeline-variant-shimmer" size="40" class="mb-2" style="color: rgb(var(--v-theme-on-surface-variant))" />
-          <div class="md3-body-medium empty-text">暂无流量数据</div>
+          <div class="md3-body-medium empty-text">本期暂无订阅用量增量</div>
           <div class="md3-body-small empty-sub">
-            {{ trafficConfigured
-              ? 'traffic reporter 已在运行，但目前没有流量经过 NAS mihomo。'
-              : '未配置 mihomo 接口，traffic reporter 没有启动。' }}
+            请确认来源上报了累计用量，且建立基线后有新增用量。
           </div>
 
           <v-expansion-panels v-if="!isWide" variant="accordion" class="mt-3 text-left">
             <v-expansion-panel
-              :title="trafficConfigured ? '怎么让流量被统计？' : '如何开启流量统计？'"
+              title="如何统计用量？"
               elevation="0"
             >
               <v-expansion-panel-text>
-                <TrafficSetupGuide :configured="trafficConfigured" />
+                <TrafficSetupGuide />
               </v-expansion-panel-text>
             </v-expansion-panel>
           </v-expansion-panels>
 
           <div v-else class="empty-wide-hint md3-body-small">
-            点击标题旁的 <v-icon icon="mdi-information-outline" size="14" class="mx-1" /> 查看接入方法
+            点击标题旁的 <v-icon icon="mdi-information-outline" size="14" class="mx-1" /> 查看统计说明
           </div>
         </div>
       </div>
@@ -230,7 +238,9 @@ const emit = defineEmits<{
 .split-free {
   background: rgb(var(--v-theme-tertiary));
 }
+.unknown { background: rgb(var(--v-theme-outline)); }
 .split-legend {
+  flex-wrap: wrap;
   display: flex;
   gap: 32px;
   margin-top: 20px;
