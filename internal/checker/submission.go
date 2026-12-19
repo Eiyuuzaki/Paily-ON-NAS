@@ -1,6 +1,8 @@
 package checker
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"sort"
@@ -66,6 +68,81 @@ func decodeResults(body []byte) (api.CheckResultsRequest, error) {
 }
 
 var errTooManyResults = errors.New("too many results in one submission")
+
+// resultsHash identifies submitted content independently of result order
+// (P2-2): results are sorted by node id (decodeResults rejects duplicate
+// ids within one submission, so the key is unique) and encoded through a
+// canonical struct whose pointer fields are normalized to the values
+// buildCheckRecords stores (nil string -> "", nil speed -> 0, nil
+// streaming/metadata -> "{}"), so a retry that differs only in
+// nil-vs-empty representation still hashes identically. Measurement values
+// are hashed as submitted, not clamped: the hash names the submitted
+// content. encoding/json sorts string map keys, so streaming/metadata map
+// order cannot leak into the hash.
+func resultsHash(results []api.CheckResult) string {
+	type canonicalResult struct {
+		NodeID       string `json:"node_id"`
+		CheckedAtSet bool   `json:"checked_at_set"`
+		CheckedAt    string `json:"checked_at"`
+		LatencyMs    int    `json:"latency_ms"`
+		FailReason   string `json:"fail_reason"`
+		DeepPresent  bool   `json:"deep_present"`
+		AvgLatencyMs int    `json:"avg_latency_ms"`
+		JitterMs     int    `json:"jitter_ms"`
+		SpeedKbps    int    `json:"speed_kbps"`
+		Region       string `json:"region"`
+		RegionSource string `json:"region_source"`
+		Streaming    string `json:"streaming"`
+		Metadata     string `json:"metadata"`
+	}
+
+	ordered := append([]api.CheckResult(nil), results...)
+	sort.Slice(ordered, func(i, j int) bool {
+		return ordered[i].NodeId.String() < ordered[j].NodeId.String()
+	})
+
+	canonical := make([]canonicalResult, 0, len(ordered))
+	for _, result := range ordered {
+		entry := canonicalResult{
+			NodeID:     result.NodeId.String(),
+			LatencyMs:  result.Initial.LatencyMs,
+			FailReason: stringValue(result.Initial.FailReason),
+			Streaming:  "{}",
+			Metadata:   "{}",
+		}
+		if result.CheckedAt != nil {
+			entry.CheckedAtSet = true
+			entry.CheckedAt = result.CheckedAt.UTC().Format(time.RFC3339Nano)
+		}
+		if result.Deep != nil {
+			deep := result.Deep
+			entry.DeepPresent = true
+			entry.AvgLatencyMs = deep.AvgLatencyMs
+			entry.JitterMs = deep.JitterMs
+			if deep.SpeedKbps != nil {
+				entry.SpeedKbps = *deep.SpeedKbps
+			}
+			entry.Region = stringValue(deep.Region)
+			entry.RegionSource = stringValue(deep.RegionSource)
+			if deep.Streaming != nil {
+				if b, err := json.Marshal(deep.Streaming); err == nil {
+					entry.Streaming = string(b)
+				}
+			}
+			if deep.Metadata != nil {
+				if b, err := json.Marshal(deep.Metadata); err == nil {
+					entry.Metadata = string(b)
+				}
+			}
+		}
+		canonical = append(canonical, entry)
+	}
+
+	// Marshal cannot fail on this all-plain-fields struct.
+	encoded, _ := json.Marshal(canonical)
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:])
+}
 
 func (d *batchDeduper) Recent(key [32]byte, now time.Time) bool {
 	d.mu.Lock()

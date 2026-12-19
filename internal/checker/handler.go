@@ -534,6 +534,10 @@ func (h *Handler) PostResults(c *gin.Context) {
 		c.Status(http.StatusNoContent)
 		return
 	}
+	// P2-2: hash the submitted content before unknown-node filtering; the
+	// stored pair (SubmittedCount, ResultsHash) is what a reused run id is
+	// checked against.
+	submittedHash := resultsHash(req.Results)
 
 	tag := middleware.CheckerTagFromCtx(c)
 	runID, hasID := checkRunIDFromHeader(c)
@@ -562,19 +566,38 @@ func (h *Handler) PostResults(c *gin.Context) {
 		}
 		if exists {
 			// A run id is an idempotency key for ONE submission: reuse
-			// across tags, or with more results than were committed, is
-			// a checker bug that must surface instead of silently
-			// dropping a round. Stored NodeCount counts known nodes
-			// only, so a smaller stored count is explained by dropped
-			// unknown ids and is not a conflict.
-			if existing.CheckerTag != tag || existing.NodeCount > len(req.Results) {
-				log.Warn().
+			// with the same submitted content is a retry and succeeds
+			// idempotently; reuse across tags, or with different content
+			// (growth, shrinkage, or same-count substitutions), is a
+			// checker bug that must surface as 409 instead of silently
+			// dropping a round (P2-2). Content identity is the stored
+			// (SubmittedCount, ResultsHash) pair over the raw submission.
+			// Legacy rows without a hash keep the historical rule — only
+			// shrinkage against the known-filtered NodeCount conflicts —
+			// because their raw submission was never recorded.
+			conflict := existing.CheckerTag != tag
+			hashesMatched := false
+			if existing.ResultsHash != "" {
+				hashesMatched = existing.ResultsHash == submittedHash
+				conflict = conflict ||
+					existing.SubmittedCount != len(req.Results) ||
+					!hashesMatched
+			} else {
+				conflict = conflict || existing.NodeCount > len(req.Results)
+			}
+			if conflict {
+				warn := log.Warn().
 					Str("run_id", runID.String()).
 					Str("stored_tag", existing.CheckerTag).
 					Str("request_tag", tag).
 					Int("stored_node_count", existing.NodeCount).
 					Int("request_node_count", len(req.Results)).
-					Msg("checker: run id reused with a different submission")
+					Int("stored_submitted_count", existing.SubmittedCount).
+					Int("request_submitted_count", len(req.Results))
+				if existing.ResultsHash != "" {
+					warn = warn.Bool("hashes_matched", hashesMatched)
+				}
+				warn.Msg("checker: run id reused with a different submission")
 				c.JSON(http.StatusConflict, gin.H{"error": "check run id conflicts with committed submission"})
 				return
 			}
@@ -608,7 +631,17 @@ func (h *Handler) PostResults(c *gin.Context) {
 		checkDBError(c, "failed to prepare check work", err)
 		return
 	}
-	run := model.CheckerRun{ID: runID, CheckerTag: tag, NodeCount: len(results), CompletedAt: now}
+	// persistRound overwrites NodeCount with the in-transaction persisted
+	// count; SubmittedCount/ResultsHash describe the raw submission and
+	// pass through untouched.
+	run := model.CheckerRun{
+		ID:             runID,
+		CheckerTag:     tag,
+		NodeCount:      len(results),
+		SubmittedCount: len(req.Results),
+		ResultsHash:    submittedHash,
+		CompletedAt:    now,
+	}
 	if err := persistRound(h.db.WithContext(ctx), run, initial, deep, work, urgent == "1"); err != nil {
 		if errors.Is(err, checkqueue.ErrLease) {
 			c.Status(http.StatusConflict)
