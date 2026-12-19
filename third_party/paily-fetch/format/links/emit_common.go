@@ -2,8 +2,11 @@ package links
 
 import (
 	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"net"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"unicode"
@@ -20,6 +23,17 @@ func lStr(m map[string]any, key string) string {
 	}
 	s, _ := v.(string)
 	return s
+}
+
+// lSNI prefers primaryKey and falls back to its SNI alias.
+func lSNI(clash map[string]any, primaryKey string) string {
+	if sni := lStr(clash, primaryKey); sni != "" {
+		return sni
+	}
+	if primaryKey == "servername" {
+		return lStr(clash, "sni")
+	}
+	return lStr(clash, "servername")
 }
 
 func lInt(m map[string]any, key string) int {
@@ -99,6 +113,26 @@ func lAnyString(m map[string]any, key string) string {
 	return ""
 }
 
+func lExtraString(m map[string]any, key string) string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	switch reflect.TypeOf(v).Kind() {
+	case reflect.Map, reflect.Slice:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
 // ─── URL construction helpers ─────────────────────────────────────────────────
 
 // validateServer rejects authority delimiters and returns a bare host.
@@ -128,15 +162,8 @@ func hostPort(server string, port int) (string, bool) {
 	return net.JoinHostPort(server, strconv.Itoa(port)), true
 }
 
-// setTLSParams appends TLS-related query params to q.
-// sniKey is the clash field for SNI ("servername" for vmess/vless, "sni" otherwise).
-func setTLSParams(q url.Values, clash map[string]any, sniKey string) {
-	if lBool(clash, "tls") {
-		q.Set("security", "tls")
-	}
-	if sni := lStr(clash, sniKey); sni != "" {
-		q.Set("sni", sni)
-	}
+// setTLSClientParams appends fields shared by TLS-based protocols.
+func setTLSClientParams(q url.Values, clash map[string]any) {
 	if fp := lStr(clash, "client-fingerprint"); fp != "" {
 		q.Set("fp", fp)
 	}
@@ -146,6 +173,21 @@ func setTLSParams(q url.Values, clash map[string]any, sniKey string) {
 		// no server offers.
 		q.Set("alpn", strings.Join(alpn, ","))
 	}
+	if ech, ok := node.ExplicitECH(clash); ok && ech.Enabled && len(ech.Config) > 0 {
+		q.Set("ech", base64.StdEncoding.EncodeToString(ech.Config))
+	}
+}
+
+// setTLSParams appends TLS-related query params to q.
+// sniKey is the clash field for SNI ("servername" for vmess/vless, "sni" otherwise).
+func setTLSParams(q url.Values, clash map[string]any, sniKey string) {
+	setTLSClientParams(q, clash)
+	if lBool(clash, "tls") {
+		q.Set("security", "tls")
+	}
+	if sni := lSNI(clash, sniKey); sni != "" {
+		q.Set("sni", sni)
+	}
 	if lBool(clash, "skip-cert-verify") {
 		q.Set("allowInsecure", "1")
 	}
@@ -154,9 +196,6 @@ func setTLSParams(q url.Values, clash map[string]any, sniKey string) {
 	}
 	if pqv := lStr(clash, "mldsa65-verify"); pqv != "" {
 		q.Set("pqv", pqv)
-	}
-	if ech, ok := node.ExplicitECH(clash); ok && ech.Enabled && len(ech.Config) > 0 {
-		q.Set("ech", base64.StdEncoding.EncodeToString(ech.Config))
 	}
 	if pcs := lStr(clash, "cert-sha"); pcs != "" {
 		q.Set("pcs", pcs)
@@ -230,7 +269,7 @@ func setTransportParams(q url.Values, clash map[string]any) {
 			if mode := lStr(xhttpOpts, "mode"); mode != "" {
 				q.Set("mode", mode)
 			}
-			if extra := lStr(xhttpOpts, "extra"); extra != "" {
+			if extra := lExtraString(xhttpOpts, "extra"); extra != "" {
 				q.Set("extra", extra)
 			}
 		}
@@ -252,11 +291,21 @@ func setTransportParams(q url.Values, clash map[string]any) {
 			q.Set("key", key)
 		}
 	case "tcp":
-		if headerType := lStr(clash, "header-type"); headerType != "" {
-			q.Set("headerType", headerType)
-		}
-		if host := lStr(clash, "host"); host != "" {
-			q.Set("host", host)
+		if httpOpts := lMap(clash, "http-opts"); httpOpts != nil {
+			q.Set("headerType", "http")
+			if host := lAnyString(httpOpts, "host"); host != "" {
+				q.Set("host", host)
+			}
+			if path := lAnyString(httpOpts, "path"); path != "" {
+				q.Set("path", path)
+			}
+		} else {
+			if headerType := lStr(clash, "header-type"); headerType != "" {
+				q.Set("headerType", headerType)
+			}
+			if host := lStr(clash, "host"); host != "" {
+				q.Set("host", host)
+			}
 		}
 	}
 }

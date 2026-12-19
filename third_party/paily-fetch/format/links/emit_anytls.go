@@ -23,7 +23,8 @@ func emitAnyTLS(clash map[string]any, name string) (string, bool) {
 	}
 
 	q := url.Values{}
-	if sni := lStr(clash, "sni"); sni != "" {
+	setTLSClientParams(q, clash)
+	if sni := lSNI(clash, "sni"); sni != "" {
 		q.Set("sni", sni)
 	}
 	if lBool(clash, "skip-cert-verify") {

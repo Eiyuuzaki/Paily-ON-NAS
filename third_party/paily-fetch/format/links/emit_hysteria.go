@@ -1,9 +1,14 @@
 package links
 
 import (
+	"encoding/base64"
 	"fmt"
+	"math"
 	"net/url"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // emitHysteria generates a hysteria:// link (Hysteria V1).
@@ -19,17 +24,33 @@ func emitHysteria(clash map[string]any, name string) (string, bool) {
 	}
 
 	q := url.Values{}
-	if authStr := lStr(clash, "auth-str"); authStr != "" {
-		q.Set("auth_str", authStr)
+	authStr := lStr(clash, "auth-str")
+	if authStr == "" {
+		for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
+			decoded, err := encoding.DecodeString(lStr(clash, "auth"))
+			if err == nil && len(decoded) > 0 && utf8.Valid(decoded) &&
+				strings.IndexFunc(string(decoded), func(r rune) bool { return !unicode.IsPrint(r) }) < 0 {
+				authStr = string(decoded)
+				break
+			}
+		}
 	}
-	if up := lStr(clash, "up"); up != "" {
-		// Strip " Mbps" suffix to get the bare number
-		q.Set("upmbps", trimMbps(up))
+	if authStr != "" {
+		q.Set("auth", authStr)
 	}
-	if down := lStr(clash, "down"); down != "" {
-		q.Set("downmbps", trimMbps(down))
+	for field, param := range map[string]string{"up": "upmbps", "down": "downmbps"} {
+		value, ok := clash[field]
+		if !ok || value == nil {
+			return "", false
+		}
+		bandwidth := trimMbps(fmt.Sprint(value))
+		n, err := strconv.ParseFloat(bandwidth, 64)
+		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+			return "", false
+		}
+		q.Set(param, bandwidth)
 	}
-	if sni := lStr(clash, "sni"); sni != "" {
+	if sni := lSNI(clash, "sni"); sni != "" {
 		q.Set("peer", sni)
 	}
 	if lBool(clash, "skip-cert-verify") {
@@ -45,7 +66,7 @@ func emitHysteria(clash map[string]any, name string) (string, bool) {
 		q.Set("protocol", protocol)
 	}
 	if ports := lStr(clash, "ports"); ports != "" {
-		q.Set("ports", ports)
+		q.Set("mport", ports)
 	}
 
 	link := fmt.Sprintf("hysteria://%s?%s#%s",
@@ -71,7 +92,11 @@ func emitHysteria2(clash map[string]any, name, pref string) (string, bool) {
 	}
 
 	q := url.Values{}
-	if sni := lStr(clash, "sni"); sni != "" {
+	setTLSClientParams(q, clash)
+	if fingerprint := lStr(clash, "fingerprint"); fingerprint != "" {
+		q.Set("pinSHA256", fingerprint)
+	}
+	if sni := lSNI(clash, "sni"); sni != "" {
 		q.Set("sni", sni)
 	}
 	if lBool(clash, "skip-cert-verify") {
@@ -83,11 +108,13 @@ func emitHysteria2(clash map[string]any, name, pref string) (string, bool) {
 	if obfsPass := lStr(clash, "obfs-password"); obfsPass != "" {
 		q.Set("obfs-password", obfsPass)
 	}
-	if up := lStr(clash, "up"); up != "" {
-		q.Set("up", trimMbps(up))
-	}
-	if down := lStr(clash, "down"); down != "" {
-		q.Set("down", trimMbps(down))
+	for _, field := range []string{"up", "down"} {
+		switch value := clash[field].(type) {
+		case string, int, int64, float64:
+			if bandwidth := trimMbps(fmt.Sprint(value)); bandwidth != "" {
+				q.Set(field, bandwidth)
+			}
+		}
 	}
 	if ports := lStr(clash, "ports"); ports != "" {
 		if pref == prefSubconverter {
@@ -122,14 +149,22 @@ func emitTUIC(clash map[string]any, name string) (string, bool) {
 	}
 
 	q := url.Values{}
-	if sni := lStr(clash, "sni"); sni != "" {
+	setTLSClientParams(q, clash)
+	if lBool(clash, "disable-sni") {
+		q.Set("disable_sni", "1")
+	} else if sni := lSNI(clash, "sni"); sni != "" {
 		q.Set("sni", sni)
 	}
 	if lBool(clash, "skip-cert-verify") {
 		q.Set("insecure", "1")
 	}
-	if alpn := lStringSlice(clash, "alpn"); len(alpn) > 0 {
-		q.Set("alpn", strings.Join(alpn, ","))
+	if lBool(clash, "reduce-rtt") {
+		q.Set("reduce_rtt", "1")
+	}
+	if interval, ok := clash["heartbeat-interval"]; ok && interval != nil {
+		if value := fmt.Sprint(interval); value != "" {
+			q.Set("heartbeat_interval", value)
+		}
 	}
 	if cc := lStr(clash, "congestion-controller"); cc != "" {
 		q.Set("congestion_control", cc)
@@ -165,6 +200,21 @@ func emitWireGuard(clash map[string]any, name string) (string, bool) {
 
 	q := url.Values{}
 	q.Set("publickey", publicKey)
+	if psk := lStr(clash, "pre-shared-key"); psk != "" {
+		q.Set("presharedkey", psk)
+	}
+	for field, param := range map[string]string{
+		"allowed-ips": "allowedips",
+		"dns":         "dns",
+	} {
+		value := lStr(clash, field)
+		if value == "" {
+			value = strings.Join(lStringSlice(clash, field), ",")
+		}
+		if value != "" {
+			q.Set(param, value)
+		}
+	}
 
 	// address (ip/ipv6)
 	addresses := []string{}

@@ -20,6 +20,9 @@ func encodingTestNode(ptype, server string) map[string]any {
 		"private-key": "private",
 		"public-key":  "public",
 		"key":         "key",
+		// Hysteria v1 requires up/down bandwidth (official URI scheme).
+		"up":   "10 Mbps",
+		"down": "20 Mbps",
 	}
 }
 

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
-	"strings"
 )
 
 // emitVMess generates a vmess:// link.
@@ -42,24 +41,39 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 	} else {
 		obj["tls"] = ""
 	}
-	if sni := lStr(clash, "servername"); sni != "" {
+	if sni := lSNI(clash, "servername"); sni != "" {
 		obj["sni"] = sni
 	}
-	if fp := lStr(clash, "client-fingerprint"); fp != "" {
-		obj["fp"] = fp
+	clientParams := url.Values{}
+	setTLSClientParams(clientParams, clash)
+	for key, values := range clientParams {
+		obj[key] = values[0]
 	}
 	if lBool(clash, "skip-cert-verify") {
 		obj["insecure"] = 1
 	}
-	if alpn := lStringSlice(clash, "alpn"); len(alpn) > 0 {
-		obj["alpn"] = strings.Join(alpn, ",")
+	for field, param := range map[string]string{
+		"spider-x":       "spx",
+		"mldsa65-verify": "pqv",
+		"cert-sha":       "pcs",
+		"finalmask":      "fm",
+	} {
+		if value := lStr(clash, field); value != "" {
+			obj[param] = value
+		}
 	}
 
 	// Transport params
 	network := lStr(clash, "network")
+	if network == "" {
+		network = "tcp"
+	}
 	switch network {
 	case "ws":
 		if wsOpts := lMap(clash, "ws-opts"); wsOpts != nil {
+			if upgrade, _ := wsOpts["v2ray-http-upgrade"].(bool); upgrade {
+				obj["net"] = "httpupgrade"
+			}
 			if path := lStr(wsOpts, "path"); path != "" {
 				obj["path"] = path
 			}
@@ -81,6 +95,48 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 			if hosts := lStringSlice(h2Opts, "host"); len(hosts) > 0 {
 				obj["host"] = hosts[0]
 			}
+		}
+	case "xhttp":
+		if xhttpOpts := lMap(clash, "xhttp-opts"); xhttpOpts != nil {
+			if path := lStr(xhttpOpts, "path"); path != "" {
+				obj["path"] = path
+			}
+			if host := lAnyString(xhttpOpts, "host"); host != "" {
+				obj["host"] = host
+			}
+			if mode := lStr(xhttpOpts, "mode"); mode != "" {
+				obj["mode"] = mode
+			}
+			if extra := lExtraString(xhttpOpts, "extra"); extra != "" {
+				obj["extra"] = extra
+			}
+		}
+	case "tcp":
+		if httpOpts := lMap(clash, "http-opts"); httpOpts != nil {
+			obj["type"] = "http"
+			if host := lAnyString(httpOpts, "host"); host != "" {
+				obj["host"] = host
+			}
+			if path := lAnyString(httpOpts, "path"); path != "" {
+				obj["path"] = path
+			}
+		}
+	case "kcp":
+		if headerType := lStr(clash, "header-type"); headerType != "" {
+			obj["type"] = headerType
+		}
+		if seed := lStr(clash, "seed"); seed != "" {
+			obj["path"] = seed
+		}
+	case "quic":
+		if headerType := lStr(clash, "header-type"); headerType != "" {
+			obj["type"] = headerType
+		}
+		if security := lStr(clash, "quic-security"); security != "" {
+			obj["host"] = security
+		}
+		if key := lStr(clash, "key"); key != "" {
+			obj["path"] = key
 		}
 	}
 
