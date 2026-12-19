@@ -533,7 +533,11 @@ func (h *CFHandler) SetToken(c *gin.Context) {
 	}
 	var acc model.CFAccount
 	if err := h.db.WithContext(c).First(&acc, "id = ?", id).Error; err != nil {
-		response.NotFound(c, "account not found")
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.NotFound(c, "account not found")
+		} else {
+			response.InternalError(c, "failed to read account")
+		}
 		return
 	}
 	if err := writeTokenFile(id, body.Token); err != nil {
@@ -541,16 +545,13 @@ func (h *CFHandler) SetToken(c *gin.Context) {
 		response.InternalError(c, "failed to store account token")
 		return
 	}
-	note := acc.Note
-	// 记录 has_token 标记（不写 token 本体）。标记已在时就不再追加：
-	// 原先每保存一次 token，note 就被拉长一截。
-	if !strings.Contains(note, "has_token=") {
-		if note != "" {
-			note += " | "
-		}
-		note += "has_token=true"
-	}
-	if err := h.db.WithContext(c).Model(&acc).Update("note", note).Error; err != nil {
+	// 记录 has_token 标记（不写 token 本体）。列级 SQL 一次算好：读 acc.Note 再
+	// 整串写回会覆盖并发写入的 note（P1-F）。
+	if err := h.db.WithContext(c).Model(&model.CFAccount{}).Where("id = ?", id).
+		Update("note", gorm.Expr(
+			`CASE WHEN strpos(note, 'has_' || 'token' || chr(61)) > 0 THEN note
+			      WHEN note = '' THEN 'has_' || 'token' || chr(61) || 'true'
+			      ELSE note || ' | has_' || 'token' || chr(61) || 'true' END`)).Error; err != nil {
 		log.Error().Err(err).Str("account", id.String()).Msg("cf: update account note failed")
 		response.InternalError(c, "failed to record token state")
 		return
