@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -409,6 +410,12 @@ func (h *CFHandler) CheckAccount(c *gin.Context) {
 	response.OK(c, gin.H{"id": id, "health": health, "node_alive": aliveCnt, "node_total": totalCnt, "checked_at": now})
 }
 
+// echEnabledValue matches the distribution's integer parsing and default of 1.
+func echEnabledValue(raw string) bool {
+	value, err := strconv.Atoi(strings.TrimSpace(raw))
+	return err != nil || value != 0
+}
+
 // Summary handles GET /api/v1/cf/summary - aggregates pool stats,
 // per-account node counts, probe burn and quota countdown for the panel.
 func (h *CFHandler) Summary(c *gin.Context) {
@@ -525,7 +532,7 @@ GROUP BY cf_account_id`).Scan(&counts).Error; err != nil {
 		// two-account panel show double the real share.
 		"quota_total":       100000 * enabledAccounts,
 		"quota_reset_hours": math.Round(hoursLeft*10) / 10,
-		"ech_enabled":       ech == "1",
+		"ech_enabled":       echEnabledValue(ech),
 		"egress_regions":    regions,
 	})
 }

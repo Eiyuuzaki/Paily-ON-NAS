@@ -56,6 +56,9 @@ func SetPerEgressCap(n int) {
 	if n < 0 {
 		n = 0
 	}
+	if n > math.MaxInt32 {
+		n = math.MaxInt32
+	}
 	updateSelectionConfig(func(c *selectionConfig) { c.PerEgressCap = int32(n) })
 }
 

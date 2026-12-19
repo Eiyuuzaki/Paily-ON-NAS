@@ -128,6 +128,8 @@ var DefaultConfigs = map[string]string{
 	// disables. 8443 measured reachable on both custom-domain and workers.dev
 	// entries; 2053 is not, so it is not a default.
 	"dist_cf_port_variants": "8443",
+	// Enable ECH for eligible nodes, matching the distribution default.
+	"ech_enabled": "1",
 	// ── Distribution rules (editable in the UI) ─────────────────────────
 	"cf_per_worker_max":     "4",
 	"dist_region_other_max": "16",

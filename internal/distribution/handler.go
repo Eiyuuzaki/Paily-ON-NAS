@@ -124,6 +124,9 @@ func applySelectionConfig(values map[string]string) {
 	if perCap < 0 {
 		perCap = 0
 	}
+	if perCap > math.MaxInt32 {
+		perCap = math.MaxInt32
+	}
 	other := cfgFloat(values, "dist_other_min_score", DefaultOtherMinScore)
 	if other < 0 {
 		other = 0

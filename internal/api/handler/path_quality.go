@@ -35,7 +35,7 @@ type pathQualityObservation struct {
 	RegionSource       string    `gorm:"column:region_source"`
 	EgressIP           string    `gorm:"column:egress_ip"`
 	EgressProvider     string    `gorm:"column:egress_provider"`
-	EgressASN          int       `gorm:"column:egress_asn"`
+	EgressASN          int64     `gorm:"column:egress_asn"`
 	EgressASNOrg       string    `gorm:"column:egress_asn_org"`
 	EgressObservedRuns int       `gorm:"column:egress_observed_runs"`
 	FailReasonsJSON    string    `gorm:"column:fail_reasons_json"`
@@ -60,7 +60,7 @@ type pathQualityItem struct {
 	RegionSources          []string                       `json:"region_sources"`
 	EgressIPs              []string                       `json:"egress_ips"`
 	EgressProviders        []string                       `json:"egress_providers"`
-	EgressASNs             []int                          `json:"egress_asns"`
+	EgressASNs             []int64                        `json:"egress_asns"`
 	EgressASNOrgs          []string                       `json:"egress_asn_orgs"`
 	EgressObservedRuns     int                            `json:"egress_observed_runs"`
 	EgressObservationNodes int                            `json:"egress_observation_nodes"`
@@ -251,7 +251,7 @@ SELECT latest.path_key, COALESCE(run_counts.observed_runs, 0) AS observed_runs, 
        COALESCE(NULLIF(latest.metadata->>'region_source', ''), 'unknown') AS region_source,
        COALESCE(latest.metadata->>'egress_ip', '') AS egress_ip,
        COALESCE(latest.metadata->>'egress_probe_provider', '') AS egress_provider,
-       CASE WHEN latest.metadata->>'egress_asn' ~ '^[0-9]+$' THEN (latest.metadata->>'egress_asn')::integer ELSE 0 END AS egress_asn,
+       CASE WHEN latest.metadata->>'egress_asn' ~ '^[0-9]{1,10}$' THEN (latest.metadata->>'egress_asn')::bigint ELSE 0 END AS egress_asn,
        COALESCE(latest.metadata->>'egress_asn_org', '') AS egress_asn_org, n.alive
 FROM latest JOIN nodes n ON n.id = latest.node_id
 LEFT JOIN run_counts ON run_counts.path_key = latest.path_key
@@ -327,7 +327,7 @@ func aggregatePathQuality(observations []pathQualityObservation) []pathQualityIt
 			item.EgressIPs = appendUnique(item.EgressIPs, observation.EgressIP)
 			item.EgressProviders = appendUnique(item.EgressProviders, observation.EgressProvider)
 			if observation.EgressASN > 0 {
-				item.EgressASNs = appendUniqueInt(item.EgressASNs, observation.EgressASN)
+				item.EgressASNs = appendUniqueInt64(item.EgressASNs, observation.EgressASN)
 			}
 			item.EgressASNOrgs = appendUnique(item.EgressASNOrgs, observation.EgressASNOrg)
 		}
@@ -470,7 +470,7 @@ func classifyShadow(item *pathQualityItem) (string, []string) {
 	return "observation_only", reasons
 }
 
-func appendUniqueInt(values []int, value int) []int {
+func appendUniqueInt64(values []int64, value int64) []int64 {
 	if value == 0 {
 		return values
 	}
