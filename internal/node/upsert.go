@@ -16,6 +16,7 @@ import (
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/sourcelock"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
@@ -61,12 +62,9 @@ func (u *UpsertService) ensureMappingAfterConflict(ctx context.Context, sourceID
 // Dead sources are silently skipped so that an in-flight fetch result (submitted
 // after checker already condemned the source) cannot resurrect zombie nodes that
 // would otherwise never be cleaned up (CheckNodeDead short-circuits on dead sources).
-// sourceUpsertLocks serialises upserts per source (round 3 finding V2): two
-// in-flight results for the same source interleave per-node transactions and
-// the loser's prune can delete mappings the winner just created. In-process
-// for now; a second core instance would need a per-source advisory lock.
-var sourceUpsertLocks sync.Map
-
+// The per-source lock (sourcelock) is shared with MarkDeadAndClean and
+// RemoveSourceMappings so an upsert cannot write fresh mappings for a source
+// that was just condemned and cleaned (round 4 P0-2 / 1-2).
 func (u *UpsertService) UpsertFromFetchResult(
 	ctx context.Context,
 	sourceID uuid.UUID,
@@ -76,9 +74,8 @@ func (u *UpsertService) UpsertFromFetchResult(
 	if !success {
 		return nil
 	}
-	lock, _ := sourceUpsertLocks.LoadOrStore(sourceID, &sync.Mutex{})
-	lock.(*sync.Mutex).Lock()
-	defer lock.(*sync.Mutex).Unlock()
+	unlock := sourcelock.Lock(sourceID)
+	defer unlock()
 
 	// Guard: if this source is already dead, reject the submission so that
 	// in-flight fetcher results cannot re-create node mappings for a condemned
@@ -142,6 +139,7 @@ func (u *UpsertService) UpsertFromFetchResult(
 
 	// Build incoming nodes from the same parsed fields.
 	incoming := make([]parsedNode, 0, len(parsed))
+	skippedReserved, skippedFailed := 0, 0
 	for _, p := range parsed {
 		fields := p.fields
 		proto := strings.ToLower(strField(fields, "type"))
@@ -160,10 +158,16 @@ func (u *UpsertService) UpsertFromFetchResult(
 		// through untouched.
 		if IsUnroutableServer(srv) {
 			log.Warn().Str("server", srv).Msg("node upsert: skipping server in reserved range")
+			skippedReserved++
 			continue
 		}
 		if reserved[srv] != "" {
 			log.Warn().Str("server", srv).Str("class", reserved[srv]).Msg("node upsert: skipping hostname refused by the DNS guard")
+			if reserved[srv] == "failed" {
+				skippedFailed++
+			} else {
+				skippedReserved++
+			}
 			continue
 		}
 		hash := nodeHash(fields)
@@ -188,6 +192,14 @@ func (u *UpsertService) UpsertFromFetchResult(
 	// gate the pool grows without bound and the checker spends most of its
 	// budget re-probing nodes that have never once succeeded.
 	if len(incoming) == 0 {
+		if skippedReserved > 0 && skippedFailed == 0 {
+			// Every entry was refused because its address is reserved space —
+			// the feed now publishes junk only. Treat it like an empty snapshot
+			// and prune this source's old mappings instead of erroring, which
+			// left them in place forever (round 4 P0-2 F2).
+			log.Warn().Int("skipped_reserved", skippedReserved).Msg("node upsert: every entry refused as reserved; pruning old mappings")
+			return removeSourceMappings(ctx, u.db, sourceID)
+		}
 		return errors.New("node upsert: no usable entries in non-empty snapshot")
 	}
 	incoming, err := u.gateIncoming(ctx, sourceID, src.Priority, incoming)

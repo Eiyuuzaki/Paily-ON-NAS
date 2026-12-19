@@ -9,6 +9,7 @@ import (
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/paging"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/sourcelock"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
@@ -277,6 +278,12 @@ func (s *Service) MarkDead(ctx context.Context, id uuid.UUID) error {
 // race (e.g. fetcher and checker both evaluate the same source as dead), only
 // the one whose UPDATE actually changes a row proceeds to run cleanup.
 func (s *Service) MarkDeadAndClean(ctx context.Context, id uuid.UUID) error {
+	// The per-source lock is shared with node.UpsertFromFetchResult: an
+	// in-flight upsert that read status=active before this flip must finish
+	// before cleanup runs, or it would write new mappings for a condemned
+	// source (round 4 P0-2 / 1-2).
+	unlock := sourcelock.Lock(id)
+	defer unlock()
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		result := tx.Model(&model.Source{}).
 			Where("id = ? AND status = ? AND ignore_dead = ?", id, "active", false).

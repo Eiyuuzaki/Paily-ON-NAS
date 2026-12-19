@@ -8,6 +8,7 @@ import (
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/paging"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/sourcelock"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
@@ -24,7 +25,10 @@ func NewService(db *gorm.DB) *Service {
 
 // RemoveSourceMappings implements source.NodeCleanupPort.
 // Deletes all node_source mappings for the given sourceID and removes orphaned nodes.
+// Takes the per-source lock shared with the upsert path (round 4 P0-2 / 1-3).
 func (s *Service) RemoveSourceMappings(ctx context.Context, sourceID uuid.UUID) error {
+	unlock := sourcelock.Lock(sourceID)
+	defer unlock()
 	return removeSourceMappings(ctx, s.db, sourceID)
 }
 
