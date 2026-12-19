@@ -719,6 +719,15 @@ func (h *CFHandler) TokenStatus(c *gin.Context) {
 		response.BadRequest(c, "invalid id")
 		return
 	}
+	if err := h.db.WithContext(c.Request.Context()).
+		Select("id").First(&model.CFAccount{}, "id = ?", id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.NotFound(c, "account not found")
+		} else {
+			response.InternalError(c, "failed to read account")
+		}
+		return
+	}
 	_, statErr := os.Stat(cfTokenPath(id))
 	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 		// An unreadable token store is not "no token configured": reporting
@@ -862,6 +871,10 @@ func (h *CFHandler) AccountUsage(c *gin.Context) {
 	}
 	payload, err := h.accountUsage(c.Request.Context(), id, false)
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.NotFound(c, "account not found")
+			return
+		}
 		if errors.Is(err, errNoToken) {
 			response.NotFound(c, "token not configured for this account")
 			return
@@ -887,6 +900,10 @@ var errNoToken = errors.New("token not configured for this account")
 // the cached figure only ever ages while nobody has the UI open, and a stale
 // quota silently disables the account filter.
 func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) (map[string]any, error) {
+	var acc model.CFAccount
+	if err := h.db.WithContext(ctx).Select("account_tag").First(&acc, "id = ?", id).Error; err != nil {
+		return nil, fmt.Errorf("read account: %w", err)
+	}
 	tb, err := os.ReadFile(cfTokenPath(id))
 	if err != nil {
 		// Only a missing file means "not configured". A permission or I/O
@@ -898,10 +915,6 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 		return nil, fmt.Errorf("read token file: %w", err)
 	}
 	token := strings.TrimSpace(string(tb))
-	var acc model.CFAccount
-	if err := h.db.WithContext(ctx).Select("account_tag").First(&acc, "id = ?", id).Error; err != nil {
-		return nil, fmt.Errorf("read account: %w", err)
-	}
 	// 5-min cache in configs table
 	var cached string
 	cacheKey := cfquota.CacheKey(id)

@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
@@ -212,6 +213,15 @@ func (h *SearchHandler) SourceGetNodes(c *gin.Context, id openapi_types.UUID, pa
 	page, limit = paging.Normalise(page, limit)
 
 	sourceID := uuid.UUID(id)
+	if err := h.db.WithContext(c.Request.Context()).
+		Select("id").First(&model.Source{}, "id = ?", sourceID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.NotFound(c, "source not found")
+		} else {
+			response.InternalError(c, "failed to read source")
+		}
+		return
+	}
 	// Retired nodes stay in the table only so their hash keeps blocking
 	// re-ingestion. Counting or listing them here would disagree with NodeSearch,
 	// which excludes them for that reason.

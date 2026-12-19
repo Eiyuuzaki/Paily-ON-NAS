@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
@@ -12,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 	"github.com/rs/zerolog/log"
+	"gorm.io/gorm"
 )
 
 // GetInitialChecks handles GET /api/v1/nodes/{id}/checks/initial.
@@ -19,7 +21,11 @@ func (h *NodeHandler) GetInitialChecks(c *gin.Context, id openapi_types.UUID, pa
 	page, limit := handlerNormalise(params.Page, params.Limit)
 	checks, total, err := h.svc.GetInitialChecks(c.Request.Context(), uuid.UUID(id), page, limit, params.Tag)
 	if err != nil {
-		response.InternalError(c, "failed to get initial checks")
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.NotFound(c, "node not found")
+		} else {
+			response.InternalError(c, "failed to get initial checks")
+		}
 		return
 	}
 	records := make([]api.InitialCheckRecord, len(checks))
@@ -49,7 +55,11 @@ func (h *NodeHandler) GetDeepChecks(c *gin.Context, id openapi_types.UUID, param
 	page, limit := handlerNormalise(params.Page, params.Limit)
 	checks, total, err := h.svc.GetDeepChecks(c.Request.Context(), uuid.UUID(id), page, limit, params.Tag)
 	if err != nil {
-		response.InternalError(c, "failed to get deep checks")
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.NotFound(c, "node not found")
+		} else {
+			response.InternalError(c, "failed to get deep checks")
+		}
 		return
 	}
 	records := make([]api.DeepCheckRecord, len(checks))

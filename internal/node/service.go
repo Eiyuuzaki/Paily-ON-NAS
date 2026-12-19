@@ -195,6 +195,9 @@ func splitCSV(s string) []string {
 // GetInitialChecks returns paginated initial check records for a node, newest first.
 // When tag is non-nil, results are filtered to that checker tag.
 func (s *Service) GetInitialChecks(ctx context.Context, nodeID uuid.UUID, page, limit int, tag *string) ([]model.NodeInitialCheck, int64, error) {
+	if err := s.db.WithContext(ctx).Select("id").First(&model.Node{}, "id = ?", nodeID).Error; err != nil {
+		return nil, 0, err
+	}
 	page, limit = paging.Normalise(page, limit)
 	q := s.db.WithContext(ctx).Model(&model.NodeInitialCheck{}).Where("node_id = ?", nodeID).Order("checked_at DESC, id DESC")
 	if tag != nil && *tag != "" {
@@ -214,6 +217,9 @@ func (s *Service) GetInitialChecks(ctx context.Context, nodeID uuid.UUID, page, 
 // GetDeepChecks returns paginated deep check records for a node, newest first.
 // When tag is non-nil, results are filtered to that checker tag.
 func (s *Service) GetDeepChecks(ctx context.Context, nodeID uuid.UUID, page, limit int, tag *string) ([]model.NodeDeepCheck, int64, error) {
+	if err := s.db.WithContext(ctx).Select("id").First(&model.Node{}, "id = ?", nodeID).Error; err != nil {
+		return nil, 0, err
+	}
 	page, limit = paging.Normalise(page, limit)
 	q := s.db.WithContext(ctx).Model(&model.NodeDeepCheck{}).Where("node_id = ?", nodeID).Order("checked_at DESC, id DESC")
 	if tag != nil && *tag != "" {

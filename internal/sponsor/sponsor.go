@@ -65,7 +65,7 @@ type Matcher struct {
 // Snapshot loads the sponsor rules and the default text once.
 func (s *Service) Snapshot(ctx context.Context) (*Matcher, error) {
 	m := &Matcher{}
-	if err := s.db.WithContext(ctx).Order("priority asc").Find(&m.rules).Error; err != nil {
+	if err := s.db.WithContext(ctx).Order("priority asc, id asc").Find(&m.rules).Error; err != nil {
 		return nil, err
 	}
 	values, err := settings.Load(ctx, s.db, "default_sponsor_text")
@@ -139,7 +139,7 @@ func (s *Service) List(ctx context.Context, page, limit int) ([]model.Sponsor, i
 	page, limit = paging.Normalise(page, limit)
 	offset := (page - 1) * limit
 	var rows []model.Sponsor
-	if err := s.db.WithContext(ctx).Order("priority asc").Offset(offset).Limit(limit).Find(&rows).Error; err != nil {
+	if err := s.db.WithContext(ctx).Order("priority asc, id asc").Offset(offset).Limit(limit).Find(&rows).Error; err != nil {
 		return nil, 0, err
 	}
 	return rows, total, nil
@@ -217,5 +217,12 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, name, text, filterEx
 
 // Delete removes a sponsor by ID.
 func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
-	return s.db.WithContext(ctx).Delete(&model.Sponsor{}, "id = ?", id).Error
+	res := s.db.WithContext(ctx).Delete(&model.Sponsor{}, "id = ?", id)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return gorm.ErrRecordNotFound
+	}
+	return nil
 }

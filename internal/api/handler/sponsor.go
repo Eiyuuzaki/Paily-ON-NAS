@@ -80,8 +80,6 @@ func (h *SponsorHandler) Get(c *gin.Context, id openapi_types.UUID) {
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			response.NotFound(c, "sponsor not found")
-		} else if errors.Is(err, sponsorPkg.ErrValidation) {
-			response.BadRequest(c, err.Error())
 		} else {
 			response.InternalError(c, "failed to get sponsor")
 		}
@@ -90,7 +88,7 @@ func (h *SponsorHandler) Get(c *gin.Context, id openapi_types.UUID) {
 	response.OK(c, sponsorToSummary(sp.ID, sp.Name, sp.Text, sp.FilterExpr, sp.Priority, sp.CreatedAt, sp.UpdatedAt))
 }
 
-// Update handles PATCH /api/v1/sponsors/:id.
+// Update handles PUT /api/v1/sponsors/:id.
 func (h *SponsorHandler) Update(c *gin.Context, id openapi_types.UUID) {
 	var req api.SponsorUpdateRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -102,6 +100,8 @@ func (h *SponsorHandler) Update(c *gin.Context, id openapi_types.UUID) {
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			response.NotFound(c, "sponsor not found")
+		} else if errors.Is(err, sponsorPkg.ErrValidation) {
+			response.BadRequest(c, err.Error())
 		} else {
 			response.InternalError(c, "failed to update sponsor")
 		}
