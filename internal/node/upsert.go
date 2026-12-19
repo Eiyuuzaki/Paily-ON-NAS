@@ -488,17 +488,28 @@ func nodeAuth(ptype string, clash map[string]any) string {
 
 // clashPort extracts the port field as int (handles float64/int/int64).
 // Mirrors paily-fetch's node.clashPort.
+//
+// A port outside 1..65535, or a fractional JSON number, is not a valid dial
+// target: return 0 so nodeHash rejects the node as incomplete identity (P1-E).
 func clashPort(clash map[string]any) int {
+	var p int
 	switch v := clash["port"].(type) {
 	case int:
-		return v
+		p = v
 	case float64:
-		return int(v)
+		p = int(v)
+		if float64(p) != v {
+			return 0
+		}
 	case int64:
-		return int(v)
+		p = int(v)
 	default:
 		return 0
 	}
+	if p < 1 || p > 65535 {
+		return 0
+	}
+	return p
 }
 
 // strField extracts a string value from a map[string]interface{}.

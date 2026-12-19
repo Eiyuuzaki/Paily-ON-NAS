@@ -4,6 +4,7 @@ package checkqueue
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -144,6 +145,11 @@ func Count(db *gorm.DB) (int, error) {
 // Caller retransmits the same run ID if the response was lost. A retry must
 // not absorb newer requests or extend the original deadline indefinitely.
 func Claim(db *gorm.DB, tag string, run uuid.UUID, duration time.Duration) ([]model.Node, error) {
+	// A sub-second (or negative) lease is not a lease: it would expire before
+	// the checker could start. Refuse it loudly (P1-E).
+	if duration < time.Second {
+		return nil, fmt.Errorf("checkqueue: lease duration must be >= 1s, got %v", duration)
+	}
 	var nodes []model.Node
 	err := db.Transaction(func(tx *gorm.DB) error {
 		if err := lock(tx); err != nil {
