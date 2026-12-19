@@ -4,8 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
-	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -320,7 +321,11 @@ func (h *Handler) Distribute(
 	allowPlain := cfgInt(values, "dist_allow_plaintext", 0) != 0
 	fallback := cfgString(values, "dist_selfsigned_fallback", "short")
 	pathMax := cfgInt(values, "dist_per_path_max", 2)
-	selected := SelectRegionQuota(candidates, cfPerWorker, otherMax, pathMax, allowPaid, allowPlain, fallback)
+	// One selection snapshot per request: every knob the selector reads
+	// comes from this generation, so a mid-request refresh cannot mix
+	// floors from two configs (audit 3-2 / reaudit RA-7).
+	sel := currentSelection()
+	selected := SelectRegionQuota(candidates, sel, preset, cfPerWorker, otherMax, pathMax, allowPaid, allowPlain, fallback)
 	if maxDistribute > 0 && len(selected) > maxDistribute {
 		log.Info().Int("before", len(selected)).Int("max", maxDistribute).
 			Msg("distribution: dist_max_nodes cap applied")
@@ -774,6 +779,9 @@ func assembleUnlockFlags(e *cache.NodeCacheEntry, requested []string, filterMode
 			}
 		}
 	}
+	// Map iteration order is random; an unstable flag order renames nodes
+	// between polls for no reason (audit 3-11).
+	sort.Strings(flags)
 	return strings.Join(flags, " | ")
 }
 
@@ -829,7 +837,9 @@ func cfgFloat(values map[string]string, key string, def float64) float64 {
 		return def
 	}
 	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-	if err != nil {
+	// ParseFloat accepts "NaN" and "+Inf": a NaN floor compares false
+	// against every score and silently disables the filter (audit 3-7).
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 		return def
 	}
 	return v
@@ -851,20 +861,41 @@ func cfgString(values map[string]string, key string, def string) string {
 // "Paily Connect" being displayed as '"Paily Connect"' by some subscription
 // clients that do not strip RFC 2183 quoting from the plain filename= token.
 func contentDisposition(filename string) string {
-	// ASCII fallback: replace non-ASCII and control chars with '?'.
+	// ASCII fallback: replace non-ASCII and control chars with '?'. Quotes
+	// and backslashes must go too — either one breaks the quoted-string
+	// and can smuggle extra header parameters (audit 3-12).
 	ascii := strings.Map(func(r rune) rune {
-		if r > 0x7e || r < 0x20 {
+		if r > 0x7e || r < 0x20 || r == '"' || r == '\\' {
 			return '?'
 		}
 		return r
 	}, filename)
 
-	// RFC 5987 percent-encoding: spaces become %20, no surrounding quotes.
-	encoded := url.PathEscape(filename)
+	// RFC 5987 encoding: only attr-chars stay literal.
+	encoded := encodeRFC5987(filename)
 
 	// Always emit both tokens. RFC 5987-aware clients use the encoded form;
 	// legacy clients fall back to the quoted filename= token.
 	return `attachment; filename="` + ascii + `"; filename*=UTF-8''` + encoded
+}
+
+// encodeRFC5987 percent-encodes s per RFC 5987: attr-chars (ALPHA, DIGIT
+// and !#$&+-.^_`|~) stay literal, every other byte becomes %XX.
+func encodeRFC5987(s string) string {
+	const hex = "0123456789ABCDEF"
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			strings.ContainsRune("!#$&+-.^_`|~", rune(c)) {
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte('%')
+		b.WriteByte(hex[c>>4])
+		b.WriteByte(hex[c&0x0f])
+	}
+	return b.String()
 }
 
 // contentTypeFor returns the appropriate HTTP Content-Type for a format.

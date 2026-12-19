@@ -30,19 +30,19 @@ func TestDedupeSameServerKeepsDifferentBackends(t *testing.T) {
 
 	a := dedupeBackendEntry(t, "192.0.2.9", "a.example", "/a", 443)
 	b := dedupeBackendEntry(t, "192.0.2.9", "b.example", "/b", 443)
-	if got := dedupeSameServer([]*cache.NodeCacheEntry{a, b}); len(got) != 2 {
+	if got := dedupeSameServer(currentSelection(), []*cache.NodeCacheEntry{a, b}); len(got) != 2 {
 		t.Fatalf("different SNI backends must not collapse, got %d", len(got))
 	}
 
 	// Same server+SNI, different ws path = different backend.
 	c := dedupeBackendEntry(t, "192.0.2.9", "a.example", "/c", 443)
-	if got := dedupeSameServer([]*cache.NodeCacheEntry{a, c}); len(got) != 2 {
+	if got := dedupeSameServer(currentSelection(), []*cache.NodeCacheEntry{a, c}); len(got) != 2 {
 		t.Fatalf("different ws path backends must not collapse, got %d", len(got))
 	}
 
 	// Identical backend → one survives.
 	a2 := dedupeBackendEntry(t, "192.0.2.9", "a.example", "/a", 8443)
-	if got := dedupeSameServer([]*cache.NodeCacheEntry{a, a2}); len(got) != 1 {
+	if got := dedupeSameServer(currentSelection(), []*cache.NodeCacheEntry{a, a2}); len(got) != 1 {
 		t.Fatalf("same backend should collapse to one, got %d", len(got))
 	}
 }

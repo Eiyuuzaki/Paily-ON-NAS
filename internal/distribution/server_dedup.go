@@ -22,8 +22,8 @@ import (
 // Preference inside a group is 443 first, then the lower latency: 443 is the
 // port every client tries by default, so it is the one worth keeping when both
 // answer. An entry whose port cannot be read never collapses with anything.
-func dedupeSameServer(xs []*cache.NodeCacheEntry) []*cache.NodeCacheEntry {
-	if len(xs) < 2 || !sameServerDedupEnabled() {
+func dedupeSameServer(sel *selectionConfig, xs []*cache.NodeCacheEntry) []*cache.NodeCacheEntry {
+	if len(xs) < 2 || !sel.SameServerDedup {
 		return xs
 	}
 	best := make(map[string]int, len(xs)) // key -> index in out
@@ -123,4 +123,3 @@ func SetSameServerDedup(on bool) {
 	updateSelectionConfig(func(c *selectionConfig) { c.SameServerDedup = on })
 }
 
-func sameServerDedupEnabled() bool { return currentSelection().SameServerDedup }
