@@ -64,6 +64,11 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 	if err := autoMigrate(db); err != nil {
 		return nil, fmt.Errorf("auto migrate: %w", err)
 	}
+	// 9-S10: dead-window correctness depends on this backfill; unlike ID
+	// widening below, failure must abort startup.
+	if err := ensureNodeSourceCreatedAt(db); err != nil {
+		return nil, fmt.Errorf("ensure node source created_at: %w", err)
+	}
 	// PostgreSQL's Migrator.MigrateColumn skips primary-key fields, so
 	// AutoMigrate cannot widen the existing worker_health primary key. D-01:
 	// attempt the explicit widening but keep startup available if an existing
@@ -109,6 +114,14 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 		Msg("database initialised")
 	ok = true
 	return db, nil
+}
+
+// ensureNodeSourceCreatedAt gives legacy associations a fresh window (9-S10).
+// NULL covers the newly added nullable column; zero/epoch values cover writes
+// that bypassed autoCreateTime. Valid association times must remain unchanged.
+func ensureNodeSourceCreatedAt(db *gorm.DB) error {
+	return db.Exec(`UPDATE node_sources SET created_at = ? WHERE created_at IS NULL OR created_at <= ?`,
+		time.Now(), time.Unix(0, 0).UTC()).Error
 }
 
 func connectionPoolSettings(cfg *config.Config) (maxOpenConns, maxIdleConns int, connMaxLifetime time.Duration) {

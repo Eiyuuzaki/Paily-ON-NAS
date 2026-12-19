@@ -50,7 +50,7 @@ func (u *UpsertService) ensureMappingAfterConflict(ctx context.Context, sourceID
 			return err
 		}
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).
-			Create(&model.NodeSource{NodeID: existing.ID, SourceID: sourceID}).Error; err != nil {
+			Create(&model.NodeSource{NodeID: existing.ID, SourceID: sourceID, CreatedAt: time.Now()}).Error; err != nil {
 			return err
 		}
 		nodeID = existing.ID
@@ -410,7 +410,7 @@ func (u *UpsertService) upsertOne(ctx context.Context, sourceID uuid.UUID, p par
 		// A failed write used to end the closure with nil, so the transaction
 		// committed as if the refresh and the mapping had both happened.
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).
-			Create(&model.NodeSource{NodeID: nodeID, SourceID: sourceID}).Error; err != nil {
+			Create(&model.NodeSource{NodeID: nodeID, SourceID: sourceID, CreatedAt: time.Now()}).Error; err != nil {
 			return fmt.Errorf("ensure source mapping: %w", err)
 		}
 		return nil
