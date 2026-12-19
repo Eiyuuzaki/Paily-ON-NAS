@@ -224,3 +224,142 @@ test('F3 CFPanel zero quota waits for both loads',async()=>{
   await explicitAccounts
   assert.deepEqual([panel.quotaTotal.value,panel.zeroQuota.value],[0,true])
 })
+
+test('F3 Sources edit refreshes list after close during save',async()=>{
+  const s=src('pages/Sources.vue')
+  const code=block(s,'const editDialogVisible','// ── fetch')+block(s,'function closeEdit','const headers')
+  const defer=()=>{let resolve,reject;const promise=new Promise((res,rej)=>{resolve=res;reject=rej});return{promise,resolve,reject}}
+  const row=id=>({id,type:'subscribe',identifier:id,info:'',priority:0})
+  for(const reopen of [false,true]){
+    const details=new Map([['s1',defer()],['s2',defer()]])
+    const update=defer()
+    const notices=[]
+    let fetches=0
+    const page=setup(code,'editForm,openEdit,submitEdit,closeEdit,editDialogVisible,editingId',{
+      ref,reactive,computed,
+      getSource:id=>details.get(id).promise,
+      updateSource:()=>update.promise,
+      notify:(...args)=>notices.push(args),
+      fetchSources:async()=>{fetches++},
+      errMsg:e=>e.message
+    })
+    const opening=page.openEdit(row('s1'))
+    details.get('s1').resolve({data:{content:'B'}})
+    await opening
+    page.editForm.info='changed'
+    const saving=page.submitEdit()
+    page.closeEdit()
+    if(reopen){
+      const reopening=page.openEdit(row('s2'))
+      details.get('s2').resolve({data:{content:'C'}})
+      await reopening
+    }
+    update.resolve({data:{}})
+    await saving
+    assert.equal(fetches,1)
+    assert.ok(notices.flat().includes('已保存'))
+    assert.equal(page.editDialogVisible.value,reopen)
+    if(reopen)assert.equal(page.editingId.value,'s2')
+  }
+})
+
+test('F3 Sources create refreshes list after close during save',async()=>{
+  const s=src('pages/Sources.vue')
+  const code=block(s,'const createDialogVisible','// ── edit dialog')+block(s,'function openCreate','// ── edit ─')
+  const defer=()=>{let resolve,reject;const promise=new Promise((res,rej)=>{resolve=res;reject=rej});return{promise,resolve,reject}}
+  for(const reopen of [false,true]){
+    const create=defer()
+    const notices=[]
+    let fetches=0
+    const page=setup(code,'createForm,nodeForm,openCreate,closeCreate,submitCreate,createDialogVisible',{
+      ref,reactive,computed,
+      createSource:()=>create.promise,
+      notify:(...args)=>notices.push(args),
+      fetchSources:async()=>{fetches++},
+      errMsg:e=>e.message
+    })
+    page.openCreate()
+    page.createForm.content='https://example.com/sub'
+    const saving=page.submitCreate()
+    page.closeCreate()
+    if(reopen)page.openCreate()
+    create.resolve({data:{}})
+    await saving
+    assert.equal(fetches,1)
+    assert.ok(notices.flat().includes('来源已创建'))
+    assert.equal(page.createDialogVisible.value,reopen)
+  }
+})
+
+test('F3 Sponsors submit refreshes list after close during save',async()=>{
+  const s=src('pages/Sponsors.vue')
+  const code=block(s,'const tableData','async function handlePreview')
+  const defer=()=>{let resolve,reject;const promise=new Promise((res,rej)=>{resolve=res;reject=rej});return{promise,resolve,reject}}
+  for(const reopen of [false,true]){
+    const create=defer()
+    const notices=[]
+    let requests=0
+    const page=setup(code,'form,openCreate,closeForm,submitForm,dialogVisible,fetchSponsors',{
+      ref,reactive,computed,
+      useListRequest:()=>({loading:ref(false),begin:()=>1,isCurrent:()=>true,finish:()=>{}}),
+      getSponsors:async()=>{requests++;return{data:{data:[],pagination:{total:0}}}},
+      createSponsor:()=>create.promise,
+      updateSponsor:async()=>{},
+      deleteSponsor:async()=>{},
+      notify:(...args)=>notices.push(args),
+      errMsg:e=>e.message
+    })
+    page.openCreate()
+    page.form.name='Sponsor'
+    const saving=page.submitForm()
+    page.closeForm()
+    if(reopen)page.openCreate()
+    create.resolve({data:{}})
+    await saving
+    assert.equal(requests,1)
+    assert.ok(notices.flat().includes('已创建'))
+    assert.equal(page.dialogVisible.value,reopen)
+  }
+})
+
+test('F3 SourceDetailDrawer emits updated on save success only',async()=>{
+  const s=src('components/SourceDetailDrawer.vue')
+  const code=block(s,'const detail = ref','const priorityItems')+block(s,'let requestVersion','async function loadFetchLogs')+block(s,'async function submitEdit','function close()')
+  const defer=()=>{let resolve,reject;const promise=new Promise((res,rej)=>{resolve=res;reject=rej});return{promise,resolve,reject}}
+  const source={id:'s1',type:'subscribe',identifier:'s1',info:'',content:'x',priority:0,ignore_dead:false}
+  const events=[]
+  let pending
+  const drawer=setup(code,'detail,editForm,submitEdit,changePriority,handleIgnoreDead,editDialogVisible',{
+    ref,reactive,computed,
+    props:{sourceId:'s1'},
+    emit:(...args)=>events.push(args),
+    getSource:async()=>({data:{...source}}),
+    updateSource:()=>{pending=defer();return pending.promise},
+    ignoreDeadSource:()=>{pending=defer();return pending.promise},
+    notify:()=>{},
+    errMsg:e=>e.message
+  })
+  drawer.detail.value={...source}
+  drawer.editForm.value={...source,info:'changed',content:'B'}
+  drawer.editDialogVisible.value=true
+  const saving=drawer.submitEdit()
+  drawer.editDialogVisible.value=false
+  pending.resolve({data:{}})
+  await saving
+  assert.deepEqual(events,[['updated','s1']])
+  const prioritySaving=drawer.changePriority(7)
+  assert.equal(drawer.detail.value.priority,7)
+  pending.resolve({data:{}})
+  await prioritySaving
+  assert.deepEqual(events,[['updated','s1'],['updated','s1']])
+  const ignoring=drawer.handleIgnoreDead(true)
+  pending.resolve({data:{}})
+  await ignoring
+  assert.equal(drawer.detail.value.ignore_dead,true)
+  assert.deepEqual(events,[['updated','s1'],['updated','s1'],['updated','s1']])
+  const failing=drawer.changePriority(9)
+  pending.reject(new Error('save failed'))
+  await failing
+  assert.equal(drawer.detail.value.priority,7)
+  assert.equal(events.filter(([name])=>name==='updated').length,3)
+})

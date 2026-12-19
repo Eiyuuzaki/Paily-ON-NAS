@@ -230,10 +230,10 @@ async function submitCreate() {
       ...(createForm.identifier ? { identifier: createForm.identifier } : {}),
       ...(createForm.info ? { info: createForm.info } : {}),
     })
-    if (session !== createSessionSeq) return
+    // 保存已落库，列表必须刷新；会话守卫只管对话框本地状态。
     notify('来源已创建')
-    closeCreate()
     fetchSources()
+    if (session === createSessionSeq) closeCreate()
   } finally {
     if (session === createSessionSeq) createLoading.value = false
   }
@@ -292,10 +292,10 @@ async function submitEdit() {
       payload.content = editForm.content
     }
     await updateSource(sourceId, payload)
-    if (seq !== editSessionSeq || sourceId !== editingId.value) return
+    // 保存已落库，列表必须刷新；会话守卫只管对话框本地状态。
     notify('已保存')
-    closeEdit()
     fetchSources()
+    if (seq === editSessionSeq && sourceId === editingId.value) closeEdit()
   } finally {
     if (seq === editSessionSeq && sourceId === editingId.value) editLoading.value = false
   }
@@ -668,6 +668,7 @@ onMounted(fetchSources)
       :source-id="selectedSourceId"
       @open-node="openNodeDrawer"
       @deleted="fetchSources()"
+      @updated="fetchSources()"
     />
     <NodeDetailDrawer
       v-if="selectedNodeId"

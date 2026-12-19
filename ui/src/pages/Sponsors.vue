@@ -93,10 +93,10 @@ async function submitForm() {
     } else {
       await createSponsor(payload)
     }
-    if (session !== formSession) return
+    // 保存已落库，列表必须刷新；会话守卫只管对话框本地状态。
     notify(editing ? '已保存' : '已创建')
-    closeForm()
     fetchSponsors()
+    if (session === formSession) closeForm()
   } finally {
     if (session === formSession) formLoading.value = false
   }
