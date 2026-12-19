@@ -96,6 +96,36 @@ func validServerPort(clash map[string]any) bool {
 	}
 }
 
+// sbServerPorts converts a clash ports string to sing-box server_ports form.
+func sbServerPorts(raw string) ([]string, bool) {
+	ports := make([]string, 0)
+	seen := make(map[string]bool)
+	for _, item := range strings.Split(raw, ",") {
+		parts := strings.Split(strings.ReplaceAll(strings.TrimSpace(item), "-", ":"), ":")
+		if len(parts) > 2 {
+			return nil, false
+		}
+		// Parse unsigned 16-bit decimals to reject signs and out-of-range ports.
+		start, err := strconv.ParseUint(parts[0], 10, 16)
+		if err != nil || start == 0 {
+			return nil, false
+		}
+		port := strconv.FormatUint(start, 10)
+		if len(parts) == 2 {
+			end, err := strconv.ParseUint(parts[1], 10, 16)
+			if err != nil || end == 0 || start > end {
+				return nil, false
+			}
+			port += ":" + strconv.FormatUint(end, 10)
+		}
+		if !seen[port] {
+			seen[port] = true
+			ports = append(ports, port)
+		}
+	}
+	return ports, true
+}
+
 func validUUID(s string) bool {
 	if len(s) != 36 {
 		return false
@@ -239,9 +269,9 @@ func sbTransport(clash map[string]any, tlsEnabled bool) (map[string]any, bool) {
 			if svc := clashStr(grpcOpts, "grpc-service-name"); svc != "" {
 				t["service_name"] = svc
 			}
-			if authority := clashStr(grpcOpts, "grpc-authority"); authority != "" {
-				t["authority"] = authority
-			}
+			// sing-box grpc has no authority field; unknown fields cause the
+			// entire config to be rejected. Authority is determined by TLS
+			// server_name.
 			// sing-box has no grpc "mode": the transport always uses the
 			// gun-style bidirectional stream, unlike clash/xray where
 			// grpc-mode can be "gun" or "multi". Emitting the field makes

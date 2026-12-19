@@ -37,7 +37,12 @@ func toSingboxHysteria(clash map[string]any, tag string) map[string]any {
 
 	// Port hopping
 	if ports := clashStr(clash, "ports"); ports != "" {
-		ob["ports"] = ports
+		parsed, ok := sbServerPorts(ports)
+		if !ok {
+			return nil
+		}
+		ob["server_ports"] = parsed
+		delete(ob, "server_port")
 	}
 
 	// TLS (Hysteria always uses TLS)
