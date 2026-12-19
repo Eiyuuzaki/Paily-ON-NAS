@@ -2,6 +2,7 @@ package clash
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/internal/format"
@@ -124,5 +125,90 @@ func TestRegionMainSelectionKeepsLogicalNodesOnly(t *testing.T) {
 	}
 	if got := fallback["proxies"].([]any); len(got) != 3 {
 		t.Fatalf("Prisma fallback members = %#v", fallback["proxies"])
+	}
+}
+
+func TestGenerateRejectsInvalidTemplatesAndNames(t *testing.T) {
+	proxy, err := node.New(map[string]any{
+		"name":   "node",
+		"type":   "vless",
+		"server": "node.example",
+		"port":   443,
+		"uuid":   "00000000-0000-0000-0000-000000000001",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	push := func(g *Generator) { g.Push(proxy, "node") }
+	regionMain := func(g *Generator) { g.EnableRegionMainSelection() }
+	region := func(g *Generator) { g.PushWithRegion(proxy, "node", "JP") }
+	fallback := func(g *Generator) {
+		g.EnableRegionMainSelection()
+		g.PushFallback(proxy, "fallback", []string{"192.0.2.1"})
+	}
+	smart := func(g *Generator) {
+		g.Push(proxy, "node")
+		g.Push(proxy, "other")
+		g.PushSmart("JP", "node")
+		g.PushSmart("JP", "other")
+	}
+	duplicate := func(g *Generator) {
+		g.Push(proxy, "node")
+		g.Push(proxy, "node")
+	}
+	generatedLeaf := func(g *Generator) {
+		g.EnableRegionMainSelection()
+		g.Push(proxy, "全部节点")
+	}
+	generatedDuplicate := func(g *Generator) {
+		g.EnableRegionMainSelection()
+		g.PushFallback(proxy, "全部节点", []string{"192.0.2.1"})
+	}
+
+	tests := []struct {
+		name     string
+		template string
+		want     string
+		setup    func(*Generator)
+	}{
+		{"null", "null", "template is empty/null", nil},
+		{"tilde", "~", "template is empty/null", nil},
+		{"whitespace", " \n\n", "template is empty/null", nil},
+		{"group members", `{"proxy-groups":[{"name":"Connect","type":"select","proxies":"broken"}]}`, `proxy-group 0 ("Connect") proxies must be a list`, nil},
+		{"group proxy member not a string", `{"proxy-groups":[{"name":"Connect","type":"select","proxies":[7]}]}`, `proxy-group 0 ("Connect") proxies[0] must be a string`, nil},
+		{"region-main group members", `{"proxy-groups":[{"name":"Connect","type":"select","proxies":"broken"}]}`, `proxy-group 0 ("Connect") proxies must be a list`, regionMain},
+		{"groups not a list", `{"proxy-groups":"broken"}`, "template proxy-groups must be a list", nil},
+		{"group not a map", `{"proxy-groups":["broken"]}`, "template proxy-group 0 must be a map", nil},
+		{"missing group name", `{"proxy-groups":[{}]}`, "must have a non-empty string name", nil},
+		{"empty group name", `{"proxy-groups":[{"name":""}]}`, "must have a non-empty string name", nil},
+		{"non-string group name", `{"proxy-groups":[{"name":7}]}`, "must have a non-empty string name", nil},
+		{"missing group type", `{"proxy-groups":[{"name":"Connect"}]}`, `proxy-group 0 ("Connect") type must be a non-empty string`, nil},
+		{"non-string group type", `{"proxy-groups":[{"name":"Connect","type":7}]}`, `proxy-group 0 ("Connect") type must be a non-empty string`, nil},
+		{"region collision", `{"proxy-groups":[{"name":"🇯🇵 JP 节点","type":"select"}]}`, `generated proxy-group name "🇯🇵 JP 节点"`, region},
+		{"all-nodes collision", `{"proxy-groups":[{"name":"全部节点","type":"select"}]}`, `generated proxy-group name "全部节点"`, regionMain},
+		{"fallback collision", `{"proxy-groups":[{"name":"fallback","type":"select"}]}`, `generated proxy-group name "fallback"`, fallback},
+		{"smart collision", `{"proxy-groups":[{"name":"🇯🇵 JP·智能","type":"select"}]}`, `generated proxy-group name "🇯🇵 JP·智能"`, smart},
+		{"group and leaf collision", `{"proxy-groups":[{"name":"node","type":"select"}]}`, `template proxy-group 0 ("node") collides with proxy name`, push},
+		{"duplicate template groups", `{"proxy-groups":[{"name":"Connect","type":"select"},{"name":"Connect","type":"select"}]}`, `duplicate template proxy-group name "Connect"`, nil},
+		{"duplicate pushed names", "", `duplicate proxy name "node"`, duplicate},
+		{"duplicate pushed names with template", `{"proxy-groups":[{"name":"Connect","type":"select"}]}`, `duplicate proxy name "node"`, duplicate},
+		{"generated group and leaf collision", `{"proxy-groups":[{"name":"Connect","type":"select"}]}`, `generated proxy-group name "全部节点" collides with proxy name`, generatedLeaf},
+		{"duplicate generated groups", `{"proxy-groups":[{"name":"Connect","type":"select"}]}`, `generated proxy-group name "全部节点" collides with another proxy-group`, generatedDuplicate},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config, err := json.Marshal(map[string]string{"template": tt.template})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var g Generator
+			if tt.setup != nil {
+				tt.setup(&g)
+			}
+			if _, err := g.Generate(format.FormatConfig(config)); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("Generate error = %v, want %q", err, tt.want)
+			}
+		})
 	}
 }

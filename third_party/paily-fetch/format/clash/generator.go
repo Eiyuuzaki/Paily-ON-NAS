@@ -172,6 +172,14 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("clash generator: parse config: %w", err)
 	}
+	leafNames := make(map[string]bool, len(g.items))
+	for _, entry := range g.items {
+		name, _ := entry["name"].(string)
+		if leafNames[name] {
+			return nil, fmt.Errorf("clash generator: duplicate proxy name %q", name)
+		}
+		leafNames[name] = true
+	}
 	if c.Template == "" {
 		out := map[string][]map[string]any{"proxies": g.items}
 		data, err := yaml.Marshal(out)
@@ -186,6 +194,9 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 	if err := yaml.Unmarshal([]byte(c.Template), &doc); err != nil {
 		return nil, fmt.Errorf("clash generator: parse template YAML: %w", err)
 	}
+	if doc == nil {
+		return nil, fmt.Errorf("clash generator: template is empty/null")
+	}
 
 	// Replace the proxies list.
 	doc["proxies"] = g.items
@@ -194,19 +205,79 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 	// first select group's members with region groups and adds an all-nodes tab.
 	names := g.proxyNames()
 	groups, groupsOK := doc["proxy-groups"].([]any)
+	if doc["proxy-groups"] != nil && !groupsOK {
+		return nil, fmt.Errorf("clash generator: template proxy-groups must be a list")
+	}
 	regionGroupNames := g.regionGroupNames()
 	if groupsOK {
+		// Group and proxy names share a namespace, so validate all names before
+		// adding generated groups.
+		groupNames := make(map[string]bool, len(groups))
 		for i, grp := range groups {
 			gm, ok := grp.(map[string]any)
 			if !ok {
-				continue
+				return nil, fmt.Errorf("clash generator: template proxy-group %d must be a map", i)
+			}
+			name, ok := gm["name"].(string)
+			if !ok || name == "" {
+				return nil, fmt.Errorf("clash generator: template proxy-group %d must have a non-empty string name", i)
+			}
+			if groupNames[name] {
+				return nil, fmt.Errorf("clash generator: duplicate template proxy-group name %q at index %d", name, i)
+			}
+			if leafNames[name] {
+				return nil, fmt.Errorf("clash generator: template proxy-group %d (%q) collides with proxy name", i, name)
+			}
+			groupType, ok := gm["type"].(string)
+			if !ok || groupType == "" {
+				return nil, fmt.Errorf("clash generator: template proxy-group %d (%q) type must be a non-empty string", i, name)
+			}
+			groupNames[name] = true
+		}
+
+		var generatedNames []string
+		if g.regionMainEnabled {
+			generatedNames = append(generatedNames, "全部节点")
+			for _, fallback := range g.fallbackGroups {
+				generatedNames = append(generatedNames, fallback.name)
+			}
+		}
+		generatedNames = append(generatedNames, regionGroupNames...)
+		codes := make([]string, 0, len(g.smartGroups))
+		for code := range g.smartGroups {
+			codes = append(codes, code)
+		}
+		sort.Strings(codes)
+		for _, code := range codes {
+			if len(g.smartGroups[code]) >= 2 {
+				generatedNames = append(generatedNames, regionFlag(code)+" "+code+"·智能")
+			}
+		}
+		for _, name := range generatedNames {
+			if groupNames[name] {
+				return nil, fmt.Errorf("clash generator: generated proxy-group name %q collides with another proxy-group", name)
+			}
+			if leafNames[name] {
+				return nil, fmt.Errorf("clash generator: generated proxy-group name %q collides with proxy name", name)
+			}
+			groupNames[name] = true
+		}
+
+		for i, grp := range groups {
+			gm := grp.(map[string]any)
+			existing, ok := gm["proxies"].([]any)
+			if gm["proxies"] != nil && !ok {
+				return nil, fmt.Errorf("clash generator: template proxy-group %d (%q) proxies must be a list", i, gm["name"])
+			}
+			for j, member := range existing {
+				if _, ok := member.(string); !ok {
+					return nil, fmt.Errorf("clash generator: template proxy-group %d (%q) proxies[%d] must be a string", i, gm["name"], j)
+				}
 			}
 			if g.regionMainEnabled && i == 0 && gm["type"] == "select" {
-				existing, _ := gm["proxies"].([]any)
 				gm["proxies"] = append(existing, namesToAny(regionGroupNames)...)
 				continue
 			}
-			existing, _ := gm["proxies"].([]any)
 			for _, n := range names {
 				existing = append(existing, n)
 			}
