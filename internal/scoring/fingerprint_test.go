@@ -38,7 +38,7 @@ func TestFingerprintTracksHistoryCutoff(t *testing.T) {
 	}
 }
 
-// affectsStoredScores decides whether a config change forces a rescore. A key
+// AffectsStoredScores decides whether a config change forces a rescore. A key
 // in the wrong bucket either leaves the pool ranked by the old formula or makes
 // every edit pay for a pointless full pass.
 func TestAffectsStoredScores(t *testing.T) {
@@ -58,8 +58,8 @@ func TestAffectsStoredScores(t *testing.T) {
 		{"node_max_stale_hours", false},
 	}
 	for _, tc := range cases {
-		if got := affectsStoredScores(map[string]struct{}{tc.key: {}}); got != tc.want {
-			t.Fatalf("affectsStoredScores(%q) = %v, want %v", tc.key, got, tc.want)
+		if got := AffectsStoredScores(map[string]struct{}{tc.key: {}}); got != tc.want {
+			t.Fatalf("AffectsStoredScores(%q) = %v, want %v", tc.key, got, tc.want)
 		}
 	}
 }

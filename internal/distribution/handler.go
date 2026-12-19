@@ -57,6 +57,7 @@ type Handler struct {
 	// same rows, and none of those rows changes between requests.
 	cfgMu     sync.RWMutex
 	cfgValues map[string]string
+	cfgSel    *selectionConfig
 	cfgExpire time.Time
 }
 
@@ -74,24 +75,23 @@ func NewHandler(c *cache.AliveCache, db *gorm.DB, cfg *config.Config) *Handler {
 	return &Handler{cache: c, db: db, cfg: cfg}
 }
 
-// configSnapshot returns the configs table as a map, refreshing it at most once
-// per configCacheTTL. The bool reports whether this call refreshed the snapshot,
-// so the caller can publish the selection knobs once instead of rewriting them
-// on every request.
-func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, bool, error) {
+// configSnapshot returns one configs-table generation and its matching selector
+// knobs. Publishing both under cfgMu keeps a request from pairing new limits
+// with floors and caps from the previous refresh (P1-A).
+func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, *selectionConfig, error) {
 	now := time.Now()
 	h.cfgMu.RLock()
 	if h.cfgValues != nil && now.Before(h.cfgExpire) {
-		values := h.cfgValues
+		values, sel := h.cfgValues, h.cfgSel
 		h.cfgMu.RUnlock()
-		return values, false, nil
+		return values, sel, nil
 	}
 	h.cfgMu.RUnlock()
 
 	h.cfgMu.Lock()
 	defer h.cfgMu.Unlock()
 	if h.cfgValues != nil && now.Before(h.cfgExpire) {
-		return h.cfgValues, false, nil
+		return h.cfgValues, h.cfgSel, nil
 	}
 	var rows []model.Config
 	if err := h.db.WithContext(ctx).Select("key", "value").Find(&rows).Error; err != nil {
@@ -102,25 +102,32 @@ func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, bool, 
 		log.Warn().Err(err).Msg("distribution: config snapshot failed, keeping previous values")
 		h.cfgExpire = now.Add(configFailBackoff)
 		if h.cfgValues != nil {
-			return h.cfgValues, false, nil
+			return h.cfgValues, h.cfgSel, nil
 		}
 		// No previous snapshot: refuse the request (503) rather than serve the
 		// factory defaults, which can only widen the selection policy.
-		return nil, false, err
+		return nil, nil, err
 	}
 	values := make(map[string]string, len(rows))
 	for _, r := range rows {
 		values[r.Key] = r.Value
 	}
+	sel := buildSelectionConfig(values)
 	h.cfgValues = values
+	h.cfgSel = sel
+	selectionCfg.Store(sel)
 	h.cfgExpire = now.Add(configCacheTTL)
-	return values, true, nil
+	return values, sel, nil
 }
 
-// applySelectionConfig publishes one whole generation of the selection knobs.
-// Storing one pointer swaps all five together: the old per-knob atomics let a
-// request see a half-applied refresh (new floor with old cap) (P1-A).
+// applySelectionConfig remains for tests and legacy callers; requests publish
+// selection knobs together with config values through configSnapshot.
 func applySelectionConfig(values map[string]string) {
+	selectionCfg.Store(buildSelectionConfig(values))
+}
+
+// buildSelectionConfig constructs one clamped generation of selector knobs.
+func buildSelectionConfig(values map[string]string) *selectionConfig {
 	perCap := cfgInt(values, "distribute_per_egress_max", DefaultPerEgressMax)
 	if perCap < 0 {
 		perCap = 0
@@ -143,13 +150,13 @@ func applySelectionConfig(values map[string]string) {
 	if fb < 0 {
 		fb = 0
 	}
-	selectionCfg.Store(&selectionConfig{
+	return &selectionConfig{
 		PerEgressCap:      int32(perCap),
 		OtherMinScore:     other,
 		FallbackMin:       fb,
 		SelfBuiltMinScore: self,
 		SameServerDedup:   cfgInt(values, "dist_dedupe_same_server", 1) != 0,
-	})
+	}
 }
 
 // Distribute handles GET /{format} with region, filter_unlock, filter_mode params.
@@ -166,13 +173,10 @@ func (h *Handler) Distribute(
 
 	// One snapshot per request: every knob below is read from the same configs
 	// table, and the snapshot refreshes at most every configCacheTTL.
-	values, refreshed, err := h.configSnapshot(c.Request.Context())
+	values, sel, err := h.configSnapshot(c.Request.Context())
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "config snapshot unavailable"})
 		return
-	}
-	if refreshed {
-		applySelectionConfig(values)
 	}
 
 	// ── 1. Collect alive entries and apply unlock filter ──────────────────────
@@ -306,9 +310,8 @@ func (h *Handler) Distribute(
 	}
 	maxDistribute := cfgInt(values, "dist_max_nodes", 200)
 	// Selection knobs (per-egress cap, score floors, same-server dedupe) are
-	// published by applySelectionConfig when the snapshot refreshes, not here:
-	// rewriting process-wide state on every request made concurrent
-	// subscriptions race on values they all shared anyway.
+	// published atomically with the config snapshot, so these values and the
+	// selector knobs used below belong to the same generation.
 	cfPerWorker := cfgInt(values, "cf_per_worker_max", 4)
 	otherMax := cfgInt(values, "dist_region_other_max", 16)
 
@@ -365,7 +368,6 @@ func (h *Handler) Distribute(
 	// One selection snapshot per request: every knob the selector reads
 	// comes from this generation, so a mid-request refresh cannot mix
 	// floors from two configs (audit 3-2 / reaudit RA-7).
-	sel := currentSelection()
 	selected := SelectRegionQuota(candidates, sel, preset, cfPerWorker, otherMax, pathMax, allowPaid, allowPlain, fallback)
 	if maxDistribute > 0 && len(selected) > maxDistribute {
 		log.Info().Int("before", len(selected)).Int("max", maxDistribute).

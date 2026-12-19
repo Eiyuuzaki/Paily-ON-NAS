@@ -477,8 +477,8 @@ var scoreAffectingKeys = map[string]struct{}{
 	"check_speed_refresh_hours": {},
 }
 
-// affectsStoredScores reports whether any changed key feeds the score or grade.
-func affectsStoredScores(changed map[string]struct{}) bool {
+// AffectsStoredScores reports whether any changed key feeds the score or grade.
+func AffectsStoredScores(changed map[string]struct{}) bool {
 	for key := range changed {
 		if _, ok := scoreAffectingKeys[key]; ok {
 			return true
@@ -518,7 +518,7 @@ func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[stri
 	// formula's own inputs: editing score_max_latency_ms, score_curve or
 	// score_decay_alpha in the panel left every row ranked by the old formula
 	// until someone set RESCORE_ALL_ON_START, and nothing in the UI said so.
-	if !affectsStoredScores(changed) {
+	if !AffectsStoredScores(changed) {
 		return 0, nil
 	}
 

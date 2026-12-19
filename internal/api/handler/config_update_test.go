@@ -92,3 +92,38 @@ func TestScoringOnlyRefreshPublishesCache(t *testing.T) {
 		}
 	}
 }
+
+func TestSpeedRefreshHoursTriggersScoringAndCacheRefresh(t *testing.T) {
+	events := make(chan string, 2)
+	refreshRuntimeConfig(
+		context.Background(),
+		map[string]struct{}{"check_speed_refresh_hours": {}},
+		fakeScoreRefresh{events: events},
+		fakeCacheRefresh{events: events},
+	)
+	for _, want := range []string{"score", "cache"} {
+		select {
+		case got := <-events:
+			if got != want {
+				t.Fatalf("got %s want %s", got, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("missing %s", want)
+		}
+	}
+}
+
+func TestUnrelatedConfigDoesNotTriggerRefresh(t *testing.T) {
+	events := make(chan string, 2)
+	refreshRuntimeConfig(
+		context.Background(),
+		map[string]struct{}{"some_unrelated_key": {}},
+		fakeScoreRefresh{events: events},
+		fakeCacheRefresh{events: events},
+	)
+	select {
+	case got := <-events:
+		t.Fatalf("unexpected refresh event %q", got)
+	case <-time.After(20 * time.Millisecond):
+	}
+}

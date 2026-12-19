@@ -19,6 +19,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/filter"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/scoring"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
@@ -110,7 +111,7 @@ func validateUnmeasuredScoreCap(capRaw, gradeRaw string) error {
 // validateScoringValues rejects non-finite or out-of-range scoring parameters.
 func validateScoringValues(incoming map[string]string) error {
 	for key, raw := range incoming {
-		if _, ok := scoringRefreshKeys[key]; !ok {
+		if _, ok := scoringValidationKeys[key]; !ok {
 			continue
 		}
 		value := strings.TrimSpace(raw)
@@ -280,7 +281,9 @@ type cacheConfigRefresher interface {
 	TriggerRebuild(context.Context)
 }
 
-var scoringRefreshKeys = map[string]struct{}{
+// The refresh trigger lives in scoring so its predicate stays the single
+// source of truth; this map only bounds float and enum range validation.
+var scoringValidationKeys = map[string]struct{}{
 	"score_decay_alpha":                {},
 	"score_weight_latency":             {},
 	"score_weight_stability":           {},
@@ -348,7 +351,7 @@ func hasConfigKey(keys map[string]struct{}, candidates map[string]struct{}) bool
 }
 
 func refreshRuntimeConfig(ctx context.Context, changed map[string]struct{}, scorer scoreConfigRefresher, cache cacheConfigRefresher) {
-	hasScoring := hasConfigKey(changed, scoringRefreshKeys)
+	hasScoring := scoring.AffectsStoredScores(changed)
 	hasCache := hasConfigKey(changed, cacheRefreshKeys)
 	if hasScoring && scorer != nil {
 		safe.Go("config-scoring-refresh", func() {

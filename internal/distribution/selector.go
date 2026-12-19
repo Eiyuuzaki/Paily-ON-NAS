@@ -270,8 +270,8 @@ func applyWorkerBreaker(candidates []*cache.NodeCacheEntry, openWorkers, throttl
 
 // capByEgress keeps at most perEgressCap nodes per egress identity,
 // preferring the highest-scoring ones. Input order is preserved otherwise.
-func capByEgress(entries []*cache.NodeCacheEntry) []*cache.NodeCacheEntry {
-	limit := int(currentSelection().PerEgressCap)
+func capByEgress(entries []*cache.NodeCacheEntry, sel *selectionConfig) []*cache.NodeCacheEntry {
+	limit := int(sel.PerEgressCap)
 	if limit <= 0 || len(entries) == 0 {
 		return entries
 	}
@@ -321,9 +321,10 @@ func SelectWithPreset(entries []*cache.NodeCacheEntry, maxDistribute int, preset
 	if len(entries) == 0 || maxDistribute <= 0 {
 		return nil
 	}
+	sel := currentSelection()
 	// Collapse duplicate entry points before any quota math: a single Worker
 	// fronted by hundreds of IPs must not consume hundreds of client slots.
-	entries = capByEgress(entries)
+	entries = capByEgress(entries, sel)
 
 	// Split by priority tier.
 	var tier1, tier0 []*cache.NodeCacheEntry
