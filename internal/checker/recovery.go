@@ -164,9 +164,6 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 	if err := h.applyRegionUpdates(ctx, evidence.Regions, evidence.Sources); err != nil {
 		return err
 	}
-	if err := h.gateAICapabilities(ctx); err != nil {
-		return err
-	}
 	for _, id := range deep {
 		if err := h.scoring.ComputeAndUpdateTagScore(ctx, id, run.CheckerTag); err != nil {
 			// One node's scoring failure (malformed measurement, transient DB

@@ -256,35 +256,6 @@ func (h *Handler) siblingSNIs(ctx context.Context, rawServer string) ([]siblingS
 	return rows, err
 }
 
-// unsupportedAIRegions are countries OpenAI does not serve. Reaching chatgpt.com
-// from one of them is not "access", so the capability flag is cleared.
-var unsupportedAIRegions = []string{"CN", "HK", "MO", "RU", "IR", "KP", "CU", "SY"}
-
-// gateAICapabilities clears access-chatgpt for nodes whose measured exit region
-// is not served by OpenAI. Runs after region updates so it sees the final value.
-func (h *Handler) gateAICapabilities(ctx context.Context) error {
-	// NOTE: GORM Exec does NOT expand a []string into an IN list the way Where
-	// does; "= ANY(?)" reached Postgres as ANY('CN','HK') and failed with
-	// "syntax error at or near ","" on every checker round (2026-11-21), so the
-	// gate never ran and nodes in OpenAI-blocked regions kept a stale
-	// access-chatgpt=true. Build the placeholder list explicitly instead.
-	if len(unsupportedAIRegions) == 0 {
-		return nil
-	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(unsupportedAIRegions)), ",")
-	args := make([]any, 0, len(unsupportedAIRegions))
-	for _, region := range unsupportedAIRegions {
-		args = append(args, region)
-	}
-	query := `
-UPDATE node_deep_checks d
-SET streaming_result = (d.streaming_result::jsonb || '{"access-chatgpt": false}'::jsonb)::text
-WHERE d.checked_at > now() - interval '3 days'
-  AND d.streaming_result::jsonb->>'access-chatgpt' = 'true'
-  AND d.node_id IN (SELECT id FROM nodes WHERE region IN (` + placeholders + `))`
-	return h.db.WithContext(ctx).Exec(query, args...).Error
-}
-
 // loadCurrentRegionSources reads the region_source already stored for each node,
 // so applyRegionUpdates can refuse evidence weaker than what it already holds.
 func (h *Handler) loadCurrentRegionSources(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]string, error) {

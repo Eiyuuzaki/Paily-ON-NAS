@@ -358,6 +358,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 
 			dc := latestDeepByTag[n.ID][tag]
 			streaming := decodeStreaming(dc.StreamingResult)
+			applyAIGate(n.Region, streaming)
 			score := tagScoreMap[n.ID][tag]
 
 			srcInfos := buildSourceInfos(sourcesByNode[n.ID])
@@ -505,6 +506,25 @@ func decodeStreaming(raw string) map[string]bool {
 		return nil
 	}
 	return m
+}
+
+// unsupportedAIRegions are countries OpenAI does not serve. Reaching
+// chatgpt.com from one of them is not "access".
+var unsupportedAIRegions = map[string]struct{}{
+	"CN": {}, "HK": {}, "MO": {}, "RU": {}, "IR": {}, "KP": {}, "CU": {}, "SY": {},
+}
+
+// applyAIGate clears access-chatgpt at READ time for a node whose measured
+// exit region is not served by OpenAI. The old checker gate UPDATED the
+// historical measurement rows (node_deep_checks.streaming_result) — rewriting
+// evidence; a verdict now filters how the evidence is read (P1-C).
+func applyAIGate(region string, streaming map[string]bool) {
+	if streaming == nil || !streaming["access-chatgpt"] {
+		return
+	}
+	if _, bad := unsupportedAIRegions[strings.ToUpper(region)]; bad {
+		streaming["access-chatgpt"] = false
+	}
 }
 
 // buildSourceInfos converts a slice of model.Source into filter.SourceInfo values.
