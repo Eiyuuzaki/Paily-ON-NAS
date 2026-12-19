@@ -383,9 +383,6 @@ func entryRegionOf(raw, server string) string {
 	if r, ok := coloRegion[coloForIP(server)]; ok {
 		return r
 	}
-	if rr, ok := coloRegion[m[1]]; ok {
-		return rr
-	}
 	// The colo table has no entry: the entry region is UNKNOWN, not the name's
 	// region fragment — the name is where the IP was sourced, not a fact
 	// (P1-C).
