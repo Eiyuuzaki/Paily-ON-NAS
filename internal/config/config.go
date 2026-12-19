@@ -169,6 +169,9 @@ const minCheckerSecretLen = 16
 // minAdminPasswordLen is the shortest plaintext admin password accepted at startup.
 const minAdminPasswordLen = 12
 
+// minBcryptCost is the lowest bcrypt cost accepted at startup.
+const minBcryptCost = 10
+
 // minSubscribeTokenLen is the shortest non-empty subscription token accepted at startup.
 const minSubscribeTokenLen = 16
 
@@ -309,9 +312,14 @@ func (c *Config) validate() error {
 	// 9-F09: a bcrypt-prefixed admin password that is not a valid hash makes
 	// every login fail at CompareHashAndPassword; fail at startup with a clear
 	// message instead of an admin locked out forever.
+	// Weak-cost hashes are vulnerable to offline brute force if the config leaks.
 	if isBcryptHashString(admin) {
-		if _, err := bcrypt.Cost([]byte(admin)); err != nil {
+		cost, err := bcrypt.Cost([]byte(admin))
+		if err != nil {
 			return fmt.Errorf("auth.admin_password is a malformed bcrypt hash: %w", err)
+		}
+		if cost < minBcryptCost {
+			return fmt.Errorf("auth.admin_password bcrypt cost %d is below the minimum %d", cost, minBcryptCost)
 		}
 	} else if len(admin) < minAdminPasswordLen {
 		return fmt.Errorf("auth.admin_password must be at least %d characters", minAdminPasswordLen)

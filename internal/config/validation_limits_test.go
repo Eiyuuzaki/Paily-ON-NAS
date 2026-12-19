@@ -3,6 +3,8 @@ package config
 import (
 	"strings"
 	"testing"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 func TestValidateCheckerCredentials(t *testing.T) {
@@ -177,6 +179,45 @@ func TestLoadEmptyCheckersEnvironment(t *testing.T) {
 			}
 			if len(cfg.Checkers) != 0 {
 				t.Fatalf("Load() returned %d checkers, want 0", len(cfg.Checkers))
+			}
+		})
+	}
+}
+
+func TestValidateBcryptCostFloor(t *testing.T) {
+	hashAtCost := func(cost int) string {
+		t.Helper()
+		hash, err := bcrypt.GenerateFromPassword([]byte("correct horse battery staple"), cost)
+		if err != nil {
+			t.Fatalf("GenerateFromPassword(cost %d) = %v", cost, err)
+		}
+		return string(hash)
+	}
+
+	cost4Hash := hashAtCost(4)
+	cost9Hash := hashAtCost(9)
+	cost10Hash := hashAtCost(10)
+
+	for _, tc := range []struct {
+		name    string
+		mutate  func(*AuthConfig)
+		wantErr string
+	}{
+		{"cost 4", func(a *AuthConfig) { a.AdminPassword = cost4Hash }, "bcrypt cost 4 is below the minimum 10"},
+		{"cost 9", func(a *AuthConfig) { a.AdminPassword = cost9Hash }, "bcrypt cost 9 is below the minimum 10"},
+		{"cost 10", func(a *AuthConfig) { a.AdminPassword = cost10Hash }, ""},
+		{"malformed bcrypt hash", func(a *AuthConfig) { a.AdminPassword = "$2a$10$tooshort" }, "malformed bcrypt hash"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validConfig()
+			tc.mutate(&cfg.Auth)
+			err := cfg.validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validate() = %v, want success", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("validate() = %v, want error containing %q", err, tc.wantErr)
 			}
 		})
 	}
