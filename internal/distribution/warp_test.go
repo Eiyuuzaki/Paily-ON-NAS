@@ -1,9 +1,74 @@
 package distribution
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"strings"
 	"testing"
 )
+
+// resetWARPValidationCache clears the verdict cache and counter for tests.
+func resetWARPValidationCache() {
+	warpValidationCache.Lock()
+	warpValidationCache.lastHash = [sha256.Size]byte{}
+	warpValidationCache.lastVerdict = false
+	warpValidationCache.hasEntry = false
+	warpValidationCache.Unlock()
+	warpValidateCalls.Store(0)
+}
+
+// Cross-review M1: Validate constructs a gVisor stack per call, so an
+// unchanged config must validate once, not once per distribution request.
+func TestLoadWARPNodeValidatesOncePerConfig(t *testing.T) {
+	resetWARPValidationCache()
+
+	config := warpConfig{
+		Server:     "162.159.198.1",
+		Port:       443,
+		PrivateKey: "MHcCAQEEIGh1tdfFW7GlS39wCwt0LewgL+YyISHBGmN8Lw1jF++YoAoGCCqGSM49AwEHoUQDQgAEbXicQL0rZGNGp6sjWFpYb1pla1MULLwZJctTu8/qhNr0SFVIPARmA5A7gNzrpxO2VRyQLlM21GqZSr30tbLJKg==",
+		PublicKey:  "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEbXicQL0rZGNGp6sjWFpYb1pla1MULLwZJctTu8/qhNr0SFVIPARmA5A7gNzrpxO2VRyQLlM21GqZSr30tbLJKg==",
+		IP:         "100.64.0.2/32",
+		Network:    "h3",
+		MTU:        1280,
+		Name:       "WARP",
+	}
+	configJSON, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := map[string]string{
+		"warp_enabled": "1",
+		"warp_config":  string(configJSON),
+	}
+
+	if n := loadWARPNode(values); n == nil {
+		t.Fatal("first loadWARPNode call returned nil")
+	}
+	if got := warpValidateCalls.Load(); got != 1 {
+		t.Fatalf("validation calls after first load = %d, want 1", got)
+	}
+
+	if n := loadWARPNode(values); n == nil {
+		t.Fatal("second loadWARPNode call returned nil")
+	}
+	if got := warpValidateCalls.Load(); got != 1 {
+		t.Fatalf("validation calls after second load = %d, want 1", got)
+	}
+
+	config.Name = "WARP changed"
+	configJSON, err = json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	values["warp_config"] = string(configJSON)
+
+	if n := loadWARPNode(values); n == nil {
+		t.Fatal("loadWARPNode call with changed config returned nil")
+	}
+	if got := warpValidateCalls.Load(); got != 2 {
+		t.Fatalf("validation calls after changed config = %d, want 2", got)
+	}
+}
 
 func TestLoadWARPNodeMasque(t *testing.T) {
 	values := map[string]string{

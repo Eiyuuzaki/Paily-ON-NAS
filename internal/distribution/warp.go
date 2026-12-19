@@ -1,10 +1,13 @@
 package distribution
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"net"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
 )
@@ -113,6 +116,62 @@ func (c warpConfig) clashMap() map[string]any {
 	return m
 }
 
+// warpValidateCalls counts real Validate invocations (cache misses), so a
+// test can prove an unchanged config is not re-validated per request.
+var warpValidateCalls atomic.Int64
+
+// warpValidationCache holds the last config hash and its validation verdict.
+// A single entry is enough: the config changes rarely, and alternating
+// between two configs only costs an extra validation, never correctness.
+var warpValidationCache struct {
+	sync.Mutex
+	lastHash    [sha256.Size]byte
+	lastVerdict bool
+	hasEntry    bool
+}
+
+// validateWARPNode reports whether the node may be served, caching the
+// verdict per config hash. Validate runs the full mihomo parse, which
+// constructs a gVisor network stack (wireguard.NewStackDevice) whose handle
+// is discarded without Close; loadWARPNode runs on every distribution
+// request, so validating per request leaked one stack per poll
+// (cross-review M1). Validation stays under the lock so concurrent
+// requests with the same config cannot construct duplicate stacks.
+func validateWARPNode(n *node.ProxyNode, c warpConfig) bool {
+	encoded, err := json.Marshal(c)
+	if err != nil {
+		warpValidateCalls.Add(1)
+		return warpNodeValidationVerdict(n)
+	}
+	hash := sha256.Sum256(encoded)
+
+	warpValidationCache.Lock()
+	defer warpValidationCache.Unlock()
+
+	if warpValidationCache.hasEntry && warpValidationCache.lastHash == hash {
+		return warpValidationCache.lastVerdict
+	}
+
+	warpValidateCalls.Add(1)
+	verdict := warpNodeValidationVerdict(n)
+	warpValidationCache.lastHash = hash
+	warpValidationCache.lastVerdict = verdict
+	warpValidationCache.hasEntry = true
+	return verdict
+}
+
+// warpNodeValidationVerdict runs the full parse. One error is not a config
+// fault: ParseProxy also constructs the TUN device, and a build without
+// with_gvisor cannot construct the (valid) gVisor stack. The production
+// build carries the tag; a tag-less build must not silently drop a
+// structurally valid exit.
+func warpNodeValidationVerdict(n *node.ProxyNode) bool {
+	if err := n.Validate(); err != nil {
+		return strings.Contains(err.Error(), "gVisor is not included in this build")
+	}
+	return true
+}
+
 // loadWARPNode builds the optional WARP exit from the configs table.
 //
 // Returns nil when the feature is off, the JSON is unreadable, or the stored
@@ -150,15 +209,10 @@ func loadWARPNode(values map[string]string) *node.ProxyNode {
 	}
 	// node.New only checks type/name presence; Validate runs the full
 	// parse, so a config that renders but cannot dial is dropped here
-	// instead of shipped (audit 4-6). One error is not a config fault:
-	// ParseProxy also constructs the TUN device, and a build without
-	// with_gvisor cannot construct the (valid) gVisor stack. The
-	// production build carries the tag; a tag-less build must not
-	// silently drop a structurally valid exit.
-	if err := n.Validate(); err != nil {
-		if !strings.Contains(err.Error(), "gVisor is not included in this build") {
-			return nil
-		}
+	// instead of shipped (audit 4-6). The verdict is cached per config
+	// hash: Validate constructs a gVisor stack per call (cross-review M1).
+	if !validateWARPNode(n, c) {
+		return nil
 	}
 	return n
 }
