@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/rs/zerolog/log"
+
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/google/uuid"
@@ -341,7 +343,12 @@ WHERE n.archived_at IS NULL AND n.alive AND (n.score <= 0 OR n.grade = '')
 SELECT DISTINCT d.node_id, d.checker_tag
 FROM node_deep_checks d
 JOIN nodes n ON n.id = d.node_id
-WHERE n.archived_at IS NULL AND n.alive AND d.source = 'direct'`
+WHERE n.archived_at IS NULL AND n.alive AND d.source = 'direct'
+UNION
+SELECT DISTINCT s.node_id, s.checker_tag
+FROM node_tag_scores s
+JOIN nodes n ON n.id = s.node_id
+WHERE n.archived_at IS NULL AND n.alive`
 	}
 	err := s.db.WithContext(ctx).Raw(query).Scan(&rows).Error
 	if err != nil {
@@ -486,10 +493,19 @@ func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[stri
 		return 0, err
 	}
 
+	// Union the stored score tags: a tag whose direct history was cleaned
+	// up never reappears from node_deep_checks, so without the union its
+	// stale score would feed the cross-tag AVG forever (audit 4-2).
+	// Recomputing such a tag finds no records and deletes its row.
 	query := `SELECT DISTINCT d.node_id, d.checker_tag
 FROM node_deep_checks d
 JOIN nodes n ON n.id = d.node_id
-WHERE n.archived_at IS NULL AND n.alive AND d.source = 'direct'`
+WHERE n.archived_at IS NULL AND n.alive AND d.source = 'direct'
+UNION
+SELECT DISTINCT s.node_id, s.checker_tag
+FROM node_tag_scores s
+JOIN nodes n ON n.id = s.node_id
+WHERE n.archived_at IS NULL AND n.alive`
 	// No narrow query for a score_unmeasured_max-only change: the cap applies
 	// per tag, but the old NOT EXISTS filter was per node, so a node whose
 	// other tag had a speed reading kept its unmeasured tag at the stale cap
@@ -674,11 +690,22 @@ func (s *Service) computeAndUpdateTagScore(ctx context.Context, nodeID uuid.UUID
 
 		// Effective latency stays a display figure; the band now comes from the score
 		// so a node cannot be labelled D while its quality number says A.
+		// It is derived from the node's newest direct observation across
+		// tags, not from whichever tag recomputed last: refresh workers
+		// finish in nondeterministic order, and the field breaks score
+		// ties in distribution (audit 4-3).
 		var eff float64
-		if len(records) > 0 {
-			lat, jit, ok, tot := records[0].AvgLatencyMs, records[0].JitterMs, 0, 0
-			ok, tot = parsePingMeta(records[0].Metadata)
-			eff = effLatency(lat, jit, ok, tot, params.jitterWeight, params.failCostMs)
+		var latest model.NodeDeepCheck
+		if err := tx.
+			Where("node_id = ? AND source = ?", nodeID, "direct").
+			Order("checked_at DESC, checker_tag ASC, id DESC").
+			Limit(1).
+			Find(&latest).Error; err != nil {
+			return err
+		}
+		if !latest.CheckedAt.IsZero() {
+			ok, tot := parsePingMeta(latest.Metadata)
+			eff = effLatency(latest.AvgLatencyMs, latest.JitterMs, ok, tot, params.jitterWeight, params.failCostMs)
 		}
 		grade := gradeForScore(avg, params.gradeSMin, params.gradeAMin, params.gradeBMin, params.gradeCMin)
 
@@ -1259,26 +1286,38 @@ func (s *Service) loadParams(ctx context.Context) (scoreParams, error) {
 				params.curve = curveExp
 			case curveLog:
 				params.curve = curveLog
+			default:
+				log.Warn().Str("key", row.Key).Str("value", row.Value).Msg("scoring: invalid curve value; using default")
 			}
 			continue
 		}
 		if row.Key == "score_history_since" {
 			if ts, err := time.Parse(time.RFC3339, strings.TrimSpace(row.Value)); err == nil {
 				params.historySince = ts
+			} else if strings.TrimSpace(row.Value) != "" {
+				log.Warn().Str("key", row.Key).Str("value", row.Value).Msg("scoring: invalid history cutoff; ignoring")
 			}
 			continue
 		}
 		if row.Key == "score_jitter_aggregate" {
-			if strings.EqualFold(strings.TrimSpace(row.Value), "mean") {
+			switch strings.ToLower(strings.TrimSpace(row.Value)) {
+			case "mean":
 				median = 0
-			} else {
+			case "median":
+				median = 1
+			default:
+				log.Warn().Str("key", row.Key).Str("value", row.Value).Msg("scoring: invalid jitter aggregate; using median")
 				median = 1
 			}
 			continue
 		}
 		v, err := strconv.ParseFloat(strings.TrimSpace(row.Value), 64)
-		if err != nil || math.IsInf(v, 0) || math.IsNaN(v) {
-			return scoreParams{}, fmt.Errorf("invalid scoring setting %q", row.Key)
+		if err != nil || math.IsInf(v, 0) || math.IsNaN(v) || v < 0 {
+			// One bad row must not block scoring for the whole pool:
+			// keep this parameter's default, warn, and carry on (V4).
+			// All numeric scoring parameters are non-negative quantities.
+			log.Warn().Str("key", row.Key).Str("value", row.Value).Msg("scoring: invalid numeric setting; using default")
+			continue
 		}
 		switch row.Key {
 		case "score_decay_alpha":

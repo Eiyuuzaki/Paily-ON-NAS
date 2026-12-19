@@ -22,6 +22,8 @@ func TestTagScorePersistIsTransactional(t *testing.T) {
 		{SQL: "BEGIN", Write: true},
 		{SQL: `INSERT INTO "node_tag_scores"`, Write: true},
 		{SQL: `FROM "node_tag_scores"`, Columns: "coalesce", Rows: []dbtest.Row{{0.45}}},
+		// Node-level eff latency reads the newest direct observation (4-3).
+		{SQL: `FROM "node_deep_checks"`, Columns: deepCols, Rows: []dbtest.Row{deepRow}},
 		{SQL: `UPDATE "nodes"`, Write: true},
 		{SQL: "COMMIT", Write: true},
 	}
@@ -45,6 +47,7 @@ func TestTagScorePersistRollsBackOnNodeFailure(t *testing.T) {
 		{SQL: "BEGIN", Write: true},
 		{SQL: `INSERT INTO "node_tag_scores"`, Write: true},
 		{SQL: `FROM "node_tag_scores"`, Columns: "coalesce", Rows: []dbtest.Row{{0.45}}},
+		{SQL: `FROM "node_deep_checks"`, Columns: deepCols, Rows: []dbtest.Row{deepRow}},
 		{SQL: `UPDATE "nodes"`, Write: true, Err: dbtest.ErrRead},
 		{SQL: "ROLLBACK", Write: true},
 	}

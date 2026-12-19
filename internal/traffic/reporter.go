@@ -197,7 +197,7 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 			Select("ns.node_id, ns.source_id").
 			Joins("JOIN sources s ON s.id = ns.source_id").
 			Where("ns.node_id IN ?", nodeIDs).
-			Order("s.priority DESC").
+			Order("s.priority DESC, s.created_at ASC, s.id ASC").
 			Scan(&rows).Error; err != nil {
 			log.Warn().Err(err).Msg("traffic reporter: source attribution failed")
 			return
