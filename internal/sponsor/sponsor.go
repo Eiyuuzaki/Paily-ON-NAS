@@ -3,6 +3,10 @@ package sponsor
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
@@ -43,9 +47,19 @@ func (s *Service) Match(ctx context.Context, env filter.NodeFilterEnv) (string, 
 // Matcher is a sponsor list loaded once, for matching many nodes against the
 // same rules. A rebuild used to call Match per node per tag, so one pass cost
 // thousands of identical SELECTs over a table of a handful of rows.
+// ErrValidation identifies sponsor input the write endpoints must reject
+// with 400 rather than store (B10#8/S7).
+var ErrValidation = errors.New("invalid sponsor input")
+
 type Matcher struct {
 	rules       []model.Sponsor
 	defaultText string
+
+	// invalidRules is computed once per snapshot: a rule whose expression
+	// does not compile is warned about once here instead of failing (and
+	// recompiling) on every node match.
+	validationOnce sync.Once
+	invalidRules   map[int]bool
 }
 
 // Snapshot loads the sponsor rules and the default text once.
@@ -64,9 +78,24 @@ func (s *Service) Snapshot(ctx context.Context) (*Matcher, error) {
 
 // Match evaluates the snapshot against one node. It performs no I/O.
 func (m *Matcher) Match(env filter.NodeFilterEnv) string {
+	m.validationOnce.Do(func() {
+		m.invalidRules = make(map[int]bool)
+		for i, sp := range m.rules {
+			if sp.FilterExpr == "" {
+				continue
+			}
+			if err := filter.ValidateBool(sp.FilterExpr, filter.NodeFilterEnv{}); err != nil {
+				m.invalidRules[i] = true
+				log.Warn().Err(err).Str("sponsor_id", sp.ID.String()).Msg("sponsor: invalid filter expression; rule skipped for this snapshot")
+			}
+		}
+	})
 	matched := ""
-	for _, sp := range m.rules {
-		if sp.FilterExpr == "" {
+	// hasMatch separates "matched with empty text" from "no rule matched":
+	// only the latter falls back to the default text (audit 10-2).
+	hasMatch := false
+	for i, sp := range m.rules {
+		if sp.FilterExpr == "" || m.invalidRules[i] {
 			continue
 		}
 		ok, err := filter.EvalBool(sp.FilterExpr, env)
@@ -76,12 +105,26 @@ func (m *Matcher) Match(env filter.NodeFilterEnv) string {
 		}
 		if ok {
 			matched = sp.Text
+			hasMatch = true
 		}
 	}
-	if matched == "" {
+	if !hasMatch {
 		return m.defaultText
 	}
 	return matched
+}
+
+// validateSponsorExpr rejects an empty or uncompilable filter expression at
+// write time, so a typo cannot turn into per-node compile failures and log
+// floods at match time (B10#8).
+func validateSponsorExpr(expr string) error {
+	if strings.TrimSpace(expr) == "" {
+		return fmt.Errorf("%w: filter_expr must not be empty", ErrValidation)
+	}
+	if err := filter.ValidateBool(expr, filter.NodeFilterEnv{}); err != nil {
+		return fmt.Errorf("%w: invalid filter_expr: %v", ErrValidation, err)
+	}
+	return nil
 }
 
 // List returns a paginated list of sponsors.
@@ -104,6 +147,12 @@ func (s *Service) List(ctx context.Context, page, limit int) ([]model.Sponsor, i
 
 // Create inserts a new sponsor record.
 func (s *Service) Create(ctx context.Context, name, text, filterExpr string, priority int) (*model.Sponsor, error) {
+	if strings.TrimSpace(name) == "" {
+		return nil, fmt.Errorf("%w: name must not be empty", ErrValidation)
+	}
+	if err := validateSponsorExpr(filterExpr); err != nil {
+		return nil, err
+	}
 	sp := &model.Sponsor{
 		ID:         uuid.New(),
 		Name:       name,
@@ -132,9 +181,17 @@ func (s *Service) Get(ctx context.Context, id uuid.UUID) (*model.Sponsor, error)
 // column-level UPDATE of the fields given (P1-H): the old read-modify-Save
 // wrote the whole row back and could clobber a concurrent edit.
 func (s *Service) Update(ctx context.Context, id uuid.UUID, name, text, filterExpr *string, priority *int) (*model.Sponsor, error) {
-	if _, err := s.Get(ctx, id); err != nil {
-		return nil, err
+	if name != nil && strings.TrimSpace(*name) == "" {
+		return nil, fmt.Errorf("%w: name must not be empty", ErrValidation)
 	}
+	if filterExpr != nil {
+		if err := validateSponsorExpr(*filterExpr); err != nil {
+			return nil, err
+		}
+	}
+	// Column-level updates only: a full-row Save would let concurrent
+	// updates to different fields overwrite each other (audit 10-1). The
+	// zero-row check replaces the old existence pre-read.
 	fields := map[string]any{"updated_at": time.Now()}
 	if name != nil {
 		fields["name"] = *name
@@ -148,8 +205,12 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, name, text, filterEx
 	if priority != nil {
 		fields["priority"] = *priority
 	}
-	if err := s.db.WithContext(ctx).Model(&model.Sponsor{}).Where("id = ?", id).Updates(fields).Error; err != nil {
-		return nil, err
+	result := s.db.WithContext(ctx).Model(&model.Sponsor{}).Where("id = ?", id).Updates(fields)
+	if result.Error != nil {
+		return nil, result.Error
+	}
+	if result.RowsAffected == 0 {
+		return nil, gorm.ErrRecordNotFound
 	}
 	return s.Get(ctx, id)
 }

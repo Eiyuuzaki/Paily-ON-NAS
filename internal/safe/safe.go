@@ -33,6 +33,10 @@ func Go(name string, fn func()) {
 // they start, so a Wait issued after the last Go sees all of them.
 type Group struct {
 	wg sync.WaitGroup
+	// mu guards done: the channel of the single active waiter goroutine,
+	// or nil when no waiter is running.
+	mu   sync.Mutex
+	done chan struct{}
 }
 
 // Go runs fn in its own goroutine under the same panic guarantee and counts it
@@ -49,11 +53,26 @@ func (g *Group) Go(name string, fn func()) {
 // whether the group drained; a false result means work was still in flight and
 // the caller is about to exit with it unfinished.
 func (g *Group) Wait(d time.Duration) bool {
-	done := make(chan struct{})
-	go func() {
-		g.wg.Wait()
-		close(done)
-	}()
+	// One shared waiter per drain cycle: repeated timed-out Waits used to
+	// stack a fresh goroutine on the WaitGroup every call (audit 10-5).
+	// The waiter clears itself before signalling, so a later Wait after
+	// new work was added starts a fresh cycle.
+	g.mu.Lock()
+	if g.done == nil {
+		done := make(chan struct{})
+		g.done = done
+		go func() {
+			g.wg.Wait()
+			g.mu.Lock()
+			if g.done == done {
+				g.done = nil
+			}
+			g.mu.Unlock()
+			close(done)
+		}()
+	}
+	done := g.done
+	g.mu.Unlock()
 	select {
 	case <-done:
 		return true

@@ -10,6 +10,7 @@ package model
 var ConfigDocs = map[string]string{
 	"cf_account_min_alive":             "账号存活节点低于该值时的处理门槛",
 	"cf_exhausted_ids":                 "额度已耗尽的 CF 账号 id(逗号分隔, 系统维护)",
+	"cf_exhausted_day":                 "耗尽名单对应的 UTC 日期, 过期名单不生效(系统维护)",
 	"cf_module":                        "CF 账号模块元数据(系统维护)",
 	"cf_per_worker_max":                "同一个 Worker 最多分发几个入口",
 	"cf_retest_ids":                    "刚离开耗尽名单、待全量重测的账号(系统维护)",
@@ -64,7 +65,8 @@ var ConfigDocs = map[string]string{
 	"node_alive_sparse_hours":          "主窗口仅 1 票时，最多回看多久补 1 票（小时），0=不补",
 	"node_dead_retention_days":         "死节点保留天数, 超过则归档",
 	"node_dead_window_days":            "测活失效判定窗口(天)，0=关闭",
-	"node_distribute_filter":           "分发过滤表达式(expr-lang 语法), 返回 true 的节点不进订阅",
+	"node_distribute_filter":           "分发过滤表达式(expr-lang 语法), 返回 true 的节点不作为出口进订阅; 例外: 带凭据的 CN http/socks5 节点仍可作链路入口(中继), 除非开启硬封禁",
+	"node_distribute_filter_hard_ban":  "1/true 时分发过滤命中全角色排除(连链路入口也不保留); 默认关",
 	"node_exhausted_archive_hours":     "CF 账号额度耗尽后其节点多久归档(小时)",
 	"node_exhausted_min_checks":        "额度耗尽节点归档前至少要被测几次",
 	"node_max_stale_hours":             "超过该小时数未探测的节点不再分发, 0=关闭",

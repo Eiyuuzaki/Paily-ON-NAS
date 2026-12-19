@@ -83,28 +83,36 @@ func ProbeColos(ctx context.Context, db *gorm.DB, opt ProbeOptions) (updated int
 	q := `
 SELECT DISTINCT n.server AS ip,
        n.port AS port,
-       coalesce(nullif(n.raw::jsonb->>'servername',''), nullif(n.raw::jsonb->>'sni','')) AS sni,
-       coalesce(nullif(n.raw::jsonb->'ws-opts'->>'path',''), '/') AS path
+       coalesce(nullif(paily_safe_jsonb(n.raw)->>'servername',''), nullif(paily_safe_jsonb(n.raw)->>'sni','')) AS sni,
+       coalesce(nullif(paily_safe_jsonb(n.raw)->'ws-opts'->>'path',''), '/') AS path
 FROM nodes n
 WHERE n.archived_at IS NULL
   AND n.alive
-  AND coalesce(nullif(n.raw::jsonb->>'servername',''), nullif(n.raw::jsonb->>'sni',''), '') <> ''
+  AND coalesce(nullif(paily_safe_jsonb(n.raw)->>'servername',''), nullif(paily_safe_jsonb(n.raw)->>'sni',''), '') <> ''
   AND (n.server ~ '^[0-9]{1,3}([.][0-9]{1,3}){3}$' OR n.server LIKE '%:%')
   AND EXISTS (SELECT 1 FROM node_sources ns JOIN sources s ON s.id = ns.source_id
               WHERE ns.node_id = n.id AND (s.origin = 'self-built' OR s.identifier = 'cf-apex-sub'))
 ORDER BY 1`
-	var args []any
-	if opt.Limit > 0 {
-		q += " LIMIT ?"
-		args = append(args, opt.Limit)
-	}
-
+	// No SQL LIMIT: the host-identity filter runs in Go below, and limiting
+	// first let filtered-out rows consume the budget, returning fewer usable
+	// targets than asked for (cross-audit X-colo). The pool is thousands of
+	// rows; the limit applies after filtering.
 	var eps []coloEndpoint
-	if err := db.WithContext(ctx).Raw(q, args...).Scan(&eps).Error; err != nil {
+	if err := db.WithContext(ctx).Raw(q).Scan(&eps).Error; err != nil {
 		return 0, fmt.Errorf("entryip: colo probe target query: %w", err)
 	}
+	rawTargets := len(eps)
 	eps = filterWorkerColoTargets(eps, hosts)
+	if opt.Limit > 0 && len(eps) > opt.Limit {
+		eps = eps[:opt.Limit]
+	}
 	if len(eps) == 0 {
+		// Rows existed but none passed the identity filter: the worker-host
+		// registry and the pool disagree, which is a configuration fault,
+		// not a successful empty sweep (reaudit RA-11).
+		if rawTargets > 0 {
+			return 0, fmt.Errorf("entryip: colo probe: %d candidate endpoints, none matched the worker identity filter", rawTargets)
+		}
 		return 0, nil
 	}
 
@@ -179,6 +187,12 @@ ON CONFLICT (ip) DO UPDATE SET colo = EXCLUDED.colo`, ep.IP, colo).Error; err !=
 	if err := ctx.Err(); err != nil {
 		return okCount, err
 	}
+	// Write failures are infrastructure failures, not per-target misses: a
+	// sweep that probed fine but could not persist must not read as success
+	// (audit C5).
+	if n := reasons["upsert"]; n > 0 {
+		return okCount, fmt.Errorf("entryip: colo probe: %d of %d colo writes failed", n, len(eps))
+	}
 	if okCount == 0 {
 		return 0, fmt.Errorf("entryip: colo probe: all %d targets failed", len(eps))
 	}
@@ -212,18 +226,11 @@ func filterWorkerColoTargets(eps []coloEndpoint, hosts map[string]struct{}) []co
 	return filtered
 }
 
-// isWorkerColoTarget applies the host identity condition used by
-// cache.isWorkerEntry. The SQL query already restricts sources to self-built
-// or cf-apex-sub, matching that function's source condition.
+// isWorkerColoTarget applies the shared Worker-entry identity test. The SQL
+// query already restricts sources to self-built or cf-apex-sub, which is the
+// selfBuilt condition cache.isWorkerEntry derives from loaded sources.
 func isWorkerColoTarget(ep coloEndpoint, hosts map[string]struct{}) bool {
-	sni := strings.ToLower(strings.TrimSpace(ep.SNI))
-	if sni == "" || net.ParseIP(strings.TrimSpace(ep.IP)) == nil {
-		return false
-	}
-	if _, ok := hosts[sni]; ok {
-		return true
-	}
-	return cfhost.IsWorkerHost(sni)
+	return cfhost.IsWorkerEntry(ep.IP, ep.SNI, true, hosts)
 }
 
 func classify(err error) string {

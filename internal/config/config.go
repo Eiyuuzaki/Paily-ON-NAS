@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -12,9 +13,9 @@ import (
 
 // CheckerEntry defines a named checker with its authentication secret.
 type CheckerEntry struct {
-	Tag           string `mapstructure:"tag"`
-	Secret        string `mapstructure:"secret"`
-	DefaultPreset string `mapstructure:"default_preset"` // e.g. "common" | "all" | "other"; empty = fall back to Config.DefaultPreset
+	Tag           string `mapstructure:"tag" json:"tag"`
+	Secret        string `mapstructure:"secret" json:"secret"`
+	DefaultPreset string `mapstructure:"default_preset" json:"default_preset"` // e.g. "common" | "all" | "other"; empty = fall back to Config.DefaultPreset
 }
 
 // Config holds all runtime configuration loaded by viper.
@@ -90,7 +91,15 @@ func Load(cfgFile string) (*Config, error) {
 	// config values should not silently fall back to a local SQLite file and a
 	// different port than the shipped examples use.
 	v.SetDefault("server.port", 21380)
+	// Every leaf key needs a default (or an explicit BindEnv) for
+	// AutomaticEnv to answer for it during Unmarshal; without one, an
+	// env-only setting is silently ignored when the config file lacks
+	// the key (audit 9-7). String slices decode comma-separated.
+	v.SetDefault("server.cors_origins", []string{})
 	v.SetDefault("server.trusted_proxies", []string{})
+	v.SetDefault("server.verbose", false)
+	v.SetDefault("checkers", []CheckerEntry{})
+	v.SetDefault("default_preset", "")
 	v.SetDefault("database.type", "postgres")
 	v.SetDefault("database.dsn", "")
 	v.SetDefault("database.max_open_conns", 0)
@@ -122,6 +131,17 @@ func Load(cfgFile string) (*Config, error) {
 		if cfgFile != "" {
 			return nil, fmt.Errorf("config: read %q: %w", cfgFile, err)
 		}
+	}
+
+	// PAILY_CHECKERS carries a JSON array of checker objects; viper hands
+	// env values over as strings, which mapstructure cannot decode into
+	// []CheckerEntry on its own.
+	if raw, ok := v.Get("checkers").(string); ok {
+		var entries []CheckerEntry
+		if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+			return nil, fmt.Errorf("config: checkers must be a JSON array: %w", err)
+		}
+		v.Set("checkers", entries)
 	}
 
 	var cfg Config
@@ -212,6 +232,13 @@ func (c *Config) validate() error {
 	} {
 		if v != strings.TrimSpace(v) {
 			return fmt.Errorf("%s must not have leading or trailing whitespace", name)
+		}
+	}
+	// Checker secrets are bearer-compared after trimming the presented
+	// token, so surrounding whitespace here is equally unmatchable (9-8).
+	for i, checker := range c.Checkers {
+		if checker.Secret != strings.TrimSpace(checker.Secret) {
+			return fmt.Errorf("checkers[%d].secret must not have leading or trailing whitespace", i)
 		}
 	}
 	jwt := strings.TrimSpace(c.Auth.JWTSecret)

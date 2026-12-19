@@ -2,12 +2,12 @@ package workerhealth
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type State string
@@ -200,7 +200,7 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 	// "self-built" resolves exactly as distribution.originPrefixResolver does it:
 	// a source whose origin is self-built, or the CF apex subscription. The
 	// breaker and the [自建] label must never disagree about who a Worker serves.
-	q1 := "WITH dc AS (SELECT node_id, avg_latency_ms, jitter_ms FROM node_deep_checks WHERE check_run_id = ? AND source = 'direct'), nd AS (SELECT n.id, n.server, coalesce(nullif(n.raw::jsonb->>'servername',''), nullif(n.raw::jsonb->>'sni',''), '') AS sni, bool_or(s.origin = 'self-built' OR s.identifier = 'cf-apex-sub') AS is_worker FROM nodes n JOIN dc x ON x.node_id = n.id LEFT JOIN node_sources ns ON ns.node_id = n.id LEFT JOIN sources s ON s.id = ns.source_id WHERE n.archived_at IS NULL GROUP BY n.id, n.server, coalesce(nullif(n.raw::jsonb->>'servername',''), nullif(n.raw::jsonb->>'sni',''), '')) SELECT nd.sni AS sni, count(*) AS n, count(CASE WHEN dc.avg_latency_ms > 0 THEN 1 END) AS valid, count(DISTINCT nd.server) AS ents, percentile_disc(0.5) WITHIN GROUP (ORDER BY CASE WHEN dc.avg_latency_ms > 0 THEN dc.avg_latency_ms + 2*dc.jitter_ms END) AS med FROM dc JOIN nd ON nd.id = dc.node_id WHERE nd.is_worker AND nd.sni <> '' AND (nd.server ~ '^[0-9]{1,3}([.][0-9]{1,3}){3}$' OR nd.server LIKE '%:%') GROUP BY nd.sni"
+	q1 := "WITH dc AS (SELECT node_id, avg_latency_ms, jitter_ms FROM node_deep_checks WHERE check_run_id = ? AND source = 'direct'), nd AS (SELECT n.id, n.server, coalesce(nullif(paily_safe_jsonb(n.raw)->>'servername',''), nullif(paily_safe_jsonb(n.raw)->>'sni',''), '') AS sni, bool_or(s.origin = 'self-built' OR s.identifier = 'cf-apex-sub') AS is_worker FROM nodes n JOIN dc x ON x.node_id = n.id LEFT JOIN node_sources ns ON ns.node_id = n.id LEFT JOIN sources s ON s.id = ns.source_id WHERE n.archived_at IS NULL GROUP BY n.id, n.server, coalesce(nullif(paily_safe_jsonb(n.raw)->>'servername',''), nullif(paily_safe_jsonb(n.raw)->>'sni',''), '')) SELECT nd.sni AS sni, count(*) AS n, count(CASE WHEN dc.avg_latency_ms > 0 THEN 1 END) AS valid, count(DISTINCT nd.server) AS ents, percentile_disc(0.5) WITHIN GROUP (ORDER BY CASE WHEN dc.avg_latency_ms > 0 THEN dc.avg_latency_ms + 2*dc.jitter_ms END) AS med FROM dc JOIN nd ON nd.id = dc.node_id WHERE nd.is_worker AND nd.sni <> '' AND (nd.server ~ '^[0-9]{1,3}([.][0-9]{1,3}){3}$' OR nd.server LIKE '%:%') GROUP BY nd.sni"
 	if err := db.WithContext(ctx).Raw(q1, runID).Scan(&cfs).Error; err != nil {
 		return fmt.Errorf("workerhealth: cf aggregate: %w", err)
 	}
@@ -235,58 +235,71 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 		// carries the failure evidence, so an all-failed cohort is a decisive
 		// RoundBad instead of an inconclusive one that the decay would revive.
 		kind := Classify(float64(cfMed), row.Valid, row.N, airMed, airValid)
-		var cur model.WorkerHealth
-		found := true
-		if err := db.WithContext(ctx).Where("worker_id = ?", row.SNI).First(&cur).Error; err != nil {
-			// Only a genuine miss may reset the row. Treating every error as
-			// "absent" would turn one transient DB failure into a fresh
-			// healthy/0/0 row and silently reopen a Worker that is mid-breaker.
-			if !errors.Is(err, gorm.ErrRecordNotFound) {
+		// Read-decide-write runs under the row lock in one transaction: two
+		// runs evaluating the same Worker concurrently used to both read the
+		// pre-decision row and the later Save silently overwrote the earlier
+		// verdict (reaudit RA-18). The last_evaluated_run_id check inside the
+		// same lock makes a replayed run a no-op (reaudit V-WH); the caller's
+		// breaker_done checkpoint stays as the outer guard.
+		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			// Ensure the row exists so the FOR UPDATE read below always locks
+			// something; a fresh row starts healthy with no dwell clock.
+			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&model.WorkerHealth{
+				WorkerID:  row.SNI,
+				State:     string(Healthy),
+				UpdatedAt: now,
+			}).Error; err != nil {
+				return fmt.Errorf("workerhealth: ensure %s: %w", row.SNI, err)
+			}
+			var cur model.WorkerHealth
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("worker_id = ?", row.SNI).First(&cur).Error; err != nil {
 				return fmt.Errorf("workerhealth: load %s: %w", row.SNI, err)
 			}
-			found = false
-			cur = model.WorkerHealth{WorkerID: row.SNI, State: string(Healthy)}
-		}
-		state := State(cur.State)
-		// Dwell: a latched non-healthy state may not persist without fresh
-		// confirming evidence. When the airport control cohort stays too thin the
-		// round is Inconclusive; without a bound that used to freeze degraded/open
-		// forever (a shared Worker stayed degraded ~14h).
-		dwellExpired := state != Healthy && cur.StateSince != nil && now.Sub(*cur.StateSince) >= InconclusiveDecayTTL
-		next, nextBad, nextGood, nextIncon := Next(state, kind, cur.ConsBad, cur.ConsGood, cur.InconclusiveStreak, dwellExpired)
-		// A counter or the dwell clock moving is itself a verdict: only skip the
-		// write when nothing about the decision changed and StateSince is known.
-		// A decisive RoundBad never takes this shortcut: it must reach the
-		// StateSince refresh below, or an old Open row (dwell TTL already
-		// expired) keeps its stale clock and the next thin inconclusive round
-		// rides the TTL into half_open (round 4 P0-1).
-		if skipStateWrite(found, cur.StateSince, state, next, kind,
-			cur.ConsBad, cur.ConsGood, cur.InconclusiveStreak, nextBad, nextGood, nextIncon) {
-			if err := db.WithContext(ctx).Model(&model.WorkerHealth{}).Where("worker_id = ?", row.SNI).Update("updated_at", now).Error; err != nil {
-				return fmt.Errorf("workerhealth: refresh timestamp: %w", err)
+			if cur.LastEvaluatedRunID == runID {
+				return nil // this run's verdict already applied
 			}
-			continue
-		}
-		prevState := cur.State
-		cur.State = string(next)
-		cur.ConsBad = nextBad
-		cur.ConsGood = nextGood
-		cur.InconclusiveStreak = nextIncon
-		// A decisive RoundBad refreshes the dwell clock too: the 12h TTL must
-		// not expire on stale evidence while fresh bad rounds keep arriving.
-		cur.StateSince = stateSinceAfter(state, next, kind, cur.StateSince, now)
-		switch {
-		case next == Open && state != Open:
-			cur.OpenedAt = &now
-		case next != Open:
-			cur.OpenedAt = nil
-		}
-		cur.UpdatedAt = now
-		reason := fmt.Sprintf("cf_med=%dms air_med=%dms cf_n=%d cf_valid=%d air_n=%d air_valid=%d kind=%s streak=%d ttl=%v", cfMed, airMed, row.N, row.Valid, airN, airValid, kind, nextIncon, dwellExpired)
-		// The state row and its history are one decision: write them in the
-		// same transaction so a failed history insert cannot leave a state
-		// change with no audit trail (round 4 4-10).
-		if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			state := State(cur.State)
+			// Dwell: a latched non-healthy state may not persist without fresh
+			// confirming evidence. When the airport control cohort stays too thin the
+			// round is Inconclusive; without a bound that used to freeze degraded/open
+			// forever (a shared Worker stayed degraded ~14h).
+			dwellExpired := state != Healthy && cur.StateSince != nil && now.Sub(*cur.StateSince) >= InconclusiveDecayTTL
+			next, nextBad, nextGood, nextIncon := Next(state, kind, cur.ConsBad, cur.ConsGood, cur.InconclusiveStreak, dwellExpired)
+			// A counter or the dwell clock moving is itself a verdict: only skip the
+			// write when nothing about the decision changed and StateSince is known.
+			// A decisive RoundBad never takes this shortcut: it must reach the
+			// StateSince refresh below, or an old Open row (dwell TTL already
+			// expired) keeps its stale clock and the next thin inconclusive round
+			// rides the TTL into half_open (round 4 P0-1).
+			if skipStateWrite(true, cur.StateSince, state, next, kind,
+				cur.ConsBad, cur.ConsGood, cur.InconclusiveStreak, nextBad, nextGood, nextIncon) {
+				if err := tx.Model(&model.WorkerHealth{}).Where("worker_id = ?", row.SNI).
+					Updates(map[string]any{"updated_at": now, "last_evaluated_run_id": runID}).Error; err != nil {
+					return fmt.Errorf("workerhealth: refresh timestamp: %w", err)
+				}
+				return nil
+			}
+			prevState := cur.State
+			cur.State = string(next)
+			cur.ConsBad = nextBad
+			cur.ConsGood = nextGood
+			cur.InconclusiveStreak = nextIncon
+			// A decisive RoundBad refreshes the dwell clock too: the 12h TTL must
+			// not expire on stale evidence while fresh bad rounds keep arriving.
+			cur.StateSince = stateSinceAfter(state, next, kind, cur.StateSince, now)
+			switch {
+			case next == Open && state != Open:
+				cur.OpenedAt = &now
+			case next != Open:
+				cur.OpenedAt = nil
+			}
+			cur.UpdatedAt = now
+			cur.LastEvaluatedRunID = runID
+			reason := fmt.Sprintf("cf_med=%dms air_med=%dms cf_n=%d cf_valid=%d air_n=%d air_valid=%d kind=%s streak=%d ttl=%v", cfMed, airMed, row.N, row.Valid, airN, airValid, kind, nextIncon, dwellExpired)
+			// The state row and its history are one decision: write them in the
+			// same transaction so a failed history insert cannot leave a state
+			// change with no audit trail (round 4 4-10).
 			if err := tx.Save(&cur).Error; err != nil {
 				return fmt.Errorf("workerhealth: upsert %s: %w", row.SNI, err)
 			}
@@ -294,7 +307,8 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 				return fmt.Errorf("workerhealth: record transition: %w", err)
 			}
 			return nil
-		}); err != nil {
+		})
+		if err != nil {
 			return err
 		}
 	}

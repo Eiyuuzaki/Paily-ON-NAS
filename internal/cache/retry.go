@@ -66,11 +66,17 @@ func attemptRebuild(parent context.Context, rebuild func(context.Context) error)
 // trigger, so a persistent failure with no incoming updates left the cache
 // stale forever (audit: 缓存重试停摆).
 func (c *AliveCache) rebuildLoop(ctx context.Context, delay time.Duration, rebuild func(context.Context) error) {
+	// Periodic rebuild (audit 5-12): freshness gates only run at
+	// rebuild time, so without a ticker a stalled checker would freeze
+	// the cache indefinitely.
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-c.rebuildCh:
+		case <-ticker.C:
 		}
 		for attempt := 0; ; attempt++ {
 			backoff := delay << min(attempt, 6)

@@ -17,6 +17,13 @@ func Recovery() gin.HandlerFunc {
 					Str("method", c.Request.Method).
 					Str("path", c.Request.URL.Path).
 					Msg("panic recovered")
+				// Once the handler has written, the status line is gone:
+				// appending an error body would corrupt the partial
+				// response instead of replacing it (audit 7-12).
+				if c.Writer.Written() {
+					c.Abort()
+					return
+				}
 				c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
 					"error": "internal server error",
 				})

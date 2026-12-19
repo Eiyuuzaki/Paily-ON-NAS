@@ -15,9 +15,9 @@ func TestFingerprintTracksJitterMode(t *testing.T) {
 
 	p := scoreParams{alpha: 0.7}
 	updateScoringSnapshot(func(s *scoringSnapshot) { s.JitterMedian = false })
-	mean := paramsFingerprint(p)
+	mean := paramsFingerprint(p, scoringSnap.Load())
 	updateScoringSnapshot(func(s *scoringSnapshot) { s.JitterMedian = true })
-	median := paramsFingerprint(p)
+	median := paramsFingerprint(p, scoringSnap.Load())
 
 	if mean == median {
 		t.Fatal("fingerprint ignores the jitter aggregation mode")
@@ -28,10 +28,10 @@ func TestFingerprintTracksJitterMode(t *testing.T) {
 // the fingerprint too.
 func TestFingerprintTracksHistoryCutoff(t *testing.T) {
 	p := scoreParams{alpha: 0.7}
-	open := paramsFingerprint(p)
+	open := paramsFingerprint(p, scoringSnap.Load())
 
 	p.historySince = time.Date(2026, 11, 17, 0, 0, 0, 0, time.UTC)
-	cut := paramsFingerprint(p)
+	cut := paramsFingerprint(p, scoringSnap.Load())
 
 	if open == cut {
 		t.Fatal("fingerprint ignores score_history_since")

@@ -24,6 +24,7 @@ func TestRebuildKeepsPreviousSnapshotOnReadError(t *testing.T) {
 		{SQL: "configs", Columns: "key value"},
 		{SQL: "node_hosts", Columns: "node_hosts"},
 		{SQL: "SELECT value FROM configs", Columns: "value"},
+		{SQL: "cf_accounts", Columns: "id"},
 	}
 	for i, query := range steps {
 		t.Run(query.SQL, func(t *testing.T) {
@@ -35,7 +36,9 @@ func TestRebuildKeepsPreviousSnapshotOnReadError(t *testing.T) {
 			if err := Rebuild(context.Background(), db, &config.Config{}, c); !errors.Is(err, dbtest.ErrRead) {
 				t.Fatalf("lost rebuild error: %v", err)
 			}
-			if got := c.All(); len(got) != 1 || got[0] != old {
+			// All() returns clones (audit 5-1), so identity is checked
+			// by content, not pointer.
+			if got := c.All(); len(got) != 1 || got[0].ID != id || got[0].Server != "previous" {
 				t.Fatal("partially rebuilt cache replaced the previous snapshot")
 			}
 		})

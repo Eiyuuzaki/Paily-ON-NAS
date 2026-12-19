@@ -17,6 +17,10 @@ type ScoringPort interface {
 // CacheRebuildPort refreshes the distributable-node cache.
 type CacheRebuildPort interface {
 	TriggerRebuild(ctx context.Context)
+	// DistributionSelection returns the node ids the subscription most
+	// recently served, so speed testing covers served nodes ranked below
+	// the per-group top-N (B2-S3). Empty before the first distribution.
+	DistributionSelection() map[uuid.UUID]struct{}
 }
 
 // NoopScoring discards score updates.
@@ -30,4 +34,5 @@ func (NoopScoring) ComputeAndUpdateTagScore(_ context.Context, _ uuid.UUID, _ st
 // NoopCacheRebuild leaves the cache unchanged.
 type NoopCacheRebuild struct{}
 
-func (NoopCacheRebuild) TriggerRebuild(_ context.Context) {}
+func (NoopCacheRebuild) TriggerRebuild(_ context.Context)              {}
+func (NoopCacheRebuild) DistributionSelection() map[uuid.UUID]struct{} { return nil }

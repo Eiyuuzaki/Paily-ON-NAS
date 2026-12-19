@@ -36,6 +36,57 @@ func (e FilterPreviewRequestTarget) Valid() bool {
 	}
 }
 
+// Defines values for PathQualityItemShadowClass.
+const (
+	ObservationOnly     PathQualityItemShadowClass = "observation_only"
+	ProductionCandidate PathQualityItemShadowClass = "production_candidate"
+	StandbyCandidate    PathQualityItemShadowClass = "standby_candidate"
+)
+
+// Valid indicates whether the value is a known member of the PathQualityItemShadowClass enum.
+func (e PathQualityItemShadowClass) Valid() bool {
+	switch e {
+	case ObservationOnly:
+		return true
+	case ProductionCandidate:
+		return true
+	case StandbyCandidate:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PathQualityResponseIdentityKind.
+const (
+	IngressFingerprint PathQualityResponseIdentityKind = "ingress_fingerprint"
+)
+
+// Valid indicates whether the value is a known member of the PathQualityResponseIdentityKind enum.
+func (e PathQualityResponseIdentityKind) Valid() bool {
+	switch e {
+	case IngressFingerprint:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PathQualityResponseRoutingChanged.
+const (
+	False PathQualityResponseRoutingChanged = false
+)
+
+// Valid indicates whether the value is a known member of the PathQualityResponseRoutingChanged enum.
+func (e PathQualityResponseRoutingChanged) Valid() bool {
+	switch e {
+	case False:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for SourceCreateRequestType.
 const (
 	SourceCreateRequestTypeNode      SourceCreateRequestType = "node"
@@ -120,6 +171,36 @@ func (e SourceSummaryType) Valid() bool {
 	case SourceSummaryTypeNode:
 		return true
 	case SourceSummaryTypeSubscribe:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CheckGetNodesParamsMode.
+const (
+	Urgent CheckGetNodesParamsMode = "urgent"
+)
+
+// Valid indicates whether the value is a known member of the CheckGetNodesParamsMode enum.
+func (e CheckGetNodesParamsMode) Valid() bool {
+	switch e {
+	case Urgent:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for CheckPostResultsParamsXCheckUrgent.
+const (
+	N1 CheckPostResultsParamsXCheckUrgent = "1"
+)
+
+// Valid indicates whether the value is a known member of the CheckPostResultsParamsXCheckUrgent enum.
+func (e CheckPostResultsParamsXCheckUrgent) Valid() bool {
+	switch e {
+	case N1:
 		return true
 	default:
 		return false
@@ -311,7 +392,7 @@ type CheckInitialResult struct {
 // CheckLogEntry defines model for CheckLogEntry.
 type CheckLogEntry struct {
 	CheckedAt *time.Time          `json:"checked_at,omitempty"`
-	Id        *int                `json:"id,omitempty"`
+	Id        *int64              `json:"id,omitempty"`
 	LatencyMs *int                `json:"latency_ms,omitempty"`
 	NodeId    *openapi_types.UUID `json:"node_id,omitempty"`
 }
@@ -335,7 +416,6 @@ type CheckNodesResponse struct {
 
 // CheckResult defines model for CheckResult.
 type CheckResult struct {
-	// CheckedAt when the checker measured this node; omitted means "now".
 	CheckedAt *time.Time         `json:"checked_at,omitempty"`
 	Deep      *CheckDeepResult   `json:"deep,omitempty"`
 	Initial   CheckInitialResult `json:"initial"`
@@ -367,7 +447,7 @@ type DeepCheckRecord struct {
 	CheckRunId      *openapi_types.UUID     `json:"check_run_id,omitempty"`
 	CheckedAt       time.Time               `json:"checked_at"`
 	CheckerTag      *string                 `json:"checker_tag,omitempty"`
-	Id              int                     `json:"id"`
+	Id              int64                   `json:"id"`
 	JitterMs        int                     `json:"jitter_ms"`
 	Metadata        *map[string]interface{} `json:"metadata,omitempty"`
 	SpeedKbps       int                     `json:"speed_kbps"`
@@ -382,7 +462,7 @@ type ErrorResponse struct {
 // FetchLogEntry defines model for FetchLogEntry.
 type FetchLogEntry struct {
 	FetchedAt *time.Time          `json:"fetched_at,omitempty"`
-	Id        *int                `json:"id,omitempty"`
+	Id        *int64              `json:"id,omitempty"`
 	NodeCount *int                `json:"node_count,omitempty"`
 	SourceId  *openapi_types.UUID `json:"source_id,omitempty"`
 	Success   *bool               `json:"success,omitempty"`
@@ -394,7 +474,7 @@ type FetchLogListResponse struct {
 	Pagination PaginationInfo  `json:"pagination"`
 }
 
-// FetchResult defines model for FetchResult.
+// FetchResult Successful updates require nodes or an explicit zero node_count. If supplied, node_count must match the length of nodes. Failed downloads preserve mappings.
 type FetchResult struct {
 	NodeCount *int                      `json:"node_count,omitempty"`
 	Nodes     *[]map[string]interface{} `json:"nodes,omitempty"`
@@ -451,7 +531,7 @@ type InitialCheckRecord struct {
 	CheckRunId *openapi_types.UUID `json:"check_run_id,omitempty"`
 	CheckedAt  time.Time           `json:"checked_at"`
 	CheckerTag *string             `json:"checker_tag,omitempty"`
-	Id         int                 `json:"id"`
+	Id         int64               `json:"id"`
 	LatencyMs  int                 `json:"latency_ms"`
 }
 
@@ -478,40 +558,26 @@ type NodeDetail struct {
 	LatestJitterMs       *int                        `json:"latest_jitter_ms,omitempty"`
 	LatestLatencyMs      *int                        `json:"latest_latency_ms,omitempty"`
 	Password             *string                     `json:"password,omitempty"`
-	Protocol             string                      `json:"protocol"`
-	Raw                  *map[string]interface{}     `json:"raw,omitempty"`
-	Region               string                      `json:"region"`
+
+	// PathChecked True when a data-path probe has run for this node. False means never probed, which is NOT a failure: absence of evidence is not evidence of failure, so such a node stays distributable.
+	PathChecked *bool `json:"path_checked,omitempty"`
+
+	// PathVerified True when the probe completed a real request through the node. Only meaningful when path_checked is true; a node with path_checked=true and path_verified=false is dropped from distribution because its transport works but the data path does not.
+	PathVerified *bool                   `json:"path_verified,omitempty"`
+	Protocol     string                  `json:"protocol"`
+	Raw          *map[string]interface{} `json:"raw,omitempty"`
+	Region       string                  `json:"region"`
 
 	// RegionSource Evidence source for region: native_egress, legacy_egress, inbound_mmdb, checker_unspecified, unknown
-	RegionSource *string             `json:"region_source,omitempty"`
-	Score        float64             `json:"score"`
-	Server       string              `json:"server"`
-	Sources      *[]SourceSummary    `json:"sources,omitempty"`
-	TagScores    *map[string]float64 `json:"tag_scores,omitempty"`
-	// ScoreBreakdown How the stored score was formed. A score alone cannot distinguish a
-	// fast distant node from a slow nearby one, and those deserve different
-	// treatment.
-	ScoreBreakdown *ScoreBreakdown `json:"score_breakdown,omitempty"`
-	UpdatedAt      *time.Time      `json:"updated_at,omitempty"`
-}
+	RegionSource *string `json:"region_source,omitempty"`
+	Score        float64 `json:"score"`
 
-// ScoreBreakdown defines model for ScoreBreakdown.
-type ScoreBreakdown struct {
-	LatencyScore *float64 `json:"latency_score,omitempty"`
-	Quality      *float64 `json:"quality,omitempty"`
-	Score        *float64 `json:"score,omitempty"`
-
-	// SpeedKbps Reading used; 0 means none available
-	SpeedKbps *int `json:"speed_kbps,omitempty"`
-
-	// SpeedMultiplier Scales quality: 1.0 neutral, 0 unusable
-	SpeedMultiplier   *float64 `json:"speed_multiplier,omitempty"`
-	ScoreCap          *float64 `json:"score_cap,omitempty"`
-	CapApplied        *bool    `json:"cap_applied,omitempty"`
-	Stale             *bool    `json:"stale,omitempty"`
-	StabilityScore    *float64 `json:"stability_score,omitempty"`
-	WeightedJitterMs  *float64 `json:"weighted_jitter_ms,omitempty"`
-	WeightedLatencyMs *float64 `json:"weighted_latency_ms,omitempty"`
+	// ScoreBreakdown How the stored score was formed. A score alone cannot distinguish a fast distant node from a slow nearby one, and those deserve different treatment.
+	ScoreBreakdown *ScoreBreakdown     `json:"score_breakdown,omitempty"`
+	Server         string              `json:"server"`
+	Sources        *[]SourceSummary    `json:"sources,omitempty"`
+	TagScores      *map[string]float64 `json:"tag_scores,omitempty"`
+	UpdatedAt      *time.Time          `json:"updated_at,omitempty"`
 }
 
 // NodeListResponse defines model for NodeListResponse.
@@ -535,19 +601,14 @@ type NodeSummary struct {
 	LatestAvgLatencyMs *int               `json:"latest_avg_latency_ms,omitempty"`
 	LatestJitterMs     *int               `json:"latest_jitter_ms,omitempty"`
 	LatestLatencyMs    *int               `json:"latest_latency_ms,omitempty"`
-	Protocol           string             `json:"protocol"`
-	Region             string             `json:"region"`
 
-	// PathChecked True when a data-path probe has run for this node. False means never
-	// probed, which is NOT a failure: absence of evidence is not evidence of
-	// failure, so such a node stays distributable.
+	// PathChecked True when a data-path probe has run for this node. False means never probed, which is NOT a failure: absence of evidence is not evidence of failure, so such a node stays distributable.
 	PathChecked *bool `json:"path_checked,omitempty"`
 
-	// PathVerified True when the probe completed a real request through the node. Only
-	// meaningful when path_checked is true; a node with path_checked=true and
-	// path_verified=false is dropped from distribution because its transport
-	// works but the data path does not.
-	PathVerified *bool `json:"path_verified,omitempty"`
+	// PathVerified True when the probe completed a real request through the node. Only meaningful when path_checked is true; a node with path_checked=true and path_verified=false is dropped from distribution because its transport works but the data path does not.
+	PathVerified *bool  `json:"path_verified,omitempty"`
+	Protocol     string `json:"protocol"`
+	Region       string `json:"region"`
 
 	// RegionSource Evidence source for region: native_egress, legacy_egress, inbound_mmdb, checker_unspecified, unknown
 	RegionSource *string          `json:"region_source,omitempty"`
@@ -564,6 +625,68 @@ type PaginationInfo struct {
 	TotalPages int   `json:"total_pages"`
 }
 
+// PathCapabilityCount defines model for PathCapabilityCount.
+type PathCapabilityCount struct {
+	Failed  int `json:"failed"`
+	Passed  int `json:"passed"`
+	Unknown int `json:"unknown"`
+}
+
+// PathQualityItem defines model for PathQualityItem.
+type PathQualityItem struct {
+	Alive        int  `json:"alive"`
+	AvgJitterMs  *int `json:"avg_jitter_ms,omitempty"`
+	AvgLatencyMs *int `json:"avg_latency_ms,omitempty"`
+
+	// Capabilities Includes quic; unknown until a real QUIC handshake probe is recorded
+	Capabilities  map[string]PathCapabilityCount `json:"capabilities"`
+	EgressAsnOrgs *[]string                      `json:"egress_asn_orgs,omitempty"`
+	EgressAsns    *[]int                         `json:"egress_asns,omitempty"`
+
+	// EgressIps Distinct native egress IP observations; not a path identity
+	EgressIps *[]string `json:"egress_ips,omitempty"`
+
+	// EgressObservationNodes Latest node observations carrying native egress evidence
+	EgressObservationNodes *int `json:"egress_observation_nodes,omitempty"`
+
+	// EgressObservedRuns Checker runs with native egress evidence in the selected window
+	EgressObservedRuns *int                        `json:"egress_observed_runs,omitempty"`
+	EgressProviders    *[]string                   `json:"egress_providers,omitempty"`
+	FailReasons        *map[string]int             `json:"fail_reasons,omitempty"`
+	LastObserved       time.Time                   `json:"last_observed"`
+	Nodes              int                         `json:"nodes"`
+	ObservedRuns       *int                        `json:"observed_runs,omitempty"`
+	P50LatencyMs       *int                        `json:"p50_latency_ms,omitempty"`
+	PathKey            string                      `json:"path_key"`
+	Protocols          *[]string                   `json:"protocols,omitempty"`
+	RegionSources      *[]string                   `json:"region_sources,omitempty"`
+	Regions            *[]string                   `json:"regions,omitempty"`
+	ShadowClass        *PathQualityItemShadowClass `json:"shadow_class,omitempty"`
+	ShadowReasons      *[]string                   `json:"shadow_reasons,omitempty"`
+}
+
+// PathQualityItemShadowClass defines model for PathQualityItem.ShadowClass.
+type PathQualityItemShadowClass string
+
+// PathQualityResponse defines model for PathQualityResponse.
+type PathQualityResponse struct {
+	IdentityKind               PathQualityResponseIdentityKind   `json:"identity_kind"`
+	Paths                      []PathQualityItem                 `json:"paths"`
+	RoutingChanged             PathQualityResponseRoutingChanged `json:"routing_changed"`
+	ShadowCounts               *map[string]int                   `json:"shadow_counts,omitempty"`
+	StableForScheduling        *bool                             `json:"stable_for_scheduling,omitempty"`
+	StableForSchedulingReasons *[]string                         `json:"stable_for_scheduling_reasons,omitempty"`
+	TotalNodes                 int                               `json:"total_nodes"`
+	TotalPaths                 int                               `json:"total_paths"`
+	WindowHours                int                               `json:"window_hours"`
+}
+
+// PathQualityResponseIdentityKind defines model for PathQualityResponse.IdentityKind.
+type PathQualityResponseIdentityKind string
+
+// PathQualityResponseRoutingChanged defines model for PathQualityResponse.RoutingChanged.
+type PathQualityResponseRoutingChanged bool
+
 // RefreshRequest defines model for RefreshRequest.
 type RefreshRequest struct {
 	RefreshToken string `json:"refresh_token"`
@@ -572,6 +695,34 @@ type RefreshRequest struct {
 // RefreshResponse defines model for RefreshResponse.
 type RefreshResponse struct {
 	Token string `json:"token"`
+}
+
+// ScoreBreakdown How the stored score was formed. A score alone cannot distinguish a fast distant node from a slow nearby one, and those deserve different treatment.
+type ScoreBreakdown struct {
+	// CapApplied True when score_cap limited the final score
+	CapApplied   *bool    `json:"cap_applied,omitempty"`
+	LatencyScore *float64 `json:"latency_score,omitempty"`
+
+	// Quality Latency+stability part, before throughput scales it
+	Quality *float64 `json:"quality,omitempty"`
+	Score   *float64 `json:"score,omitempty"`
+
+	// ScoreCap Applied final-score ceiling, when present
+	ScoreCap *float64 `json:"score_cap,omitempty"`
+
+	// SpeedKbps Reading used; 0 means none available
+	SpeedKbps *int `json:"speed_kbps,omitempty"`
+
+	// SpeedMultiplier Scales quality: 1.0 neutral, 0 unusable
+	SpeedMultiplier *float64 `json:"speed_multiplier,omitempty"`
+	StabilityScore  *float64 `json:"stability_score,omitempty"`
+
+	// Stale True when stored score used older scoring parameters
+	Stale            *bool    `json:"stale,omitempty"`
+	WeightedJitterMs *float64 `json:"weighted_jitter_ms,omitempty"`
+
+	// WeightedLatencyMs EWMA latency actually used
+	WeightedLatencyMs *float64 `json:"weighted_latency_ms,omitempty"`
 }
 
 // SourceCreateRequest defines model for SourceCreateRequest.
@@ -589,6 +740,7 @@ type SourceCreateRequestType string
 type SourceDetail struct {
 	AliveNodeCount *int               `json:"alive_node_count,omitempty"`
 	Content        *string            `json:"content,omitempty"`
+	ContentPreview *string            `json:"content_preview,omitempty"`
 	CreatedAt      *time.Time         `json:"created_at,omitempty"`
 	Download       *int64             `json:"download,omitempty"`
 	Expire         *int64             `json:"expire,omitempty"`
@@ -633,10 +785,8 @@ type SourceSearchRequest struct {
 
 // SourceSummary defines model for SourceSummary.
 type SourceSummary struct {
-	AliveNodeCount *int `json:"alive_node_count,omitempty"`
-	// Content 列表不返回全文，编辑请取 detail；保留字段以兼容 detail 的 allOf 合并。
-	Content *string `json:"content,omitempty"`
-	// ContentPreview 首屏预览片段（截断），完整内容见 /sources/{id}。
+	AliveNodeCount *int               `json:"alive_node_count,omitempty"`
+	Content        *string            `json:"content,omitempty"`
 	ContentPreview *string            `json:"content_preview,omitempty"`
 	Download       *int64             `json:"download,omitempty"`
 	Expire         *int64             `json:"expire,omitempty"`
@@ -724,6 +874,27 @@ type UsageInfo struct {
 	Upload   int64 `json:"upload"`
 }
 
+// CheckGetNodesParams defines parameters for CheckGetNodes.
+type CheckGetNodesParams struct {
+	Mode               *CheckGetNodesParamsMode `form:"mode,omitempty" json:"mode,omitempty"`
+	XCheckRunId        *openapi_types.UUID      `json:"X-Check-Run-Id,omitempty"`
+	XCheckLeaseMinutes *int                     `json:"X-Check-Lease-Minutes,omitempty"`
+}
+
+// CheckGetNodesParamsMode defines parameters for CheckGetNodes.
+type CheckGetNodesParamsMode string
+
+// CheckPostResultsParams defines parameters for CheckPostResults.
+type CheckPostResultsParams struct {
+	XCheckRunId *openapi_types.UUID `json:"X-Check-Run-Id,omitempty"`
+
+	// XCheckUrgent Required for leased results
+	XCheckUrgent *CheckPostResultsParamsXCheckUrgent `json:"X-Check-Urgent,omitempty"`
+}
+
+// CheckPostResultsParamsXCheckUrgent defines parameters for CheckPostResults.
+type CheckPostResultsParamsXCheckUrgent string
+
 // LogCheckListParams defines parameters for LogCheckList.
 type LogCheckListParams struct {
 	NodeId *openapi_types.UUID `form:"node_id,omitempty" json:"node_id,omitempty"`
@@ -751,8 +922,8 @@ type NodeListParams struct {
 	// Server Fuzzy match
 	Server   *string             `form:"server,omitempty" json:"server,omitempty"`
 	SourceId *openapi_types.UUID `form:"source_id,omitempty" json:"source_id,omitempty"`
-	MinScore *float32            `form:"min_score,omitempty" json:"min_score,omitempty"`
-	MaxScore *float32            `form:"max_score,omitempty" json:"max_score,omitempty"`
+	MinScore *float64            `form:"min_score,omitempty" json:"min_score,omitempty"`
+	MaxScore *float64            `form:"max_score,omitempty" json:"max_score,omitempty"`
 
 	// HasStreaming Comma-separated service names, all must match
 	HasStreaming *string `form:"has_streaming,omitempty" json:"has_streaming,omitempty"`
@@ -791,6 +962,11 @@ type NodeGetInitialChecksParams struct {
 
 	// Tag Filter by checker tag
 	Tag *string `form:"tag,omitempty" json:"tag,omitempty"`
+}
+
+// ObservabilityPathQualityParams defines parameters for ObservabilityPathQuality.
+type ObservabilityPathQualityParams struct {
+	Hours *int `form:"hours,omitempty" json:"hours,omitempty"`
 }
 
 // SourceListParams defines parameters for SourceList.
@@ -844,6 +1020,9 @@ type DistributeParams struct {
 
 	// Tag Filter by checker tag
 	Tag *string `form:"tag,omitempty" json:"tag,omitempty"`
+
+	// Region Restrict exits to one two-letter region code (case-insensitive); takes precedence over preset region filtering
+	Region *string `form:"region,omitempty" json:"region,omitempty"`
 }
 
 // DistributeParamsPreset defines parameters for Distribute.
@@ -907,10 +1086,10 @@ type ServerInterface interface {
 	AuthRefresh(c *gin.Context)
 	// Get the tiered probe set for checker
 	// (GET /api/v1/check/nodes)
-	CheckGetNodes(c *gin.Context)
+	CheckGetNodes(c *gin.Context, params CheckGetNodesParams)
 	// Submit check results from checker
 	// (POST /api/v1/check/results)
-	CheckPostResults(c *gin.Context)
+	CheckPostResults(c *gin.Context, params CheckPostResultsParams)
 	// List configured checker tags
 	// (GET /api/v1/checkers)
 	CheckerList(c *gin.Context)
@@ -962,6 +1141,12 @@ type ServerInterface interface {
 	// Get initial check history for a node (paginated, newest first)
 	// (GET /api/v1/nodes/{id}/checks/initial)
 	NodeGetInitialChecks(c *gin.Context, id openapi_types.UUID, params NodeGetInitialChecksParams)
+	// Read-only latest-per-node entry fingerprint quality aggregates
+	// (GET /api/v1/observability/paths)
+	ObservabilityPathQuality(c *gin.Context, params ObservabilityPathQualityParams)
+	// Last successful fetch, check, processing, subscription and cache activity
+	// (GET /api/v1/observability/pipeline)
+	PipelineHealth(c *gin.Context)
 	// List sources with optional filters
 	// (GET /api/v1/sources)
 	SourceList(c *gin.Context, params SourceListParams)
@@ -1055,7 +1240,60 @@ func (siw *ServerInterfaceWrapper) AuthRefresh(c *gin.Context) {
 // CheckGetNodes operation middleware
 func (siw *ServerInterfaceWrapper) CheckGetNodes(c *gin.Context) {
 
+	var err error
+
 	c.Set(ServiceBearerScopes, []string{})
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params CheckGetNodesParams
+
+	// ------------- Optional query parameter "mode" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "mode", c.Request.URL.Query(), &params.Mode, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter mode: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	headers := c.Request.Header
+
+	// ------------- Optional header parameter "X-Check-Run-Id" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("X-Check-Run-Id")]; found {
+		var XCheckRunId openapi_types.UUID
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandler(c, fmt.Errorf("Expected one value for X-Check-Run-Id, got %d", n), http.StatusBadRequest)
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "X-Check-Run-Id", valueList[0], &XCheckRunId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: "uuid"})
+		if err != nil {
+			siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter X-Check-Run-Id: %w", err), http.StatusBadRequest)
+			return
+		}
+
+		params.XCheckRunId = &XCheckRunId
+
+	}
+
+	// ------------- Optional header parameter "X-Check-Lease-Minutes" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("X-Check-Lease-Minutes")]; found {
+		var XCheckLeaseMinutes int
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandler(c, fmt.Errorf("Expected one value for X-Check-Lease-Minutes, got %d", n), http.StatusBadRequest)
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "X-Check-Lease-Minutes", valueList[0], &XCheckLeaseMinutes, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""})
+		if err != nil {
+			siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter X-Check-Lease-Minutes: %w", err), http.StatusBadRequest)
+			return
+		}
+
+		params.XCheckLeaseMinutes = &XCheckLeaseMinutes
+
+	}
 
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
@@ -1064,13 +1302,58 @@ func (siw *ServerInterfaceWrapper) CheckGetNodes(c *gin.Context) {
 		}
 	}
 
-	siw.Handler.CheckGetNodes(c)
+	siw.Handler.CheckGetNodes(c, params)
 }
 
 // CheckPostResults operation middleware
 func (siw *ServerInterfaceWrapper) CheckPostResults(c *gin.Context) {
 
+	var err error
+
 	c.Set(ServiceBearerScopes, []string{})
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params CheckPostResultsParams
+
+	headers := c.Request.Header
+
+	// ------------- Optional header parameter "X-Check-Run-Id" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("X-Check-Run-Id")]; found {
+		var XCheckRunId openapi_types.UUID
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandler(c, fmt.Errorf("Expected one value for X-Check-Run-Id, got %d", n), http.StatusBadRequest)
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "X-Check-Run-Id", valueList[0], &XCheckRunId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: "uuid"})
+		if err != nil {
+			siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter X-Check-Run-Id: %w", err), http.StatusBadRequest)
+			return
+		}
+
+		params.XCheckRunId = &XCheckRunId
+
+	}
+
+	// ------------- Optional header parameter "X-Check-Urgent" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("X-Check-Urgent")]; found {
+		var XCheckUrgent CheckPostResultsParamsXCheckUrgent
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandler(c, fmt.Errorf("Expected one value for X-Check-Urgent, got %d", n), http.StatusBadRequest)
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "X-Check-Urgent", valueList[0], &XCheckUrgent, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter X-Check-Urgent: %w", err), http.StatusBadRequest)
+			return
+		}
+
+		params.XCheckUrgent = &XCheckUrgent
+
+	}
 
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
@@ -1079,7 +1362,7 @@ func (siw *ServerInterfaceWrapper) CheckPostResults(c *gin.Context) {
 		}
 	}
 
-	siw.Handler.CheckPostResults(c)
+	siw.Handler.CheckPostResults(c, params)
 }
 
 // CheckerList operation middleware
@@ -1399,7 +1682,7 @@ func (siw *ServerInterfaceWrapper) NodeList(c *gin.Context) {
 
 	// ------------- Optional query parameter "min_score" -------------
 
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "min_score", c.Request.URL.Query(), &params.MinScore, runtime.BindQueryParameterOptions{Type: "number", Format: ""})
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "min_score", c.Request.URL.Query(), &params.MinScore, runtime.BindQueryParameterOptions{Type: "number", Format: "double"})
 	if err != nil {
 		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter min_score: %w", err), http.StatusBadRequest)
 		return
@@ -1407,7 +1690,7 @@ func (siw *ServerInterfaceWrapper) NodeList(c *gin.Context) {
 
 	// ------------- Optional query parameter "max_score" -------------
 
-	err = runtime.BindQueryParameterWithOptions("form", true, false, "max_score", c.Request.URL.Query(), &params.MaxScore, runtime.BindQueryParameterOptions{Type: "number", Format: ""})
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "max_score", c.Request.URL.Query(), &params.MaxScore, runtime.BindQueryParameterOptions{Type: "number", Format: "double"})
 	if err != nil {
 		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter max_score: %w", err), http.StatusBadRequest)
 		return
@@ -1652,6 +1935,51 @@ func (siw *ServerInterfaceWrapper) NodeGetInitialChecks(c *gin.Context) {
 	}
 
 	siw.Handler.NodeGetInitialChecks(c, id, params)
+}
+
+// ObservabilityPathQuality operation middleware
+func (siw *ServerInterfaceWrapper) ObservabilityPathQuality(c *gin.Context) {
+
+	var err error
+
+	c.Set(AdminJWTScopes, []string{})
+
+	c.Set(ServiceBearerScopes, []string{})
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ObservabilityPathQualityParams
+
+	// ------------- Optional query parameter "hours" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "hours", c.Request.URL.Query(), &params.Hours, runtime.BindQueryParameterOptions{Type: "integer", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter hours: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.ObservabilityPathQuality(c, params)
+}
+
+// PipelineHealth operation middleware
+func (siw *ServerInterfaceWrapper) PipelineHealth(c *gin.Context) {
+
+	c.Set(AdminJWTScopes, []string{})
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		middleware(c)
+		if c.IsAborted() {
+			return
+		}
+	}
+
+	siw.Handler.PipelineHealth(c)
 }
 
 // SourceList operation middleware
@@ -2140,6 +2468,14 @@ func (siw *ServerInterfaceWrapper) Distribute(c *gin.Context) {
 		return
 	}
 
+	// ------------- Optional query parameter "region" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "region", c.Request.URL.Query(), &params.Region, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter region: %w", err), http.StatusBadRequest)
+		return
+	}
+
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
 		if c.IsAborted() {
@@ -2198,6 +2534,8 @@ func RegisterHandlersWithOptions(router gin.IRouter, si ServerInterface, options
 	router.GET(options.BaseURL+"/api/v1/nodes/:id", wrapper.NodeGet)
 	router.GET(options.BaseURL+"/api/v1/nodes/:id/checks/deep", wrapper.NodeGetDeepChecks)
 	router.GET(options.BaseURL+"/api/v1/nodes/:id/checks/initial", wrapper.NodeGetInitialChecks)
+	router.GET(options.BaseURL+"/api/v1/observability/paths", wrapper.ObservabilityPathQuality)
+	router.GET(options.BaseURL+"/api/v1/observability/pipeline", wrapper.PipelineHealth)
 	router.GET(options.BaseURL+"/api/v1/sources", wrapper.SourceList)
 	router.POST(options.BaseURL+"/api/v1/sources", wrapper.SourceCreate)
 	router.POST(options.BaseURL+"/api/v1/sources/search", wrapper.SourceSearch)

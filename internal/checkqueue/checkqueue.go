@@ -49,8 +49,11 @@ func ImportPending(db *gorm.DB) error {
 			rows = append(rows, model.UrgentCheck{NodeID: id, CreatedAt: old.UpdatedAt})
 		}
 		if len(rows) > MaxQueue {
-			// The legacy queue predates the cap; keep the oldest entries only
-			// (MaxQueue is the queue's capacity everywhere else) (P1-E).
+			// The legacy queue predates the cap; keep the oldest entries
+			// only (MaxQueue is the queue's capacity everywhere else)
+			// (P1-E). String order is enqueue order: the legacy writer
+			// appended new ids preserving order, and every row shares
+			// old.UpdatedAt, so position is the only age signal (RA-15).
 			rows = rows[:MaxQueue]
 		}
 		if len(rows) > 0 {
@@ -165,6 +168,13 @@ func Claim(db *gorm.DB, tag string, run uuid.UUID, duration time.Duration) ([]mo
 			return err
 		}
 		if len(held) > 0 {
+			// A held row whose node was archived or deleted after the claim
+			// can never be measured; drop it now instead of leaving a dead
+			// lease that every retry trips over until expiry (audit 1-11).
+			if err := tx.Exec(`DELETE FROM urgent_checks WHERE run_id = ? AND checker_tag = ? AND node_id IN ?
+   AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = urgent_checks.node_id AND n.archived_at IS NULL)`, run, tag, held).Error; err != nil {
+				return err
+			}
 			return tx.Where("id IN ? AND archived_at IS NULL", held).Order("id").Find(&nodes).Error
 		}
 		var used int64
@@ -182,6 +192,7 @@ func Claim(db *gorm.DB, tag string, run uuid.UUID, duration time.Duration) ([]mo
 		}
 		if err := tx.Exec(`UPDATE urgent_checks SET lease_until=CURRENT_TIMESTAMP + interval '5 minutes', run_id=NULL, checker_tag=''
     WHERE ` + available + ` AND node_id IN (SELECT n.id FROM nodes n JOIN configs q ON q.key='cf_exhausted_ids'
+      JOIN configs d ON d.key='cf_exhausted_day' AND d.value = to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD')
       WHERE strpos(',' || q.value || ',', ',' || n.cf_account_id::text || ',') > 0)`).Error; err != nil {
 			return err
 		}

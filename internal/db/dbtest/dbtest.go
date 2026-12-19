@@ -3,13 +3,16 @@
 package dbtest
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"io"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -71,6 +74,21 @@ func (s *script) Commit() error                       { return s.next("COMMIT", 
 func (s *script) Rollback() error                     { return s.next("ROLLBACK", true).Err }
 func (s *script) Prepare(string) (driver.Stmt, error) { return nil, driver.ErrSkip }
 
+// equalValue compares driver values without the panic a bare != raises on
+// []byte operands (audit 10-6).
+func equalValue(got, want driver.Value) bool {
+	switch want := want.(type) {
+	case []byte:
+		value, ok := got.([]byte)
+		return ok && bytes.Equal(value, want)
+	case time.Time:
+		value, ok := got.(time.Time)
+		return ok && value.Equal(want)
+	default:
+		return reflect.DeepEqual(got, want)
+	}
+}
+
 func (s *script) next(query string, write bool, args ...driver.NamedValue) Step {
 	if len(s.steps) == 0 {
 		s.t.Errorf("unexpected database operation: %.100s", query)
@@ -90,8 +108,8 @@ func (s *script) next(query string, write bool, args ...driver.NamedValue) Step 
 			s.t.Errorf("%s: got %d parameters, expected %d", step.SQL, len(args), len(step.Args))
 		} else {
 			for i, want := range step.Args {
-				if args[i].Value != want {
-					s.t.Errorf("%s: unexpected parameter %d", step.SQL, i)
+				if !equalValue(args[i].Value, want) {
+					s.t.Errorf("%s: unexpected parameter %d: got %T (%v), want %T (%v)", step.SQL, i+1, args[i].Value, args[i].Value, want, want)
 				}
 			}
 		}
@@ -104,7 +122,17 @@ func (s *script) QueryContext(_ context.Context, query string, args []driver.Nam
 	if step.Err != nil {
 		return nil, step.Err
 	}
-	return &rows{columns: strings.Fields(step.Columns), values: step.Rows}, nil
+	// A fixture row whose width disagrees with the column list would be
+	// silently truncated (or padded with the previous row's values) by
+	// rows.Next; fail the fixture instead (audit 10-7).
+	columns := strings.Fields(step.Columns)
+	for i, row := range step.Rows {
+		if len(row) != len(columns) {
+			s.t.Errorf("%s: row %d has %d values, expected %d columns", step.SQL, i+1, len(row), len(columns))
+			return nil, ErrRead
+		}
+	}
+	return &rows{columns: columns, values: step.Rows}, nil
 }
 
 func (s *script) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {

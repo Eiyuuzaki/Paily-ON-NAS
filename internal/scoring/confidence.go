@@ -49,7 +49,7 @@ WITH rounds AS (
          count(DISTINCT check_run_id) FILTER (WHERE checked_at > now() - interval '%dhours') AS r6,
          count(DISTINCT check_run_id) FILTER (WHERE checked_at > now() - interval '%dhours') AS r24
   FROM node_deep_checks
-  WHERE source = 'direct'
+  WHERE source = 'direct' AND checked_at > now() - interval '%dhours'
   GROUP BY node_id
 ), tiered AS (
   SELECT n.id,
@@ -66,7 +66,7 @@ WITH rounds AS (
 UPDATE nodes n SET confidence = t.tier
 FROM tiered t
 WHERE n.id = t.id AND n.confidence IS DISTINCT FROM t.tier`,
-		confHighWindowH, confLowWindowH,
+		confHighWindowH, confLowWindowH, confLowWindowH,
 		ConfidenceUnknown,
 		confHighRounds, confHighFreshH, ConfidenceHigh,
 		ConfidenceMedium,

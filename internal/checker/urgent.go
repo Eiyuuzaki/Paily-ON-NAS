@@ -69,6 +69,11 @@ func (h *Handler) getUrgentNodes(c *gin.Context) {
 // Nothing here probes anything. It only records intent; the checker picks it up
 // on its next poll (see cmd/checker), which is also why this endpoint stays cheap
 // and cannot be used to amplify load.
+// maxUrgentNodeIDs bounds one enqueue request: the 8MiB body limit alone
+// admits ~200k UUIDs, whose IN expansions exceed PostgreSQL's parameter
+// ceiling and 500 (B2-S6).
+const maxUrgentNodeIDs = 5000
+
 type urgentRequest struct {
 	NodeIDs   []string `json:"node_ids"`
 	SourceIDs []string `json:"source_ids"`
@@ -82,6 +87,13 @@ func (h *Handler) UrgentEnqueue(c *gin.Context) {
 	}
 
 	ids := make([]uuid.UUID, 0, len(req.NodeIDs)+8)
+	seenIDs := make(map[uuid.UUID]struct{}, len(req.NodeIDs))
+	addID := func(id uuid.UUID) {
+		if _, ok := seenIDs[id]; !ok {
+			seenIDs[id] = struct{}{}
+			ids = append(ids, id)
+		}
+	}
 	var invalid int
 	for _, raw := range req.NodeIDs {
 		id, err := uuid.Parse(strings.TrimSpace(raw))
@@ -89,7 +101,7 @@ func (h *Handler) UrgentEnqueue(c *gin.Context) {
 			invalid++
 			continue
 		}
-		ids = append(ids, id)
+		addID(id)
 	}
 
 	// Source expansion is resolved here, not in the checker: the checker works in
@@ -105,19 +117,29 @@ func (h *Handler) UrgentEnqueue(c *gin.Context) {
 			}
 			sourceIDs = append(sourceIDs, id)
 		}
-		if len(sourceIDs) > 0 {
+		for _, batch := range chunkUUIDs(sourceIDs, maxUrgentNodeIDs) {
 			var nodeIDs []uuid.UUID
 			if err := h.db.WithContext(c.Request.Context()).Raw(
 				"SELECT ns.node_id FROM node_sources ns JOIN nodes n ON n.id = ns.node_id"+
-					" WHERE ns.source_id IN ? AND n.archived_at IS NULL", sourceIDs).
+					" WHERE ns.source_id IN ? AND n.archived_at IS NULL", batch).
 				Scan(&nodeIDs).Error; err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "source lookup failed"})
 				log.Error().Err(err).Msg("check: urgent enqueue source lookup failed")
 				return
 			}
-			expanded = len(nodeIDs)
-			ids = append(ids, nodeIDs...)
+			expanded += len(nodeIDs)
+			for _, nodeID := range nodeIDs {
+				addID(nodeID)
+			}
+			if len(ids) > maxUrgentNodeIDs {
+				break
+			}
 		}
+	}
+
+	if len(ids) > maxUrgentNodeIDs {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "too many node ids (max 5000)"})
+		return
 	}
 
 	db := h.db.WithContext(c.Request.Context())
@@ -134,8 +156,10 @@ func (h *Handler) UrgentEnqueue(c *gin.Context) {
 	// Tell the operator up front what will be skipped, instead of queueing work
 	// that the round is going to discard: a node whose CF account has spent its
 	// quota is not probed at all (see getUrgentNodes).
-	var exhausted int
-	if err := h.db.WithContext(c.Request.Context()).Raw(`
+	var exhausted int64
+	for _, batch := range chunkUUIDs(ids, maxUrgentNodeIDs) {
+		var count int64
+		if err := h.db.WithContext(c.Request.Context()).Raw(`
 		SELECT count(*) FROM nodes n
 		WHERE n.id IN ?
 		  AND n.cf_account_id IS NOT NULL
@@ -143,9 +167,13 @@ func (h *Handler) UrgentEnqueue(c *gin.Context) {
 		      SELECT 1 FROM configs q
 		      WHERE q.key = 'cf_exhausted_ids'
 		        AND strpos(',' || q.value || ',', ',' || n.cf_account_id::text || ',') > 0
-		  )`, ids).Scan(&exhausted).Error; err != nil {
-		checkDBError(c, "failed to read exhausted accounts", err)
-		return
+		        AND EXISTS (SELECT 1 FROM configs d WHERE d.key = 'cf_exhausted_day'
+		          AND d.value = to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD'))
+		  )`, batch).Scan(&count).Error; err != nil {
+			checkDBError(c, "failed to read exhausted accounts", err)
+			return
+		}
+		exhausted += count
 	}
 
 	added, total, err := checkqueue.Enqueue(db, ids)

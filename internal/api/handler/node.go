@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	openapi_types "github.com/oapi-codegen/runtime/types"
+	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 )
 
@@ -58,6 +60,16 @@ func (h *NodeHandler) List(c *gin.Context, params api.NodeListParams) {
 	}
 	if params.MaxScore != nil {
 		f.MaxScore = params.MaxScore
+	}
+	// NaN bounds silently match nothing in SQL comparisons, and an
+	// inverted range is a client error, not an empty page (S9).
+	if (f.MinScore != nil && math.IsNaN(*f.MinScore)) || (f.MaxScore != nil && math.IsNaN(*f.MaxScore)) {
+		response.BadRequest(c, "score bounds must not be NaN")
+		return
+	}
+	if f.MinScore != nil && f.MaxScore != nil && *f.MinScore > *f.MaxScore {
+		response.BadRequest(c, "min_score must not exceed max_score")
+		return
 	}
 	if params.HasStreaming != nil && *params.HasStreaming != "" {
 		f.HasStreaming = splitCSV(*params.HasStreaming)
@@ -177,6 +189,12 @@ func (h *NodeHandler) Get(c *gin.Context, id openapi_types.UUID) {
 	if h.scorer != nil && checkerTag != "" {
 		if b, err := h.scorer.ExplainNode(c.Request.Context(), nodeID, checkerTag); err == nil {
 			detail.ScoreBreakdown = breakdownToAPI(b)
+		} else {
+			// The detail still serves without the breakdown, but a
+			// silent gap is indistinguishable from "no breakdown
+			// exists" when diagnosing scoring.
+			log.Warn().Err(err).Str("node_id", nodeID.String()).Str("tag", checkerTag).
+				Msg("node detail: score explanation failed")
 		}
 	}
 	c.JSON(http.StatusOK, detail)
@@ -274,7 +292,11 @@ func nodeToDetail(n *model.Node, sources []model.Source, latestDeep *model.NodeD
 
 	var rawMap map[string]interface{}
 	if n.Raw != "" {
-		_ = json.Unmarshal([]byte(n.Raw), &rawMap)
+		if err := json.Unmarshal([]byte(n.Raw), &rawMap); err != nil {
+			// raw:null must not silently mean both "no raw stored" and
+			// "stored raw is corrupt" (audit 7-9).
+			log.Warn().Err(err).Str("node_id", n.ID.String()).Msg("node raw is not valid JSON; returning null")
+		}
 	}
 
 	detail := api.NodeDetail{

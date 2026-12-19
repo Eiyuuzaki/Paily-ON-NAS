@@ -7,6 +7,7 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cfhost"
@@ -59,7 +60,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	// a node stays in distribution only while its own measurement is young
 	// enough to still describe it. Nodes never probed are kept: a fresh ingest
 	// has no evidence yet and the checker picks it up shortly. 0 disables it.
-	values, err := settings.Load(ctx, db, "node_max_stale_hours", "node_distribute_filter")
+	values, err := settings.Load(ctx, db, "node_max_stale_hours", "node_distribute_filter", "node_distribute_filter_hard_ban", "check_speed_refresh_hours")
 	if err != nil {
 		return err // keep the previous snapshot, including its distribution filter
 	}
@@ -102,24 +103,20 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	}
 	const batchSize = 10000
 
-	// A2. Latest completed checker_run per tag.
-	type runRow struct {
-		ID         uuid.UUID `gorm:"column:id"`
-		CheckerTag string    `gorm:"column:checker_tag"`
-	}
-	var latestRuns []runRow
+	// A2. Checker tags that have completed runs. Only the tag set is
+	// consumed (Phase B builds one sub-cache per tag), so read distinct
+	// tags instead of resolving each tag's latest run id.
+	var runTags []string
 	// A failed read would silently drop every tag that only exists through its
 	// runs, and a missing tag is an empty cache further down, not an error.
 	if err := db.WithContext(ctx).Raw(`
-		SELECT DISTINCT ON (checker_tag) id, checker_tag
-		FROM checker_runs
-		ORDER BY checker_tag, completed_at DESC, id DESC
-	`).Scan(&latestRuns).Error; err != nil {
+		SELECT DISTINCT checker_tag FROM checker_runs
+	`).Scan(&runTags).Error; err != nil {
 		return fmt.Errorf("latest checker runs: %w", err)
 	}
-	latestRunByTag := make(map[string]uuid.UUID, len(latestRuns))
-	for _, r := range latestRuns {
-		latestRunByTag[r.CheckerTag] = r.ID
+	latestRunByTag := make(map[string]struct{}, len(runTags))
+	for _, tag := range runTags {
+		latestRunByTag[tag] = struct{}{}
 	}
 
 	// A4. All node_tag_scores rows – used for per-tag scores in cache entries.
@@ -167,6 +164,14 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	}
 
 	// A5. Latest deep check per (node, tag).
+	// Speed readings age out at twice the refresh cadence: an ancient
+	// reading must not pin a node's displayed speed forever (audit 5-12).
+	speedRefreshHours := values.Int("check_speed_refresh_hours", 168)
+	if speedRefreshHours <= 0 {
+		speedRefreshHours = 168
+	}
+	speedCutoff := time.Now().Add(-2 * time.Duration(speedRefreshHours) * time.Hour)
+
 	type deepRow struct {
 		NodeID          uuid.UUID `gorm:"column:node_id"`
 		CheckerTag      string    `gorm:"column:checker_tag"`
@@ -198,7 +203,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 				SELECT DISTINCT ON (node_id, checker_tag)
 				       node_id, checker_tag, speed_kbps
 				FROM node_deep_checks
-				WHERE node_id IN ? AND speed_kbps > 0
+				WHERE node_id IN ? AND speed_kbps > 0 AND checked_at > ?
 				ORDER BY node_id, checker_tag, checked_at DESC, id DESC
 			)
 			SELECT l.node_id, l.checker_tag, l.streaming_result,
@@ -207,7 +212,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 			FROM latest l
 			LEFT JOIN latest_speed s
 			       ON s.node_id = l.node_id AND s.checker_tag = l.checker_tag
-		`, batch, batch).Scan(&batchRows).Error; err != nil {
+		`, batch, batch, speedCutoff).Scan(&batchRows).Error; err != nil {
 			return fmt.Errorf("cache rebuild: query latest deep checks: %w", err)
 		}
 		deepRows = append(deepRows, batchRows...)
@@ -253,8 +258,22 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 		}
 	}
 
-	// A7. Distribution filter expression (empty = no filter).
+	// A7. Distribution filter expression (empty = no filter). Compile it
+	// once up front: a broken expression aborts the rebuild and keeps
+	// the previous snapshot (with its working filter) instead of
+	// failing open per node (audit 5-5).
 	distributeFilterExpr := values["node_distribute_filter"]
+	if distributeFilterExpr != "" {
+		if err := filter.ValidateBool(distributeFilterExpr, filter.NodeFilterEnv{}); err != nil {
+			log.Warn().Err(err).Msg("cache rebuild: distribute filter does not compile; keeping previous snapshot")
+			return fmt.Errorf("cache rebuild: invalid node_distribute_filter: %w", err)
+		}
+	}
+	// Hard ban: a filter hit excludes the node from every role,
+	// including chain entry (audit 5-3). Default off preserves the
+	// documented relay exception for plaintext CN entries.
+	filterHardBan := values["node_distribute_filter_hard_ban"] == "1" ||
+		strings.EqualFold(values["node_distribute_filter_hard_ban"], "true")
 
 	sponsorSvc := sponsorPkg.NewService(db)
 	// Load the sponsor rules once for this rebuild: matching runs per tag × node,
@@ -306,12 +325,28 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	workerEntryByNode := make(map[uuid.UUID]bool, len(nodes))
 	for i := range nodes {
 		n := &nodes[i]
-		sni, _ := sharedRawConfig[n.ID]["servername"].(string)
+		// Host extraction mirrors attribution (NodeHost): servername,
+		// then sni, then host — reading only servername missed
+		// sni-only Worker shapes (audit 5-6).
+		sni := ""
+		for _, k := range []string{"servername", "sni", "host"} {
+			if v, ok := sharedRawConfig[n.ID][k].(string); ok && strings.TrimSpace(v) != "" {
+				sni = v
+				break
+			}
+		}
 		workerEntryByNode[n.ID] = isWorkerEntry(n.Server, sni, sourcesByNode[n.ID], workerHosts)
 	}
 
+	// Source infos are tag-independent: build once per node instead of
+	// once per (tag, node) in the Phase B loop.
+	srcInfosByNode := make(map[uuid.UUID][]filter.SourceInfo, len(nodes))
+	for id, srcs := range sourcesByNode {
+		srcInfosByNode[id] = buildSourceInfos(srcs)
+	}
+
 	// ── Phase B: per-tag sub-caches ───────────────────────────────────────
-	// Build the set of tags to cache: from cfg.Checkers + from latestRunByTag.
+	// Build the set of tags to cache: from cfg.Checkers + tags with runs.
 	tagSet := make(map[string]struct{})
 	for _, entry := range cfg.Checkers {
 		if entry.Tag != "" {
@@ -333,7 +368,22 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	if err != nil {
 		return fmt.Errorf("cache rebuild: read exhausted accounts: %w", err)
 	}
+	// A disabled account serves nothing (audit 5-11): its nodes leave
+	// distribution exactly like an exhausted account's.
+	disabledAccounts := make(map[uuid.UUID]struct{})
+	{
+		var disabledIDs []uuid.UUID
+		if err := db.WithContext(ctx).Model(&model.CFAccount{}).
+			Where("enabled = ?", false).Pluck("id", &disabledIDs).Error; err != nil {
+			return fmt.Errorf("cache rebuild: read disabled accounts: %w", err)
+		}
+		for _, id := range disabledIDs {
+			disabledAccounts[id] = struct{}{}
+		}
+	}
 
+	filterEvalErrors := 0
+	var firstFilterEvalErr error
 	newTags := make(map[string]*tagSubCache, len(tagSet)+1)
 	for tag := range tagSet {
 		entries := make(map[uuid.UUID]*NodeCacheEntry)
@@ -354,20 +404,27 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 				if _, quotaOut := exhaustedAccounts[*n.CFAccountID]; quotaOut {
 					continue
 				}
+				if _, disabled := disabledAccounts[*n.CFAccountID]; disabled {
+					continue
+				}
 			}
 
 			dc := latestDeepByTag[n.ID][tag]
 			streaming := decodeStreaming(dc.StreamingResult)
-			applyAIGate(n.Region, streaming)
+			// Defensive: legacy rows may carry non-canonical regions
+			// ("cn", " HK ") that would split quota blocks and bypass
+			// exact-match exclusions (B3-S6).
+			region := normalizeRegion(n.Region)
+			applyAIGate(region, streaming)
 			score := tagScoreMap[n.ID][tag]
 
-			srcInfos := buildSourceInfos(sourcesByNode[n.ID])
+			srcInfos := srcInfosByNode[n.ID]
 			latency := latestLatencyByTag[n.ID][tag]
 			nodeEnv := filter.NodeFilterEnv{
 				Server:         n.Server,
 				Protocol:       n.Protocol,
 				Hash:           n.Hash,
-				Region:         n.Region,
+				Region:         region,
 				Alive:          true,
 				Score:          score,
 				Latency:        latency,
@@ -382,14 +439,25 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 			if distributeFilterExpr != "" {
 				excluded, err := filter.EvalBool(distributeFilterExpr, nodeEnv)
 				if err != nil {
-					log.Warn().Err(err).Str("node_id", n.ID.String()).Msg("cache rebuild: filter eval error, including node")
-				} else if excluded {
+					// Fail closed: an unevaluable node is excluded, not
+					// waved through (audit 5-5). Errors are counted and
+					// summarised once per rebuild instead of one Warn
+					// per node per tag.
+					filterEvalErrors++
+					if firstFilterEvalErr == nil {
+						firstFilterEvalErr = err
+					}
+					continue
+				}
+				if excluded {
 					// The exit filter rejected this node, but a domestic node
 					// with credentials can still serve as a chain entry: the
 					// client reaches it as a relay and the exit does the
 					// egress, so the entry's plaintext hop never sees content.
-					// Keep it in cache flagged as entry-only.
-					if chainEntryCandidate(n, sharedRawConfig[n.ID]) {
+					// Keep it in cache flagged as entry-only — unless the
+					// operator set the hard ban, which excludes every role
+					// (audit 5-3).
+					if !filterHardBan && chainEntryCandidate(n, sharedRawConfig[n.ID]) {
 						chainEntryOnly = true
 					} else {
 						continue
@@ -407,7 +475,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 				Grade:           n.Grade,
 				Confidence:      n.Confidence,
 				EffLatencyMs:    n.EffLatencyMs,
-				Region:          n.Region,
+				Region:          region,
 				RegionSource:    n.RegionSource,
 				Alive:           true,
 				StreamingResult: streaming,
@@ -424,7 +492,6 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 			entry.PathChecked, entry.PathVerified = ParsePathVerdict(dc.Metadata)
 
 			entries[n.ID] = entry
-			region := n.Region
 			if region == "" {
 				region = "unknown"
 			}
@@ -432,6 +499,11 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 		}
 
 		newTags[tag] = &tagSubCache{entries: entries, byRegion: byRegion}
+	}
+
+	if filterEvalErrors > 0 {
+		log.Warn().Err(firstFilterEvalErr).Int("excluded", filterEvalErrors).
+			Msg("cache rebuild: filter eval errors excluded nodes (first error shown)")
 	}
 
 	newTags[""] = mergeGlobal(newTags, tagSet, nodeByID)
@@ -468,6 +540,15 @@ func mergeGlobal(newTags map[string]*tagSubCache, tagSet map[string]struct{}, no
 				continue
 			}
 			cp := *e // copy entry; override score with the global AVG
+			// The global copy must not alias the per-tag entry's mutable
+			// map: published entries are read-only, and an aliased map is
+			// the one place a future mutation would leak across views.
+			if e.StreamingResult != nil {
+				cp.StreamingResult = make(map[string]bool, len(e.StreamingResult))
+				for k, v := range e.StreamingResult {
+					cp.StreamingResult[k] = v
+				}
+			}
 			if n, ok := nodeByID[id]; ok {
 				cp.Score = n.Score
 			}
@@ -486,23 +567,32 @@ func mergeGlobal(newTags map[string]*tagSubCache, tagSet map[string]struct{}, no
 }
 
 // hasDeepEvidence reports whether an entry carries anything that only a deep
-// check can produce: unlock flags or a measured speed. Used to decide which
-// per-tag copy represents a node in the global view.
+// check can produce: unlock flags, a measured speed, or a data-path verdict.
+// A path_ok=false verdict is evidence too — without it the global merge kept
+// a never-checked copy and silently dropped an explicit path failure
+// (audit C1). Used to decide which per-tag copy represents a node in the
+// global view.
 func hasDeepEvidence(e *NodeCacheEntry) bool {
 	if e == nil {
 		return false
 	}
-	return len(e.StreamingResult) > 0 || e.SpeedKbps > 0
+	return len(e.StreamingResult) > 0 || e.SpeedKbps > 0 || e.PathChecked
 }
 
 // decodeStreaming parses a JSON streaming result string into map[string]bool.
 // Returns nil on empty or invalid input.
+// streamingDecodeFailures counts malformed streaming_result rows so a
+// corrupt row is distinguishable from "no result" in the logs (audit 6-8).
+var streamingDecodeFailures atomic.Int64
+
 func decodeStreaming(raw string) map[string]bool {
 	if raw == "" || raw == "{}" {
 		return nil
 	}
 	var m map[string]bool
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		log.Warn().Err(err).Int64("total", streamingDecodeFailures.Add(1)).
+			Msg("cache rebuild: invalid streaming result JSON")
 		return nil
 	}
 	return m
@@ -577,7 +667,7 @@ func chunkUUIDs(ids []uuid.UUID, batchSize int) [][]uuid.UUID {
 // Requirements kept deliberately strict:
 //   - region must be "CN" (the entry exists to shorten the first hop and to
 //     hide the household IP from the exit side)
-//   - the node must carry credentials (uuid / username / password), otherwise
+//   - the node must carry username+password credentials, otherwise
 //     anyone could impersonate it and hijack the relay
 //   - protocol must be one the chain machinery supports
 func chainEntryCandidate(n *model.Node, raw map[string]any) bool {
@@ -592,14 +682,12 @@ func chainEntryCandidate(n *model.Node, raw map[string]any) bool {
 	if raw == nil {
 		return false
 	}
-	for _, k := range []string{"uuid", "username", "password", "auth"} {
-		if v, ok := raw[k]; ok {
-			if s, ok := v.(string); ok && s != "" {
-				return true
-			}
-		}
-	}
-	return false
+	// http/socks5 authenticate with username+password only; a uuid/auth
+	// field proves nothing here, and whitespace is not a credential
+	// (audit 5-4).
+	username, _ := raw["username"].(string)
+	password, _ := raw["password"].(string)
+	return strings.TrimSpace(username) != "" && strings.TrimSpace(password) != ""
 }
 
 // loadWorkerHosts collects the hostnames our Workers answer on: the node_hosts
@@ -612,7 +700,7 @@ func loadWorkerHosts(db *gorm.DB) (map[string]struct{}, error) {
 	out := make(map[string]struct{}, 8)
 	for _, r := range rows {
 		for _, h := range strings.Split(r.NodeHosts, ",") {
-			h = strings.ToLower(strings.TrimSpace(h))
+			h = cfhost.NormalizeHost(h)
 			if h != "" {
 				out[h] = struct{}{}
 			}
@@ -631,10 +719,6 @@ func loadWorkerHosts(db *gorm.DB) (map[string]struct{}, error) {
 // must therefore be one of ours: registered in node_hosts, or a
 // pages.dev/workers.dev name for a Worker that was just deployed.
 func isWorkerEntry(server, sni string, srcs []model.Source, hosts map[string]struct{}) bool {
-	sni = strings.ToLower(strings.TrimSpace(sni))
-	if sni == "" || net.ParseIP(strings.TrimSpace(server)) == nil {
-		return false
-	}
 	selfBuilt := false
 	for _, s := range srcs {
 		if s.Origin == "self-built" || s.Identifier == "cf-apex-sub" {
@@ -642,13 +726,7 @@ func isWorkerEntry(server, sni string, srcs []model.Source, hosts map[string]str
 			break
 		}
 	}
-	if !selfBuilt {
-		return false
-	}
-	if _, ok := hosts[sni]; ok {
-		return true
-	}
-	return cfhost.IsWorkerHost(sni)
+	return cfhost.IsWorkerEntry(server, sni, selfBuilt, hosts)
 }
 
 // ParsePathVerdict reads the data-path verdict the checker stored in a deep
@@ -669,4 +747,16 @@ func ParsePathVerdict(metadata string) (checked, ok bool) {
 		return false, false
 	}
 	return true, *m.PathOK
+}
+
+// normalizeRegion canonicalises a stored region value to a two-letter
+// upper-case code, dropping anything else. The checker write path
+// normalises on ingest; this guards legacy rows already in the table
+// (B3-S6).
+func normalizeRegion(s string) string {
+	s = strings.ToUpper(strings.TrimSpace(s))
+	if len(s) != 2 || s[0] < 'A' || s[0] > 'Z' || s[1] < 'A' || s[1] > 'Z' {
+		return ""
+	}
+	return s
 }

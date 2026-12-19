@@ -17,6 +17,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/filter"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog/log"
@@ -229,20 +230,41 @@ func validateScoringCrossFields(values map[string]string) error {
 }
 
 func validateWindowConstraints(previous, incoming map[string]string) error {
-	for _, pair := range [][]string{{"fetch_history_window_days", "fetch_dead_window_days"}, {"check_run_history_days", "node_dead_window_days"}} {
-		if !touchesGroup(incoming, pair) {
+	// Each group's first key is a history-retention window; the rest are
+	// consumers that read that history. The check-run group covers every
+	// archive/evaluation window plus the fixed 7-day time-health
+	// aggregation, mirroring the derived retention in cleanup (B10#1).
+	groups := [][]string{
+		{"fetch_history_window_days", "fetch_dead_window_days"},
+		{"check_run_history_days", "node_dead_window_days", "node_dead_retention_days", "node_never_alive_retention_days", "node_exhausted_archive_hours"},
+	}
+	for _, group := range groups {
+		if !touchesGroup(incoming, group) {
 			continue
 		}
-		hist, err := strconv.Atoi(effectiveValue(previous, incoming, pair[0]))
-		if err != nil || !settings.ValidLimit(pair[0], hist) {
-			return fmt.Errorf("invalid window %q", pair[0])
+		windows := make(map[string]int, len(group))
+		for _, key := range group {
+			value, err := strconv.Atoi(effectiveValue(previous, incoming, key))
+			if err != nil || !settings.ValidLimit(key, value) {
+				return fmt.Errorf("invalid window %q", key)
+			}
+			windows[key] = value
 		}
-		dead, err := strconv.Atoi(effectiveValue(previous, incoming, pair[1]))
-		if err != nil || !settings.ValidLimit(pair[1], dead) {
-			return fmt.Errorf("invalid window %q", pair[1])
+		hist := windows[group[0]]
+		if hist == 0 {
+			continue // zero disables pruning for this history
 		}
-		if hist != 0 && hist < dead {
-			return fmt.Errorf("%s must cover %s", pair[0], pair[1])
+		for _, key := range group[1:] {
+			days := windows[key]
+			if key == "node_exhausted_archive_hours" {
+				days = (days + 23) / 24
+			}
+			if hist < days {
+				return fmt.Errorf("%s must cover %s", group[0], key)
+			}
+		}
+		if group[0] == "check_run_history_days" && hist < 7 {
+			return fmt.Errorf("check_run_history_days must cover the 7-day time health statistics")
 		}
 	}
 	return nil
@@ -286,9 +308,24 @@ var scoringRefreshKeys = map[string]struct{}{
 }
 
 var cacheRefreshKeys = map[string]struct{}{
-	"node_max_stale_hours":   {},
-	"node_distribute_filter": {},
-	"default_sponsor_text":   {},
+	"node_max_stale_hours":            {},
+	"node_distribute_filter":          {},
+	"node_distribute_filter_hard_ban": {},
+	"default_sponsor_text":            {},
+}
+
+// validateDistributeFilter rejects a node_distribute_filter expression
+// that does not compile against the node env, so a syntax error cannot
+// be stored and silently disable filtering at rebuild time (audit 5-5).
+func validateDistributeFilter(incoming map[string]string) error {
+	expr, ok := incoming["node_distribute_filter"]
+	if !ok || strings.TrimSpace(expr) == "" {
+		return nil
+	}
+	if err := filter.ValidateBool(expr, filter.NodeFilterEnv{}); err != nil {
+		return fmt.Errorf("node_distribute_filter: %w", err)
+	}
+	return nil
 }
 
 func changedConfigKeys(previous, incoming map[string]string) map[string]struct{} {
@@ -320,6 +357,12 @@ func refreshRuntimeConfig(ctx context.Context, changed map[string]struct{}, scor
 			n, err := scorer.RefreshAfterConfigChange(refreshCtx, changed)
 			if err != nil {
 				log.Error().Err(err).Int("updated", n).Msg("config: scoring refresh failed")
+				// The cache keys in the same batch are independent of the
+				// scoring outcome: their rebuild must not be skipped just
+				// because the rescore failed (audit 6-14).
+				if hasCache && cache != nil {
+					cache.TriggerRebuild(ctx)
+				}
 				return
 			}
 			log.Info().Int("updated", n).Msg("config: scoring refresh complete")
@@ -349,8 +392,15 @@ var errConfigConflict = errors.New("config changed since the client read it")
 // move when they change (P1-A: 人工字段 only; machine state is exposed via
 // the normal GET map).
 func isMachineConfigKey(k string) bool {
-	return k == "check_urgent_ids" || k == "cf_exhausted_ids" || k == "cf_retest_ids" ||
-		k == "cf_module" || strings.HasPrefix(k, "cf_usage_")
+	// subscribe_token is machine-owned for this endpoint's purposes: it is
+	// rotated through the TokenManager, which publishes to its cache on
+	// write. A generic PUT here updated the row behind the manager's back
+	// and the old token kept working until the cache aged out (audit 6-11).
+	// extaccess_public_host is likewise owned by the extaccess endpoint
+	// (its doc says to modify it there): a generic PUT restoring a stale
+	// dashboard copy would silently revert the public host (reaudit RA-9).
+	return k == "check_urgent_ids" || k == "cf_exhausted_ids" || k == "cf_exhausted_day" || k == "cf_retest_ids" ||
+		k == "cf_module" || k == "subscribe_token" || k == "extaccess_public_host" || strings.HasPrefix(k, "cf_usage_")
 }
 
 func configETag(rows []model.Config) string {
@@ -470,6 +520,10 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 			return err
 		}
 		if err := validateWindowConstraints(previous, req); err != nil {
+			validationErr = err
+			return err
+		}
+		if err := validateDistributeFilter(req); err != nil {
 			validationErr = err
 			return err
 		}

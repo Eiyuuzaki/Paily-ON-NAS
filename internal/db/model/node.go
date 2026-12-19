@@ -34,8 +34,12 @@ type Node struct {
 	Raw          string    `gorm:"not null"` // JSON compact of full clash proxy fields
 	Region       string    // latest region from checker
 	RegionSource string    `gorm:"not null;default:unknown"` // native_egress, legacy_egress, inbound_mmdb, checker_unspecified, unknown
-	Alive        bool      `gorm:"index;not null;default:false"`
-	Score        float64   `gorm:"not null;default:0"` // float64 [0,1]; ordering only
+	// RegionCheckedAt records when the measurement that produced the current
+	// region was taken. It resolves freshness when evidence has the same rank:
+	// a late result must not overwrite a newer observation (audit 2-2).
+	RegionCheckedAt *time.Time
+	Alive           bool    `gorm:"index;not null;default:false"`
+	Score           float64 `gorm:"not null;default:0"` // float64 [0,1]; ordering only
 	// EffLatencyMs is the experience-equivalent latency (mean + jitter penalty +
 	// failure cost). Grade is the band cut from it, in milliseconds.
 	EffLatencyMs int    `gorm:"not null;default:0"`
@@ -56,6 +60,12 @@ type Node struct {
 	// public use (free lists, own builds); T0 = unauthorized third-party relay
 	// (observed, NOT for distribution); T2 = authorized shadow; T3 = owned.
 	TrustTier string `gorm:"size:8;not null;default:'public';index"`
+	// LastProbeAt is the timestamp of this node's most recent direct probe
+	// ATTEMPT (initial or deep). Rotation fairness keys on it: a node that
+	// keeps submitting initial-only results has been probed, and must not
+	// keep reading as never-measured (audit 2-4). Freshness semantics stay
+	// with LastDirectCheckAt.
+	LastProbeAt *time.Time
 	// LastDirectCheckAt is the timestamp of this node's own most recent DIRECT
 	// measurement. Inferred or borrowed data must never advance it: freshness has
 	// to describe what was actually observed on this node.

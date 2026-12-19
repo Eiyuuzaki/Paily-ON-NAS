@@ -93,6 +93,29 @@ type AliveCache struct {
 	tags      map[string]*tagSubCache // tag → sub-cache; "" = global view
 	rebuildCh chan struct{}           // capacity 1 debounce channel
 	status    RebuildStatus
+	// distSelected is the node set the distribution handler most recently
+	// served; checker speed relevance unions it (B2-S3).
+	distMu       sync.RWMutex
+	distSelected map[uuid.UUID]struct{}
+}
+
+// RecordDistributionSelection stores the ids a distribution response just
+// served. Called by the distribution handler after selection.
+func (c *AliveCache) RecordDistributionSelection(ids map[uuid.UUID]struct{}) {
+	c.distMu.Lock()
+	defer c.distMu.Unlock()
+	c.distSelected = ids
+}
+
+// DistributionSelection returns a copy of the last served node set.
+func (c *AliveCache) DistributionSelection() map[uuid.UUID]struct{} {
+	c.distMu.RLock()
+	defer c.distMu.RUnlock()
+	out := make(map[uuid.UUID]struct{}, len(c.distSelected))
+	for id := range c.distSelected {
+		out[id] = struct{}{}
+	}
+	return out
 }
 
 const rebuildDebounce = 3 * time.Second
@@ -147,9 +170,28 @@ func (c *AliveCache) ForTag(tag string) []*NodeCacheEntry {
 	}
 	out := make([]*NodeCacheEntry, 0, len(sub.entries))
 	for _, e := range sub.entries {
-		out = append(out, e)
+		out = append(out, cloneNodeCacheEntry(e))
 	}
 	return out
+}
+
+// cloneNodeCacheEntry copies an entry so callers can never mutate the
+// shared snapshot (audit 5-1). Reference fields are deep-copied except
+// ProxyNode, which is read-only by convention (generators copy its map
+// via ClashMap before rendering).
+func cloneNodeCacheEntry(e *NodeCacheEntry) *NodeCacheEntry {
+	if e == nil {
+		return nil
+	}
+	clone := *e
+	if e.StreamingResult != nil {
+		clone.StreamingResult = make(map[string]bool, len(e.StreamingResult))
+		for k, v := range e.StreamingResult {
+			clone.StreamingResult[k] = v
+		}
+	}
+	clone.SourceIDs = append([]string(nil), e.SourceIDs...)
+	return &clone
 }
 
 // All returns the global alive-node view. Backward-compat alias for ForTag("").
@@ -178,7 +220,12 @@ func (c *AliveCache) ByRegion(region string) []*NodeCacheEntry {
 	if !ok {
 		return nil
 	}
-	return sub.byRegion[region]
+	entries := sub.byRegion[region]
+	out := make([]*NodeCacheEntry, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, cloneNodeCacheEntry(e))
+	}
+	return out
 }
 
 // Regions returns all known region keys in the global view.

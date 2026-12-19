@@ -10,9 +10,9 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/checkqueue"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/config"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/glebarez/sqlite"
 	"github.com/rs/zerolog/log"
 	"gorm.io/driver/postgres"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -21,12 +21,12 @@ import (
 func Init(cfg *config.Config) (*gorm.DB, error) {
 	// Reject an unknown type instead of falling through to sqlite.
 	//
-	// The production binary is built with CGO_ENABLED=0, which compiles
-	// go-sqlite3 into a stub: every call returns "requires cgo to work". A
-	// mistyped database.type ("postgresql", "pg", an empty value) therefore used
-	// to surface as a sqlite error from the first query, pointing the operator at
-	// a driver the deployment never uses. Naming the accepted values here turns
-	// that into one actionable line at startup.
+	// A mistyped database.type ("postgresql", "pg", an empty value) used to
+	// surface as a sqlite error from the first query, pointing the operator
+	// at a driver the deployment never uses. Naming the accepted values
+	// here turns that into one actionable line at startup. The sqlite
+	// driver is the pure-Go glebarez/modernc build, so the CGO_ENABLED=0
+	// release binary can really open SQLite (verify 8-8).
 	var dialector gorm.Dialector
 	switch cfg.Database.Type {
 	case "postgres":
@@ -63,6 +63,12 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 
 	if err := autoMigrate(db); err != nil {
 		return nil, fmt.Errorf("auto migrate: %w", err)
+	}
+	if err := ensureSafeJSONB(db); err != nil {
+		return nil, fmt.Errorf("ensure safe jsonb helper: %w", err)
+	}
+	if err := backfillSourceContentHashes(db); err != nil {
+		return nil, fmt.Errorf("backfill source content hashes: %w", err)
 	}
 
 	// Move retired keys before seeding: the seed only inserts missing keys, so a
@@ -101,7 +107,15 @@ func connectionPoolSettings(cfg *config.Config) (maxOpenConns, maxIdleConns int,
 	maxOpenConns = cfg.Database.MaxOpenConns
 	maxIdleConns = cfg.Database.MaxIdleConns
 	if cfg.Database.ConnMaxLifetimeMinutes > 0 {
-		connMaxLifetime = time.Duration(cfg.Database.ConnMaxLifetimeMinutes) * time.Minute
+		// Clamp before multiplying: an absurd minutes value overflows
+		// time.Duration into a negative or tiny positive lifetime
+		// (verify 8-7). Ten years is beyond any sane pool lifetime.
+		minutes := cfg.Database.ConnMaxLifetimeMinutes
+		const maxConnLifetimeMinutes = 60 * 24 * 365 * 10
+		if minutes > maxConnLifetimeMinutes {
+			minutes = maxConnLifetimeMinutes
+		}
+		connMaxLifetime = time.Duration(minutes) * time.Minute
 	}
 
 	switch cfg.Database.Type {
@@ -131,6 +145,19 @@ func connectionPoolSettings(cfg *config.Config) (maxOpenConns, maxIdleConns int,
 		maxIdleConns = maxOpenConns
 	}
 	return maxOpenConns, maxIdleConns, connMaxLifetime
+}
+
+// ensureSafeJSONB installs paily_safe_jsonb(text): a jsonb cast that yields
+// NULL instead of aborting the whole statement when a legacy row holds
+// malformed JSON. Path-quality queries extract fields from the text
+// metadata column; one bad row used to 500 the entire endpoint (audit 7-8).
+// Idempotent; Postgres only (the queries using it are Postgres SQL already).
+func ensureSafeJSONB(db *gorm.DB) error {
+	if db.Dialector.Name() != "postgres" {
+		return nil
+	}
+	return db.Exec(`CREATE OR REPLACE FUNCTION paily_safe_jsonb(t text) RETURNS jsonb
+		LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN t::jsonb; EXCEPTION WHEN others THEN RETURN NULL; END $$`).Error
 }
 
 // autoMigrate creates or updates all tables.
@@ -238,112 +265,216 @@ func seedConfigs(db *gorm.DB) error {
 	return nil
 }
 
+// managedIndex is one index this package owns: name and table are the
+// identity used to recognise (and only ever drop) our own indexes.
+type managedIndex struct{ name, table, ddl string }
+
+func managedIndexes(concurrently string) []managedIndex {
+	idx := func(name, table, cols string) managedIndex {
+		return managedIndex{name, table, fmt.Sprintf("CREATE INDEX%s IF NOT EXISTS %s\n\t\t     ON %s (%s)", concurrently, name, table, cols)}
+	}
+	return []managedIndex{
+		idx("idx_ns_source_node", "node_sources", "source_id, node_id"),
+		idx("idx_sfh_source_success_time", "source_fetch_histories", "source_id, success, fetched_at DESC"),
+		idx("idx_nic_node_tag_time", "node_initial_checks", "node_id, checker_tag, checked_at DESC"),
+		idx("idx_nic_node_time", "node_initial_checks", "node_id, checked_at DESC"),
+		idx("idx_nic_run_alive", "node_initial_checks", "check_run_id, latency_ms"),
+		idx("idx_ndc_node_tag_time", "node_deep_checks", "node_id, checker_tag, checked_at DESC"),
+		idx("idx_ndc_node_time", "node_deep_checks", "node_id, checked_at DESC"),
+		idx("idx_cr_tag_time", "checker_runs", "checker_tag, completed_at DESC"),
+	}
+}
+
+// sourceUniqueIndex is the (type, content_hash) unique index as a managed
+// index, so the INVALID patrol covers it like every other index. It used to
+// be created after the patrol and outside byName: a cancelled CONCURRENTLY
+// build left it INVALID forever and source dedup silently fell back to
+// check-then-insert (cross-review M3).
+func sourceUniqueIndex(concurrently string) managedIndex {
+	return managedIndex{"idx_sources_type_content_hash", "sources",
+		fmt.Sprintf("CREATE UNIQUE INDEX%s IF NOT EXISTS idx_sources_type_content_hash ON sources (type, content_hash)", concurrently)}
+}
+
+// patrolIndexes returns every index the Postgres INVALID patrol verifies:
+// the base set, the Postgres-only appends, and the source unique index.
+func patrolIndexes() []managedIndex {
+	indexes := managedIndexes(" CONCURRENTLY")
+	indexes = append(indexes,
+		managedIndex{"idx_sfh_source_success_only_time", "source_fetch_histories", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sfh_source_success_only_time
+		     ON source_fetch_histories (source_id, fetched_at DESC)
+		     WHERE success = true`},
+		managedIndex{"idx_nic_run_tag_node_alive", "node_initial_checks", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nic_run_tag_node_alive
+		     ON node_initial_checks (check_run_id, checker_tag, node_id)
+		     WHERE latency_ms != -1`},
+		managedIndex{"idx_nic_checked_at_brin", "node_initial_checks", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nic_checked_at_brin
+		     ON node_initial_checks USING BRIN (checked_at)`},
+		managedIndex{"idx_ndc_checked_at_brin", "node_deep_checks", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ndc_checked_at_brin
+		     ON node_deep_checks USING BRIN (checked_at)`},
+		sourceUniqueIndex(" CONCURRENTLY"),
+	)
+	return indexes
+}
+
 // createIndexes creates composite indexes that AutoMigrate cannot create.
 // Safe to call on every startup (IF NOT EXISTS guards).
+//
+// One lifecycle for every managed index (audit 8-2/8-3): a failed or
+// cancelled CONCURRENTLY build leaves an INVALID index that IF NOT EXISTS
+// then skips forever, so validity is verified for ALL managed indexes —
+// scoped to the current schema and the index's own table, never by bare
+// name across schemas — and an invalid one is dropped (schema-qualified)
+// and rebuilt in the same start. A missing performance index never blocks
+// startup: it is logged and serving continues.
 func createIndexes(db *gorm.DB) error {
-	concurrently := ""
-	if db.Dialector.Name() == "postgres" {
-		concurrently = " CONCURRENTLY"
+	if db.Dialector.Name() != "postgres" {
+		for _, ix := range managedIndexes("") {
+			if err := db.Exec(ix.ddl).Error; err != nil {
+				return fmt.Errorf("create index %s: %w", ix.name, err)
+			}
+		}
+		return ensureSourceUniqueIndex(db, "")
 	}
-	indexes := []string{
-		fmt.Sprintf(`CREATE INDEX%s IF NOT EXISTS idx_ns_source_node
-		     ON node_sources (source_id, node_id)`,
-			concurrently),
-		fmt.Sprintf(`CREATE INDEX%s IF NOT EXISTS idx_sfh_source_success_time
-		     ON source_fetch_histories (source_id, success, fetched_at DESC)`,
-			concurrently),
-		fmt.Sprintf(`CREATE INDEX%s IF NOT EXISTS idx_nic_node_tag_time
-		     ON node_initial_checks (node_id, checker_tag, checked_at DESC)`,
-			concurrently),
-		fmt.Sprintf(`CREATE INDEX%s IF NOT EXISTS idx_nic_node_time
-		     ON node_initial_checks (node_id, checked_at DESC)`,
-			concurrently),
-		fmt.Sprintf(`CREATE INDEX%s IF NOT EXISTS idx_nic_run_alive
-		     ON node_initial_checks (check_run_id, latency_ms)`,
-			concurrently),
-		fmt.Sprintf(`CREATE INDEX%s IF NOT EXISTS idx_ndc_node_tag_time
-		     ON node_deep_checks (node_id, checker_tag, checked_at DESC)`,
-			concurrently),
-		fmt.Sprintf(`CREATE INDEX%s IF NOT EXISTS idx_ndc_node_time
-		     ON node_deep_checks (node_id, checked_at DESC)`,
-			concurrently),
-		fmt.Sprintf(`CREATE INDEX%s IF NOT EXISTS idx_cr_tag_time
-		     ON checker_runs (checker_tag, completed_at DESC)`,
-			concurrently),
-	}
-	for _, sql := range indexes {
-		if err := db.Exec(sql).Error; err != nil {
-			return fmt.Errorf("create index: %w", err)
+
+	indexes := patrolIndexes()
+	byName := make(map[string]managedIndex, len(indexes))
+	for _, ix := range indexes {
+		byName[ix.name] = ix
+		if ix.name == "idx_sources_type_content_hash" {
+			// First creation goes through ensureSourceUniqueIndex below:
+			// its duplicate precheck must run before the index exists.
+			continue
+		}
+		if err := db.Exec(ix.ddl).Error; err != nil {
+			log.Warn().Err(err).Str("index", ix.name).Msg("db: concurrent index build failed; dropping partial index")
+			dropManagedIndex(db, ix.name)
 		}
 	}
-	if db.Dialector.Name() == "postgres" {
-		type pgIndex struct{ name, ddl string }
-		pgIndexes := []pgIndex{
-			{"idx_sfh_source_success_only_time", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sfh_source_success_only_time
-			     ON source_fetch_histories (source_id, fetched_at DESC)
-			     WHERE success = true`},
-			{"idx_nic_run_tag_node_alive", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nic_run_tag_node_alive
-			     ON node_initial_checks (check_run_id, checker_tag, node_id)
-			     WHERE latency_ms != -1`},
-			{"idx_nic_checked_at_brin", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nic_checked_at_brin
-			     ON node_initial_checks USING BRIN (checked_at)`},
-			{"idx_ndc_checked_at_brin", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ndc_checked_at_brin
-			     ON node_deep_checks USING BRIN (checked_at)`},
-		}
-		for _, idx := range pgIndexes {
-			if err := db.Exec(idx.ddl).Error; err != nil {
-				// A failed or cancelled CONCURRENTLY build leaves the index INVALID,
-				// and IF NOT EXISTS then skips it on every later start — the pool
-				// would run without that index and nothing would say so. Drop it so
-				// the next start rebuilds, and keep serving in the meantime: a
-				// missing performance index must not stop the service from starting.
-				log.Warn().Err(err).Str("index", idx.name).Msg("db: concurrent index build failed; dropping partial index")
-				if dropErr := db.Exec("DROP INDEX CONCURRENTLY IF EXISTS " + idx.name).Error; dropErr != nil {
-					log.Warn().Err(dropErr).Str("index", idx.name).Msg("db: could not drop partial index")
-				}
+
+	// The unique index is built before the patrol so an INVALID leftover
+	// from a cancelled build is verified (and rebuilt) in the same start.
+	if err := ensureSourceUniqueIndex(db, " CONCURRENTLY"); err != nil {
+		return err
+	}
+
+	// A cancelled build can leave INVALID behind without an error above,
+	// so verify instead of assuming.
+	var invalid []struct {
+		Name   string `gorm:"column:name"`
+		Table  string `gorm:"column:table_name"`
+		Schema string `gorm:"column:schema_name"`
+	}
+	if err := db.Raw(`SELECT i.relname AS name, t.relname AS table_name, n.nspname AS schema_name
+		FROM pg_index x
+		JOIN pg_class i ON i.oid = x.indexrelid
+		JOIN pg_class t ON t.oid = x.indrelid
+		JOIN pg_namespace n ON n.oid = i.relnamespace
+		WHERE NOT x.indisvalid AND n.nspname = current_schema()`).Scan(&invalid).Error; err != nil {
+		log.Warn().Err(err).Msg("db: could not verify index validity")
+	} else {
+		for _, inv := range invalid {
+			ix, ours := byName[inv.Name]
+			if !ours || ix.table != inv.Table {
 				continue
 			}
-		}
-		// A cancelled build can also leave INVALID behind without returning an
-		// error here, so verify instead of assuming. Only names this function
-		// created are ever dropped.
-		ours := make(map[string]struct{}, len(pgIndexes))
-		for _, idx := range pgIndexes {
-			ours[idx.name] = struct{}{}
-		}
-		var invalid []string
-		if err := db.Raw(`SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE NOT i.indisvalid`).Scan(&invalid).Error; err != nil {
-			log.Warn().Err(err).Msg("db: could not verify index validity")
-		} else {
-			for _, name := range invalid {
-				if _, ok := ours[name]; !ok {
-					continue
-				}
-				log.Warn().Str("index", name).Msg("db: index is INVALID; dropping so the next start rebuilds it")
-				if dropErr := db.Exec("DROP INDEX CONCURRENTLY IF EXISTS " + name).Error; dropErr != nil {
-					log.Warn().Err(dropErr).Str("index", name).Msg("db: could not drop invalid index")
-				}
+			log.Warn().Str("index", inv.Name).Str("table", inv.Table).Msg("db: index is INVALID; dropping and rebuilding")
+			if err := db.Exec("DROP INDEX CONCURRENTLY IF EXISTS " + quoteIdent(inv.Schema) + "." + quoteIdent(inv.Name)).Error; err != nil {
+				log.Warn().Err(err).Str("index", inv.Name).Msg("db: could not drop invalid index")
+				continue
+			}
+			if err := db.Exec(ix.ddl).Error; err != nil {
+				log.Warn().Err(err).Str("index", ix.name).Msg("db: rebuild of invalid index failed; will retry next start")
+				// An INVALID unique index does not enforce uniqueness: if
+				// duplicate rows appeared while it was invalid, the rebuild
+				// fails here. Dropping it makes the next start rerun
+				// ensureSourceUniqueIndex's duplicate precheck, which
+				// reports the rows for merging instead of leaving a
+				// permanently INVALID index (cross-review M3).
+				dropManagedIndex(db, ix.name)
 			}
 		}
-		// Autovacuum tuning needs table ownership. A deployment running as a
-		// non-owner must keep working with PostgreSQL's defaults rather than fail
-		// to start, so these are advisory.
-		pgTableTunings := []string{
-			`ALTER TABLE node_initial_checks SET (
-				autovacuum_vacuum_scale_factor = 0.005,
-				autovacuum_analyze_scale_factor = 0.005,
-				autovacuum_vacuum_cost_limit = 1000
-			)`,
-			`ALTER TABLE node_deep_checks SET (
-				autovacuum_vacuum_scale_factor = 0.005,
-				autovacuum_analyze_scale_factor = 0.005,
-				autovacuum_vacuum_cost_limit = 1000
-			)`,
+	}
+
+	// Autovacuum tuning needs table ownership. A deployment running as a
+	// non-owner must keep working with PostgreSQL's defaults rather than fail
+	// to start, so these are advisory.
+	pgTableTunings := []string{
+		`ALTER TABLE node_initial_checks SET (
+			autovacuum_vacuum_scale_factor = 0.005,
+			autovacuum_analyze_scale_factor = 0.005,
+			autovacuum_vacuum_cost_limit = 1000
+		)`,
+		`ALTER TABLE node_deep_checks SET (
+			autovacuum_vacuum_scale_factor = 0.005,
+			autovacuum_analyze_scale_factor = 0.005,
+			autovacuum_vacuum_cost_limit = 1000
+		)`,
+	}
+	for _, sql := range pgTableTunings {
+		if err := db.Exec(sql).Error; err != nil {
+			log.Warn().Err(err).Msg("db: autovacuum tuning skipped (needs table ownership)")
 		}
-		for _, sql := range pgTableTunings {
-			if err := db.Exec(sql).Error; err != nil {
-				log.Warn().Err(err).Msg("db: autovacuum tuning skipped (needs table ownership)")
+	}
+	return nil
+}
+
+func dropManagedIndex(db *gorm.DB, name string) {
+	if err := db.Exec("DROP INDEX CONCURRENTLY IF EXISTS " + quoteIdent(name)).Error; err != nil {
+		log.Warn().Err(err).Str("index", name).Msg("db: could not drop partial index")
+	}
+}
+
+// quoteIdent double-quotes a Postgres identifier.
+func quoteIdent(s string) string {
+	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
+}
+
+// backfillSourceContentHashes fills content_hash for rows written before
+// the column existed, so the unique index below sees the real dedup keys.
+func backfillSourceContentHashes(db *gorm.DB) error {
+	for {
+		var rows []struct {
+			ID      string `gorm:"column:id"`
+			Content string `gorm:"column:content"`
+		}
+		if err := db.Raw("SELECT id, content FROM sources WHERE content_hash = '' LIMIT 500").Scan(&rows).Error; err != nil {
+			return fmt.Errorf("read sources for hash backfill: %w", err)
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+		for _, r := range rows {
+			if err := db.Exec("UPDATE sources SET content_hash = ? WHERE id = ?", model.ContentHashFor(r.Content), r.ID).Error; err != nil {
+				return fmt.Errorf("backfill source content hash: %w", err)
 			}
+		}
+	}
+}
+
+// ensureSourceUniqueIndex installs the (type, content_hash) unique index
+// that makes source dedup race-proof (verify V-sources). Pre-existing
+// duplicate groups (only possible from the old check-then-insert race)
+// block the index: they are reported loudly and the index is skipped
+// rather than bricking startup — merging duplicates is an operator call.
+func ensureSourceUniqueIndex(db *gorm.DB, concurrently string) error {
+	var dups []struct {
+		Type        string `gorm:"column:type"`
+		ContentHash string `gorm:"column:content_hash"`
+		N           int64  `gorm:"column:n"`
+	}
+	if err := db.Raw("SELECT type, content_hash, count(*) AS n FROM sources WHERE content_hash <> '' GROUP BY type, content_hash HAVING count(*) > 1").Scan(&dups).Error; err != nil {
+		log.Warn().Err(err).Msg("db: could not check source duplicates; skipping unique index")
+		return nil
+	}
+	if len(dups) > 0 {
+		log.Error().Int("duplicate_groups", len(dups)).
+			Msg("db: duplicate (type, content) sources exist; unique index skipped until they are merged")
+		return nil
+	}
+	ix := sourceUniqueIndex(concurrently)
+	if err := db.Exec(ix.ddl).Error; err != nil {
+		log.Warn().Err(err).Msg("db: source unique index build failed; dedup stays check-then-insert")
+		if concurrently != "" {
+			dropManagedIndex(db, ix.name)
 		}
 	}
 	return nil
@@ -354,13 +485,20 @@ func createIndexes(db *gorm.DB) error {
 // It is called from main after the format plugins are registered, so that each
 // format starts from either its built-in template or its factory default.
 func SeedFormatConfig(db *gorm.DB, formatName string, defaultCfg []byte) {
+	if formatName == "" {
+		// A struct condition with a zero FormatName drops the filter
+		// entirely and First would read (and possibly overwrite) another
+		// format's row (verify 8-4).
+		log.Warn().Msg("db: SeedFormatConfig called with empty format name; skipping")
+		return
+	}
 	if len(defaultCfg) == 0 {
 		defaultCfg = []byte("{}")
 	}
 	now := time.Now()
 
 	var row model.FormatConfig
-	err := db.Where(model.FormatConfig{FormatName: formatName}).First(&row).Error
+	err := db.Where("format_name = ?", formatName).First(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		if err := db.Create(&model.FormatConfig{
 			FormatName: formatName,

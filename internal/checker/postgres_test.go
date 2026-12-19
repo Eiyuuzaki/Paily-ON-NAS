@@ -118,7 +118,10 @@ func TestPostgresDelivery(t *testing.T) {
 	}
 	due := func() bool {
 		var rows []model.Node
-		must(db.Raw(probeSetQuery, 3, 2, 6, true, 70, 4, 24).Scan(&rows).Error)
+		// Parameter order mirrors GetNodes: repMinGroup, repPerServer,
+		// repPerServer, repMinGroup, exploreSlots, unverified on,
+		// unverified pct, proofRounds, proofHours (cross-review M5).
+		must(db.Raw(probeSetQuery, 3, 2, 2, 3, 6, true, 70, 4, 24).Scan(&rows).Error)
 		for _, n := range rows {
 			if n.ID == id {
 				return true

@@ -25,7 +25,7 @@ func renderStub(_ *cache.NodeCacheEntry, seq int, flags string) string {
 // (this is the pre-chain behaviour and must not regress).
 func TestBuildChainPlan_NoEntriesIsFlat(t *testing.T) {
 	sel := []SelectedNode{{Entry: entry("DE", "de1"), SeqNo: 1}}
-	plan, names := buildChainPlan(context.Background(), sel, nil, renderStub)
+	plan, _, names := buildChainPlan(context.Background(), sel, nil, renderStub)
 	if plan != nil || names != nil {
 		t.Fatalf("expected nil plan, got plan=%v names=%v", plan, names)
 	}
@@ -43,7 +43,7 @@ func TestBuildChainPlan_Disabled(t *testing.T) {
 		{Entry: entry("SG", "sg1"), SeqNo: 1},
 	}
 	entries := []*cache.NodeCacheEntry{entry("CN", "cn1")}
-	plan, names := buildChainPlan(context.Background(), sel, entries, renderStub)
+	plan, _, names := buildChainPlan(context.Background(), sel, entries, renderStub)
 	if plan != nil || names != nil {
 		t.Fatalf("chain plan is disabled, want nil/nil, got plan=%v names=%v", plan, names)
 	}
@@ -58,7 +58,7 @@ func TestBuildChainPlan_RoundRobinDisabled(t *testing.T) {
 		{Entry: entry("DE", "d2"), SeqNo: 2},
 		{Entry: entry("DE", "d3"), SeqNo: 3},
 	}
-	plan, names := buildChainPlan(context.Background(), sel, entries, renderStub)
+	plan, _, names := buildChainPlan(context.Background(), sel, entries, renderStub)
 	if plan != nil || names != nil {
 		t.Fatalf("chain plan is disabled, want nil/nil, got plan=%v names=%v", plan, names)
 	}

@@ -34,6 +34,7 @@ type Server struct {
 	config       *ConfigHandler
 	logs         *LogHandler
 	stats        *StatsHandler
+	pathQuality  *PathQualityHandler
 	aliveCache   *cache.AliveCache
 	cfg          *config.Config
 }
@@ -65,6 +66,7 @@ func New(
 		config:       &ConfigHandler{db: db, scorer: scoringSvc, cache: aliveCache},
 		logs:         &LogHandler{db: db},
 		stats:        &StatsHandler{db: db},
+		pathQuality:  NewPathQualityHandler(db),
 		aliveCache:   aliveCache,
 		cfg:          cfg,
 	}
@@ -90,8 +92,21 @@ func (s *Server) AuthRefresh(c *gin.Context) { s.auth.Refresh(c) }
 
 // ── Checker ───────────────────────────────────────────────────────────────────
 
-func (s *Server) CheckGetNodes(c *gin.Context)    { s.checker.GetNodes(c) }
-func (s *Server) CheckPostResults(c *gin.Context) { s.checker.PostResults(c) }
+// The generated wrappers bind the declared parameters; the checker
+// handlers still read the raw query/headers they were written against,
+// so the bound params are accepted and unused here.
+func (s *Server) CheckGetNodes(c *gin.Context, _ api.CheckGetNodesParams) {
+	s.checker.GetNodes(c)
+}
+func (s *Server) CheckPostResults(c *gin.Context, _ api.CheckPostResultsParams) {
+	s.checker.PostResults(c)
+}
+
+// ObservabilityPathQuality serves GET /api/v1/observability/paths
+// (read-only; never drives distribution).
+func (s *Server) ObservabilityPathQuality(c *gin.Context, _ api.ObservabilityPathQualityParams) {
+	s.pathQuality.Get(c)
+}
 
 // ── Config ────────────────────────────────────────────────────────────────────
 

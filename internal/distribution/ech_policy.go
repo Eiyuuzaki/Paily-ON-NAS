@@ -52,9 +52,99 @@ func echRawSHA256(raw map[string]any) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// validECHConfig fully parses the ECHConfigList instead of trusting its
+// outer length prefix: a blob with a matching prefix but garbage inside
+// passed the old check and was handed to clients, which then failed the
+// handshake (verify finding). Structure per draft-ietf-tls-esni: a
+// sequence of ECHConfig { version(0xfe0d), length, config_id, kem_id,
+// public_key<1..2^16-1>, cipher_suites<4..2^16-4>, maximum_name_length,
+// public_name<1..255>, extensions<0..2^16-1> }.
 func validECHConfig(config string) bool {
 	data, err := base64.StdEncoding.DecodeString(config)
-	return err == nil && len(data) >= 6 && len(data) <= 65537 && int(binary.BigEndian.Uint16(data[:2])) == len(data)-2
+	if err != nil || len(data) < 6 || len(data) > 65537 ||
+		int(binary.BigEndian.Uint16(data[:2])) != len(data)-2 {
+		return false
+	}
+	body := data[2:]
+	configs := 0
+	for len(body) > 0 {
+		if len(body) < 4 || binary.BigEndian.Uint16(body[:2]) != 0xfe0d {
+			return false
+		}
+		n := int(binary.BigEndian.Uint16(body[2:4]))
+		if n > len(body)-4 {
+			return false
+		}
+		if !validECHConfigContents(body[4 : 4+n]) {
+			return false
+		}
+		body = body[4+n:]
+		configs++
+	}
+	return configs > 0
+}
+
+func validECHConfigContents(c []byte) bool {
+	// config_id(1) + kem_id(2)
+	if len(c) < 3 {
+		return false
+	}
+	c = c[3:]
+	// public_key<1..2^16-1>
+	if len(c) < 2 {
+		return false
+	}
+	keyLen := int(binary.BigEndian.Uint16(c[:2]))
+	c = c[2:]
+	if keyLen == 0 || keyLen > len(c) {
+		return false
+	}
+	c = c[keyLen:]
+	// cipher_suites<4..2^16-4>: HpkeSymmetricCipherSuite is 4 bytes each.
+	if len(c) < 2 {
+		return false
+	}
+	suiteLen := int(binary.BigEndian.Uint16(c[:2]))
+	c = c[2:]
+	if suiteLen < 4 || suiteLen%4 != 0 || suiteLen > len(c) {
+		return false
+	}
+	c = c[suiteLen:]
+	// maximum_name_length(1) + public_name<1..255>
+	if len(c) < 2 {
+		return false
+	}
+	nameLen := int(c[1])
+	c = c[2:]
+	if nameLen == 0 || nameLen > len(c) {
+		return false
+	}
+	for _, b := range c[:nameLen] {
+		if b == 0 {
+			return false
+		}
+	}
+	c = c[nameLen:]
+	// extensions<0..2^16-1>: sequence of { type(2), length(2), data }.
+	if len(c) < 2 {
+		return false
+	}
+	extLen := int(binary.BigEndian.Uint16(c[:2]))
+	c = c[2:]
+	if extLen != len(c) {
+		return false
+	}
+	for len(c) > 0 {
+		if len(c) < 4 {
+			return false
+		}
+		dataLen := int(binary.BigEndian.Uint16(c[2:4]))
+		if dataLen > len(c)-4 {
+			return false
+		}
+		c = c[4+dataLen:]
+	}
+	return true
 }
 
 func hasSourceECH(raw map[string]any) bool {

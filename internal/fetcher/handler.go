@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -96,10 +97,24 @@ func int64Value(v *int64) int64 {
 }
 
 // PostResults handles POST /api/v1/fetch/results.
+//
+// Results are persisted in the inbox before returning 200; ingestion is
+// asynchronous. "processed" counts newly accepted inbox rows, not completed
+// ingestions, and excludes duplicate pending payloads. A full inbox returns
+// 503 so the caller retries instead of the batch being silently dropped.
+// maxFetchResults bounds one submission: the body limit alone admits
+// far more rows than a fetch round can legitimately produce, and each
+// becomes an inbox row (verify 9-S05).
+const maxFetchResults = 20000
+
 func (h *Handler) PostResults(c *gin.Context) {
 	var req api.FetchResultsRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "invalid request body")
+		return
+	}
+	if len(req.Results) > maxFetchResults {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "too many results"})
 		return
 	}
 
@@ -130,7 +145,21 @@ func (h *Handler) PostResults(c *gin.Context) {
 
 	inserted := 0
 	if len(rows) > 0 {
+		inboxAdmissionMu.Lock()
+		defer inboxAdmissionMu.Unlock()
 		err := h.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+			// Serialize admission across processes as well as local
+			// handlers, so counting and inserting cannot exceed the cap.
+			if tx.Dialector.Name() == "postgres" {
+				if err := tx.Exec("LOCK TABLE fetch_inbox IN SHARE ROW EXCLUSIVE MODE").Error; err != nil {
+					return err
+				}
+			}
+			var pendingCount int64
+			if err := tx.Model(&model.FetchInbox{}).
+				Where("processed_at IS NULL").Count(&pendingCount).Error; err != nil {
+				return err
+			}
 			for i := range rows {
 				row := &rows[i]
 
@@ -144,10 +173,15 @@ func (h *Handler) PostResults(c *gin.Context) {
 					Where("dedupe_key = ? AND processed_at IS NULL", *row.DedupeKey).
 					Take(&pending).Error
 				if err == nil {
+					log.Info().Str("fetch_inbox_id", pending.ID.String()).
+						Msg("fetcher: duplicate pending payload discarded")
 					continue
 				}
 				if err != gorm.ErrRecordNotFound {
 					return err
+				}
+				if pendingCount >= inboxPendingLimit {
+					return errInboxCapacity
 				}
 
 				result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(row)
@@ -155,10 +189,19 @@ func (h *Handler) PostResults(c *gin.Context) {
 					return result.Error
 				}
 				inserted += int(result.RowsAffected)
+				pendingCount += result.RowsAffected
+				if result.RowsAffected == 0 {
+					log.Info().Str("dedupe_key", *row.DedupeKey).
+						Msg("fetcher: duplicate pending payload discarded")
+				}
 			}
 			return nil
 		})
 		if err != nil {
+			if errors.Is(err, errInboxCapacity) {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "fetch inbox is full; retry later"})
+				return
+			}
 			response.InternalError(c, "failed to persist fetch results")
 			return
 		}
@@ -200,26 +243,36 @@ func (h *Handler) processOne(ctx context.Context, inboxID uuid.UUID, r api.Fetch
 	}
 
 	// 3. Evaluate dead logic. MarkFetchDeadAndClean re-checks the verdict
-	// inside its transaction: a success recorded in between must veto the
-	// death (9-F05 TOCTOU).
+	// under the same source lock as history writes: a new success must veto
+	// the death (9-F05 TOCTOU).
 	isDead, err := h.sourceSvc.EvaluateFetchDead(ctx, sourceID)
 	if err != nil {
 		return fmt.Errorf("dead check: %w", err)
 	}
 	if isDead {
-		if err := h.sourceSvc.MarkFetchDeadAndClean(ctx, sourceID); err != nil {
+		changed, err := h.sourceSvc.MarkFetchDeadAndClean(ctx, sourceID)
+		if err != nil {
 			return fmt.Errorf("mark dead: %w", err)
 		}
-		log.Info().Str("source_id", sourceID.String()).
-			Time("marked_at", time.Now()).
-			Msg("source marked dead by fetch dead logic")
+		if changed {
+			log.Info().Str("source_id", sourceID.String()).
+				Time("marked_at", time.Now()).
+				Msg("source marked dead by fetch dead logic")
+		} else {
+			log.Debug().Str("source_id", sourceID.String()).
+				Msg("source death skipped: protected, already handled, or verdict changed")
+		}
 	}
 	return nil
 }
 
-// nodeCountOf is the authoritative node count of a fetch result: the supplied
-// count when present, else the length of the node list.
+// nodeCountOf derives a successful snapshot's count from its node list; an
+// explicit NodeCount is only a consistency check (validSnapshot). Failed
+// results keep the supplied count (audit 9-3).
 func nodeCountOf(r api.FetchResult) int {
+	if r.Success && r.Nodes != nil {
+		return len(*r.Nodes)
+	}
 	if r.NodeCount != nil {
 		return *r.NodeCount
 	}

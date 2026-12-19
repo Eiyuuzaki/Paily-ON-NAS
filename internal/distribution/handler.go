@@ -4,8 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
-	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -175,6 +176,18 @@ func (h *Handler) Distribute(
 	if params.Tag != nil && *params.Tag != "" {
 		tag = *params.Tag
 	}
+	// Region restriction (B3-S3): the parameter existed in the handler
+	// contract long before it existed in the spec, so ?region= was
+	// silently ignored. It now restricts exits to one region and takes
+	// precedence over preset region filtering.
+	regionReq := ""
+	if params.Region != nil && *params.Region != "" {
+		regionReq = strings.ToUpper(strings.TrimSpace(*params.Region))
+		if len(regionReq) != 2 || regionReq[0] < 'A' || regionReq[0] > 'Z' || regionReq[1] < 'A' || regionReq[1] > 'Z' {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid region"})
+			return
+		}
+	}
 	all := h.cache.ForTag(tag)
 	requireIPv4 := cfgInt(values, "dist_require_ipv4", 0) != 0
 
@@ -191,6 +204,17 @@ func (h *Handler) Distribute(
 	filterMode := ""
 	if params.FilterMode != nil {
 		filterMode = string(*params.FilterMode)
+		if filterMode != "" && !params.FilterMode.Valid() {
+			// An unknown mode used to fall through the switch below and
+			// silently serve the unfiltered set (S6).
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid filter_mode"})
+			return
+		}
+	}
+	if len(requestedUnlocks) > 0 && filterMode == "" {
+		// filter_unlock without filter_mode used to fall through the
+		// switch and silently serve the unfiltered set (B3-S3).
+		filterMode = "select"
 	}
 
 	// Path verification gate. On by default: a node that cannot complete a
@@ -315,18 +339,46 @@ func (h *Handler) Distribute(
 		}
 	}
 
+	if regionReq != "" {
+		kept := candidates[:0]
+		for _, e := range candidates {
+			if e.Region == regionReq {
+				kept = append(kept, e)
+			}
+		}
+		candidates = kept
+		if preset == "other" {
+			// An explicit region wins over the preset's region exclusion.
+			preset = "all"
+		}
+	}
+
 	candidates = applyWorkerBreaker(candidates, openWorkers, throttledWorkers)
 	allowPaid := cfgInt(values, "dist_allow_paid_selfsigned", 1) != 0
 	allowPlain := cfgInt(values, "dist_allow_plaintext", 0) != 0
 	fallback := cfgString(values, "dist_selfsigned_fallback", "short")
 	pathMax := cfgInt(values, "dist_per_path_max", 2)
-	selected := SelectRegionQuota(candidates, cfPerWorker, otherMax, pathMax, allowPaid, allowPlain, fallback)
+	// One selection snapshot per request: every knob the selector reads
+	// comes from this generation, so a mid-request refresh cannot mix
+	// floors from two configs (audit 3-2 / reaudit RA-7).
+	sel := currentSelection()
+	selected := SelectRegionQuota(candidates, sel, preset, cfPerWorker, otherMax, pathMax, allowPaid, allowPlain, fallback)
 	if maxDistribute > 0 && len(selected) > maxDistribute {
 		log.Info().Int("before", len(selected)).Int("max", maxDistribute).
 			Msg("distribution: dist_max_nodes cap applied")
 		selected = capTotalNodes(selected, maxDistribute)
 	}
 	log.Debug().Int("max", maxDistribute).Int("selected", len(selected)).Msg("distribution: region-quota selection")
+
+	// Publish the served set so checker speed testing covers nodes ranked
+	// below the per-group top-N (B2-S3).
+	if h.cache != nil {
+		served := make(map[uuid.UUID]struct{}, len(selected))
+		for _, e := range selected {
+			served[e.Entry.ID] = struct{}{}
+		}
+		h.cache.RecordDistributionSelection(served)
+	}
 
 	log.Debug().
 		Str("format", string(formatName)).
@@ -340,15 +392,25 @@ func (h *Handler) Distribute(
 	// domestic hop, otherwise the client times out and the node looks dead.
 	// When no CN node survived, chainPlan is nil and the output is flat —
 	// identical to the pre-chain behaviour.
-	// Chain entries: every alive CN node, including entry-only ones that the
-	// exit filter rejected (they exist purely to relay).
+	// Chain entries: alive CN nodes, including entry-only ones that the
+	// exit filter rejected (they exist purely to relay). They pass the
+	// same dialability gates as exits (B3-S2): a relay that cannot
+	// complete a data-path request, has no renderable proxy, is T0, or
+	// is unreachable under the IPv4 requirement must not be emitted.
 	cnEntries := make([]*cache.NodeCacheEntry, 0, len(all))
 	for _, e := range all {
-		if e.Region == "CN" {
-			cnEntries = append(cnEntries, e)
+		if e.Region != "CN" || e.ProxyNode == nil || e.TrustTier == "T0" {
+			continue
 		}
+		if pathFilterEnabled && e.PathChecked && !e.PathVerified {
+			continue
+		}
+		if requireIPv4 && !reachableByFamily(c.Request.Context(), e.Server) {
+			continue
+		}
+		cnEntries = append(cnEntries, e)
 	}
-	chainPlan, entryNames := buildChainPlan(
+	chainPlan, usedEntries, entryNames := buildChainPlan(
 		c.Request.Context(), selected, cnEntries,
 		chainRenderFunc(c.Request.Context(), h.db, preset, filterMode),
 	)
@@ -366,14 +428,14 @@ func (h *Handler) Distribute(
 	// Entries are emitted first so every "dialer-proxy" target exists in the
 	// output before the exits that reference it (mihomo resolves by name).
 	for i, name := range entryNames {
-		if i < len(cnEntries) {
-			gen.Push(cnEntries[i].ProxyNode, name)
+		if i < len(usedEntries) && usedEntries[i].ProxyNode != nil {
+			gen.Push(usedEntries[i].ProxyNode, name)
 		}
 	}
 	// Resolve source origins once for the whole batch: a subscription may emit
 	// hundreds of nodes, and a per-node query would mean hundreds of round-trips
 	// on the hottest request path.
-	originPrefix, isWorkerEntry := h.originPrefixResolver(c.Request.Context(), selected)
+	originPrefix := h.originPrefixResolver(c.Request.Context(), selected)
 	// ECH is added only for this node's fresh, same-path A/B evidence.
 	// DNS capability alone never enables it; source-supplied ECH is preserved.
 	proofs, err := h.loadECHProofs(c.Request.Context(), selected, tag)
@@ -398,7 +460,15 @@ func (h *Handler) Distribute(
 	// config queries per node (thousands of round trips on a big subscription).
 	nameCfg := naming.LoadNameConfig(c.Request.Context(), h.db)
 	rendered := 0
+	takenNames := make(map[string]struct{}, len(selected)+len(entryNames))
+	for _, name := range entryNames {
+		takenNames[name] = struct{}{}
+	}
 	for i, sn := range selected {
+		if sn.Entry.ProxyNode == nil {
+			log.Warn().Str("node_id", sn.Entry.ID.String()).Msg("distribution: entry has no proxy node; skipped")
+			continue
+		}
 		proxy, err := proxyWithRequiredECH(proxyWithChain(sn.Entry.ProxyNode, chainPlan[i]), proofs[sn.Entry.ID])
 		if err != nil {
 			// A node whose ECH config cannot be rendered stays broken until its row
@@ -412,6 +482,7 @@ func (h *Handler) Distribute(
 		rendered++
 		unlockFlags := assembleUnlockFlags(sn.Entry, requestedUnlocks, filterMode)
 		name := withV6Tag(originPrefix(sn.Entry), sn.Entry) + " " + naming.Render(c.Request.Context(), sn.Entry, sn.SeqNo, unlockFlags, filterMode, preset, nameCfg)
+		takenNames[name] = struct{}{}
 
 		// Smart balance: keep the best node per (region, account-SNI).
 		if len(smartRegions) > 0 && smartRegions[sn.Entry.Region] {
@@ -437,7 +508,10 @@ func (h *Handler) Distribute(
 		}
 		// Same Worker, another TLS port: a port-level block on 443 then
 		// costs one member of the group instead of the whole pool.
-		curPort, isCF := cfEntryPort(sn.Entry, isWorkerEntry(sn.Entry))
+		// Worker identity comes from the cache (node_hosts/IsWorkerHost
+		// verified), not from source origin alone: a self-built VPS with
+		// a decoy SNI does not answer on CF ports (B3-S5).
+		curPort, isCF := cfEntryPort(sn.Entry, sn.Entry.WorkerEntry)
 		if !isCF {
 			continue
 		}
@@ -450,6 +524,7 @@ func (h *Handler) Distribute(
 				continue
 			}
 			variantName := name + " (" + strconv.Itoa(altPort) + ")"
+			takenNames[variantName] = struct{}{}
 			if hasRegion {
 				rg.PushWithRegion(variant, variantName, sn.Entry.Region)
 			} else {
@@ -480,7 +555,7 @@ func (h *Handler) Distribute(
 	// it exists only so a subscription still has a working exit when every
 	// measured node is gone. See warp.go for the measured limits.
 	if cfgInt(values, "warp_enabled", 0) != 0 {
-		pushWARP(values, gen)
+		pushWARP(values, takenNames, gen)
 	}
 
 	// ── 4. Load format config and generate output ─────────────────────────────
@@ -535,11 +610,10 @@ func (h *Handler) Distribute(
 // query-per-node implementation multiplied one request into hundreds of
 // round-trips.
 //
-// The second return value answers "is this a self-built entry?" — that is the
-// only shape whose backend is a Worker the project operates, and the only shape
-// where a second Cloudflare port is known to exist. It is resolved here, from
-// the same rows, so callers never pay a second query.
-func (h *Handler) originPrefixResolver(ctx context.Context, selected []SelectedNode) (func(*cache.NodeCacheEntry) string, func(*cache.NodeCacheEntry) bool) {
+// Worker identity for port variants is NOT derived here: origin alone
+// misclassifies self-built VPS exits as Workers (B3-S5); callers use the
+// cache-computed NodeCacheEntry.WorkerEntry.
+func (h *Handler) originPrefixResolver(ctx context.Context, selected []SelectedNode) func(*cache.NodeCacheEntry) string {
 	seen := make(map[string]struct{}, 64)
 	ids := make([]string, 0, 64)
 	for _, sn := range selected {
@@ -575,23 +649,6 @@ func (h *Handler) originPrefixResolver(ctx context.Context, selected []SelectedN
 		}
 	}
 
-	// bestOrigin reports the highest-ranked origin across an entry's sources,
-	// plus whether any source is the CF apex subscription.
-	bestOrigin := func(entry *cache.NodeCacheEntry) (string, bool) {
-		if entry == nil || len(entry.SourceIDs) == 0 {
-			return "", false
-		}
-		best, bestRank := "", -1
-		for _, id := range entry.SourceIDs {
-			if isApex[id] {
-				return "self-built", true
-			}
-			if r := model.OriginRank(origin[id]); r > bestRank {
-				bestRank, best = r, origin[id]
-			}
-		}
-		return best, false
-	}
 	prefix := func(entry *cache.NodeCacheEntry) string {
 		if len(entry.SourceIDs) == 0 {
 			return "[免费]"
@@ -624,11 +681,7 @@ func (h *Handler) originPrefixResolver(ctx context.Context, selected []SelectedN
 		}
 		return "[免费]"
 	}
-	isWorkerEntry := func(entry *cache.NodeCacheEntry) bool {
-		best, _ := bestOrigin(entry)
-		return best == "self-built"
-	}
-	return prefix, isWorkerEntry
+	return prefix
 }
 
 func (h *Handler) subscriptionUserinfo(ctx context.Context) string {
@@ -774,6 +827,9 @@ func assembleUnlockFlags(e *cache.NodeCacheEntry, requested []string, filterMode
 			}
 		}
 	}
+	// Map iteration order is random; an unstable flag order renames nodes
+	// between polls for no reason (audit 3-11).
+	sort.Strings(flags)
 	return strings.Join(flags, " | ")
 }
 
@@ -829,7 +885,9 @@ func cfgFloat(values map[string]string, key string, def float64) float64 {
 		return def
 	}
 	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-	if err != nil {
+	// ParseFloat accepts "NaN" and "+Inf": a NaN floor compares false
+	// against every score and silently disables the filter (audit 3-7).
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 		return def
 	}
 	return v
@@ -851,20 +909,41 @@ func cfgString(values map[string]string, key string, def string) string {
 // "Paily Connect" being displayed as '"Paily Connect"' by some subscription
 // clients that do not strip RFC 2183 quoting from the plain filename= token.
 func contentDisposition(filename string) string {
-	// ASCII fallback: replace non-ASCII and control chars with '?'.
+	// ASCII fallback: replace non-ASCII and control chars with '?'. Quotes
+	// and backslashes must go too — either one breaks the quoted-string
+	// and can smuggle extra header parameters (audit 3-12).
 	ascii := strings.Map(func(r rune) rune {
-		if r > 0x7e || r < 0x20 {
+		if r > 0x7e || r < 0x20 || r == '"' || r == '\\' {
 			return '?'
 		}
 		return r
 	}, filename)
 
-	// RFC 5987 percent-encoding: spaces become %20, no surrounding quotes.
-	encoded := url.PathEscape(filename)
+	// RFC 5987 encoding: only attr-chars stay literal.
+	encoded := encodeRFC5987(filename)
 
 	// Always emit both tokens. RFC 5987-aware clients use the encoded form;
 	// legacy clients fall back to the quoted filename= token.
 	return `attachment; filename="` + ascii + `"; filename*=UTF-8''` + encoded
+}
+
+// encodeRFC5987 percent-encodes s per RFC 5987: attr-chars (ALPHA, DIGIT
+// and !#$&+-.^_`|~) stay literal, every other byte becomes %XX.
+func encodeRFC5987(s string) string {
+	const hex = "0123456789ABCDEF"
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			strings.ContainsRune("!#$&+-.^_`|~", rune(c)) {
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte('%')
+		b.WriteByte(hex[c>>4])
+		b.WriteByte(hex[c&0x0f])
+	}
+	return b.String()
 }
 
 // contentTypeFor returns the appropriate HTTP Content-Type for a format.

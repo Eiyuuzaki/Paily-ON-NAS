@@ -22,17 +22,35 @@ import (
 // Only the region evidence is not already available in the observation tables.
 // Keep it until processing succeeds, not the submitted JSON or any credentials.
 type regionEvidence struct {
-	Regions map[uuid.UUID]string
-	Sources map[uuid.UUID]string
-	Egress  map[uuid.UUID]string
+	Regions   map[uuid.UUID]string
+	Sources   map[uuid.UUID]string
+	Egress    map[uuid.UUID]string
+	CheckedAt map[uuid.UUID]time.Time
 }
 
 func newWork(id uuid.UUID, at time.Time, results []api.CheckResult) (model.CheckWork, error) {
-	e := regionEvidence{Regions: make(map[uuid.UUID]string), Sources: make(map[uuid.UUID]string), Egress: collectEgressIPs(results)}
+	e := regionEvidence{
+		Regions:   make(map[uuid.UUID]string),
+		Sources:   make(map[uuid.UUID]string),
+		Egress:    collectEgressIPs(results),
+		CheckedAt: make(map[uuid.UUID]time.Time),
+	}
 	for _, r := range results {
-		if d := r.Deep; d != nil && d.Region != nil && *d.Region != "" {
-			e.Regions[r.NodeId] = *d.Region
+		if d := r.Deep; d != nil && d.Region != nil {
+			if region := normalizeRegionValue(*d.Region); region == "" {
+				continue
+			} else {
+				e.Regions[r.NodeId] = region
+			}
 			e.Sources[r.NodeId] = normalizeRegionSource(d.RegionSource)
+			// Carry the measurement time: without it a late submission of an
+			// older round can overwrite a newer region (audit 2-2). The wire
+			// format carries one checked_at per result, deep included.
+			checkedAt := at
+			if r.CheckedAt != nil {
+				checkedAt = *r.CheckedAt
+			}
+			e.CheckedAt[r.NodeId] = checkedAt
 		}
 	}
 	payload, err := json.Marshal(e)
@@ -132,6 +150,17 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 			return fmt.Errorf("breaker: %w", err)
 		}
 	}
+	if len(ids) > 0 {
+		// Advance the probe-attempt clock for every node this round actually
+		// probed, deep or not: rotation fairness must not keep reading an
+		// initial-only node as never-measured (audit 2-4).
+		if err := db.Exec(`UPDATE nodes n SET last_probe_at = d.last
+		 FROM (SELECT node_id, max(checked_at) AS last FROM node_initial_checks
+		 WHERE check_run_id = ? GROUP BY node_id) d
+		 WHERE n.id = d.node_id AND (n.last_probe_at IS NULL OR n.last_probe_at < d.last)`, run.ID).Error; err != nil {
+			return err
+		}
+	}
 	if len(deep) > 0 {
 		if err := db.Exec(`UPDATE nodes n SET last_direct_check_at = d.last
 		 FROM (SELECT node_id, max(checked_at) AS last FROM node_deep_checks
@@ -161,7 +190,7 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 	if err := h.overrideCFRegionFromEntryColo(ctx, ids, evidence.Regions, evidence.Sources); err != nil {
 		return err
 	}
-	if err := h.applyRegionUpdates(ctx, evidence.Regions, evidence.Sources); err != nil {
+	if err := h.applyRegionUpdates(ctx, evidence.Regions, evidence.Sources, evidence.CheckedAt, run.CompletedAt); err != nil {
 		return err
 	}
 	for _, id := range deep {

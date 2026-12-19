@@ -61,7 +61,7 @@ func TestPathCapKeepsRegionDiverse(t *testing.T) {
 		cands = append(cands, pathEntry(t, "IT", "192.0.2.1", port))
 		cands = append(cands, pathEntry(t, "IT", "192.0.2.2", port))
 	}
-	got := SelectRegionQuota(cands, 4, 16, 2, true, false, "short")
+	got := SelectRegionQuota(cands, currentSelection(), "all", 4, 16, 2, true, false, "short")
 	if len(got) != 4 {
 		t.Fatalf("want 4 entries (2 hosts x cap 2), got %d", len(got))
 	}
@@ -84,7 +84,7 @@ func TestPathCapDisabled(t *testing.T) {
 	for port := 10000; port < 10005; port++ {
 		cands = append(cands, pathEntry(t, "IT", "192.0.2.1", port))
 	}
-	got := SelectRegionQuota(cands, 4, 16, 0, true, false, "short")
+	got := SelectRegionQuota(cands, currentSelection(), "all", 4, 16, 0, true, false, "short")
 	if len(got) != 5 {
 		t.Fatalf("cap disabled should keep all 5 entries, got %d", len(got))
 	}
@@ -108,7 +108,7 @@ func TestOtherScoreFloorDropsWeakEntries(t *testing.T) {
 	SetOtherMinScore(0.70)
 	t.Cleanup(func() { SetOtherMinScore(DefaultOtherMinScore) })
 
-	got := SelectRegionQuota(cands, 4, 16, 0, true, false, "short")
+	got := SelectRegionQuota(cands, currentSelection(), "all", 4, 16, 0, true, false, "short")
 	for _, s := range got {
 		if s.Entry.Score < 0.70 {
 			t.Errorf("entry with score %.2f passed a 0.70 floor", s.Entry.Score)
@@ -133,7 +133,7 @@ func TestOtherScoreFloorKeepsBestWhenAllBelow(t *testing.T) {
 	SetOtherMinScore(0.70)
 	t.Cleanup(func() { SetOtherMinScore(DefaultOtherMinScore) })
 
-	got := SelectRegionQuota(cands, 4, 16, 0, true, false, "short")
+	got := SelectRegionQuota(cands, currentSelection(), "all", 4, 16, 0, true, false, "short")
 	if len(got) != 1 {
 		t.Fatalf("want exactly 1 fallback entry, got %d", len(got))
 	}
@@ -171,7 +171,7 @@ func TestOtherScoreFloorLeavesCFAlone(t *testing.T) {
 	SetOtherMinScore(0.70)
 	t.Cleanup(func() { SetOtherMinScore(DefaultOtherMinScore) })
 
-	got := SelectRegionQuota(cands, 4, 16, 0, true, false, "short")
+	got := SelectRegionQuota(cands, currentSelection(), "all", 4, 16, 0, true, false, "short")
 	if len(got) != 3 {
 		t.Fatalf("CF entries must bypass the third-party floor, got %d of 3", len(got))
 	}
@@ -189,7 +189,7 @@ func TestOtherFallbackDropsHopelessRegion(t *testing.T) {
 	})
 	e := pathEntry(t, "EE", "192.0.2.7", 30000)
 	e.Score = 0.061
-	got := SelectRegionQuota([]*cache.NodeCacheEntry{e}, 4, 16, 0, true, false, "short")
+	got := SelectRegionQuota([]*cache.NodeCacheEntry{e}, currentSelection(), "all", 4, 16, 0, true, false, "short")
 	if len(got) != 0 {
 		t.Fatalf("region whose best entry is 0.061 must not ship, got %d", len(got))
 	}
@@ -205,7 +205,7 @@ func TestOtherFallbackKeepsRegionAboveBar(t *testing.T) {
 	})
 	e := pathEntry(t, "DE", "192.0.2.8", 31000)
 	e.Score = 0.42
-	got := SelectRegionQuota([]*cache.NodeCacheEntry{e}, 4, 16, 0, true, false, "short")
+	got := SelectRegionQuota([]*cache.NodeCacheEntry{e}, currentSelection(), "all", 4, 16, 0, true, false, "short")
 	if len(got) != 1 {
 		t.Fatalf("region above the fallback bar should keep 1 entry, got %d", len(got))
 	}
@@ -225,7 +225,7 @@ func TestDedupeSameServerPrefers443(t *testing.T) {
 	fast8443 := mk(8443, 100)
 	slow443 := mk(443, 200)
 
-	got := dedupeSameServer([]*cache.NodeCacheEntry{fast8443, slow443})
+	got := dedupeSameServer(currentSelection(), []*cache.NodeCacheEntry{fast8443, slow443})
 	if len(got) != 1 {
 		t.Fatalf("want 1 survivor, got %d", len(got))
 	}
@@ -243,7 +243,7 @@ func TestDedupeSameServerKeepsDistinctRegions(t *testing.T) {
 		e := pathEntry(t, region, "relay.example.invalid", 54258+i)
 		cands = append(cands, e)
 	}
-	got := dedupeSameServer(cands)
+	got := dedupeSameServer(currentSelection(), cands)
 	if len(got) != 4 {
 		t.Fatalf("four regions on one host must all survive, got %d", len(got))
 	}
@@ -257,7 +257,7 @@ func TestDedupeSameServerFallsBackToLatency(t *testing.T) {
 	fast := pathEntry(t, "RU", "192.0.2.10", 9001)
 	fast.EffLatencyMs = 120
 
-	got := dedupeSameServer([]*cache.NodeCacheEntry{slow, fast})
+	got := dedupeSameServer(currentSelection(), []*cache.NodeCacheEntry{slow, fast})
 	if len(got) != 1 {
 		t.Fatalf("want 1 survivor, got %d", len(got))
 	}
@@ -304,7 +304,7 @@ func TestSelfSignedTopupBlockedWhenCFSurvives(t *testing.T) {
 		bucketEntry(t, "secure-HK", "192.0.2.12", false, 0.50),
 		bucketEntry(t, "skip-HK", "192.0.2.13", true, 0.50),
 	}
-	got := SelectRegionQuota(cands, 4, 16, 0, true, false, "short")
+	got := SelectRegionQuota(cands, currentSelection(), "all", 4, 16, 0, true, false, "short")
 	var shipped []string
 	for _, s := range got {
 		shipped = append(shipped, s.Entry.Server)
@@ -328,7 +328,7 @@ func TestNoneFallbackKeepsSecureKeepOne(t *testing.T) {
 		bucketEntry(t, "secure-HK", "192.0.2.14", false, 0.50), // above fallback bar, below floor
 		bucketEntry(t, "skip-HK", "192.0.2.15", true, 0.90),    // would ship, but fallback is none
 	}
-	got := SelectRegionQuota(cands, 4, 16, 0, true, false, "none")
+	got := SelectRegionQuota(cands, currentSelection(), "all", 4, 16, 0, true, false, "none")
 	if len(got) != 1 || got[0].Entry.Server != "192.0.2.14" {
 		t.Fatalf("none mode must keep the secure fallback entry and drop self-signed, got %d entries", len(got))
 	}
@@ -345,7 +345,7 @@ func TestDedupeSameServerSourcePriorityBeats443(t *testing.T) {
 	free443 := pathEntry(t, "VN", "192.0.2.9", 443)
 	free443.SourcePriority = 0
 	free443.Score = 0.75
-	got := dedupeSameServer([]*cache.NodeCacheEntry{free443, paid8443})
+	got := dedupeSameServer(currentSelection(), []*cache.NodeCacheEntry{free443, paid8443})
 	if len(got) != 1 || got[0].SourcePriority != 2 {
 		t.Fatalf("the paid entry must survive regardless of port, got %+v", got)
 	}
@@ -431,5 +431,42 @@ func TestRankDisplaySharesTiebreak(t *testing.T) {
 	rankDisplay(xs)
 	if xs[0].Server != "192.0.2.16" {
 		t.Fatalf("rankDisplay must use the same tiebreak, got first=%s", xs[0].Server)
+	}
+}
+
+// Preset "other" must exclude the common regions from selection, not just
+// rename them (audit 3-1).
+func TestPresetOtherExcludesCommonRegions(t *testing.T) {
+	disableScoreFloor(t)
+	hk := pathEntry(t, "HK", "192.0.2.20", 443)
+	de := pathEntry(t, "DE", "192.0.2.21", 443)
+
+	got := SelectRegionQuota(
+		[]*cache.NodeCacheEntry{hk, de},
+		currentSelection(), "other", 4, 16, 0, true, false, "short",
+	)
+	if len(got) != 1 || got[0].Entry.Region != "DE" {
+		t.Fatalf("other preset must keep only DE, got %v", got)
+	}
+}
+
+// Preset "common" puts common-region blocks first so the total cap keeps
+// them, even when another region's aggregate score is higher (audit 3-1).
+func TestPresetCommonSortsCommonRegionsFirst(t *testing.T) {
+	disableScoreFloor(t)
+	hk := pathEntry(t, "HK", "192.0.2.22", 443)
+	hk.Score = 0.50
+	de := pathEntry(t, "DE", "192.0.2.23", 443)
+	de.Score = 0.95
+
+	got := SelectRegionQuota(
+		[]*cache.NodeCacheEntry{de, hk},
+		currentSelection(), "common", 4, 16, 0, true, false, "short",
+	)
+	if len(got) < 2 {
+		t.Fatalf("want both regions, got %d entries", len(got))
+	}
+	if got[0].Entry.Region != "HK" {
+		t.Fatalf("common region must precede DE despite its lower score, got %s", got[0].Entry.Region)
 	}
 }

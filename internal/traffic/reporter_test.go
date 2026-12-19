@@ -1,6 +1,10 @@
 package traffic
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/google/uuid"
+)
 
 // mihomo reports bytes since its own start, so a stored period is the
 // difference between two polls, never the counter itself.
@@ -27,5 +31,138 @@ func TestPeriodBytes(t *testing.T) {
 				t.Fatalf("periodBytes = (%d, %d, %v), want (%d, %d, %v)", up, down, ok, c.wantUp, c.wantDown, c.wantPeriod)
 			}
 		})
+	}
+}
+
+// Reaudit V7: nodes sharing server:port:type but carrying different
+// credentials must not collide in the traffic key.
+func TestCredentialFingerprintSeparatesNodes(t *testing.T) {
+	keyA := proxyKey("example.test", 443, "vless", credentialFingerprint("uuid-a", "", "", "", "", ""))
+	keyB := proxyKey("example.test", 443, "vless", credentialFingerprint("uuid-b", "", "", "", "", ""))
+	if keyA == keyB {
+		t.Fatal("nodes with different credentials must have different traffic keys")
+	}
+	// Cross-review M2: same password, different username (http/socks5/mieru
+	// shape) must also separate.
+	userA := credentialFingerprint("", "password", "", "", "user-a", "")
+	userB := credentialFingerprint("", "password", "", "", "user-b", "")
+	if userA == userB {
+		t.Fatal("nodes differing only by username must have different fingerprints")
+	}
+	if credentialFingerprint("", "", "", "", "", "") != credentialFingerprint("", "", "", "", "", "") {
+		t.Fatal("credential-less fingerprint must be stable")
+	}
+}
+
+// Cross-review M2: stock mihomo emits no credential fields, so a
+// credential-less proxy must still attribute when its endpoint is unique —
+// and must refuse to guess when it is not.
+func TestMatchProxyNode(t *testing.T) {
+	exactProxy := mihomoProxy{Server: "exact.example.test", Port: 443, Type: "vmess", UUID: "uuid-a", Password: "password-a"}
+	exactID := uuid.New()
+	fallbackProxy := mihomoProxy{Server: "fallback.example.test", Port: 8443, Type: "trojan"}
+	fallbackID := uuid.New()
+	ambiguousProxy := mihomoProxy{Server: "ambiguous.example.test", Port: 443, Type: "vmess"}
+	ambiguousFirstID := uuid.New()
+	ambiguousSecondID := uuid.New()
+	credentialedProxy := mihomoProxy{Server: "credentialed.example.test", Port: 443, Type: "vmess", UUID: "uuid-not-found"}
+	credentialedEndpointID := uuid.New()
+	missingProxy := mihomoProxy{Server: "missing.example.test", Port: 443, Type: "vmess"}
+
+	tests := []struct {
+		name          string
+		proxy         mihomoProxy
+		nodeMap       map[string]uuid.UUID
+		endpointNodes map[string][]uuid.UUID
+		wantID        uuid.UUID
+		wantMatch     proxyMatch
+	}{
+		{
+			name:  "exact match",
+			proxy: exactProxy,
+			nodeMap: map[string]uuid.UUID{
+				proxyKey(exactProxy.Server, exactProxy.Port, exactProxy.Type, exactProxy.fingerprint()): exactID,
+			},
+			endpointNodes: map[string][]uuid.UUID{
+				endpointKey(exactProxy.Server, exactProxy.Port, exactProxy.Type): {exactID},
+			},
+			wantID:    exactID,
+			wantMatch: matchExact,
+		},
+		{
+			name:    "empty credentials use unique endpoint fallback",
+			proxy:   fallbackProxy,
+			nodeMap: map[string]uuid.UUID{},
+			endpointNodes: map[string][]uuid.UUID{
+				endpointKey(fallbackProxy.Server, fallbackProxy.Port, fallbackProxy.Type): {fallbackID},
+			},
+			wantID:    fallbackID,
+			wantMatch: matchEndpointFallback,
+		},
+		{
+			name:    "empty credentials with ambiguous endpoint",
+			proxy:   ambiguousProxy,
+			nodeMap: map[string]uuid.UUID{},
+			endpointNodes: map[string][]uuid.UUID{
+				endpointKey(ambiguousProxy.Server, ambiguousProxy.Port, ambiguousProxy.Type): {ambiguousFirstID, ambiguousSecondID},
+			},
+			wantID:    uuid.Nil,
+			wantMatch: matchAmbiguousEndpoint,
+		},
+		{
+			name:    "credentials do not use endpoint fallback",
+			proxy:   credentialedProxy,
+			nodeMap: map[string]uuid.UUID{},
+			endpointNodes: map[string][]uuid.UUID{
+				endpointKey(credentialedProxy.Server, credentialedProxy.Port, credentialedProxy.Type): {credentialedEndpointID},
+			},
+			wantID:    uuid.Nil,
+			wantMatch: matchNone,
+		},
+		{
+			name:          "endpoint has no nodes",
+			proxy:         missingProxy,
+			nodeMap:       map[string]uuid.UUID{},
+			endpointNodes: map[string][]uuid.UUID{},
+			wantID:        uuid.Nil,
+			wantMatch:     matchNone,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotID, gotMatch := matchProxyNode(tt.proxy, tt.nodeMap, tt.endpointNodes)
+			if gotID != tt.wantID {
+				t.Fatalf("got node ID %s, want %s", gotID, tt.wantID)
+			}
+			if gotMatch != tt.wantMatch {
+				t.Fatalf("got match %d, want %d", gotMatch, tt.wantMatch)
+			}
+		})
+	}
+}
+
+// Reaudit R1: a vanished proxy's baseline survives one missing poll, then
+// expires instead of lingering as a ghost.
+func TestAdvanceBaselinesExpiresAbsentKeys(t *testing.T) {
+	r := &Reporter{lastCounters: map[string]counterBaseline{
+		"key": {counters: [2]int64{10, 20}},
+	}}
+	r.advanceBaselines(nil)
+	baseline, ok := r.lastCounters["key"]
+	if !ok || baseline.absent != 1 || baseline.counters != [2]int64{10, 20} {
+		t.Fatalf("baseline after one absent poll = (%+v, %v), want retained", baseline, ok)
+	}
+	r.advanceBaselines(nil)
+	if _, ok := r.lastCounters["key"]; ok {
+		t.Fatal("baseline must be cleared after two consecutive absent polls")
+	}
+
+	// A seen proxy refreshes and resets its absence count.
+	r.lastCounters["key"] = counterBaseline{counters: [2]int64{10, 20}, absent: 1}
+	r.advanceBaselines(map[string][2]int64{"key": {30, 40}})
+	baseline, ok = r.lastCounters["key"]
+	if !ok || baseline.absent != 0 || baseline.counters != [2]int64{30, 40} {
+		t.Fatalf("baseline after sighting = (%+v, %v), want refreshed", baseline, ok)
 	}
 }

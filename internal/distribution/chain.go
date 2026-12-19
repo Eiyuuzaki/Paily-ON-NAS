@@ -30,7 +30,7 @@ func buildChainPlan(
 	selected []SelectedNode,
 	entries []*cache.NodeCacheEntry,
 	render func(*cache.NodeCacheEntry, int, string) string,
-) (map[int]string, []string) {
+) (map[int]string, []*cache.NodeCacheEntry, []string) {
 	// chainPlanEnabled is a kill switch, not a bug: the CN relay hop relies on
 	// free domestic nodes, and when those go down every chained exit times out
 	// at once (2026-11-08: all 50 alive nodes -> timeout). Direct dialing is
@@ -39,10 +39,10 @@ func buildChainPlan(
 	// architecture and makes re-enabling a one-line change.
 	const chainPlanEnabled = false
 	if !chainPlanEnabled {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if len(entries) == 0 || len(selected) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	entryNames := make([]string, 0, len(entries))
@@ -51,15 +51,28 @@ func buildChainPlan(
 	}
 
 	assignment := make(map[int]string, len(selected))
+	used := make(map[int]struct{}, len(entries))
 	for i, sn := range selected {
 		if sn.Entry.Region == "CN" {
 			// A CN node is itself the first hop — dialling it through another
 			// relay would be a pointless loop.
 			continue
 		}
-		assignment[i] = entryNames[i%len(entryNames)]
+		idx := i % len(entryNames)
+		assignment[i] = entryNames[idx]
+		used[idx] = struct{}{}
 	}
-	return assignment, entryNames
+	// Only referenced relays are emitted (B3-S2): publishing every
+	// candidate would expose domestic hops nothing dials through.
+	usedEntries := make([]*cache.NodeCacheEntry, 0, len(used))
+	usedNames := make([]string, 0, len(used))
+	for idx, e := range entries {
+		if _, ok := used[idx]; ok {
+			usedEntries = append(usedEntries, e)
+			usedNames = append(usedNames, entryNames[idx])
+		}
+	}
+	return assignment, usedEntries, usedNames
 }
 
 // applyChain returns a copy of the node's clash map with the chain field added.

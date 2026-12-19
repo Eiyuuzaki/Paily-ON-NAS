@@ -21,7 +21,7 @@ const probeSetQuery = `
 		    -- leaving every non-CF node on its own server key, unchanged.
 		    -- Decoded via jsonb->>'name', never a substring test on raw: the entry
 		    -- swap re-serialises the JSON with spaces (see egressIdentity).
-		    SELECT id, server, region, last_direct_check_at, score,
+		    SELECT id, server, region, last_probe_at, last_direct_check_at, score,
 		           CASE
 		               -- Judge by "has a real SNI and the dial target is an IP", never by
 		               -- the node's name prefix: one Worker is published under several
@@ -31,27 +31,39 @@ const probeSetQuery = `
 		               -- servername=relay.example.com across distinct entry IPs, i.e. one
 		               -- Worker and one quota. Matches distribution.egressIdentity(),
 		               -- which has always used the SNI+IP test.
-		               WHEN coalesce(nullif(raw::jsonb->>'servername',''),
-		                             nullif(raw::jsonb->>'sni',''), '') <> ''
+		               WHEN coalesce(nullif(paily_safe_jsonb(raw)->>'servername',''),
+		                             nullif(paily_safe_jsonb(raw)->>'sni',''), '') <> ''
 		                    AND (server ~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' OR server LIKE '%:%')
-		               THEN coalesce(nullif(raw::jsonb->>'servername',''),
-		                             nullif(raw::jsonb->>'sni',''),
+		               THEN coalesce(nullif(paily_safe_jsonb(raw)->>'servername',''),
+		                             nullif(paily_safe_jsonb(raw)->>'sni',''),
 		                             server) || '|' || coalesce(region,'')
 		               ELSE server
 		           END AS egress_key
 		    FROM nodes
 		    WHERE archived_at IS NULL AND alive = true
 		), ranked AS (
-		    SELECT id, egress_key,
+		    SELECT id, egress_key, last_probe_at, last_direct_check_at,
 		           row_number() OVER (PARTITION BY egress_key
-		               ORDER BY last_direct_check_at NULLS FIRST,
+		               ORDER BY coalesce(last_probe_at, last_direct_check_at) NULLS FIRST,
 		                        hashtext(id::text || floor(extract(epoch from now()) / 7200)::text)) AS rn,
 		           count(*) OVER (PARTITION BY egress_key) AS total
 		    FROM eg
 		), reps AS (
 		    SELECT id FROM ranked WHERE total <= ? OR rn <= ?
 		    UNION
-		    SELECT id FROM ranked WHERE rn <= ? * 5
+		    -- Exploration is a GLOBAL budget, not a per-group multiplier: the
+		    -- old branch (rn <= slots*5) silently turned the default 6 slots
+		    -- into "first 30 of every group", overriding the representative
+		    -- cap (audit 2-5). Candidates are the nodes the representative
+		    -- branch did not take, stalest first, capped in total.
+		    SELECT id FROM (
+		        SELECT id
+		        FROM ranked
+		        WHERE rn > ? AND total > ?
+		        ORDER BY coalesce(last_probe_at, last_direct_check_at) NULLS FIRST,
+		                 hashtext(id::text || floor(extract(epoch from now()) / 7200)::text)
+		        LIMIT ?
+		    ) explored
 		    UNION
 		    SELECT id FROM (
 		        SELECT id,
@@ -133,6 +145,10 @@ const probeSetQuery = `
 		      SELECT 1 FROM configs q
 		      WHERE q.key = 'cf_exhausted_ids'
 		        AND strpos(',' || q.value || ',', ',' || n.cf_account_id::text || ',') > 0
+		      -- The published list is only valid for its UTC day (cfquota.DayKey):
+		      -- after the midnight reset a stale list must not keep filtering.
+		      AND EXISTS (SELECT 1 FROM configs d WHERE d.key = 'cf_exhausted_day'
+		        AND d.value = to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD'))
 		  ))
 		  AND (
 		       -- One rule for dead nodes, in dead_due. A second "fewer than

@@ -32,6 +32,10 @@ func (h *SourceHandler) Create(c *gin.Context) {
 		response.BadRequest(c, "invalid request body")
 		return
 	}
+	if !req.Type.Valid() || req.Content == "" {
+		response.BadRequest(c, "invalid source type or empty content")
+		return
+	}
 	identifier := ""
 	if req.Identifier != nil {
 		identifier = *req.Identifier
@@ -51,9 +55,15 @@ func (h *SourceHandler) Create(c *gin.Context) {
 	// 不能永远报 0（P1-G）。
 	alive := 0
 	if existed {
-		if counts, err := h.svc.AliveNodeCounts(c.Request.Context(), []openapi_types.UUID{src.ID}); err == nil {
-			alive = counts[src.ID]
+		// A failed count must not masquerade as "no alive nodes" (reaudit
+		// RA-10): the detail would contradict the list endpoint, which
+		// already fails the request on the same error.
+		counts, err := h.svc.AliveNodeCounts(c.Request.Context(), []openapi_types.UUID{src.ID})
+		if err != nil {
+			response.InternalError(c, "failed to query alive counts")
+			return
 		}
+		alive = counts[src.ID]
 	}
 	detail := sourceToDetail(src, ptr(alive))
 	if existed {
@@ -182,7 +192,11 @@ func (h *SourceHandler) Update(c *gin.Context, id openapi_types.UUID) {
 	}
 	src, err := h.svc.Update(c.Request.Context(), id, req.Identifier, req.Info, req.Content, req.Priority)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, sourcePkg.ErrEmptyContent) {
+			response.BadRequest(c, "source content must not be empty")
+		} else if errors.Is(err, sourcePkg.ErrContentConflict) {
+			response.Conflict(c, "source content duplicates another source")
+		} else if errors.Is(err, gorm.ErrRecordNotFound) {
 			response.NotFound(c, "source not found")
 		} else {
 			response.InternalError(c, "failed to update source")
@@ -227,12 +241,20 @@ func (h *SourceHandler) Delete(c *gin.Context, id openapi_types.UUID) {
 
 // IgnoreDead handles POST /api/v1/sources/{id}/ignore-dead.
 func (h *SourceHandler) IgnoreDead(c *gin.Context, id openapi_types.UUID) {
-	var req api.SourceIgnoreDeadRequest
+	// Bind through a map: the generated request type's non-pointer bool
+	// cannot distinguish "field absent" from false, and an empty body
+	// used to silently clear the ignore flag (S7).
+	var req map[string]any
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "invalid request body")
 		return
 	}
-	src, err := h.svc.SetIgnoreDead(c.Request.Context(), id, req.IgnoreDead)
+	ignoreDead, ok := req["ignore_dead"].(bool)
+	if !ok {
+		response.BadRequest(c, "ignore_dead must be present and boolean")
+		return
+	}
+	src, err := h.svc.SetIgnoreDead(c.Request.Context(), id, ignoreDead)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			response.NotFound(c, "source not found")

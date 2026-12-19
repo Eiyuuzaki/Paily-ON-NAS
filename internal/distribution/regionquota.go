@@ -120,7 +120,15 @@ func betterTie(a, b *cache.NodeCacheEntry) bool {
 	if a.SpeedKbps != b.SpeedKbps {
 		return a.SpeedKbps > b.SpeedKbps
 	}
-	if a.EffLatencyMs != b.EffLatencyMs {
+	// EffLatencyMs <= 0 means unknown (latest direct check failed or no
+	// direct history): it must rank after every measured latency, not as
+	// 0 ms ahead of them (cross-review P2-6).
+	aKnown := a.EffLatencyMs > 0
+	bKnown := b.EffLatencyMs > 0
+	if aKnown != bKnown {
+		return aKnown
+	}
+	if aKnown && a.EffLatencyMs != b.EffLatencyMs {
 		return a.EffLatencyMs < b.EffLatencyMs
 	}
 	if a.Server != b.Server {
@@ -163,11 +171,11 @@ func rankDisplay(xs []*cache.NodeCacheEntry) {
 // the fallback bar is NOT served — the keep-one floor pass must run for it, or
 // the floor cuts its sub-floor entries with no keep-one and the region ships
 // nothing although a usable exit exists.
-func regionAlreadyServed(skipOther []*cache.NodeCacheEntry, selfSignedFallback string) bool {
+func regionAlreadyServed(sel *selectionConfig, skipOther []*cache.NodeCacheEntry, selfSignedFallback string) bool {
 	if len(skipOther) == 0 || selfSignedFallback == "none" {
 		return false
 	}
-	floor := currentOtherMinScore()
+	floor := sel.OtherMinScore
 	if floor <= 0 {
 		return true
 	}
@@ -196,12 +204,24 @@ func capPerEgressLimit(entries []*cache.NodeCacheEntry, limit int) []*cache.Node
 	for _, k := range order {
 		rankPick(groups[k])
 	}
+	// Rounds beyond the longest group append nothing; bound the loop by
+	// the data, not by a config value that may be huge (audit 3-8).
+	roundLimit := limit
+	maxGroupLen := 0
+	for _, k := range order {
+		if len(groups[k]) > maxGroupLen {
+			maxGroupLen = len(groups[k])
+		}
+	}
+	if maxGroupLen < roundLimit {
+		roundLimit = maxGroupLen
+	}
 	// Round-robin the ranked groups instead of concatenating them (round 3
 	// finding 分发 N3): the caller truncates the combined list to the region
 	// quota, and a group sorted late used to lose every entry — including its
 	// region-best — while earlier groups spent the whole budget.
 	out := make([]*cache.NodeCacheEntry, 0, len(entries))
-	for round := 0; round < limit; round++ {
+	for round := 0; round < roundLimit; round++ {
 		for _, k := range order {
 			g := groups[k]
 			if round < len(g) {
@@ -225,13 +245,22 @@ type regionBlock struct {
 // selfSignedFallback ("short"=fill to otherMax, "empty"=only when region empty,
 // "none"=never). Plaintext is dropped unless allowPlaintext. Paid/highest
 // self-signed counts as secure when allowPaidSelfSigned.
-func SelectRegionQuota(candidates []*cache.NodeCacheEntry, cfPerWorker, otherMax, pathMax int, allowPaidSelfSigned, allowPlaintext bool, selfSignedFallback string) []SelectedNode {
+//
+// preset implements the API's selection presets (audit 3-1): "other" excludes
+// the common regions entirely; "common" orders common-region blocks first so
+// the total cap keeps them; "all" (and unknown values) keeps quality order.
+// sel is the request's single selection-config generation (audit 3-2).
+func SelectRegionQuota(candidates []*cache.NodeCacheEntry, sel *selectionConfig, preset string, cfPerWorker, otherMax, pathMax int, allowPaidSelfSigned, allowPlaintext bool, selfSignedFallback string) []SelectedNode {
+	common := commonRegionSet()
 	byRegion := make(map[string][]*cache.NodeCacheEntry, 32)
 	for _, e := range candidates {
 		if isPlaintext(e) && !allowPlaintext {
 			continue
 		}
 		if e.Region == "" || e.Region == "UN" {
+			continue
+		}
+		if preset == "other" && common[normaliseRegion(e.Region)] {
 			continue
 		}
 		byRegion[e.Region] = append(byRegion[e.Region], e)
@@ -262,14 +291,14 @@ func SelectRegionQuota(candidates []*cache.NodeCacheEntry, cfPerWorker, otherMax
 		// top. Bucket-scoped gating shipped exactly that on 2026-12-01: DE held 13
 		// entries (0.72-0.81) yet still got a 0.617 secure node, because its
 		// secure bucket happened to hold only that one entry and looked empty.
-		regionHasSurvivor := len(cf) > 0 || regionAlreadyServed(skipOther, selfSignedFallback)
-		secureOther = applyOtherScoreFloor(secureOther, !regionHasSurvivor)
+		regionHasSurvivor := len(cf) > 0 || regionAlreadyServed(sel, skipOther, selfSignedFallback)
+		secureOther = applyOtherScoreFloor(sel, secureOther, !regionHasSurvivor)
 		// Same machine, second port: an airport publishing 443 + a spare 8443 is
 		// one exit, not two. Collapsing here keeps the subscriber from seeing
 		// duplicate regions and saves a client url-test probe per twin. Entries
 		// whose region differs are left alone — a multi-egress relay's four ports
 		// really are four countries.
-		secureOther = dedupeSameServer(secureOther)
+		secureOther = dedupeSameServer(sel, secureOther)
 		// Per-path cap for everything else too (2026-11-18). Measured on the live
 		// pool: 208 shipped entries covered only 43 distinct paths, 94% of them
 		// duplicated, because one host could fill a whole region's quota with
@@ -303,12 +332,12 @@ func SelectRegionQuota(candidates []*cache.NodeCacheEntry, cfPerWorker, otherMax
 			// already has a survivor (CF included) gets no weak self-signed padding:
 			// gating on the secure bucket alone let a region with healthy CF
 			// entries and no secure ones still ship sub-floor skip-cert nodes.
-			skipOther = applyOtherScoreFloor(skipOther, !regionHasSurvivor)
+			skipOther = applyOtherScoreFloor(sel, skipOther, !regionHasSurvivor)
 			// The self-signed bucket needs the same (server, region) collapse as
 			// the secure one: nearly all airport twins carry skip-cert-verify,
 			// so without this the 443/8443 duplicate survived every filter
 			// (2026-12-01: 14.225.71.128 shipped twice).
-			skipOther = dedupeSameServer(skipOther)
+			skipOther = dedupeSameServer(sel, skipOther)
 			skipOther = capPerEgressLimit(skipOther, pathMax)
 			n := topup
 			if len(skipOther) < n {
@@ -328,6 +357,13 @@ func SelectRegionQuota(candidates []*cache.NodeCacheEntry, cfPerWorker, otherMax
 	}
 
 	sort.SliceStable(blocks, func(i, j int) bool {
+		if preset == "common" {
+			iCommon := common[normaliseRegion(blocks[i].region)]
+			jCommon := common[normaliseRegion(blocks[j].region)]
+			if iCommon != jCommon {
+				return iCommon
+			}
+		}
 		if blocks[i].sum != blocks[j].sum {
 			return blocks[i].sum > blocks[j].sum
 		}

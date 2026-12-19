@@ -58,12 +58,14 @@ func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, 
 	windowDur := time.Duration(limits["node_dead_window_days"]) * 24 * time.Hour
 	windowStart := time.Now().Add(-windowDur)
 
-	// Collect all node IDs mapped to this source.
-	var mappings []model.NodeSource
-	if err := db.WithContext(ctx).Where("source_id = ?", sourceID).Find(&mappings).Error; err != nil {
+	// Collect all node IDs mapped to this source (ids only: the mapping
+	// rows themselves are never read here).
+	var nodeIDs []uuid.UUID
+	if err := db.WithContext(ctx).Model(&model.NodeSource{}).
+		Where("source_id = ?", sourceID).Pluck("node_id", &nodeIDs).Error; err != nil {
 		return false, err
 	}
-	if len(mappings) == 0 {
+	if len(nodeIDs) == 0 {
 		// No nodes mapped yet; use Path B via pure time check.
 		threshold := time.Now().Add(-windowDur)
 		if src.CreatedAt.Before(threshold) || src.CreatedAt.Equal(threshold) {
@@ -72,10 +74,6 @@ func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, 
 		return false, nil
 	}
 
-	nodeIDs := make([]uuid.UUID, len(mappings))
-	for i, m := range mappings {
-		nodeIDs[i] = m.NodeID
-	}
 	const batchSize = 10000
 
 	// Find the oldest check made since this source existed (to verify window

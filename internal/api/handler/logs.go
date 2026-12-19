@@ -40,7 +40,7 @@ func (h *LogHandler) FetchList(c *gin.Context, params api.LogFetchListParams) {
 
 	entries := make([]api.FetchLogEntry, len(rows))
 	for i, r := range rows {
-		id := int(r.ID)
+		id := int64(r.ID)
 		count := r.NodeCount
 		sid := openapi_types.UUID(r.SourceID)
 		entries[i] = api.FetchLogEntry{
@@ -81,7 +81,7 @@ func (h *LogHandler) CheckList(c *gin.Context, params api.LogCheckListParams) {
 
 	entries := make([]api.CheckLogEntry, len(rows))
 	for i, r := range rows {
-		id := int(r.ID)
+		id := int64(r.ID)
 		nid := openapi_types.UUID(r.NodeID)
 		entries[i] = api.CheckLogEntry{
 			Id:        &id,

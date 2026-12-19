@@ -210,7 +210,7 @@ components:
           checked_at,
         ]
       properties:
-        id: { type: integer }
+        id: { type: integer, format: int64 }
         avg_latency_ms: { type: integer }
         jitter_ms: { type: integer }
         speed_kbps: { type: integer }
@@ -225,7 +225,7 @@ components:
       type: object
       required: [id, latency_ms, checked_at]
       properties:
-        id: { type: integer }
+        id: { type: integer, format: int64 }
         latency_ms: { type: integer }
         checked_at: { type: string, format: date-time }
         checker_tag: { type: string }
@@ -462,7 +462,7 @@ components:
     FetchLogEntry:
       type: object
       properties:
-        id: { type: integer }
+        id: { type: integer, format: int64 }
         source_id: { type: string, format: uuid }
         success: { type: boolean }
         node_count: { type: integer }
@@ -471,7 +471,7 @@ components:
     CheckLogEntry:
       type: object
       properties:
-        id: { type: integer }
+        id: { type: integer, format: int64 }
         node_id: { type: string, format: uuid }
         latency_ms: { type: integer }
         checked_at: { type: string, format: date-time }
@@ -1037,8 +1037,8 @@ paths:
             description: "Fuzzy match",
           }
         - { name: source_id, in: query, schema: { type: string, format: uuid } }
-        - { name: min_score, in: query, schema: { type: number } }
-        - { name: max_score, in: query, schema: { type: number } }
+        - { name: min_score, in: query, schema: { type: number, format: double } }
+        - { name: max_score, in: query, schema: { type: number, format: double } }
         - {
             name: has_streaming,
             in: query,
@@ -1519,6 +1519,12 @@ paths:
             in: query,
             schema: { type: string },
             description: "Filter by checker tag",
+          }
+        - {
+            name: region,
+            in: query,
+            schema: { type: string, pattern: "^[A-Za-z]{2}$" },
+            description: "Restrict exits to one two-letter region code (case-insensitive); takes precedence over preset region filtering",
           }
       responses:
         "200":

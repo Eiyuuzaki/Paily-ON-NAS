@@ -3,8 +3,12 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"sync/atomic"
+
+	"github.com/rs/zerolog/log"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
@@ -14,6 +18,11 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
+
+// errPreviewExpr marks a runtime expression failure (as opposed to a data
+// load failure): the former is the caller's 400, the latter a 500 whose
+// underlying text must not leak (audit 6-15 / reaudit RA-14).
+var errPreviewExpr = errors.New("filter expression error")
 
 // FilterHandler implements the filter preview endpoint.
 type FilterHandler struct {
@@ -54,6 +63,10 @@ func (h *FilterHandler) Preview(c *gin.Context) {
 	case api.FilterPreviewRequestTargetNode:
 		nodes, err := previewNodes(c.Request.Context(), h.db, req.Expr, maxPreview)
 		if err != nil {
+			if errors.Is(err, errPreviewExpr) {
+				response.BadRequest(c, err.Error())
+				return
+			}
 			// A load failure is a server-side fault, not a bad expression: do
 			// not echo the underlying error text (P1-G).
 			response.InternalError(c, "failed to load filter preview data")
@@ -77,6 +90,10 @@ func (h *FilterHandler) Preview(c *gin.Context) {
 	case api.FilterPreviewRequestTargetSource:
 		sources, err := previewSources(c.Request.Context(), h.db, req.Expr, maxPreview)
 		if err != nil {
+			if errors.Is(err, errPreviewExpr) {
+				response.BadRequest(c, err.Error())
+				return
+			}
 			response.InternalError(c, "failed to load filter preview data")
 			return
 		}
@@ -104,7 +121,7 @@ func previewNodes(ctx context.Context, db *gorm.DB, expression string, max int) 
 
 	// Preload streaming (latest deep check) for each node.
 	//
-	// 用 GROUP BY MAX(id) + JOIN，而不是
+	// 用 GROUP BY 聚合 + JOIN，而不是
 	//   WHERE checked_at = (SELECT MAX(...) ...)
 	// 后者是相关子查询，会对每一行重算一次最大值：node_initial_checks
 	// 有 65 万行时实测要 5.9 秒。改成按 id 聚合后能走主键索引 + 并行扫描，
@@ -119,7 +136,7 @@ func previewNodes(ctx context.Context, db *gorm.DB, expression string, max int) 
 		if err := db.WithContext(ctx).Model(&model.NodeDeepCheck{}).
 			Select("dc.node_id, dc.streaming_result").
 			Joins(`INNER JOIN (
-				SELECT node_id, MAX(id) AS mid
+				SELECT node_id, (ARRAY_AGG(id ORDER BY checked_at DESC, id DESC))[1] AS mid
 				FROM node_deep_checks
 				GROUP BY node_id
 			) t ON dc.id = t.mid`).
@@ -151,7 +168,7 @@ func previewNodes(ctx context.Context, db *gorm.DB, expression string, max int) 
 	}
 
 	// Preload latest initial-check latency per node (for the Latency filter field).
-	// 同上，换成 GROUP BY MAX(id)，这是最大的热点表（65 万行）。
+	// 同上，换成 GROUP BY 聚合，这是最大的热点表（65 万行）。「最新」统一为 checked_at DESC, id DESC，与节点列表/详情口径一致（审计 7-6）。
 	latencyMap := make(map[string]int)
 	if len(nodes) > 0 {
 		type latRow struct {
@@ -162,7 +179,7 @@ func previewNodes(ctx context.Context, db *gorm.DB, expression string, max int) 
 		if err := db.WithContext(ctx).Model(&model.NodeInitialCheck{}).
 			Select("ic.node_id, ic.latency_ms").
 			Joins(`INNER JOIN (
-				SELECT node_id, MAX(id) AS mid
+				SELECT node_id, (ARRAY_AGG(id ORDER BY checked_at DESC, id DESC))[1] AS mid
 				FROM node_initial_checks
 				GROUP BY node_id
 			) t ON ic.id = t.mid`).
@@ -201,7 +218,7 @@ func previewNodes(ctx context.Context, db *gorm.DB, expression string, max int) 
 		}
 		ok, err := filter.EvalBool(expression, env)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %v", errPreviewExpr, err)
 		}
 		if ok {
 			result = append(result, n)
@@ -232,7 +249,7 @@ func previewSources(ctx context.Context, db *gorm.DB, expression string, max int
 		}
 		ok, err := filter.EvalBool(expression, env)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %v", errPreviewExpr, err)
 		}
 		if ok {
 			result = append(result, s)
@@ -241,6 +258,10 @@ func previewSources(ctx context.Context, db *gorm.DB, expression string, max int
 	return result, nil
 }
 
+// streamingDecodeFailures counts malformed streaming_result rows so a
+// corrupt row is distinguishable from "no result" in the logs (audit 6-8).
+var streamingDecodeFailures atomic.Int64
+
 // decodeStreamingMap decodes a JSON streaming result string.
 func decodeStreamingMap(raw string) map[string]bool {
 	if raw == "" {
@@ -248,6 +269,8 @@ func decodeStreamingMap(raw string) map[string]bool {
 	}
 	var m map[string]bool
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		log.Warn().Err(err).Int64("total", streamingDecodeFailures.Add(1)).
+			Msg("filter preview: invalid streaming result JSON")
 		return nil
 	}
 	return m

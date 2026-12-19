@@ -44,8 +44,8 @@ type NodeListFilter struct {
 	Protocol     *string // comma-separated → IN query
 	Server       *string // LIKE fuzzy match
 	SourceID     *uuid.UUID
-	MinScore     *float32
-	MaxScore     *float32
+	MinScore     *float64
+	MaxScore     *float64
 	HasStreaming []string // AND-filter: all named services must be true in latest deep check
 	CheckerTag   *string  // filter to nodes alive in this tag's latest run
 	SortBy       string   // "region" | "score" | "" (default: created_at desc)
@@ -78,10 +78,10 @@ func (s *Service) List(ctx context.Context, f NodeListFilter) ([]model.Node, int
 			Where("node_sources.source_id = ?", *f.SourceID)
 	}
 	if f.MinScore != nil {
-		q = q.Where("score >= ?", float64(*f.MinScore))
+		q = q.Where("score >= ?", *f.MinScore)
 	}
 	if f.MaxScore != nil {
-		q = q.Where("score <= ?", float64(*f.MaxScore))
+		q = q.Where("score <= ?", *f.MaxScore)
 	}
 	if len(f.HasStreaming) > 0 {
 		ids, err := streamingNodeIDs(ctx, s.db, f.HasStreaming)
@@ -161,7 +161,7 @@ func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
 		if err := tx.Where("id = ?", id).First(&model.Node{}).Error; err != nil {
 			return err
 		}
-		for _, m := range []any{&model.NodeSource{}, &model.NodeInitialCheck{}, &model.NodeDeepCheck{}, &model.NodeTagScore{}} {
+		for _, m := range []any{&model.NodeSource{}, &model.NodeInitialCheck{}, &model.NodeDeepCheck{}, &model.NodeTagScore{}, &model.UrgentCheck{}, &model.NodeTimeHealth{}} {
 			if err := tx.Delete(m, "node_id = ?", id).Error; err != nil {
 				return err
 			}

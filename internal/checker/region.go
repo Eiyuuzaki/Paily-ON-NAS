@@ -15,6 +15,7 @@ package checker
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/entryip"
@@ -23,37 +24,65 @@ import (
 )
 
 type regionProbeRow struct {
-	ID        uuid.UUID
+	ID        uuid.UUID `gorm:"column:id"`
+	RawServer string    `gorm:"column:raw_server"`
+	SNI       string    `gorm:"column:sni"`
+	Port      int       `gorm:"column:port"`
+	Protocol  string    `gorm:"column:protocol"`
+}
+
+// regionBackendKey identifies the backend behind an entry address. Nodes that
+// share an IP can still reach different backends through SNI, port or protocol.
+type regionBackendKey struct {
 	RawServer string
+	SNI       string
+	Port      int
+	Protocol  string
 }
 
 type regionObservation struct {
 	region, source string
+	checkedAt      time.Time
 }
 
 type pathRegion struct {
 	region, source string
+	checkedAt      time.Time
 	conflict       bool
 }
 
-// groupedRegions carries one verdict per raw server plus every node's own
-// observation. A conflicted group (observations disagree on the region) still
+// groupedRegions carries one verdict per backend identity plus every node's own
+// observation. A conflicted backend (observations disagree on the region) still
 // writes each measured node's own verdict individually — what it skips is only
-// the sibling propagation, which has no honest value to spread.
+// sibling propagation, which has no honest value to spread.
 type groupedRegions struct {
-	byServer map[string]pathRegion
-	measured map[uuid.UUID]regionObservation
+	byBackend map[regionBackendKey]pathRegion
+	measured  map[uuid.UUID]regionObservation
 }
 
-func groupRegionObservations(probes []regionProbeRow, regions, sources map[uuid.UUID]string) groupedRegions {
+// normalizeSNI canonicalizes a TLS server name for backend identity: DNS
+// names are case-insensitive and feeds pad them inconsistently, so the raw
+// string must not split one backend into two keys.
+func normalizeSNI(sni string) string {
+	return strings.ToLower(strings.TrimSpace(sni))
+}
+
+func groupRegionObservations(
+	probes []regionProbeRow,
+	regions, sources map[uuid.UUID]string,
+	checkedAt map[uuid.UUID]time.Time,
+) groupedRegions {
 	out := groupedRegions{
-		byServer: make(map[string]pathRegion, len(probes)),
-		measured: make(map[uuid.UUID]regionObservation, len(probes)),
+		byBackend: make(map[regionBackendKey]pathRegion, len(probes)),
+		measured:  make(map[uuid.UUID]regionObservation, len(probes)),
 	}
+
 	type candidate struct {
 		region, source string
+		checkedAt      time.Time
 	}
-	byServerCands := make(map[string][]candidate, len(probes))
+
+	byBackendCands := make(map[regionBackendKey][]candidate, len(probes))
 	for _, p := range probes {
 		region := regions[p.ID]
 		if p.RawServer == "" || region == "" {
@@ -63,10 +92,28 @@ func groupRegionObservations(probes []regionProbeRow, regions, sources map[uuid.
 		if source == "" {
 			source = "unknown"
 		}
-		out.measured[p.ID] = regionObservation{region: region, source: source}
-		byServerCands[p.RawServer] = append(byServerCands[p.RawServer], candidate{region: region, source: source})
+		when := checkedAt[p.ID]
+		observation := regionObservation{
+			region:    region,
+			source:    source,
+			checkedAt: when,
+		}
+		out.measured[p.ID] = observation
+
+		key := regionBackendKey{
+			RawServer: p.RawServer,
+			SNI:       normalizeSNI(p.SNI),
+			Port:      p.Port,
+			Protocol:  p.Protocol,
+		}
+		byBackendCands[key] = append(byBackendCands[key], candidate{
+			region:    region,
+			source:    source,
+			checkedAt: when,
+		})
 	}
-	for server, cands := range byServerCands {
+
+	for backend, cands := range byBackendCands {
 		// The verdict is the strongest-rank observation. The same region from a
 		// weaker source is agreement, not conflict — the verdict keeps the
 		// strongest evidence's source label (round 2 finding N1).
@@ -80,12 +127,23 @@ func groupRegionObservations(probes []regionProbeRow, regions, sources map[uuid.
 				}
 				continue
 			}
-			if regionSourceRank(c.source) > regionSourceRank(winner.source) {
-				winner.source = c.source
+
+			winnerRank := regionSourceRank(winner.source)
+			candidateRank := regionSourceRank(c.source)
+			if candidateRank > winnerRank ||
+				(candidateRank == winnerRank && c.checkedAt.After(winner.checkedAt)) {
+				winner = c
 			}
 		}
-		out.byServer[server] = pathRegion{region: winner.region, source: winner.source, conflict: conflict}
+
+		out.byBackend[backend] = pathRegion{
+			region:    winner.region,
+			source:    winner.source,
+			checkedAt: winner.checkedAt,
+			conflict:  conflict,
+		}
 	}
+
 	return out
 }
 
@@ -97,8 +155,8 @@ func groupRegionObservations(probes []regionProbeRow, regions, sources map[uuid.
 // every database regardless of colo). Verified 2026-11-26: node 1.162.164.53
 // answered cf-ray …-TPE while native_egress had labelled it CA. entry_colo is
 // only ever produced for CF- prefixed nodes, so nothing else is affected.
-// legacy_egress resolves a country by script without keeping the IP; inbound_mmdb
-// describes the entry and is the weakest claim of all.
+// legacy_egress resolves a country by script without keeping the IP;
+// inbound_mmdb describes the entry and is the weakest claim of all.
 func regionSourceRank(source string) int {
 	switch source {
 	case "entry_colo":
@@ -114,40 +172,80 @@ func regionSourceRank(source string) int {
 
 // shouldReplaceRegion reports whether next may overwrite current. Evidence of
 // equal or stronger rank always wins, so a node keeps improving; weaker evidence
-// is refused. On 2026-11-22 one legacy_egress round (no egress IP) replaced three
-// native_egress rounds and relabelled a Hong Kong exit as US.
+// is refused. On 2026-11-22 one legacy_egress round (no egress IP) replaced
+// three native_egress rounds and relabelled a Hong Kong exit as US.
 func shouldReplaceRegion(current, next string) bool {
 	return regionSourceRank(next) >= regionSourceRank(current)
 }
 
+type regionState struct {
+	source    string
+	checkedAt *time.Time
+}
+
+func regionStateRank(state regionState, sni string) int {
+	rank := regionSourceRank(state.source)
+	// This entry_colo value predates the Worker SNI gate and is stale
+	// bookkeeping when the node does not name one of our Workers.
+	if state.source == "entry_colo" && !naming.IsCFWorkerHost(sni) {
+		return 0
+	}
+	return rank
+}
+
+// shouldWriteRegion applies the rank and freshness rules shared by measured
+// nodes and propagated siblings. Equal-rank evidence may replace only when it
+// is at least as recent as the stored measurement.
+func shouldWriteRegion(current regionState, nextSource, sni string, nextAt time.Time) bool {
+	currentRank := regionStateRank(current, sni)
+	nextRank := regionSourceRank(nextSource)
+	if currentRank > nextRank {
+		return false
+	}
+	if currentRank == nextRank &&
+		current.checkedAt != nil &&
+		nextAt.Before(*current.checkedAt) {
+		return false
+	}
+	return true
+}
+
 // applyRegionUpdates writes the measured exit region for probed nodes and
-// propagates it to every alive sibling on the same server. All nodes on one
-// server dial the same entry IP and the same Worker, so their exit behavior
-// is identical — but under representative probing only ~2 nodes per server
-// are measured per round, and without propagation the other siblings keep a
-// stale region for days (2026-11-15: subscription showed US for nodes whose
-// daytime exit was HK, because their last probe was a night round).
+// propagates it to siblings with the same backend identity: raw server, SNI,
+// port and protocol. Nodes sharing only an entry address may reach different
+// backends and must not inherit each other's exit region.
+//
+// Representative probing measures only a subset of nodes per round. Propagation
+// keeps equivalent backend nodes current, while the rank and measurement-time
+// checks prevent weaker or late results from replacing stronger, newer evidence.
 // overrideCFRegionFromEntryColo replaces the region of self-built Cloudflare
 // nodes with the country of the edge colo their entry IP actually lands on.
-func (h *Handler) overrideCFRegionFromEntryColo(ctx context.Context, ids []uuid.UUID, regionUpdates, regionSources map[uuid.UUID]string) error {
+func (h *Handler) overrideCFRegionFromEntryColo(
+	ctx context.Context,
+	ids []uuid.UUID,
+	regionUpdates, regionSources map[uuid.UUID]string,
+) error {
 	if len(ids) == 0 {
 		return nil
 	}
+
 	type row struct {
 		ID   uuid.UUID
 		SNI  string
 		Colo string
 	}
+
 	var rows []row
 	if err := h.db.WithContext(ctx).Raw(`
 SELECT n.id,
-       coalesce(nullif(n.raw::jsonb->>'servername',''), nullif(n.raw::jsonb->>'sni',''), '') AS sni,
+       coalesce(nullif(paily_safe_jsonb(n.raw)->>'servername',''), nullif(paily_safe_jsonb(n.raw)->>'sni',''), '') AS sni,
        coalesce(e.colo,'') AS colo
 FROM nodes n
-LEFT JOIN entry_ips e ON e.ip = COALESCE(n.raw::jsonb->>'server', n.server)
+LEFT JOIN entry_ips e ON e.ip = COALESCE(paily_safe_jsonb(n.raw)->>'server', n.server)
 WHERE n.id IN ?`, ids).Scan(&rows).Error; err != nil {
 		return err
 	}
+
 	for _, r := range rows {
 		// Gate on the SNI naming a Cloudflare-hosted Worker, not on the node's
 		// name prefix.
@@ -163,8 +261,8 @@ WHERE n.id IN ?`, ids).Scan(&rows).Error; err != nil {
 		// It does NOT hold for a node whose SNI is an ordinary domain that merely
 		// transits Cloudflare. Measured 2026-12-05: Altare-SG-NRT-XHTTP dials
 		// 43.206.13.49 (AWS Tokyo, a preferred-entry IP swapped in for throughput)
-		// and lands on colo NRT, so it was labelled JP — while its real egress was
-		// 172.241.7.161 with cf-ray colo SIN. The old name-prefix test let it
+		// and lands on colo NRT, so it was labelled JP — while its real egress
+		// was 172.241.7.161 with cf-ray colo SIN. The old name-prefix test let it
 		// through because a sibling on the same server, CF-TG3-NRT-07, has a CF-
 		// name.
 		if r.Colo == "" || !naming.IsCFWorkerHost(r.SNI) {
@@ -177,12 +275,13 @@ WHERE n.id IN ?`, ids).Scan(&rows).Error; err != nil {
 		regionUpdates[r.ID] = region
 		regionSources[r.ID] = "entry_colo"
 	}
+
 	return nil
 }
 
 // shouldPropagateToSiblings reports whether a region observation may be written
-// to one node sharing the raw dial target, given whether that node itself dials
-// a Cloudflare-hosted Worker.
+// to one node sharing the backend identity, given whether that node itself
+// dials a Cloudflare-hosted Worker.
 //
 // entry_colo is the one source that must not be inherited freely. It is measured
 // where a Cloudflare Worker terminated the request, and only there does the edge
@@ -200,46 +299,63 @@ func shouldPropagateToSiblings(source string, siblingDialsWorker bool) bool {
 }
 
 // siblingSNI is one unarchived node on a shared raw dial target, with the
-// hostname it presents in the TLS handshake and the evidence label its region
-// currently carries.
+// hostname it presents in the TLS handshake and the evidence label and
+// measurement time its region currently carries.
 type siblingSNI struct {
-	ID           uuid.UUID `gorm:"column:id"`
-	SNI          string    `gorm:"column:sni"`
-	RegionSource string    `gorm:"column:region_source"`
+	ID              uuid.UUID  `gorm:"column:id"`
+	SNI             string     `gorm:"column:sni"`
+	Port            int        `gorm:"column:port"`
+	Protocol        string     `gorm:"column:protocol"`
+	RegionSource    string     `gorm:"column:region_source"`
+	RegionCheckedAt *time.Time `gorm:"column:region_checked_at"`
 }
 
-// siblingsForWrite keeps the siblings that may receive a region write of the
-// given source. Two gates apply per sibling:
+// siblingsForWrite keeps siblings that match the complete backend identity and
+// may receive a region write of the given source. Three gates apply per
+// sibling:
 //
-//   - shouldPropagateToSiblings: entry_colo only reaches siblings that
-//     themselves dial a Worker of ours, and
-//   - the evidence rank of what the sibling already holds. A stored entry_colo
-//     on a sibling whose SNI names none of our Workers predates the tightened
-//     gate and ranks zero, so a native measurement can correct it (round 3
-//     finding C1') instead of the stale label blocking every correction until
-//     the sibling is measured itself.
+//   - the SNI, port and protocol must match the measured backend,
+//   - shouldPropagateToSiblings keeps entry_colo behind the Worker SNI gate,
+//   - the stored evidence rank and measurement time must allow the write.
+//
+// A stored entry_colo on a sibling whose SNI names none of our Workers predates
+// the tightened gate and ranks zero, so a native measurement can correct it
+// (round 3 finding C1') instead of the stale label blocking every correction.
 //
 // Both predicates live in Go on purpose: restating the Worker test in SQL
 // would let it drift from naming.IsCFWorkerHost.
-func siblingsForWrite(source string, rows []siblingSNI) []uuid.UUID {
-	writeRank := regionSourceRank(source)
+func siblingsForWrite(
+	source string,
+	target regionBackendKey,
+	winnerCheckedAt time.Time,
+	rows []siblingSNI,
+) []uuid.UUID {
 	keep := make([]uuid.UUID, 0, len(rows))
 	for _, r := range rows {
+		if normalizeSNI(r.SNI) != target.SNI ||
+			r.Port != target.Port ||
+			r.Protocol != target.Protocol {
+			continue
+		}
 		if !shouldPropagateToSiblings(source, naming.IsCFWorkerHost(r.SNI)) {
 			continue
 		}
-		rank := regionSourceRank(r.RegionSource)
-		if r.RegionSource == "entry_colo" && !naming.IsCFWorkerHost(r.SNI) {
-			rank = 0
+
+		current := regionState{
+			source:    r.RegionSource,
+			checkedAt: r.RegionCheckedAt,
 		}
-		if rank <= writeRank {
-			keep = append(keep, r.ID)
+		if !shouldWriteRegion(current, source, r.SNI, winnerCheckedAt) {
+			continue
 		}
+		keep = append(keep, r.ID)
 	}
 	return keep
 }
 
-// siblingSNIs lists every unarchived node dialling rawServer with its SNI.
+// siblingSNIs lists every unarchived node dialling rawServer with its backend
+// identity and the evidence label and measurement time its region currently
+// carries.
 //
 // No alive guard, for the same reason as the UPDATE that consumes the list:
 // this runs after the alive decision, and gating again would only drop the
@@ -249,154 +365,222 @@ func siblingsForWrite(source string, rows []siblingSNI) []uuid.UUID {
 func (h *Handler) siblingSNIs(ctx context.Context, rawServer string) ([]siblingSNI, error) {
 	var rows []siblingSNI
 	err := h.db.WithContext(ctx).Model(&model.Node{}).
-		Select(`id, COALESCE(NULLIF(raw::jsonb->>'servername',''), NULLIF(raw::jsonb->>'sni',''), '') AS sni,
-		        COALESCE(region_source, '') AS region_source`).
-		Where("archived_at IS NULL AND COALESCE(raw::jsonb->>'server', server) = ?", rawServer).
+		Select(`id,
+		        COALESCE(NULLIF(paily_safe_jsonb(raw)->>'servername',''), NULLIF(paily_safe_jsonb(raw)->>'sni',''), '') AS sni,
+		        port,
+		        protocol,
+		        COALESCE(region_source, '') AS region_source,
+		        region_checked_at`).
+		Where("archived_at IS NULL AND COALESCE(paily_safe_jsonb(raw)->>'server', server) = ?", rawServer).
 		Scan(&rows).Error
 	return rows, err
 }
 
-// loadCurrentRegionSources reads the region_source already stored for each node,
-// so applyRegionUpdates can refuse evidence weaker than what it already holds.
-func (h *Handler) loadCurrentRegionSources(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]string, error) {
-	out := make(map[uuid.UUID]string, len(ids))
+func (h *Handler) loadCurrentRegionState(
+	ctx context.Context,
+	ids []uuid.UUID,
+) (map[uuid.UUID]regionState, error) {
+	out := make(map[uuid.UUID]regionState, len(ids))
+
 	type row struct {
-		ID     uuid.UUID
-		Source string
+		ID        uuid.UUID  `gorm:"column:id"`
+		Source    string     `gorm:"column:source"`
+		CheckedAt *time.Time `gorm:"column:checked_at"`
 	}
+
 	var rows []row
 	if err := h.db.WithContext(ctx).Model(&model.Node{}).
-		Select("id, region_source AS source").
+		Select("id, region_source AS source, region_checked_at AS checked_at").
 		Where("id IN ?", ids).Scan(&rows).Error; err != nil {
 		return nil, err
 	}
+
 	for _, r := range rows {
-		out[r.ID] = r.Source
+		out[r.ID] = regionState{
+			source:    r.Source,
+			checkedAt: r.CheckedAt,
+		}
 	}
 	return out, nil
 }
 
-func (h *Handler) applyRegionUpdates(ctx context.Context, regionUpdates map[uuid.UUID]string, regionSources map[uuid.UUID]string) error {
+func (h *Handler) applyRegionUpdates(
+	ctx context.Context,
+	regionUpdates map[uuid.UUID]string,
+	regionSources map[uuid.UUID]string,
+	checkedAt map[uuid.UUID]time.Time,
+	defaultTime time.Time,
+) error {
 	if len(regionUpdates) == 0 {
 		return nil
 	}
+
 	ids := make([]uuid.UUID, 0, len(regionUpdates))
 	for id := range regionUpdates {
 		ids = append(ids, id)
 	}
-	// The SNI rides along because evidence-strength corrections need it: an
-	// entry_colo label on a node whose SNI names none of our Workers predates
-	// the tightened gate and must not block a native correction.
-	var probes []struct {
-		ID        uuid.UUID
-		RawServer string
-		SNI       string
-	}
+
+	// The backend identity rides along because evidence-strength corrections
+	// need it: an entry_colo label on a node whose SNI names none of our Workers
+	// predates the tightened gate and must not block a native correction.
+	var probes []regionProbeRow
 	if err := h.db.WithContext(ctx).Model(&model.Node{}).
-		Select(`id, COALESCE(raw::jsonb->>'server', server) AS raw_server,
-		        coalesce(nullif(raw::jsonb->>'servername',''), nullif(raw::jsonb->>'sni',''), '') AS sni`).
+		Select(`id,
+		        COALESCE(paily_safe_jsonb(raw)->>'server', server) AS raw_server,
+		        COALESCE(NULLIF(paily_safe_jsonb(raw)->>'servername',''), NULLIF(paily_safe_jsonb(raw)->>'sni',''), '') AS sni,
+		        port,
+		        protocol`).
 		Where("id IN ?", ids).Scan(&probes).Error; err != nil {
 		return err
 	}
-	// Drop updates that would weaken the evidence already on the row. A stored
-	// entry_colo on a non-Worker SNI is stale bookkeeping from before the
-	// tightened gate (round 2 finding N4): its rank is zero, so a native
-	// measurement corrects it instead of being refused.
+
+	evidenceTimes := make(map[uuid.UUID]time.Time, len(regionUpdates))
+	for id := range regionUpdates {
+		when, ok := checkedAt[id]
+		if !ok || when.IsZero() {
+			when = defaultTime
+		}
+		evidenceTimes[id] = when
+	}
+
+	currentStates, err := h.loadCurrentRegionState(ctx, ids)
+	if err != nil {
+		return err
+	}
+
+	// Drop updates that would weaken the evidence already on the row. Equal
+	// rank is decided by measurement time, so a late result cannot replace a
+	// newer observation. A stored entry_colo on a non-Worker SNI is stale
+	// bookkeeping from before the tightened gate (round 2 finding N4): its rank
+	// is zero, so a native measurement corrects it instead of being refused.
 	sniByID := make(map[uuid.UUID]string, len(probes))
 	for _, p := range probes {
 		sniByID[p.ID] = p.SNI
 	}
-	currentSources, err := h.loadCurrentRegionSources(ctx, ids)
-	if err != nil {
-		return err
-	}
+
 	for id, next := range regionSources {
-		current, ok := currentSources[id]
+		current, ok := currentStates[id]
 		if !ok {
 			continue
 		}
-		currentRank := regionSourceRank(current)
-		if current == "entry_colo" && !naming.IsCFWorkerHost(sniByID[id]) {
-			currentRank = 0
-		}
-		if currentRank > regionSourceRank(next) {
+		if !shouldWriteRegion(current, next, sniByID[id], evidenceTimes[id]) {
 			delete(regionUpdates, id)
 			delete(regionSources, id)
+			delete(evidenceTimes, id)
 		}
 	}
-	grouped := groupRegionObservations(probesAsRows(probes), regionUpdates, regionSources)
+
+	grouped := groupRegionObservations(
+		probes,
+		regionUpdates,
+		regionSources,
+		evidenceTimes,
+	)
 
 	// 1. Every measured node gets its own verdict, conflicted groups included.
 	//    Skipping the write here is what kept revived nodes region-less (round 2
 	//    finding N1): the node's own observation outranks whatever the group
 	//    disagreed about.
-	for id := range grouped.measured {
+	for id, observation := range grouped.measured {
 		next, has := regionUpdates[id]
 		if !has {
-			continue // refused by the evidence-rank pre-filter above
+			continue
 		}
+
 		// The source label comes from the normalized observation ("unknown"
 		// when the round carried none), never from the raw map, so a conflicted
 		// group cannot write an empty region_source (round 3 finding C2').
-		source := grouped.measured[id].source
 		if err := h.db.WithContext(ctx).Exec(`
-			UPDATE nodes SET region = ?, region_source = ?, updated_at = NOW()
-			WHERE id = ? AND (region IS DISTINCT FROM ? OR region_source IS DISTINCT FROM ?)`,
-			next, source, id, next, source).Error; err != nil {
+			UPDATE nodes
+			SET region = ?, region_source = ?, region_checked_at = ?, updated_at = NOW()
+			WHERE id = ?
+			  AND (
+				region IS DISTINCT FROM ?
+				OR region_source IS DISTINCT FROM ?
+				OR region_checked_at IS DISTINCT FROM ?
+			  )`,
+			next,
+			observation.source,
+			observation.checkedAt,
+			id,
+			next,
+			observation.source,
+			observation.checkedAt,
+		).Error; err != nil {
 			return err
 		}
 	}
 
-	// 2. Sibling propagation runs only for groups whose observations AGREE on
-	//    the region. Conflicted groups have no honest verdict to spread: their
-	//    measured nodes were written individually above.
-	for rawServer, value := range grouped.byServer {
+	// 2. Sibling propagation runs only for backend groups whose observations
+	//    AGREE on the region. Conflicted groups have no honest verdict to spread:
+	//    their measured nodes were written individually above.
+	for backend, value := range grouped.byBackend {
 		if value.conflict || value.region == "" {
 			continue
 		}
+
 		// Per-sibling eligibility is computed in Go for EVERY write: the
-		// entry_colo sibling gate (2026-12-05 Altare layout) and the evidence-
-		// rank guard (round 2 finding N2) both need the sibling's own SNI and
-		// stored label, and the Worker predicate must not be restated in SQL.
-		// The UPDATE is limited to the sibling IDs that pass both gates, so a
-		// stale entry_colo on a non-Worker sibling no longer blocks a native
-		// correction (round 3 finding C1').
-		siblings, err := h.siblingSNIs(ctx, rawServer)
+		// entry_colo sibling gate, complete backend identity check and the
+		// evidence rank and freshness guards all need the sibling's own state.
+		siblings, err := h.siblingSNIs(ctx, backend.RawServer)
 		if err != nil {
 			return err
 		}
-		keep := siblingsForWrite(value.source, siblings)
+
+		keep := siblingsForWrite(
+			value.source,
+			backend,
+			value.checkedAt,
+			siblings,
+		)
 		if len(keep) == 0 {
 			continue
 		}
+
 		query := `
-			UPDATE nodes SET region = ?, region_source = ?, updated_at = NOW()
+			UPDATE nodes
+			SET region = ?, region_source = ?, region_checked_at = ?, updated_at = NOW()
 			WHERE archived_at IS NULL
-			  AND COALESCE(raw::jsonb->>'server', server) = ?
+			  AND COALESCE(paily_safe_jsonb(raw)->>'server', server) = ?
 			  AND id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(keep)), ",") + `)
-			  AND (region IS DISTINCT FROM ? OR region_source IS DISTINCT FROM ?)`
-		args := []any{value.region, value.source, rawServer}
+			  AND (
+				region IS DISTINCT FROM ?
+				OR region_source IS DISTINCT FROM ?
+				OR region_checked_at IS DISTINCT FROM ?
+			  )`
+
+		args := []any{
+			value.region,
+			value.source,
+			value.checkedAt,
+			backend.RawServer,
+		}
 		for _, id := range keep {
 			args = append(args, id)
 		}
-		args = append(args, value.region, value.source)
+		args = append(
+			args,
+			value.region,
+			value.source,
+			value.checkedAt,
+		)
+
 		if err := h.db.WithContext(ctx).Exec(query, args...).Error; err != nil {
 			return err
 		}
 	}
+
 	return nil
 }
 
-// probesAsRows adapts the enriched probe rows to the shape the observation
-// grouping expects.
-func probesAsRows(probes []struct {
-	ID        uuid.UUID
-	RawServer string
-	SNI       string
-}) []regionProbeRow {
-	rows := make([]regionProbeRow, 0, len(probes))
-	for _, p := range probes {
-		rows = append(rows, regionProbeRow{ID: p.ID, RawServer: p.RawServer})
+// normalizeRegionValue accepts only two-letter region codes (including
+// UN), upper-cased and trimmed. Anything else returns "" so the value is
+// dropped instead of reaching exact-match region logic ("cn" bypassing
+// the CN exclusion, " HK " splitting quota blocks — B2-S4/B3-S6).
+func normalizeRegionValue(s string) string {
+	s = strings.ToUpper(strings.TrimSpace(s))
+	if len(s) != 2 || s[0] < 'A' || s[0] > 'Z' || s[1] < 'A' || s[1] > 'Z' {
+		return ""
 	}
-	return rows
+	return s
 }

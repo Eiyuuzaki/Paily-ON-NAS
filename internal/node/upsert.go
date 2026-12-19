@@ -214,13 +214,15 @@ func (u *UpsertService) UpsertFromFetchResult(
 	// Load existing mappings for this source, with each node's dial host so the
 	// prune pass can tell "the feed dropped it" from "DNS failed this round"
 	// (round 3 finding N2: a transient resolver outage must not delete a node's
-	// mapping and history).
+	// mapping and history). The write path keeps n.server in sync with
+	// raw.server, so read the column instead of casting historical raw JSON
+	// (one malformed legacy row used to fail the whole source upsert, B1-1).
 	var oldMappings []struct {
 		NodeID uuid.UUID `gorm:"column:node_id"`
 		Host   string    `gorm:"column:host"`
 	}
 	if err := u.db.WithContext(ctx).Raw(`
-		SELECT ns.node_id, COALESCE(n.raw::jsonb->>'server', n.server, '') AS host
+		SELECT ns.node_id, n.server AS host
 		FROM node_sources ns JOIN nodes n ON n.id = ns.node_id
 		WHERE ns.source_id = ?`, sourceID).Scan(&oldMappings).Error; err != nil {
 		return fmt.Errorf("node upsert: load old mappings: %w", err)
@@ -627,11 +629,25 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, so
 		Hash       string
 		IsArchived bool
 	}
-	if err := u.db.WithContext(ctx).Model(&model.Node{}).
-		Select("hash, archived_at IS NOT NULL AS is_archived").
-		Where("hash IN ?", hashes).Scan(&rows).Error; err != nil {
-		return nil, fmt.Errorf("read existing node hashes: %w", err)
-	} else {
+	// Chunked: an unbounded IN list can exceed PostgreSQL's 65535-parameter
+	// cap on a firehose snapshot (audit 1-7).
+	for start := 0; start < len(hashes); start += 500 {
+		end := start + 500
+		if end > len(hashes) {
+			end = len(hashes)
+		}
+		var chunkRows []struct {
+			Hash       string
+			IsArchived bool
+		}
+		if err := u.db.WithContext(ctx).Model(&model.Node{}).
+			Select("hash, archived_at IS NOT NULL AS is_archived").
+			Where("hash IN ?", hashes[start:end]).Scan(&chunkRows).Error; err != nil {
+			return nil, fmt.Errorf("read existing node hashes: %w", err)
+		}
+		rows = append(rows, chunkRows...)
+	}
+	{
 		for _, r := range rows {
 			if r.IsArchived {
 				retired[r.Hash] = struct{}{}

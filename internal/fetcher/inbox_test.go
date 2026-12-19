@@ -19,6 +19,8 @@ func TestPostResultsPersistsToInbox(t *testing.T) {
 
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
+		dbtest.Step{SQL: "count(*)", Columns: "count", Rows: []dbtest.Row{{int64(0)}}},
 		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},
@@ -45,11 +47,15 @@ func TestPostResultsDoesNotInsertDuplicatePendingPayload(t *testing.T) {
 
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
+		dbtest.Step{SQL: "count(*)", Columns: "count", Rows: []dbtest.Row{{int64(0)}}},
 		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 
 		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
+		dbtest.Step{SQL: "count(*)", Columns: "count", Rows: []dbtest.Row{{int64(0)}}},
 		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{{pendingID.String()}}},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
@@ -78,6 +84,8 @@ func TestPostResultsAllowsDuplicateAfterDedupeKeyIsCleared(t *testing.T) {
 
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
+		dbtest.Step{SQL: "count(*)", Columns: "count", Rows: []dbtest.Row{{int64(0)}}},
 		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},
@@ -85,6 +93,8 @@ func TestPostResultsAllowsDuplicateAfterDedupeKeyIsCleared(t *testing.T) {
 		dbtest.Step{SQL: "UPDATE fetch_inbox SET dedupe_key = NULL", Write: true},
 
 		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
+		dbtest.Step{SQL: "count(*)", Columns: "count", Rows: []dbtest.Row{{int64(0)}}},
 		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},
@@ -106,6 +116,26 @@ func TestPostResultsAllowsDuplicateAfterDedupeKeyIsCleared(t *testing.T) {
 	second := postFetchResults(t, r, body)
 	if second.Code != http.StatusOK || !strings.Contains(second.Body.String(), `"processed":1`) {
 		t.Fatalf("POST after processing: status=%d body=%s; want processed=1", second.Code, second.Body.String())
+	}
+}
+
+// Verify 9-S05: a full inbox answers 503 (retry later) instead of growing
+// without bound.
+func TestPostResultsInboxFullReturns503(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := dbtest.Open(t,
+		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
+		dbtest.Step{SQL: "count(*)", Columns: "count", Rows: []dbtest.Row{{int64(inboxPendingLimit)}}},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "ROLLBACK", Write: true},
+	)
+	h := NewHandler(nil, nil, nil, nil, db)
+	r := gin.New()
+	r.POST("/results", h.PostResults)
+	w := postFetchResults(t, r, fetchResultsBody(uuid.New()))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d body=%s, want 503", w.Code, w.Body.String())
 	}
 }
 

@@ -128,15 +128,28 @@ func TestRefreshRuntimeConfigOrdersScoringBeforeCache(t *testing.T) {
 	}
 }
 
-func TestRefreshRuntimeConfigSkipsCacheAfterScoreFailure(t *testing.T) {
+func TestRefreshRuntimeConfigKeepsCacheAfterScoreFailure(t *testing.T) {
+	// Audit 6-14: cache keys in the same batch are independent of the
+	// scoring outcome; their rebuild must survive a scoring failure.
 	events := make(chan string, 2)
 	refreshRuntimeConfig(context.Background(), map[string]struct{}{"grade_s_min": {}, "node_max_stale_hours": {}}, fakeScoreRefresh{events: events, fail: true}, fakeCacheRefresh{events: events})
 	if got := <-events; got != "score" {
 		t.Fatalf("first event = %q, want score", got)
 	}
+	if got := <-events; got != "cache" {
+		t.Fatalf("second event = %q, want cache", got)
+	}
+}
+
+func TestRefreshRuntimeConfigScoringOnlyFailureSkipsCache(t *testing.T) {
+	events := make(chan string, 2)
+	refreshRuntimeConfig(context.Background(), map[string]struct{}{"grade_s_min": {}}, fakeScoreRefresh{events: events, fail: true}, fakeCacheRefresh{events: events})
+	if got := <-events; got != "score" {
+		t.Fatalf("first event = %q, want score", got)
+	}
 	select {
 	case got := <-events:
-		t.Fatalf("unexpected event after failed scoring refresh: %q", got)
+		t.Fatalf("unexpected event for scoring-only batch: %q", got)
 	default:
 	}
 }
@@ -165,3 +178,23 @@ func (f fakeScoreRefresh) RefreshAfterConfigChange(context.Context, map[string]s
 type fakeCacheRefresh struct{ events chan<- string }
 
 func (f fakeCacheRefresh) TriggerRebuild(context.Context) { f.events <- "cache" }
+
+// Audit 5-5: a syntactically broken distribute filter is rejected at
+// save time instead of silently disabling filtering at rebuild.
+func TestValidateDistributeFilter(t *testing.T) {
+	if err := validateDistributeFilter(map[string]string{"node_distribute_filter": "Score > 0.5"}); err != nil {
+		t.Fatalf("valid expression rejected: %v", err)
+	}
+	if err := validateDistributeFilter(map[string]string{"node_distribute_filter": "Score >>"}); err == nil {
+		t.Fatal("broken expression accepted")
+	}
+	if err := validateDistributeFilter(map[string]string{"node_distribute_filter": "Nope > 1"}); err == nil {
+		t.Fatal("expression with unknown field accepted")
+	}
+	if err := validateDistributeFilter(map[string]string{"other": "x"}); err != nil {
+		t.Fatalf("unrelated key rejected: %v", err)
+	}
+	if err := validateDistributeFilter(map[string]string{"node_distribute_filter": ""}); err != nil {
+		t.Fatalf("empty filter rejected: %v", err)
+	}
+}

@@ -162,11 +162,16 @@ func checkRunIDFromHeader(c *gin.Context) (uuid.UUID, bool) {
 	return id, true
 }
 
-// runExists reports whether this run id was already committed.
-func (h *Handler) runExists(ctx context.Context, id uuid.UUID) (bool, error) {
-	var n int64
-	err := h.db.WithContext(ctx).Model(&model.CheckerRun{}).Where("id = ?", id).Count(&n).Error
-	return n > 0, err
+// runExists returns the committed run with this id, if any, so a reused
+// id can be checked against the original submission instead of silently
+// acknowledged (B2-S8).
+func (h *Handler) runExists(ctx context.Context, id uuid.UUID) (model.CheckerRun, bool, error) {
+	var run model.CheckerRun
+	err := h.db.WithContext(ctx).Where("id = ?", id).First(&run).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return run, false, nil
+	}
+	return run, err == nil, err
 }
 
 // onlyKnownNodes drops results whose node id does not exist. The check tables
@@ -358,7 +363,7 @@ func (h *Handler) GetNodes(c *gin.Context) {
 	// sat at 0.734, and forcing the whole 0.35+ band would add 229 nodes to
 	// every round. 0 disables the rule and restores pure sampling.
 	unverifiedMinScorePct := cfg.Int("check_unverified_min_score_pct", 70)
-	if err := h.db.WithContext(ctx).Raw(probeSetQuery, repMinGroup, repPerServer, exploreSlots, unverifiedMinScorePct > 0, unverifiedMinScorePct, proofRounds, proofHours).Scan(&nodes).Error; err != nil {
+	if err := h.db.WithContext(ctx).Raw(probeSetQuery, repMinGroup, repPerServer, repPerServer, repMinGroup, exploreSlots, unverifiedMinScorePct > 0, unverifiedMinScorePct, proofRounds, proofHours).Scan(&nodes).Error; err != nil {
 		checkDBError(c, "failed to query nodes", err)
 		return
 	}
@@ -415,6 +420,15 @@ func (h *Handler) GetNodes(c *gin.Context) {
 				speedFresh[r.NodeID] = struct{}{}
 			}
 		}
+		if h.cache != nil {
+			// Nodes the subscription currently serves must be speed-tested
+			// even when they rank below groupTop (CF buckets serve up to
+			// the per-worker cap, secure nodes beyond the top rank):
+			// union the last distribution selection (B2-S3).
+			for id := range h.cache.DistributionSelection() {
+				speedRelevant[id] = struct{}{}
+			}
+		}
 		if groupTop > 0 {
 			// Rank inside each egress_key exactly the way distribution groups it,
 			// so the measured set is the set that can actually win a slot.
@@ -422,11 +436,11 @@ func (h *Handler) GetNodes(c *gin.Context) {
 			if err := h.db.WithContext(c.Request.Context()).Raw(`
 				WITH eg AS (
 				    SELECT id, score,
-				           CASE WHEN coalesce(nullif(raw::jsonb->>'servername',''),
-				                             nullif(raw::jsonb->>'sni',''), '') <> ''
+				           CASE WHEN coalesce(nullif(paily_safe_jsonb(raw)->>'servername',''),
+				                             nullif(paily_safe_jsonb(raw)->>'sni',''), '') <> ''
 				                     AND (server ~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' OR server LIKE '%:%')
-				                THEN coalesce(nullif(raw::jsonb->>'servername',''),
-				                              nullif(raw::jsonb->>'sni',''), server) || '|' || coalesce(region,'')
+				                THEN coalesce(nullif(paily_safe_jsonb(raw)->>'servername',''),
+				                              nullif(paily_safe_jsonb(raw)->>'sni',''), server) || '|' || coalesce(region,'')
 				                ELSE server
 				           END AS egress_key
 				    FROM nodes
@@ -469,12 +483,11 @@ func (h *Handler) GetNodes(c *gin.Context) {
 		entries = append(entries, e)
 	}
 
-	// Consume the one-shot retest only after every required read succeeded.
-	if retest := cfg[cfquota.RetestKey]; retest != "" {
-		if err := cfquota.ClearRetest(h.db.WithContext(ctx), retest); err != nil {
-			log.Warn().Err(err).Msg("checker: retest clear failed; next round may repeat it")
-		}
-	}
+	// The one-shot CF retest is NOT consumed here: clearing before the
+	// response is delivered loses the forced-retest intent when the
+	// connection drops (B2-S9). PostResults clears it once results for
+	// this delivery actually land.
+	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, gin.H{"nodes": entries})
 }
 
@@ -489,7 +502,18 @@ func (h *Handler) PostResults(c *gin.Context) {
 	const maxBodyBytes = 8 << 20
 	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, maxBodyBytes))
 	if err != nil {
-		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body exceeds 8 MiB"})
+		// Only a genuine size overflow is a 413; a truncated upload or a
+		// vanished client is not a permanent size verdict (audit 2-10).
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body exceeds 8 MiB"})
+			return
+		}
+		if c.Request.Context().Err() != nil {
+			return
+		}
+		log.Warn().Err(err).Msg("checker: failed to read results body")
+		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to read request body"})
 		return
 	}
 	req, err := decodeResults(body)
@@ -526,12 +550,29 @@ func (h *Handler) PostResults(c *gin.Context) {
 	ctx := c.Request.Context()
 	var key [32]byte
 	if hasID {
-		exists, err := h.runExists(ctx, runID)
+		existing, exists, err := h.runExists(ctx, runID)
 		if err != nil {
 			checkDBError(c, "failed to check run id", err)
 			return
 		}
 		if exists {
+			// A run id is an idempotency key for ONE submission: reuse
+			// across tags, or with more results than were committed, is
+			// a checker bug that must surface instead of silently
+			// dropping a round. Stored NodeCount counts known nodes
+			// only, so a smaller stored count is explained by dropped
+			// unknown ids and is not a conflict.
+			if existing.CheckerTag != tag || existing.NodeCount > len(req.Results) {
+				log.Warn().
+					Str("run_id", runID.String()).
+					Str("stored_tag", existing.CheckerTag).
+					Str("request_tag", tag).
+					Int("stored_node_count", existing.NodeCount).
+					Int("request_node_count", len(req.Results)).
+					Msg("checker: run id reused with a different submission")
+				c.JSON(http.StatusConflict, gin.H{"error": "check run id conflicts with committed submission"})
+				return
+			}
 			c.JSON(http.StatusOK, gin.H{"duplicate": true, "accepted": 0})
 			return
 		}
@@ -574,6 +615,15 @@ func (h *Handler) PostResults(c *gin.Context) {
 	if !hasID {
 		h.dedupe.SeenRecently(key, time.Now())
 	}
+	// Results landed, so the node list that carried the one-shot CF
+	// retest was delivered: consume it now (B2-S9). A clear failure only
+	// repeats the retest next round.
+	var retestCfg model.Config
+	if err := h.db.WithContext(ctx).Where("key = ?", cfquota.RetestKey).First(&retestCfg).Error; err == nil && retestCfg.Value != "" {
+		if err := cfquota.ClearRetest(h.db.WithContext(ctx), retestCfg.Value); err != nil {
+			log.Warn().Err(err).Msg("checker: retest clear failed; next round may repeat it")
+		}
+	}
 	h.signalWork()
 
 	c.Status(http.StatusNoContent)
@@ -610,9 +660,11 @@ func (h *Handler) handleDeadNodes(ctx context.Context, deadIDs []uuid.UUID) erro
 			return fmt.Errorf("check dead source: %w", err)
 		}
 		if dead {
-			if err := h.sourceSvc.MarkDeadAndClean(ctx, sourceID); err != nil {
+			changed, err := h.sourceSvc.MarkDeadAndClean(ctx, sourceID)
+			if err != nil {
 				return fmt.Errorf("clean dead source: %w", err)
-			} else {
+			}
+			if changed {
 				log.Info().Str("source_id", sourceID.String()).Msg("checker: source marked dead")
 			}
 		}

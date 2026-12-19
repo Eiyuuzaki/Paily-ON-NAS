@@ -100,9 +100,11 @@ func (h *Handler) buildCheckRecords(
 				CheckedAt:       checkedAt,
 			})
 
-			if d.Region != nil && *d.Region != "" {
-				regionUpdates[nodeID] = *d.Region
-				regionSources[nodeID] = normalizeRegionSource(d.RegionSource)
+			if d.Region != nil {
+				if region := normalizeRegionValue(*d.Region); region != "" {
+					regionUpdates[nodeID] = region
+					regionSources[nodeID] = normalizeRegionSource(d.RegionSource)
+				}
 			}
 		}
 	}

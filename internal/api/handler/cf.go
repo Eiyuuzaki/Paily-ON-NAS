@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
@@ -33,9 +34,28 @@ const cfModuleConfigKey = "cf_module"
 // the openapi spec - this is an opt-in advanced module).
 type CFHandler struct {
 	db *gorm.DB
+	// rebuild, when set, refreshes the distribution cache after account
+	// changes that alter which nodes may serve (enabled, node_hosts,
+	// deletion). Nil-safe: tests construct the handler without it.
+	rebuild func(context.Context)
 }
 
 func NewCFHandler(db *gorm.DB) *CFHandler { return &CFHandler{db: db} }
+
+// SetRebuildTrigger wires the cache rebuild trigger (audit 5-11).
+func (h *CFHandler) SetRebuildTrigger(fn func(context.Context)) { h.rebuild = fn }
+
+func (h *CFHandler) triggerRebuild(ctx context.Context) {
+	if h.rebuild != nil {
+		h.rebuild(ctx)
+	}
+}
+
+// tokenFileMu serialises token-file lifecycle operations (SetToken,
+// DeleteAccount) across handler instances: without it a SetToken that had
+// already read the account could rewrite the credential file after
+// DeleteAccount removed it, resurrecting an orphan token (audit 6-3).
+var tokenFileMu sync.Mutex
 
 type cfModuleState struct {
 	HasToken    bool   `json:"has_token"`
@@ -170,6 +190,7 @@ func (h *CFHandler) CreateAccount(c *gin.Context) {
 		UUID:       body.UUID,
 		RepoURL:    body.RepoURL,
 		Note:       body.Note,
+		Enabled:    true, // default lives here, not in a DB default (audit 8-1)
 	}
 	if body.Enabled != nil {
 		req.Enabled = *body.Enabled
@@ -186,18 +207,11 @@ func (h *CFHandler) CreateAccount(c *gin.Context) {
 	if req.Health == "" {
 		req.Health = "unknown"
 	}
+	// One INSERT: with the default supplied above there is no second
+	// force-write to keep atomic (audit 8-1 supersedes the RA-12 tx).
 	if err := h.db.WithContext(c).Create(&req).Error; err != nil {
 		response.InternalError(c, "failed to create account")
 		return
-	}
-	if body.Enabled != nil && !*body.Enabled {
-		// GORM's `default:true` tag wins over the false zero value in Create;
-		// force the explicit false back so the round-trip preserves it (P1-F).
-		if err := h.db.WithContext(c).Model(&model.CFAccount{}).Where("id = ?", req.ID).Update("enabled", false).Error; err != nil {
-			response.InternalError(c, "failed to set account disabled")
-			return
-		}
-		req.Enabled = false
 	}
 	response.OK(c, req)
 }
@@ -211,7 +225,15 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 	}
 	var row model.CFAccount
 	if err := h.db.WithContext(c).First(&row, "id = ?", id).Error; err != nil {
-		response.NotFound(c, "account not found")
+		// Only a genuine miss is a 404; a database failure reported as
+		// "account not found" sends the operator hunting the wrong fault
+		// (audit 6-10).
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.NotFound(c, "account not found")
+		} else {
+			log.Error().Err(err).Str("account", id.String()).Msg("cf: read account failed")
+			response.InternalError(c, "failed to read account")
+		}
 		return
 	}
 	var req struct {
@@ -225,6 +247,7 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 		RepoURL    *string `json:"repo_url"`
 		Enabled    *bool   `json:"enabled"`
 		Note       *string `json:"note"`
+		AccountTag *string `json:"account_tag"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "invalid request body")
@@ -239,6 +262,7 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 	// are eligible then acted on that stale verdict, with nothing in the log to
 	// show it had been rolled back. No transaction and no version column, so the
 	// later write simply won.
+	prevEnabled, prevNodeHosts := row.Enabled, row.NodeHosts
 	updates := map[string]any{}
 	if req.Name != nil {
 		row.Name = *req.Name
@@ -280,10 +304,27 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 		row.Note = *req.Note
 		updates["note"] = row.Note
 	}
+	if req.AccountTag != nil {
+		row.AccountTag = strings.TrimSpace(*req.AccountTag)
+		updates["account_tag"] = row.AccountTag
+	}
 	if len(updates) > 0 {
 		if err := h.db.WithContext(c).Model(&model.CFAccount{}).Where("id = ?", id).Updates(updates).Error; err != nil {
 			response.InternalError(c, "failed to save account")
 			return
+		}
+	}
+	if row.Enabled != prevEnabled || row.NodeHosts != prevNodeHosts {
+		// Enabled and node_hosts decide which nodes may serve and which
+		// are Worker entries; the cache must not keep serving the old
+		// answer until the next checker round (audit 5-11).
+		h.triggerRebuild(c.Request.Context())
+	}
+	if req.AccountTag != nil {
+		// A rebound tag invalidates the cached usage reading: it may have
+		// been billed to the previously resolved CF account (audit 6-1).
+		if err := h.db.WithContext(c).Where("key = ?", cfquota.CacheKey(id)).Delete(&model.Config{}).Error; err != nil {
+			log.Warn().Err(err).Str("account", id.String()).Msg("cf: drop usage cache after tag change failed")
 		}
 	}
 	response.OK(c, row)
@@ -296,13 +337,22 @@ func (h *CFHandler) DeleteAccount(c *gin.Context) {
 		response.BadRequest(c, "invalid id")
 		return
 	}
+	tokenFileMu.Lock()
+	defer tokenFileMu.Unlock()
+	// Remove the credential FIRST: an orphan token file would keep a deleted
+	// account's Cloudflare access usable on disk. A removal failure keeps
+	// the account row so the operator can retry, instead of reporting a
+	// deletion that left the credential behind (audit 6-3).
+	if err := os.Remove(cfTokenPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Error().Err(err).Str("account", id.String()).Msg("cf: remove token file failed")
+		response.InternalError(c, "failed to remove account token")
+		return
+	}
 	if err := h.db.WithContext(c).Delete(&model.CFAccount{}, "id = ?", id).Error; err != nil {
 		response.InternalError(c, "failed to delete account")
 		return
 	}
-	// Remove the credential too: an orphan token file would keep a deleted
-	// account's Cloudflare access usable on disk.
-	_ = os.Remove(cfTokenPath(id))
+	h.triggerRebuild(c.Request.Context())
 	response.OK(c, gin.H{"deleted": true})
 }
 
@@ -341,9 +391,19 @@ func (h *CFHandler) CheckAccount(c *gin.Context) {
 		return
 	}
 	now := time.Now()
-	if err := db.Model(&row).
-		Updates(map[string]interface{}{"health": health, "last_check_at": now}).Error; err != nil {
+	// Version guard (audit 6-2): if the account configuration changed
+	// while health was being computed, this verdict describes the old
+	// configuration — discard it instead of overwriting newer state.
+	result := db.Model(&row).
+		Where("id = ? AND updated_at = ?", id, row.UpdatedAt).
+		Updates(map[string]interface{}{"health": health, "last_check_at": now})
+	if result.Error != nil {
 		response.InternalError(c, "failed to record health")
+		return
+	}
+	if result.RowsAffected == 0 {
+		log.Debug().Str("account", id.String()).Msg("cf: discarded health result; account changed during check")
+		response.OK(c, gin.H{"id": id, "discarded": true})
 		return
 	}
 	response.OK(c, gin.H{"id": id, "health": health, "node_alive": aliveCnt, "node_total": totalCnt, "checked_at": now})
@@ -540,6 +600,11 @@ func (h *CFHandler) SetToken(c *gin.Context) {
 		response.BadRequest(c, "token is required")
 		return
 	}
+	tokenFileMu.Lock()
+	defer tokenFileMu.Unlock()
+	// Re-check existence inside the lifecycle lock: a concurrent
+	// DeleteAccount must not be followed by a token write for a gone
+	// account (audit 6-3).
 	var acc model.CFAccount
 	if err := h.db.WithContext(c).First(&acc, "id = ?", id).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -554,12 +619,19 @@ func (h *CFHandler) SetToken(c *gin.Context) {
 		response.InternalError(c, "failed to store account token")
 		return
 	}
+	// A new token may resolve to a different CF account; the cached usage
+	// reading belongs to the old credential (audit 6-1).
+	if err := h.db.WithContext(c).Where("key = ?", cfquota.CacheKey(id)).Delete(&model.Config{}).Error; err != nil {
+		log.Warn().Err(err).Str("account", id.String()).Msg("cf: drop usage cache after token change failed")
+	}
 	// 记录 has_token 标记（不写 token 本体）。列级 SQL 一次算好：读 acc.Note 再
 	// 整串写回会覆盖并发写入的 note（P1-F）。
 	if err := h.db.WithContext(c).Model(&model.CFAccount{}).Where("id = ?", id).
 		Update("note", gorm.Expr(
-			`CASE WHEN strpos(note, 'has_' || 'token' || chr(61)) > 0 THEN note
-			      WHEN note = '' THEN 'has_' || 'token' || chr(61) || 'true'
+			// COALESCE: note is nullable, and NULL would propagate
+			// through the CASE and silently drop the marker (RA-13).
+			`CASE WHEN strpos(COALESCE(note, ''), 'has_' || 'token' || chr(61)) > 0 THEN note
+			      WHEN COALESCE(note, '') = '' THEN 'has_' || 'token' || chr(61) || 'true'
 			      ELSE note || ' | has_' || 'token' || chr(61) || 'true' END`)).Error; err != nil {
 		log.Error().Err(err).Str("account", id.String()).Msg("cf: update account note failed")
 		response.InternalError(c, "failed to record token state")
@@ -576,6 +648,14 @@ func (h *CFHandler) TokenStatus(c *gin.Context) {
 		return
 	}
 	_, statErr := os.Stat(cfTokenPath(id))
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		// An unreadable token store is not "no token configured": reporting
+		// has_token=false would send the operator to re-enter a credential
+		// that may be fine (audit 6-5).
+		log.Error().Err(statErr).Str("account", id.String()).Msg("cf: stat token file failed")
+		response.InternalError(c, "failed to read token state")
+		return
+	}
 	response.OK(c, gin.H{"account_id": id.String(), "has_token": statErr == nil})
 }
 
@@ -583,7 +663,10 @@ func (h *CFHandler) TokenStatus(c *gin.Context) {
 // Performs a 4-way egress self-test from the NAS host, mirroring the
 // edgetunnel panel pattern: direct-CN, direct-CF(landing), proxied, wall test.
 func (h *CFHandler) SelfCheck(c *gin.Context) {
-	client := &http.Client{Timeout: 8 * time.Second}
+	// The "direct" probe must not inherit HTTPS_PROXY from the environment:
+	// the default transport honours it, which made direct and proxied rows
+	// measure the same path (audit 6-9).
+	client := &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{Proxy: nil, IdleConnTimeout: 30 * time.Second}}
 	type checkResult struct {
 		Name    string `json:"name"`
 		OK      bool   `json:"ok"`
@@ -607,7 +690,11 @@ func (h *CFHandler) SelfCheck(c *gin.Context) {
 			// a deployment that runs either elsewhere sets CF_SELFCHECK_PROXY.
 			proxyURL, perr := neturl.Parse(selfCheckProxy())
 			if perr == nil {
-				tr := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+				// One-shot transport: close its idle connections when the
+				// probe ends instead of accumulating pools per call
+				// (audit 6-8).
+				tr := &http.Transport{Proxy: http.ProxyURL(proxyURL), IdleConnTimeout: 30 * time.Second}
+				defer tr.CloseIdleConnections()
 				resp, err = (&http.Client{Timeout: 8 * time.Second, Transport: tr}).Do(req)
 			} else {
 				err = perr
@@ -707,9 +794,14 @@ func (h *CFHandler) AccountUsage(c *gin.Context) {
 			response.NotFound(c, "token not configured for this account")
 			return
 		}
-		log.Error().Err(err).Str("account", id.String()).Msg("cf: account usage failed")
-		response.InternalError(c, "failed to read account usage")
-		return
+		if payload == nil {
+			log.Error().Err(err).Str("account", id.String()).Msg("cf: account usage failed")
+			response.InternalError(c, "failed to read account usage")
+			return
+		}
+		// Fresh reading, failed cache write: serve the reading, keep the
+		// failure visible in the log (audit 6-6).
+		log.Warn().Err(err).Str("account", id.String()).Msg("cf: account usage not cached")
 	}
 	response.OK(c, payload)
 }
@@ -725,9 +817,19 @@ var errNoToken = errors.New("token not configured for this account")
 func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) (map[string]any, error) {
 	tb, err := os.ReadFile(cfTokenPath(id))
 	if err != nil {
-		return nil, errNoToken
+		// Only a missing file means "not configured". A permission or I/O
+		// failure reported as errNoToken was skipped silently by the
+		// refresher forever (audit 6-5).
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, errNoToken
+		}
+		return nil, fmt.Errorf("read token file: %w", err)
 	}
 	token := strings.TrimSpace(string(tb))
+	var acc model.CFAccount
+	if err := h.db.WithContext(ctx).Select("account_tag").First(&acc, "id = ?", id).Error; err != nil {
+		return nil, fmt.Errorf("read account: %w", err)
+	}
 	// 5-min cache in configs table
 	var cached string
 	cacheKey := cfquota.CacheKey(id)
@@ -740,14 +842,23 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 	if cached != "" {
 		var entry struct {
 			FetchedAt time.Time       `json:"fetched_at"`
+			UsageDate string          `json:"usage_date"`
 			Payload   json.RawMessage `json:"payload"`
 		}
 		// A cached entry we cannot decode is not a usable reading: fall through and
-		// refetch instead of handing back a nil payload.
-		if !force && json.Unmarshal([]byte(cached), &entry) == nil && time.Since(entry.FetchedAt) < 5*time.Minute {
+		// refetch instead of handing back a nil payload. The entry must also
+		// describe TODAY: a reading fetched at 23:59 UTC is yesterday's
+		// total_today one minute later (audit 6-7).
+		if !force && json.Unmarshal([]byte(cached), &entry) == nil &&
+			time.Since(entry.FetchedAt) < 5*time.Minute &&
+			usageEntryDate(entry.UsageDate, entry.FetchedAt) == time.Now().UTC().Format("2006-01-02") {
 			var payload map[string]any
 			if json.Unmarshal(entry.Payload, &payload) == nil && payload != nil {
-				return payload, nil
+				// A legacy entry billed to a different CF account must not
+				// survive the binding (audit 6-1).
+				if tag, _ := payload["account_tag"].(string); acc.AccountTag == "" || tag == acc.AccountTag {
+					return payload, nil
+				}
 			}
 		}
 	}
@@ -782,9 +893,35 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 	if len(accts.Result) == 0 {
 		return nil, errors.New("token has no account access")
 	}
-	atag := accts.Result[0].ID
-	// 2) GraphQL: today totals + hourly
-	todayUTC := time.Now().UTC().Format("2006-01-02T00:00:00Z")
+	// Bind the reading to THIS local account's CF account (audit 6-1): a
+	// token that can see several CF accounts must not silently bill the
+	// first one. A bound tag must be visible; an unbound account binds
+	// itself only when the token sees exactly one CF account.
+	atag := ""
+	if acc.AccountTag != "" {
+		for _, a := range accts.Result {
+			if a.ID == acc.AccountTag {
+				atag = a.ID
+				break
+			}
+		}
+		if atag == "" {
+			return nil, fmt.Errorf("bound CF account %s is not visible to this token", acc.AccountTag)
+		}
+	} else if len(accts.Result) == 1 {
+		atag = accts.Result[0].ID
+		if err := h.db.WithContext(ctx).Model(&model.CFAccount{}).Where("id = ?", id).
+			Update("account_tag", atag).Error; err != nil {
+			log.Warn().Err(err).Str("account", id.String()).Msg("cf: bind account tag failed")
+		}
+	} else {
+		return nil, fmt.Errorf("token sees %d CF accounts; set account_tag to bind this account", len(accts.Result))
+	}
+	// 2) GraphQL: today totals + hourly. One time base for the query window
+	// and the cache stamp, so a request straddling UTC midnight cannot label
+	// yesterday's totals as today's (audit 6-7).
+	queryStart := time.Now().UTC()
+	todayUTC := queryStart.Format("2006-01-02T00:00:00Z")
 	// Variables, not string interpolation: accountTag comes back from the CF API and
 	// must never be able to change the shape of the query text.
 	//
@@ -877,6 +1014,13 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 	// Merge the two datasets per hour: the fleet can mix Workers and Pages, and a
 	// single day's quota is the sum of what both runtimes served.
 	acct := gresp2.Data.Viewer.Accounts[0]
+	// Both datasets absent/null (nil slices) means the query did not
+	// actually answer for this account; empty arrays are a real zero.
+	// Caching the nil case as zero usage would mark a busy account
+	// unexhausted (audit 6-7).
+	if acct.WorkersInvocationsAdaptive == nil && acct.PagesFunctionsInvocationsAdaptiveGroups == nil {
+		return nil, errors.New("CF GraphQL returned no usage datasets")
+	}
 	workers := make([]usageHour, 0, len(acct.WorkersInvocationsAdaptive))
 	for _, u := range acct.WorkersInvocationsAdaptive {
 		workers = append(workers, usageHour{Hour: u.Dimensions.DatetimeHour, Requests: u.Sum.Requests})
@@ -908,12 +1052,34 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 		"account_tag": atag,
 	}
 	// cache
-	cb, _ := json.Marshal(map[string]any{"fetched_at": time.Now(), "payload": payload})
-	h.db.WithContext(ctx).Exec(
+	cb, _ := json.Marshal(map[string]any{
+		"fetched_at": queryStart,
+		"usage_date": queryStart.Format("2006-01-02"),
+		"payload":    payload,
+	})
+	if err := h.db.WithContext(ctx).Exec(
 		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) "+
 			"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-		cacheKey, string(cb))
+		cacheKey, string(cb)).Error; err != nil {
+		// The reading is real but unpersisted: return it WITH the failure
+		// so the background refresher logs it instead of publishing from a
+		// stale snapshot as if the refresh had landed (audit 6-6). The
+		// foreground handler still serves the fresh payload.
+		return payload, fmt.Errorf("%w: %v", errUsageCacheWrite, err)
+	}
 	return payload, nil
+}
+
+// errUsageCacheWrite marks a successful fetch whose cache write failed.
+var errUsageCacheWrite = errors.New("usage cache write failed")
+
+// usageEntryDate resolves a cache entry's usage day, falling back to the
+// fetch timestamp's UTC date for entries written before usage_date existed.
+func usageEntryDate(usageDate string, fetchedAt time.Time) string {
+	if usageDate != "" {
+		return usageDate
+	}
+	return fetchedAt.UTC().Format("2006-01-02")
 }
 
 // StartUsageRefresher keeps each account's quota reading warm.
@@ -930,7 +1096,12 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 // what makes a restored fleet visible without waiting for the next node change.
 type RebuildTrigger interface{ TriggerRebuild(context.Context) }
 
-// releaseRecoveredNodes marks a just-recovered account's nodes alive again.
+// releaseRecoveredNodes marks a just-recovered account's recently-working
+// nodes alive again. Only nodes with a successful probe inside the last
+// week are restored: a quota outage lasts at most a day, so a node with no
+// success in seven days was broken for its own reasons and must earn its
+// way back through the retest round, not ride the account's recovery into
+// the subscription unverified (audit 6-2).
 func releaseRecoveredNodes(ctx context.Context, db *gorm.DB, ids []uuid.UUID) error {
 	if len(ids) == 0 {
 		return nil
@@ -941,7 +1112,9 @@ func releaseRecoveredNodes(ctx context.Context, db *gorm.DB, ids []uuid.UUID) er
 	}
 	return db.WithContext(ctx).Exec(
 		"UPDATE nodes SET alive = true, updated_at = now()"+
-			" WHERE cf_account_id = ANY(?::uuid[]) AND archived_at IS NULL",
+			" WHERE cf_account_id = ANY(?::uuid[]) AND archived_at IS NULL"+
+			" AND id IN (SELECT node_id FROM node_initial_checks"+
+			"   WHERE latency_ms >= 0 AND checked_at > now() - interval '7 days')",
 		"{"+strings.Join(parts, ",")+"}").Error
 }
 
@@ -983,7 +1156,9 @@ func StartUsageRefresher(ctx context.Context, db *gorm.DB, interval time.Duratio
 				// for up to a cycle after the quota already came back. Restoring
 				// them and letting the next round refute is the cheaper mistake:
 				// a broken node shows up for one round, whereas a held-back fleet
-				// is invisible for hours.
+				// is invisible for hours. The restore is bounded to nodes with a
+				// successful probe in the last week (releaseRecoveredNodes):
+				// longer-dead nodes were not the outage's doing.
 				releaseErr := releaseRecoveredNodes(ctx, db, released)
 				if releaseErr != nil {
 					log.Warn().Err(releaseErr).Msg("cf: release recovered nodes failed")

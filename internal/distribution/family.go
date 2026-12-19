@@ -24,14 +24,19 @@ type familyEntry struct {
 var (
 	familyMu    sync.Mutex
 	familyCache = map[string]familyEntry{}
+	// familyOrder is insertion order, for bounded eviction (audit 2-9).
+	familyOrder []string
 )
 
 const (
 	familyTTL     = time.Hour
 	familyTimeout = 3 * time.Second
-	// familyMaxEntries is when expired hosts are swept out. Hosts come and go
-	// with the pool, and without a sweep the map only ever grew.
+	// familyMaxEntries is the hard cache capacity. Hosts come and go with
+	// the pool; without a bound the map only ever grew, and the old
+	// sweep-on-insert scanned the whole map under the lock on every new
+	// host once past the threshold (audit 2-9).
 	familyMaxEntries = 4096
+	familyEvictBatch = 256
 )
 
 // hasIPv4 reports whether a domain server publishes an A record.
@@ -49,34 +54,79 @@ func hasIPv4(parent context.Context, host string) bool {
 	// error for an AAAA-only host on Go's resolver, which would be mistaken for a
 	// transient failure and keep the node.
 	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
-	has := true
-	if err == nil {
-		has = false
-		for _, ip := range ips {
-			if ip.To4() != nil {
-				has = true
+	if err != nil {
+		// Fail open for this request only. Caching the failure as a
+		// confirmed "has IPv4" for an hour let one cancelled request
+		// disable the check for every later request (audit 2-8).
+		return true
+	}
+	has := false
+	for _, ip := range ips {
+		if ip.To4() != nil {
+			has = true
+			break
+		}
+	}
+	if parent.Err() != nil {
+		// The caller is gone; its answer must not become shared state.
+		return has
+	}
+
+	now := time.Now()
+	familyMu.Lock()
+	if _, exists := familyCache[host]; !exists && len(familyCache) >= familyMaxEntries {
+		// Sweep expired entries first; only if the cache is still full of
+		// fresh entries evict the oldest batch. Both passes run at most
+		// once per familyEvictBatch insertions past capacity.
+		order := familyOrder[:0]
+		for _, h := range familyOrder {
+			e, exists := familyCache[h]
+			if !exists {
+				continue
+			}
+			if now.Sub(e.checked) >= familyTTL {
+				delete(familyCache, h)
+				continue
+			}
+			order = append(order, h)
+		}
+		familyOrder = order
+		evicted := 0
+		for len(familyCache) >= familyMaxEntries && len(familyOrder) > 0 && evicted < familyEvictBatch {
+			oldest := familyOrder[0]
+			familyOrder = familyOrder[1:]
+			if _, exists := familyCache[oldest]; exists {
+				delete(familyCache, oldest)
+				evicted++
+			}
+		}
+	}
+	if _, exists := familyCache[host]; !exists {
+		familyOrder = append(familyOrder, host)
+	} else {
+		// Refresh: move to the back so eviction tracks recency, not first
+		// insertion. Refreshes happen at most once per TTL per host.
+		for i, h := range familyOrder {
+			if h == host {
+				familyOrder = append(append(familyOrder[:i], familyOrder[i+1:]...), host)
 				break
 			}
 		}
 	}
-
-	familyMu.Lock()
-	if len(familyCache) >= familyMaxEntries {
-		for h, e := range familyCache {
-			if time.Since(e.checked) >= familyTTL {
-				delete(familyCache, h)
-			}
-		}
-	}
-	familyCache[host] = familyEntry{hasV4: has, checked: time.Now()}
+	familyCache[host] = familyEntry{hasV4: has, checked: now}
 	familyMu.Unlock()
 	return has
 }
 
 // reachableByFamily reports whether the node's endpoint can be dialled over IPv4.
 func reachableByFamily(ctx context.Context, server string) bool {
-	if server == "" || net.ParseIP(server) != nil {
+	if server == "" {
 		return true
+	}
+	if ip := net.ParseIP(server); ip != nil {
+		// An IPv6 literal has no A record to find: it is exactly the
+		// IPv4-less endpoint this filter exists to drop (audit 2-7).
+		return ip.To4() != nil
 	}
 	return hasIPv4(ctx, server)
 }

@@ -41,7 +41,7 @@ func TestCoverageDistinguishesEmptyHistoryFromFailedReads(t *testing.T) {
 func TestAccountHealthDistinguishesMissingAccountAndFailedLookup(t *testing.T) {
 	id := uuid.NewString()
 	account := dbtest.Step{SQL: "cf_accounts", Columns: "id", Rows: []dbtest.Row{{id}}}
-	count := dbtest.Step{SQL: "nodes", Columns: "count", Rows: []dbtest.Row{{int64(1)}}}
+	count := dbtest.Step{SQL: "nodes", Columns: "total alive", Rows: []dbtest.Row{{int64(1), int64(1)}}}
 	for _, tc := range []struct {
 		name   string
 		steps  []dbtest.Step
@@ -49,8 +49,8 @@ func TestAccountHealthDistinguishesMissingAccountAndFailedLookup(t *testing.T) {
 	}{
 		{"missing", []dbtest.Step{{SQL: "cf_accounts", Columns: "id"}}, 404},
 		{"lookup failed", []dbtest.Step{{SQL: "cf_accounts", Err: dbtest.ErrRead}}, 500},
-		{"quota failed", []dbtest.Step{account, count, count, {SQL: "cf_accounts", Err: dbtest.ErrRead}}, 500},
-		{"limit failed", []dbtest.Step{account, count, count, {SQL: "cf_accounts", Columns: "id value"}, {SQL: "configs", Err: dbtest.ErrRead}}, 500},
+		{"quota failed", []dbtest.Step{account, count, {SQL: "cf_accounts", Err: dbtest.ErrRead}}, 500},
+		{"limit failed", []dbtest.Step{account, count, {SQL: "cf_accounts", Columns: "id value"}, {SQL: "configs", Err: dbtest.ErrRead}}, 500},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := httptest.NewRecorder()

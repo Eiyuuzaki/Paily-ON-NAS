@@ -40,6 +40,11 @@ func effLatency(latencyMs, jitterMs int, success, total int, jitterWeight, failC
 	if failCostMs <= 0 {
 		failCostMs = defaultFailCostMs
 	}
+	if jitterMs < 0 {
+		// -1 is the unmeasured sentinel, not negative jitter: treat as
+		// unknown (no jitter contribution) instead of subtracting (4-3).
+		jitterMs = 0
+	}
 	eff := float64(latencyMs) + jitterWeight*float64(jitterMs)
 	if total > 0 && success < total {
 		eff += float64(total-success) / float64(total) * failCostMs

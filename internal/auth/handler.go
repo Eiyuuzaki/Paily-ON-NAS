@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
 	"net/http"
@@ -23,6 +24,11 @@ const (
 	loginThrottleStep  = 30 * time.Second
 	loginThrottleMax   = 5 * time.Minute
 )
+
+// loginBcryptSlots bounds concurrent bcrypt comparisons process-wide: the
+// login endpoint is public, and bcrypt's cost makes unbounded concurrency
+// a CPU amplifier (verify 9-S06). Plaintext logins do not take a slot.
+var loginBcryptSlots = make(chan struct{}, 4)
 
 // Handler handles auth-related HTTP endpoints.
 type Handler struct {
@@ -58,26 +64,12 @@ func newLoginThrottle() *loginThrottle {
 	return &loginThrottle{seen: make(map[string]*loginThrottleEntry)}
 }
 
-// blocked returns how long the client is still locked out (0 = allowed).
-func (t *loginThrottle) blocked(key string, now time.Time) time.Duration {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	e := t.seen[key]
-	if e == nil {
-		return 0
-	}
-	if e.until.IsZero() {
-		return 0 // counting failures, not locked yet
-	}
-	if !now.Before(e.until) {
-		// The window is over: a fresh attempt starts from zero failures.
-		delete(t.seen, key)
-		return 0
-	}
-	return e.until.Sub(now)
-}
-
-func (t *loginThrottle) fail(key string, now time.Time) {
+// acquire reserves one failure slot BEFORE the password is checked and
+// returns how long the client is still locked out (0 = allowed). The old
+// blocked()+fail() split let a concurrent burst all pass the gate before
+// any failure landed (verify 9-S06). A successful login resets the entry;
+// a cancelled validation releases the reservation via release().
+func (t *loginThrottle) acquire(key string, now time.Time) time.Duration {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if len(t.seen) > 4096 {
@@ -92,6 +84,16 @@ func (t *loginThrottle) fail(key string, now time.Time) {
 		e = &loginThrottleEntry{}
 		t.seen[key] = e
 	}
+	if !e.until.IsZero() {
+		if now.Before(e.until) {
+			return e.until.Sub(now)
+		}
+		// Lockout expired: decay to one below the threshold instead of
+		// resetting to zero, so the next failure re-locks immediately
+		// with a grown backoff rather than granting a fresh burst.
+		e.until = time.Time{}
+		e.fails = loginThrottleAfter - 1
+	}
 	e.fails++
 	if e.fails >= loginThrottleAfter {
 		backoff := time.Duration(e.fails-loginThrottleAfter+1) * loginThrottleStep
@@ -99,6 +101,25 @@ func (t *loginThrottle) fail(key string, now time.Time) {
 			backoff = loginThrottleMax
 		}
 		e.until = now.Add(backoff)
+	}
+	return 0
+}
+
+// release returns a reservation whose validation never produced a
+// password verdict (client cancelled while queued for a bcrypt slot).
+func (t *loginThrottle) release(key string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e := t.seen[key]
+	if e == nil {
+		return
+	}
+	e.fails--
+	if e.fails < loginThrottleAfter {
+		e.until = time.Time{}
+	}
+	if e.fails <= 0 {
+		delete(t.seen, key)
 	}
 }
 
@@ -133,6 +154,22 @@ func isBcryptHash(s string) bool {
 		strings.HasPrefix(s, "$2y$")
 }
 
+// compareLoginBcrypt waits for a global bcrypt slot or request
+// cancellation. Once the comparison starts it cannot be interrupted;
+// the wait is the cancellable part.
+func compareLoginBcrypt(ctx context.Context, hash, password string) error {
+	select {
+	case loginBcryptSlots <- struct{}{}:
+		defer func() { <-loginBcryptSlots }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password))
+}
+
 type loginRequest struct {
 	Password string `json:"password" binding:"required"`
 }
@@ -145,14 +182,14 @@ type loginResponse struct {
 // Login handles POST /api/v1/auth/login.
 func (h *Handler) Login(c *gin.Context) {
 	key := c.ClientIP()
-	if wait := h.throttle.blocked(key, time.Now()); wait > 0 {
-		c.Header("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
-		c.JSON(http.StatusTooManyRequests, gin.H{"error": "too many failed login attempts, try again later"})
-		return
-	}
 
 	var req loginRequest
 	if bindLimitedJSON(c, &req, loginMaxBody) {
+		return
+	}
+	if wait := h.throttle.acquire(key, time.Now()); wait > 0 {
+		c.Header("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "too many failed login attempts, try again later"})
 		return
 	}
 
@@ -160,14 +197,19 @@ func (h *Handler) Login(c *gin.Context) {
 	// let anyone who obtained the hash log in by submitting the hash itself,
 	// which defeats the point of storing a hash.
 	if isBcryptHash(h.adminPassword) {
-		if err := bcrypt.CompareHashAndPassword([]byte(h.adminPassword), []byte(req.Password)); err != nil {
-			h.throttle.fail(key, time.Now())
+		if err := compareLoginBcrypt(c.Request.Context(), h.adminPassword, req.Password); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				// The client went away while queued; that is not a
+				// failed password and must not feed the throttle.
+				h.throttle.release(key)
+				c.Status(http.StatusRequestTimeout)
+				return
+			}
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid password"})
 			return
 		}
 	} else if subtle.ConstantTimeCompare([]byte(req.Password), []byte(h.adminPassword)) != 1 {
 		// Plaintext config remains a development convenience only.
-		h.throttle.fail(key, time.Now())
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid password"})
 		return
 	}

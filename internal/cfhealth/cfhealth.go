@@ -15,6 +15,7 @@ package cfhealth
 import (
 	"context"
 	"errors"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -59,14 +60,22 @@ const (
 // subscription even if a region is thin.
 const DefaultMinAlive = 100
 
-// HostOf pulls the host part of a worker URL for node matching.
+// HostOf pulls the host part of a worker URL for node matching. It
+// parses with net/url: the previous prefix-strip returned "HTTPS" for
+// an upper-case scheme and kept userinfo/IPv6 brackets (audit 5-10).
 func HostOf(workerURL string) string {
-	s := strings.TrimPrefix(workerURL, "https://")
-	s = strings.TrimPrefix(s, "http://")
-	if i := strings.IndexAny(s, "/:"); i >= 0 {
-		s = s[:i]
+	s := strings.TrimSpace(workerURL)
+	if s == "" {
+		return ""
 	}
-	return s
+	if !strings.Contains(s, "://") {
+		s = "//" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
 }
 
 // LikePattern turns a host into a LIKE pattern that matches it literally
@@ -77,33 +86,42 @@ func HostOf(workerURL string) string {
 // then matched every node whose host differed from it by one character, and the
 // account's alive and total counts were wrong with nothing to show for it.
 func LikePattern(host string) string {
+	return "%" + escapeLike(host) + "%"
+}
+
+// suffixPattern matches host as a whole hostname or a dot-boundary suffix of
+// one ("example.com" matches "a.example.com", never "notexample.com" or a
+// remark containing the string). Used with ESCAPE '\\' (audit C8).
+func suffixPattern(host string) string {
+	return "%." + escapeLike(host)
+}
+
+func escapeLike(s string) string {
 	var b strings.Builder
-	b.WriteByte('%')
-	for _, r := range host {
+	for _, r := range s {
 		switch r {
 		case '\\', '%', '_':
 			b.WriteByte('\\')
 		}
 		b.WriteRune(r)
 	}
-	b.WriteByte('%')
 	return b.String()
 }
 
-// Compute derives health from the node pool of one account.
-//
-// Matching mirrors the panel summary (server OR raw): a node built from a domain
-// entry stores the host in "server", while an IP entry only carries it inside
-// the raw JSON, so matching raw alone silently undercounts.
-//
-// An account with no nodes at all reports Unknown, not Down: "this account is
-// not deployed" and "this account is broken" are different facts, and the panel
-// should not present an unused backup account as a failure.
-func Compute(db *gorm.DB, workerURL string) (health string, alive, total int64, err error) {
-	return ComputeAccount(db, uuid.Nil, workerURL)
+// countAliveTotal reads total and alive from ONE aggregate statement: two
+// separate COUNTs could straddle a concurrent write and report alive > total
+// (audit C7).
+func countAliveTotal(db *gorm.DB, where string, args ...any) (alive, total int64, err error) {
+	var row struct {
+		Total int64 `gorm:"column:total"`
+		Alive int64 `gorm:"column:alive"`
+	}
+	err = db.Raw("SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE alive = true) AS alive FROM nodes WHERE archived_at IS NULL AND ("+where+")", args...).Scan(&row).Error
+	return row.Alive, row.Total, err
 }
 
-// ComputeAccount is Compute plus the account-level facts that the pool alone
+// ComputeAccount derives health from the node pool of one account, plus
+// the account-level facts that the pool alone
 // cannot express. accountID may be uuid.Nil when the caller only has a URL.
 //
 // Quota is checked before the pool: an exhausted account's nodes are all
@@ -120,37 +138,32 @@ func ComputeAccount(db *gorm.DB, accountID uuid.UUID, workerURL string) (health 
 	// nodes were all attributed (observed 2026-12-11). The URL match stays as
 	// the fallback for callers that only hold a URL (Compute).
 	if accountID != uuid.Nil {
-		if err = db.Model(&model.Node{}).
-			Where("archived_at IS NULL AND cf_account_id = ?", accountID).
-			Count(&total).Error; err != nil {
+		if alive, total, err = countAliveTotal(db, "cf_account_id = ?", accountID); err != nil {
 			return "", 0, 0, err
 		}
 		if total == 0 {
 			return Unknown, 0, 0, nil
 		}
-		if err = db.Model(&model.Node{}).
-			Where("archived_at IS NULL AND alive = true AND cf_account_id = ?", accountID).
-			Count(&alive).Error; err != nil {
-			return "", 0, 0, err
-		}
 	} else {
-		host := HostOf(workerURL)
+		host := strings.ToLower(HostOf(workerURL))
 		if host == "" {
 			return "", 0, 0, ErrNoWorkerHost
 		}
-		pattern := LikePattern(host)
-		if err = db.Model(&model.Node{}).
-			Where(`archived_at IS NULL AND (server LIKE ? ESCAPE '\' OR raw LIKE ? ESCAPE '\')`, pattern, pattern).
-			Count(&total).Error; err != nil {
+		// Host-boundary matching (audit C8): the account host must BE the
+		// node's server or SNI, or a dot-boundary parent of it. The old
+		// substring LIKE over the whole raw JSON counted nodes whose name
+		// or remark merely contained the host string.
+		suffix := suffixPattern(host)
+		where := `lower(server) = ? OR lower(server) LIKE ? ESCAPE '\'
+			OR lower(coalesce(nullif(paily_safe_jsonb(raw)->>'server',''), '')) = ?
+			OR lower(coalesce(nullif(paily_safe_jsonb(raw)->>'server',''), '')) LIKE ? ESCAPE '\'
+			OR lower(coalesce(nullif(paily_safe_jsonb(raw)->>'servername',''), nullif(paily_safe_jsonb(raw)->>'sni',''), '')) = ?
+			OR lower(coalesce(nullif(paily_safe_jsonb(raw)->>'servername',''), nullif(paily_safe_jsonb(raw)->>'sni',''), '')) LIKE ? ESCAPE '\'`
+		if alive, total, err = countAliveTotal(db, where, host, suffix, host, suffix, host, suffix); err != nil {
 			return "", 0, 0, err
 		}
 		if total == 0 {
 			return Unknown, 0, 0, nil
-		}
-		if err = db.Model(&model.Node{}).
-			Where(`archived_at IS NULL AND alive = true AND (server LIKE ? ESCAPE '\' OR raw LIKE ? ESCAPE '\')`, pattern, pattern).
-			Count(&alive).Error; err != nil {
-			return "", 0, 0, err
 		}
 	}
 

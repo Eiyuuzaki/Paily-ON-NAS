@@ -139,9 +139,9 @@ func currentOtherMinScore() float64 { return currentSelection().OtherMinScore }
 // contribute its single best entry. Callers pass false once the region already
 // has a survivor from the other class, so a weak self-signed pool cannot pad a
 // region that is already served.
-func applyOtherScoreFloor(xs []*cache.NodeCacheEntry, keepBest bool) []*cache.NodeCacheEntry {
-	min := currentOtherMinScore()
-	selfMin := currentSelfBuiltMinScore()
+func applyOtherScoreFloor(sel *selectionConfig, xs []*cache.NodeCacheEntry, keepBest bool) []*cache.NodeCacheEntry {
+	min := sel.OtherMinScore
+	selfMin := sel.SelfBuiltMinScore
 	if (min <= 0 && selfMin <= 0) || len(xs) == 0 {
 		return xs
 	}
@@ -167,7 +167,7 @@ func applyOtherScoreFloor(xs []*cache.NodeCacheEntry, keepBest bool) []*cache.No
 	// Even the fallback has a floor: keeping a 0.06 entry advertises a region
 	// the client can never actually use. Nothing kept means the region drops
 	// out of distribution entirely, which is the honest outcome.
-	if minFallback := currentOtherFallbackMin(); minFallback > 0 && best.Score < minFallback {
+	if minFallback := sel.FallbackMin; minFallback > 0 && best.Score < minFallback {
 		return kept
 	}
 	return append(xs[:0], best)

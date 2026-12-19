@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"time"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
@@ -15,6 +16,19 @@ import (
 const (
 	inboxBackoffCap         = time.Minute
 	inboxProcessedRetention = 7 * 24 * time.Hour
+	// inboxMaxAttempts bounds retries of one payload: past it the row is
+	// terminally failed instead of replaying forever (cross-audit X-inbox).
+	inboxMaxAttempts      = 5
+	inboxCleanupBatchSize = 500
+	// inboxPendingLimit caps unprocessed rows; beyond it PostResults
+	// answers 503 so backlog growth is the caller's retry problem, not
+	// unbounded memory/DB growth here (verify 9-S05).
+	inboxPendingLimit = 5000
+)
+
+var (
+	inboxAdmissionMu sync.Mutex
+	errInboxCapacity = errors.New("fetch inbox capacity exceeded")
 )
 
 // signalInbox wakes the inbox worker (non-blocking; the ticker is the fallback).
@@ -60,11 +74,41 @@ func (h *Handler) StartInbox(ctx context.Context) {
 }
 
 func (h *Handler) cleanupProcessedInbox(ctx context.Context) {
+	// Rows that exhausted attempts under an older build never reach the
+	// terminal transition in processInboxNext; sweep them so they stop
+	// holding pending slots and dedupe keys.
+	finished := time.Now()
+	if err := h.db.WithContext(ctx).Model(&model.FetchInbox{}).
+		Where("processed_at IS NULL AND attempts >= ?", inboxMaxAttempts).
+		Updates(map[string]any{
+			"processed_at": &finished,
+			"payload":      []byte{},
+			"dedupe_key":   nil,
+		}).Error; err != nil && ctx.Err() == nil {
+		log.Error().Err(err).Msg("fetcher: failed to sweep exhausted inbox items")
+	}
+
+	// Batched delete: the first run against a long-lived database must not
+	// issue one unbounded DELETE (cross-audit X-inbox).
 	cutoff := time.Now().Add(-inboxProcessedRetention)
-	if err := h.db.WithContext(ctx).
-		Where("processed_at IS NOT NULL AND processed_at < ?", cutoff).
-		Delete(&model.FetchInbox{}).Error; err != nil && ctx.Err() == nil {
-		log.Error().Err(err).Msg("fetcher: failed to clean processed inbox items")
+	for ctx.Err() == nil {
+		batch := h.db.WithContext(ctx).Model(&model.FetchInbox{}).
+			Select("id").
+			Where("processed_at IS NOT NULL AND processed_at < ?", cutoff).
+			Order("processed_at, id").
+			Limit(inboxCleanupBatchSize)
+		result := h.db.WithContext(ctx).
+			Where("id IN (?)", batch).
+			Delete(&model.FetchInbox{})
+		if result.Error != nil {
+			if ctx.Err() == nil {
+				log.Error().Err(result.Error).Msg("fetcher: failed to clean processed inbox items")
+			}
+			return
+		}
+		if result.RowsAffected < inboxCleanupBatchSize {
+			return
+		}
 	}
 }
 
@@ -73,6 +117,9 @@ func inboxProcessedUpdates(finished time.Time) map[string]any {
 		"processed_at": &finished,
 		"payload":      []byte{},
 		"dedupe_key":   nil,
+		// A row that eventually succeeds must not keep reporting its old
+		// failure (cross-audit X-inbox).
+		"last_error": "",
 	}
 }
 
@@ -82,7 +129,7 @@ func (h *Handler) processInboxNext(ctx context.Context) (bool, error) {
 	var row model.FetchInbox
 	now := time.Now()
 	err := h.db.WithContext(ctx).
-		Where("processed_at IS NULL AND next_attempt_at <= ?", now).
+		Where("processed_at IS NULL AND attempts < ? AND next_attempt_at <= ?", inboxMaxAttempts, now).
 		Order("created_at, id").Limit(1).Take(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return false, nil
@@ -125,8 +172,32 @@ func (h *Handler) processInboxNext(ctx context.Context) (bool, error) {
 		if backoff > inboxBackoffCap {
 			backoff = inboxBackoffCap
 		}
-		updateErr := h.db.WithContext(ctx).Model(&model.FetchInbox{}).Where("id = ?", row.ID).
-			Updates(map[string]any{"attempts": attempts, "last_error": err.Error(), "next_attempt_at": now.Add(backoff)}).Error
+		updates := map[string]any{
+			"attempts":        attempts,
+			"last_error":      err.Error(),
+			"next_attempt_at": now.Add(backoff),
+		}
+		if attempts >= inboxMaxAttempts {
+			// Terminal failure: keep attempts/last_error for inspection,
+			// but release the pending slot and the dedupe key so the same
+			// payload can be submitted afresh later.
+			finished := time.Now()
+			updates["processed_at"] = &finished
+			updates["payload"] = []byte{}
+			updates["dedupe_key"] = nil
+		}
+		// Guard on the attempts value this worker read: a concurrent
+		// transition (processed or retried) must not be overwritten.
+		result := h.db.WithContext(ctx).Model(&model.FetchInbox{}).
+			Where("id = ? AND processed_at IS NULL AND attempts = ?", row.ID, row.Attempts).
+			Updates(updates)
+		if result.Error == nil && result.RowsAffected > 0 && attempts >= inboxMaxAttempts {
+			log.Error().Err(err).
+				Str("fetch_inbox_id", row.ID.String()).
+				Int("attempts", attempts).
+				Msg("fetcher: inbox item failed permanently")
+		}
+		updateErr := result.Error
 		if updateErr != nil {
 			log.Error().
 				Err(updateErr).
