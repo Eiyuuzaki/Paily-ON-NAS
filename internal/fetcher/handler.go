@@ -136,9 +136,11 @@ func (h *Handler) PostResults(c *gin.Context) {
 			return
 		}
 		dedupeKey := inboxDedupeKey(payload)
+		sourceID := uuid.UUID(r.SourceId)
 		rows = append(rows, model.FetchInbox{
 			ID:            uuid.New(),
 			CreatedAt:     now,
+			SourceID:      &sourceID,
 			Payload:       payload,
 			DedupeKey:     &dedupeKey,
 			NextAttemptAt: now,
@@ -158,11 +160,18 @@ func (h *Handler) PostResults(c *gin.Context) {
 					return err
 				}
 			}
-			var pendingCount int64
+			var pending struct {
+				Count        int64
+				LastPosition int64
+			}
 			if err := tx.Model(&model.FetchInbox{}).
-				Where("processed_at IS NULL").Count(&pendingCount).Error; err != nil {
+				Where("processed_at IS NULL").
+				Select("count(*) AS count, coalesce(max(queue_position), 0) AS last_position").
+				Take(&pending).Error; err != nil {
 				return err
 			}
+			pendingCount := pending.Count
+			nextPosition := pending.LastPosition + 1
 			for i := range rows {
 				row := &rows[i]
 
@@ -188,6 +197,12 @@ func (h *Handler) PostResults(c *gin.Context) {
 					continue
 				}
 
+				// Assign positions only at the admission point, under the
+				// admission lock, so deferred and duplicate rows do not
+				// consume queue slots. Gaps after an insert conflict are
+				// harmless; relative order is what matters.
+				row.QueuePosition = nextPosition
+				nextPosition++
 				result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(row)
 				if result.Error != nil {
 					return result.Error
@@ -245,6 +260,11 @@ func (h *Handler) processOne(ctx context.Context, inboxID uuid.UUID, r api.Fetch
 	// 2. Upsert nodes.
 	rawNodes := marshalNodes(r.Nodes)
 	if err := h.upsertPort.UpsertFromFetchResult(ctx, sourceID, r.Success, rawNodes); err != nil {
+		if errors.Is(err, source.ErrSourceDeleted) || errors.Is(err, gorm.ErrRecordNotFound) {
+			log.Info().Str("source_id", sourceID.String()).
+				Msg("fetch result discarded: source was deleted before node upsert")
+			return nil
+		}
 		return fmt.Errorf("node upsert: %w", err)
 	}
 

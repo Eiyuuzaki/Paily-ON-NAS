@@ -127,7 +127,30 @@ func (h *Handler) processInboxNext(ctx context.Context) (bool, error) {
 	now := time.Now()
 	err := h.db.WithContext(ctx).
 		Where("processed_at IS NULL AND attempts < ? AND next_attempt_at <= ?", inboxMaxAttempts, now).
-		Order("created_at, id").Limit(1).Take(&row).Error
+		// Rank all pending rows before the due-time filter above selects a
+		// candidate: only each source's head is eligible, so a delayed retry
+		// blocks later snapshots from that source but no other source. Legacy
+		// rows have no source identity and drain first as one prefix. The
+		// NOT EXISTS form avoids PostgreSQL-only FILTER syntax and works on
+		// both supported dialects.
+		Where(`id IN (
+			SELECT id FROM (
+				SELECT id, source_id,
+					ROW_NUMBER() OVER (
+						PARTITION BY source_id
+						ORDER BY queue_position, created_at, id
+					) AS pos
+				FROM fetch_inbox
+				WHERE processed_at IS NULL
+			) heads
+			WHERE pos = 1 AND (
+				source_id IS NULL OR NOT EXISTS (
+					SELECT 1 FROM fetch_inbox legacy
+					WHERE legacy.processed_at IS NULL AND legacy.source_id IS NULL
+				)
+			)
+		)`).
+		Order("queue_position, created_at, id").Limit(1).Take(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return false, nil
 	}

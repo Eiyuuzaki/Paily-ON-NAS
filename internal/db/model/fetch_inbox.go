@@ -13,7 +13,12 @@ import (
 type FetchInbox struct {
 	ID        uuid.UUID `gorm:"type:uuid;primaryKey"`
 	CreatedAt time.Time `gorm:"not null;index"`
-	Payload   []byte    `gorm:"not null"`
+	// SourceID and QueuePosition preserve per-source admission order. Rows
+	// admitted before these columns existed have NULL SourceID and position 0;
+	// the worker drains that legacy prefix before ordered rows.
+	SourceID      *uuid.UUID `gorm:"type:uuid;index"`
+	QueuePosition int64      `gorm:"not null;default:0;index"`
+	Payload       []byte     `gorm:"not null"`
 	// DedupeKey is unique while an item is pending. It is cleared when the
 	// item is processed, so retries of the same request are skipped while a
 	// later independent fetch with identical content can be accepted.
