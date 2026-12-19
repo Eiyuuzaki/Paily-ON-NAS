@@ -75,14 +75,14 @@ func TestFilterWorkerColoTargets(t *testing.T) {
 	eps := []coloEndpoint{
 		{IP: "203.0.113.10", Port: 17001, SNI: "relay.example.com"},
 		{IP: "203.0.113.11", Port: 17001, SNI: "worker.example.com"},
-		{IP: "203.0.113.12", Port: 17001, SNI: "new-name.workers.dev"},
+		{IP: "203.0.113.12", Port: 17001, SNI: "dcf1.example.workers.dev"},
 	}
 
 	got := filterWorkerColoTargets(eps, hosts)
 	if len(got) != 2 {
 		t.Fatalf("want only the registered Worker endpoints, got %+v", got)
 	}
-	if got[0].SNI != "worker.example.com" || got[1].SNI != "new-name.workers.dev" {
+	if got[0].SNI != "worker.example.com" || got[1].SNI != "dcf1.example.workers.dev" {
 		t.Fatalf("unexpected colo targets: %+v", got)
 	}
 }
