@@ -16,10 +16,10 @@ type ECHOptions struct {
 // ExplicitECH reads source-supplied or caller-attached ECH; it never looks up
 // DNS. Native ech-opts takes precedence over the legacy top-level ech string.
 func ExplicitECH(clash map[string]any) (ECHOptions, bool) {
-	if _, reality := clash["reality-opts"]; reality || clash["security"] == "reality" {
+	if hasRealityOpts(clash) || clash["security"] == "reality" {
 		return ECHOptions{}, false
 	}
-	if raw, present := clash["ech-opts"]; present {
+	if raw, present := clash["ech-opts"]; present && raw != nil {
 		opts, ok := raw.(map[string]any)
 		if !ok {
 			return ECHOptions{}, false
@@ -41,6 +41,21 @@ func ExplicitECH(clash map[string]any) (ECHOptions, bool) {
 		return pinnedECH(config)
 	}
 	return ECHOptions{}, false
+}
+
+func hasRealityOpts(clash map[string]any) bool {
+	raw, present := clash["reality-opts"]
+	if !present || raw == nil {
+		return false
+	}
+	switch value := raw.(type) {
+	case map[string]any:
+		return len(value) > 0
+	case string:
+		return strings.TrimSpace(value) != ""
+	default:
+		return true
+	}
 }
 
 func pinnedECH(config string) (ECHOptions, bool) {

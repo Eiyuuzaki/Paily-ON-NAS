@@ -32,7 +32,7 @@ type clashDistributionGenerator interface {
 	PushWithRegion(n *node.ProxyNode, name, region string)
 	EnableRegionMainSelection()
 	AddRegionMember(name, region string)
-	PushFallback(n *node.ProxyNode, name string, servers []string)
+	PushFallback(n *node.ProxyNode, name string, servers []string) []string
 }
 
 type fallbackSpec struct {
@@ -497,7 +497,10 @@ func (h *Handler) Distribute(
 		fallback, hasFallback := fallbackSpecForEntry(sn.Entry)
 		logicalFallback := regionMain && clashGen != nil && hasFallback
 		if logicalFallback {
-			clashGen.PushFallback(proxy, name, fallbackServers(sn.Entry, fallback))
+			memberNames := clashGen.PushFallback(proxy, name, fallbackServers(sn.Entry, fallback))
+			for _, memberName := range memberNames {
+				takenNames[memberName] = struct{}{}
+			}
 			clashGen.AddRegionMember(name, sn.Entry.Region)
 		} else if hasRegion {
 			rg.PushWithRegion(proxy, name, sn.Entry.Region)

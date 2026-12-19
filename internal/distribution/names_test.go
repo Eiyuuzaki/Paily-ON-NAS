@@ -1,6 +1,11 @@
 package distribution
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/format/clash"
+	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
+)
 
 func TestUniqueName(t *testing.T) {
 	taken := map[string]struct{}{
@@ -27,5 +32,36 @@ func TestUniqueName(t *testing.T) {
 		if _, exists := taken[got]; !exists {
 			t.Fatalf("returned name %q was not reserved", got)
 		}
+	}
+}
+
+func TestUniqueNameReservesClashFallbackMembers(t *testing.T) {
+	taken := map[string]struct{}{
+		"entry": {},
+	}
+	logicalName := uniqueName("node", taken)
+
+	proxy, err := node.New(map[string]any{
+		"name":   "node",
+		"type":   "vless",
+		"server": "node.example",
+		"port":   443,
+		"uuid":   "00000000-0000-0000-0000-000000000001",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var generator clash.Generator
+	memberNames := generator.PushFallback(proxy, logicalName, []string{
+		"192.0.2.1",
+		"192.0.2.2",
+	})
+	for _, memberName := range memberNames {
+		taken[memberName] = struct{}{}
+	}
+
+	if got := uniqueName("node · 主力", taken); got != "node · 主力 (2)" {
+		t.Fatalf("uniqueName returned %q, want %q", got, "node · 主力 (2)")
 	}
 }

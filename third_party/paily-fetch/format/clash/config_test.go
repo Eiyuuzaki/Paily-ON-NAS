@@ -128,6 +128,78 @@ func TestRegionMainSelectionKeepsLogicalNodesOnly(t *testing.T) {
 	}
 }
 
+func clashTestProxy(t *testing.T) *node.ProxyNode {
+	t.Helper()
+	proxy, err := node.New(map[string]any{
+		"name":   "node",
+		"type":   "vless",
+		"server": "node.example",
+		"port":   443,
+		"uuid":   "00000000-0000-0000-0000-000000000001",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return proxy
+}
+
+func assertUniqueClashProxyNames(t *testing.T, g *Generator) {
+	t.Helper()
+	seen := make(map[string]struct{}, len(g.items))
+	for i, item := range g.items {
+		name, ok := item["name"].(string)
+		if !ok {
+			t.Fatalf("proxy %d has a non-string name: %#v", i, item["name"])
+		}
+		if _, exists := seen[name]; exists {
+			t.Fatalf("proxy name %q appears more than once", name)
+		}
+		seen[name] = struct{}{}
+	}
+}
+
+func TestPushFallbackUniquifiesLeafNames(t *testing.T) {
+	proxy := clashTestProxy(t)
+	var g Generator
+
+	g.Push(proxy, "node · 主力")
+	members := g.PushFallback(proxy, "node", []string{"192.0.2.1", "192.0.2.2"})
+	if len(members) != 2 || members[0] != "node · 主力 (2)" || members[1] != "node · 备用" {
+		t.Fatalf("fallback members = %#v", members)
+	}
+	assertUniqueClashProxyNames(t, &g)
+}
+
+func TestPushFallbackUniquifiesMoreThanThreeLeaves(t *testing.T) {
+	proxy := clashTestProxy(t)
+	var g Generator
+
+	members := g.PushFallback(proxy, "node", []string{
+		"192.0.2.1",
+		"192.0.2.2",
+		"192.0.2.3",
+		"192.0.2.4",
+		"192.0.2.5",
+	})
+	if len(members) != 5 {
+		t.Fatalf("fallback members = %#v", members)
+	}
+	assertUniqueClashProxyNames(t, &g)
+}
+
+func TestPushFallbackWithNoServersReturnsPushedName(t *testing.T) {
+	proxy := clashTestProxy(t)
+	var g Generator
+
+	members := g.PushFallback(proxy, "node", nil)
+	if len(members) != 1 || members[0] != "node" {
+		t.Fatalf("fallback members = %#v", members)
+	}
+	if len(g.items) != 1 || g.items[0]["name"] != "node" {
+		t.Fatalf("pushed items = %#v", g.items)
+	}
+}
+
 func TestGenerateRejectsInvalidTemplatesAndNames(t *testing.T) {
 	proxy, err := node.New(map[string]any{
 		"name":   "node",

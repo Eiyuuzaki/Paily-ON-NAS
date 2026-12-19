@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/internal/format"
@@ -20,6 +21,7 @@ import (
 type Generator struct {
 	items             []map[string]any
 	exposedNames      []string
+	emittedNames      map[string]struct{}
 	regionNames       map[string][]string
 	fallbackGroups    []fallbackGroup
 	regionMainEnabled bool
@@ -50,11 +52,12 @@ func (g *Generator) Push(n *node.ProxyNode, name string) {
 		resolvedName = n.Name()
 	}
 	entry["name"] = resolvedName
-	if _, native := entry["ech-opts"]; !native {
+	if entry["ech-opts"] == nil {
 		if ech, ok := node.ExplicitECH(entry); ok && len(ech.Config) > 0 {
 			entry["ech-opts"] = map[string]any{"enable": true, "config": base64.StdEncoding.EncodeToString(ech.Config)}
 		}
 	}
+	g.recordEmittedName(resolvedName)
 	g.items = append(g.items, entry)
 	g.exposedNames = append(g.exposedNames, resolvedName)
 }
@@ -76,21 +79,27 @@ func (g *Generator) AddRegionMember(name, region string) {
 	g.regionNames[region] = append(g.regionNames[region], name)
 }
 
-// PushFallback emits internal proxy leaves and exposes one logical fallback
-// group name to the rest of the generated configuration.
-func (g *Generator) PushFallback(n *node.ProxyNode, name string, servers []string) {
+// PushFallback emits internal proxy leaves, exposes one logical fallback group
+// name, and returns the final names assigned to its leaves.
+func (g *Generator) PushFallback(n *node.ProxyNode, name string, servers []string) []string {
 	if len(servers) == 0 {
 		g.Push(n, name)
-		return
+		if name == "" {
+			name = n.Name()
+		}
+		return []string{name}
+	}
+	if g.emittedNames == nil {
+		g.emittedNames = make(map[string]struct{})
 	}
 	items := make([]map[string]any, 0, len(servers))
 	members := make([]string, 0, len(servers))
 	for i, server := range servers {
 		entry := maps.Clone(n.ClashMap())
 		entry["server"] = server
-		memberName := fallbackMemberName(name, i)
+		memberName := uniqueName(fallbackMemberName(name, i), g.emittedNames)
 		entry["name"] = memberName
-		if _, native := entry["ech-opts"]; !native {
+		if entry["ech-opts"] == nil {
 			if ech, ok := node.ExplicitECH(entry); ok && len(ech.Config) > 0 {
 				entry["ech-opts"] = map[string]any{"enable": true, "config": base64.StdEncoding.EncodeToString(ech.Config)}
 			}
@@ -101,6 +110,7 @@ func (g *Generator) PushFallback(n *node.ProxyNode, name string, servers []strin
 	g.items = append(g.items, items...)
 	g.exposedNames = append(g.exposedNames, name)
 	g.fallbackGroups = append(g.fallbackGroups, fallbackGroup{name: name, members: members})
+	return members
 }
 
 func fallbackMemberName(name string, index int) string {
@@ -110,6 +120,27 @@ func fallbackMemberName(name string, index int) string {
 		label = labels[index]
 	}
 	return name + " · " + label
+}
+
+func (g *Generator) recordEmittedName(name string) {
+	if g.emittedNames == nil {
+		g.emittedNames = make(map[string]struct{})
+	}
+	g.emittedNames[name] = struct{}{}
+}
+
+func uniqueName(name string, taken map[string]struct{}) string {
+	if _, exists := taken[name]; !exists {
+		taken[name] = struct{}{}
+		return name
+	}
+	for n := 2; ; n++ {
+		candidate := name + " (" + strconv.Itoa(n) + ")"
+		if _, exists := taken[candidate]; !exists {
+			taken[candidate] = struct{}{}
+			return candidate
+		}
+	}
 }
 
 func (g *Generator) PushWithRegion(n *node.ProxyNode, name, region string) {
