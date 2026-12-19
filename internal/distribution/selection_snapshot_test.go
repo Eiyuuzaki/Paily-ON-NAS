@@ -22,6 +22,7 @@ func TestSelectionSnapshotIsOneGeneration(t *testing.T) {
 		"dist_selfbuilt_min_score": "0.40", "dist_other_fallback_min": "0.30",
 		"dist_dedupe_same_server": "1",
 	}
+	applySelectionConfig(genA)
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
