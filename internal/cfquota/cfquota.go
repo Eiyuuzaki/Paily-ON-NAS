@@ -194,8 +194,12 @@ func PublishExhausted(tx *gorm.DB) (PublishResult, error) {
 			query += " FOR KEY SHARE"
 		}
 		var existing []struct{ ID uuid.UUID }
-		if err := tx.Raw(query, candidates).Scan(&existing).Error; err != nil {
-			return PublishResult{}, err
+		for _, chunk := range chunkUUIDs(candidates, 5000) {
+			var batch []struct{ ID uuid.UUID }
+			if err := tx.Raw(query, chunk).Scan(&batch).Error; err != nil {
+				return PublishResult{}, err
+			}
+			existing = append(existing, batch...)
 		}
 		for _, row := range existing {
 			result.Released = append(result.Released, row.ID)
@@ -261,4 +265,21 @@ func storeRetest(db *gorm.DB, ids []uuid.UUID) error {
 		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) "+
 			"ON CONFLICT (key) DO UPDATE SET value = concat_ws(',', NULLIF(configs.value,''), EXCLUDED.value), updated_at = now()",
 		RetestKey, strings.Join(parts, ",")).Error
+}
+
+// chunkUUIDs splits IDs so callers can bound the parameters in each query.
+func chunkUUIDs(ids []uuid.UUID, batchSize int) [][]uuid.UUID {
+	if len(ids) == 0 {
+		return nil
+	}
+	if batchSize <= 0 {
+		return [][]uuid.UUID{ids}
+	}
+
+	var chunks [][]uuid.UUID
+	for len(ids) > batchSize {
+		chunks = append(chunks, ids[:batchSize])
+		ids = ids[batchSize:]
+	}
+	return append(chunks, ids)
 }

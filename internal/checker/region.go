@@ -236,14 +236,19 @@ func (h *Handler) overrideCFRegionFromEntryColo(
 	}
 
 	var rows []row
-	if err := h.db.WithContext(ctx).Raw(`
+	// Separate statements keep each query below the bind-parameter limit.
+	for _, chunk := range chunkUUIDs(ids, 5000) {
+		var batch []row
+		if err := h.db.WithContext(ctx).Raw(`
 SELECT n.id,
        coalesce(nullif(paily_safe_jsonb(n.raw)->>'servername',''), nullif(paily_safe_jsonb(n.raw)->>'sni',''), '') AS sni,
        coalesce(e.colo,'') AS colo
 FROM nodes n
 LEFT JOIN entry_ips e ON e.ip = COALESCE(paily_safe_jsonb(n.raw)->>'server', n.server)
-WHERE n.id IN ?`, ids).Scan(&rows).Error; err != nil {
-		return err
+WHERE n.id IN ?`, chunk).Scan(&batch).Error; err != nil {
+			return err
+		}
+		rows = append(rows, batch...)
 	}
 
 	for _, r := range rows {
@@ -389,10 +394,14 @@ func (h *Handler) loadCurrentRegionState(
 	}
 
 	var rows []row
-	if err := h.db.WithContext(ctx).Model(&model.Node{}).
-		Select("id, region_source AS source, region_checked_at AS checked_at").
-		Where("id IN ?", ids).Scan(&rows).Error; err != nil {
-		return nil, err
+	for _, chunk := range chunkUUIDs(ids, 5000) {
+		var batch []row
+		if err := h.db.WithContext(ctx).Model(&model.Node{}).
+			Select("id, region_source AS source, region_checked_at AS checked_at").
+			Where("id IN ?", chunk).Scan(&batch).Error; err != nil {
+			return nil, err
+		}
+		rows = append(rows, batch...)
 	}
 
 	for _, r := range rows {
@@ -424,14 +433,18 @@ func (h *Handler) applyRegionUpdates(
 	// need it: an entry_colo label on a node whose SNI names none of our Workers
 	// predates the tightened gate and must not block a native correction.
 	var probes []regionProbeRow
-	if err := h.db.WithContext(ctx).Model(&model.Node{}).
-		Select(`id,
+	for _, chunk := range chunkUUIDs(ids, 5000) {
+		var batch []regionProbeRow
+		if err := h.db.WithContext(ctx).Model(&model.Node{}).
+			Select(`id,
 		        COALESCE(paily_safe_jsonb(raw)->>'server', server) AS raw_server,
 		        COALESCE(NULLIF(paily_safe_jsonb(raw)->>'servername',''), NULLIF(paily_safe_jsonb(raw)->>'sni',''), '') AS sni,
 		        port,
 		        protocol`).
-		Where("id IN ?", ids).Scan(&probes).Error; err != nil {
-		return err
+			Where("id IN ?", chunk).Scan(&batch).Error; err != nil {
+			return err
+		}
+		probes = append(probes, batch...)
 	}
 
 	evidenceTimes := make(map[uuid.UUID]time.Time, len(regionUpdates))

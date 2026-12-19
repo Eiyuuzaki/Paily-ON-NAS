@@ -73,11 +73,15 @@ func ConsumeRetest(db *gorm.DB, tag string, nodeIDs []uuid.UUID) error {
 			involved := make(map[uuid.UUID]struct{})
 			if len(nodeIDs) > 0 {
 				var rows []struct{ ID uuid.UUID }
-				if err := tx.Raw(
-					"SELECT DISTINCT cf_account_id AS id FROM nodes"+
-						" WHERE id IN ? AND cf_account_id IS NOT NULL",
-					nodeIDs).Scan(&rows).Error; err != nil {
-					return err
+				for _, chunk := range chunkUUIDs(nodeIDs, 5000) {
+					var batch []struct{ ID uuid.UUID }
+					if err := tx.Raw(
+						"SELECT DISTINCT cf_account_id AS id FROM nodes"+
+							" WHERE id IN ? AND cf_account_id IS NOT NULL",
+						chunk).Scan(&batch).Error; err != nil {
+						return err
+					}
+					rows = append(rows, batch...)
 				}
 				for _, row := range rows {
 					involved[row.ID] = struct{}{}
@@ -90,11 +94,15 @@ func ConsumeRetest(db *gorm.DB, tag string, nodeIDs []uuid.UUID) error {
 			var active []struct{ ID uuid.UUID }
 			// B-L10: deleted accounts and accounts without unarchived nodes
 			// cannot produce a future observation and must not clog the queue.
-			if err := tx.Raw(
-				"SELECT a.id FROM cf_accounts a WHERE a.id IN ?"+
-					" AND EXISTS (SELECT 1 FROM nodes n WHERE n.cf_account_id = a.id"+
-					" AND n.archived_at IS NULL)", ids).Scan(&active).Error; err != nil {
-				return err
+			for _, chunk := range chunkUUIDs(ids, 5000) {
+				var batch []struct{ ID uuid.UUID }
+				if err := tx.Raw(
+					"SELECT a.id FROM cf_accounts a WHERE a.id IN ?"+
+						" AND EXISTS (SELECT 1 FROM nodes n WHERE n.cf_account_id = a.id"+
+						" AND n.archived_at IS NULL)", chunk).Scan(&batch).Error; err != nil {
+					return err
+				}
+				active = append(active, batch...)
 			}
 			for _, row := range active {
 				if _, tested := involved[row.ID]; !tested {

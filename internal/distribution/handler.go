@@ -678,21 +678,28 @@ func (h *Handler) originPrefixResolver(ctx context.Context, selected []SelectedN
 	origin := make(map[string]string, len(ids))
 	isApex := make(map[string]bool, len(ids))
 	if len(ids) > 0 {
-		var rows []struct {
-			ID         string
-			Identifier string
-			Origin     string
-		}
-		// A failed lookup only costs the origin prefix and the self-built test,
-		// which both fall back to their defaults; it must not pass unmentioned.
-		if err := h.db.WithContext(ctx).Table("sources").
-			Select("id, identifier, origin").Where("id IN ?", ids).Scan(&rows).Error; err != nil {
-			log.Warn().Err(err).Msg("distribution: source origin query failed; prefixes fall back")
-		}
-		for _, r := range rows {
-			origin[r.ID] = r.Origin
-			if r.Identifier == "cf-apex-sub" {
-				isApex[r.ID] = true
+		warned := false
+		for _, chunk := range chunkStrings(ids, 5000) {
+			var rows []struct {
+				ID         string
+				Identifier string
+				Origin     string
+			}
+			if err := h.db.WithContext(ctx).Table("sources").
+				Select("id, identifier, origin").Where("id IN ?", chunk).Scan(&rows).Error; err != nil {
+				// Failed chunks use the defaults; keep trying other chunks, but
+				// report only the first failure to avoid flooding the logs.
+				if !warned {
+					log.Warn().Err(err).Msg("distribution: source origin query failed; prefixes fall back")
+					warned = true
+				}
+				continue
+			}
+			for _, r := range rows {
+				origin[r.ID] = r.Origin
+				if r.Identifier == "cf-apex-sub" {
+					isApex[r.ID] = true
+				}
 			}
 		}
 	}
