@@ -15,6 +15,7 @@ package cfhealth
 import (
 	"context"
 	"errors"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -59,14 +60,22 @@ const (
 // subscription even if a region is thin.
 const DefaultMinAlive = 100
 
-// HostOf pulls the host part of a worker URL for node matching.
+// HostOf pulls the host part of a worker URL for node matching. It
+// parses with net/url: the previous prefix-strip returned "HTTPS" for
+// an upper-case scheme and kept userinfo/IPv6 brackets (audit 5-10).
 func HostOf(workerURL string) string {
-	s := strings.TrimPrefix(workerURL, "https://")
-	s = strings.TrimPrefix(s, "http://")
-	if i := strings.IndexAny(s, "/:"); i >= 0 {
-		s = s[:i]
+	s := strings.TrimSpace(workerURL)
+	if s == "" {
+		return ""
 	}
-	return s
+	if !strings.Contains(s, "://") {
+		s = "//" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
 }
 
 // LikePattern turns a host into a LIKE pattern that matches it literally
@@ -111,20 +120,8 @@ func countAliveTotal(db *gorm.DB, where string, args ...any) (alive, total int64
 	return row.Alive, row.Total, err
 }
 
-// Compute derives health from the node pool of one account.
-//
-// Matching mirrors the panel summary (server OR raw): a node built from a domain
-// entry stores the host in "server", while an IP entry only carries it inside
-// the raw JSON, so matching raw alone silently undercounts.
-//
-// An account with no nodes at all reports Unknown, not Down: "this account is
-// not deployed" and "this account is broken" are different facts, and the panel
-// should not present an unused backup account as a failure.
-func Compute(db *gorm.DB, workerURL string) (health string, alive, total int64, err error) {
-	return ComputeAccount(db, uuid.Nil, workerURL)
-}
-
-// ComputeAccount is Compute plus the account-level facts that the pool alone
+// ComputeAccount derives health from the node pool of one account, plus
+// the account-level facts that the pool alone
 // cannot express. accountID may be uuid.Nil when the caller only has a URL.
 //
 // Quota is checked before the pool: an exhausted account's nodes are all

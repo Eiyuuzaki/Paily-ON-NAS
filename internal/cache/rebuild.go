@@ -103,24 +103,20 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	}
 	const batchSize = 10000
 
-	// A2. Latest completed checker_run per tag.
-	type runRow struct {
-		ID         uuid.UUID `gorm:"column:id"`
-		CheckerTag string    `gorm:"column:checker_tag"`
-	}
-	var latestRuns []runRow
+	// A2. Checker tags that have completed runs. Only the tag set is
+	// consumed (Phase B builds one sub-cache per tag), so read distinct
+	// tags instead of resolving each tag's latest run id.
+	var runTags []string
 	// A failed read would silently drop every tag that only exists through its
 	// runs, and a missing tag is an empty cache further down, not an error.
 	if err := db.WithContext(ctx).Raw(`
-		SELECT DISTINCT ON (checker_tag) id, checker_tag
-		FROM checker_runs
-		ORDER BY checker_tag, completed_at DESC, id DESC
-	`).Scan(&latestRuns).Error; err != nil {
+		SELECT DISTINCT checker_tag FROM checker_runs
+	`).Scan(&runTags).Error; err != nil {
 		return fmt.Errorf("latest checker runs: %w", err)
 	}
-	latestRunByTag := make(map[string]uuid.UUID, len(latestRuns))
-	for _, r := range latestRuns {
-		latestRunByTag[r.CheckerTag] = r.ID
+	latestRunByTag := make(map[string]struct{}, len(runTags))
+	for _, tag := range runTags {
+		latestRunByTag[tag] = struct{}{}
 	}
 
 	// A4. All node_tag_scores rows – used for per-tag scores in cache entries.
@@ -342,8 +338,15 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 		workerEntryByNode[n.ID] = isWorkerEntry(n.Server, sni, sourcesByNode[n.ID], workerHosts)
 	}
 
+	// Source infos are tag-independent: build once per node instead of
+	// once per (tag, node) in the Phase B loop.
+	srcInfosByNode := make(map[uuid.UUID][]filter.SourceInfo, len(nodes))
+	for id, srcs := range sourcesByNode {
+		srcInfosByNode[id] = buildSourceInfos(srcs)
+	}
+
 	// ── Phase B: per-tag sub-caches ───────────────────────────────────────
-	// Build the set of tags to cache: from cfg.Checkers + from latestRunByTag.
+	// Build the set of tags to cache: from cfg.Checkers + tags with runs.
 	tagSet := make(map[string]struct{})
 	for _, entry := range cfg.Checkers {
 		if entry.Tag != "" {
@@ -415,7 +418,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 			applyAIGate(region, streaming)
 			score := tagScoreMap[n.ID][tag]
 
-			srcInfos := buildSourceInfos(sourcesByNode[n.ID])
+			srcInfos := srcInfosByNode[n.ID]
 			latency := latestLatencyByTag[n.ID][tag]
 			nodeEnv := filter.NodeFilterEnv{
 				Server:         n.Server,

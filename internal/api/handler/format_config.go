@@ -25,9 +25,20 @@ type FormatConfigHandler struct {
 func (h *FormatConfigHandler) List(c *gin.Context) {
 	factories := format.All()
 
+	// One read for every saved config instead of one query per format.
+	var rows []model.FormatConfig
+	if err := h.db.WithContext(c.Request.Context()).Find(&rows).Error; err != nil {
+		formatReadError(c, err)
+		return
+	}
+	byName := make(map[string]model.FormatConfig, len(rows))
+	for _, row := range rows {
+		byName[row.FormatName] = row
+	}
+
 	entries := make([]api.FormatConfigEntry, 0, len(factories))
 	for _, f := range factories {
-		entry, err := h.toEntry(c, f.Name(), f)
+		entry, err := entryFromRow(f.Name(), f, byName)
 		if err != nil {
 			formatReadError(c, err)
 			return
@@ -36,6 +47,23 @@ func (h *FormatConfigHandler) List(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, entries)
+}
+
+// entryFromRow renders one format entry from a preloaded row set; a
+// missing row falls back to the factory template.
+func entryFromRow(name string, factory format.FormatFactory, byName map[string]model.FormatConfig) (api.FormatConfigEntry, error) {
+	entry := api.FormatConfigEntry{FormatName: name}
+	var data []byte
+	if row, ok := byName[name]; ok {
+		data = []byte(row.Config)
+		entry.UpdatedAt = &row.UpdatedAt
+	} else {
+		data = factory.DefaultConfig()
+	}
+	if err := json.Unmarshal(data, &entry.Config); err != nil || entry.Config == nil {
+		return entry, fmt.Errorf("invalid configuration for %s", name)
+	}
+	return entry, nil
 }
 
 // Get returns the config for a single format.

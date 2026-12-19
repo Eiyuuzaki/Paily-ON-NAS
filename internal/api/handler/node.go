@@ -189,6 +189,12 @@ func (h *NodeHandler) Get(c *gin.Context, id openapi_types.UUID) {
 	if h.scorer != nil && checkerTag != "" {
 		if b, err := h.scorer.ExplainNode(c.Request.Context(), nodeID, checkerTag); err == nil {
 			detail.ScoreBreakdown = breakdownToAPI(b)
+		} else {
+			// The detail still serves without the breakdown, but a
+			// silent gap is indistinguishable from "no breakdown
+			// exists" when diagnosing scoring.
+			log.Warn().Err(err).Str("node_id", nodeID.String()).Str("tag", checkerTag).
+				Msg("node detail: score explanation failed")
 		}
 	}
 	c.JSON(http.StatusOK, detail)
