@@ -42,7 +42,7 @@ func TestValidateRejectsMalformedBcryptHash(t *testing.T) {
 }
 
 func TestValidateAcceptsValidBcryptHash(t *testing.T) {
-	hash, err := bcrypt.GenerateFromPassword([]byte("secret-password"), bcrypt.MinCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte("secret-password"), bcrypt.DefaultCost)
 	if err != nil {
 		t.Fatal(err)
 	}

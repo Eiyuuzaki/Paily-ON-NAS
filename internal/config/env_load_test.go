@@ -112,7 +112,7 @@ func TestValidateSecrets(t *testing.T) {
 			}
 		})
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(base.Auth.AdminPassword), bcrypt.MinCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(base.Auth.AdminPassword), bcrypt.DefaultCost)
 	if err != nil {
 		t.Fatal(err)
 	}
