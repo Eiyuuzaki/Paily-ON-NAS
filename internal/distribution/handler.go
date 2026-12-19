@@ -419,6 +419,10 @@ func (h *Handler) Distribute(
 	// config queries per node (thousands of round trips on a big subscription).
 	nameCfg := naming.LoadNameConfig(c.Request.Context(), h.db)
 	rendered := 0
+	takenNames := make(map[string]struct{}, len(selected)+len(entryNames))
+	for _, name := range entryNames {
+		takenNames[name] = struct{}{}
+	}
 	for i, sn := range selected {
 		proxy, err := proxyWithRequiredECH(proxyWithChain(sn.Entry.ProxyNode, chainPlan[i]), proofs[sn.Entry.ID])
 		if err != nil {
@@ -433,6 +437,7 @@ func (h *Handler) Distribute(
 		rendered++
 		unlockFlags := assembleUnlockFlags(sn.Entry, requestedUnlocks, filterMode)
 		name := withV6Tag(originPrefix(sn.Entry), sn.Entry) + " " + naming.Render(c.Request.Context(), sn.Entry, sn.SeqNo, unlockFlags, filterMode, preset, nameCfg)
+		takenNames[name] = struct{}{}
 
 		// Smart balance: keep the best node per (region, account-SNI).
 		if len(smartRegions) > 0 && smartRegions[sn.Entry.Region] {
@@ -471,6 +476,7 @@ func (h *Handler) Distribute(
 				continue
 			}
 			variantName := name + " (" + strconv.Itoa(altPort) + ")"
+			takenNames[variantName] = struct{}{}
 			if hasRegion {
 				rg.PushWithRegion(variant, variantName, sn.Entry.Region)
 			} else {
@@ -501,7 +507,7 @@ func (h *Handler) Distribute(
 	// it exists only so a subscription still has a working exit when every
 	// measured node is gone. See warp.go for the measured limits.
 	if cfgInt(values, "warp_enabled", 0) != 0 {
-		pushWARP(values, gen)
+		pushWARP(values, takenNames, gen)
 	}
 
 	// ── 4. Load format config and generate output ─────────────────────────────

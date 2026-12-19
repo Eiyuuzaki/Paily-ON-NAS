@@ -2,6 +2,8 @@ package distribution
 
 import (
 	"encoding/json"
+	"net"
+	"strconv"
 	"strings"
 
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
@@ -39,11 +41,42 @@ type warpConfig struct {
 // and fails ASN.1 parsing. A half-written config would render a node the
 // client cannot dial, which is worse than emitting nothing.
 func validWARPEndpoint(c warpConfig) bool {
-	return strings.TrimSpace(c.Server) != "" &&
-		c.Port > 0 && c.Port <= 65535 &&
-		strings.TrimSpace(c.PrivateKey) != "" &&
-		strings.TrimSpace(c.PublicKey) != "" &&
-		strings.TrimSpace(c.IP) != ""
+	if strings.TrimSpace(c.Server) == "" ||
+		c.Port <= 0 || c.Port > 65535 ||
+		strings.TrimSpace(c.PrivateKey) == "" ||
+		strings.TrimSpace(c.PublicKey) == "" {
+		return false
+	}
+	// MTU is defaulted to 1280 before validation; anything above a
+	// standard path MTU cannot dial.
+	if c.MTU <= 0 || c.MTU > 1500 {
+		return false
+	}
+	// The MASQUE adapter parses "ip" as a prefixed host address (/32 or
+	// /128); a bare address or a wider prefix is a config error.
+	ip, network, err := net.ParseCIDR(strings.TrimSpace(c.IP))
+	if err != nil || ip == nil {
+		return false
+	}
+	if ones, bits := network.Mask.Size(); ones != bits || ip.String() != network.IP.String() {
+		return false
+	}
+	switch c.Network {
+	case "h3", "h2", "quic":
+	default:
+		return false
+	}
+	switch c.Congestion {
+	case "", "bbr", "cubic", "new_reno", "brutal", "brutal2":
+	default:
+		return false
+	}
+	switch c.IPStack {
+	case "", "gvisor", "system", "dual-stack", "ipv4", "ipv6":
+	default:
+		return false
+	}
+	return true
 }
 
 // clashMap renders the config as a mihomo/clash MASQUE proxy entry.
@@ -97,6 +130,8 @@ func loadWARPNode(values map[string]string) *node.ProxyNode {
 	if err := json.Unmarshal([]byte(raw), &c); err != nil {
 		return nil
 	}
+	c.Server = strings.TrimSpace(c.Server)
+	c.IP = strings.TrimSpace(c.IP)
 	if c.Name == "" {
 		c.Name = "WARP"
 	}
@@ -112,6 +147,18 @@ func loadWARPNode(values map[string]string) *node.ProxyNode {
 	n, err := node.New(c.clashMap())
 	if err != nil {
 		return nil
+	}
+	// node.New only checks type/name presence; Validate runs the full
+	// parse, so a config that renders but cannot dial is dropped here
+	// instead of shipped (audit 4-6). One error is not a config fault:
+	// ParseProxy also constructs the TUN device, and a build without
+	// with_gvisor cannot construct the (valid) gVisor stack. The
+	// production build carries the tag; a tag-less build must not
+	// silently drop a structurally valid exit.
+	if err := n.Validate(); err != nil {
+		if !strings.Contains(err.Error(), "gVisor is not included in this build") {
+			return nil
+		}
 	}
 	return n
 }
@@ -133,7 +180,7 @@ func warpRegion(values map[string]string) string {
 // sing-box and links generators skip masque, so a subscription in those
 // formats simply will not carry the exit. That is the intended degradation: no
 // format is broken by enabling it.
-func pushWARP(values map[string]string, gen interface {
+func pushWARP(values map[string]string, taken map[string]struct{}, gen interface {
 	Push(*node.ProxyNode, string)
 }) {
 	n := loadWARPNode(values)
@@ -141,6 +188,18 @@ func pushWARP(values map[string]string, gen interface {
 		return
 	}
 	name := cfgString(values, "warp_name", "WARP")
+	// Clash clients reject duplicate proxy names outright; a pool node
+	// already carrying the WARP name must not take the whole
+	// subscription down with it (audit 4-6).
+	if _, dup := taken[name]; dup {
+		base := name
+		for i := 2; ; i++ {
+			name = base + "-" + strconv.Itoa(i)
+			if _, dup := taken[name]; !dup {
+				break
+			}
+		}
+	}
 	if region := warpRegion(values); region != "" {
 		if rg, ok := gen.(interface {
 			PushWithRegion(*node.ProxyNode, string, string)
