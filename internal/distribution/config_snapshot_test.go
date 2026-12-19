@@ -58,7 +58,7 @@ func TestApplySelectionConfig(t *testing.T) {
 		"dist_dedupe_same_server":   "0",
 	})
 
-	if got := int(perEgressCap.Load()); got != 7 {
+	if got := int(currentSelection().PerEgressCap); got != 7 {
 		t.Fatalf("per-egress cap = %d, want 7", got)
 	}
 	if got := currentOtherMinScore(); got != 0.55 {

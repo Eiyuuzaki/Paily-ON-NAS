@@ -90,7 +90,7 @@ func parseECHProof(row echProofRow, now time.Time) (echAssessment, bool) {
 func (h *Handler) loadECHProofs(ctx context.Context, selected []SelectedNode, tag string) (map[uuid.UUID]echAssessment, error) {
 	proofs := make(map[uuid.UUID]echAssessment)
 	// Reuse the request's config snapshot (already cached, no extra query).
-	values, _ := h.configSnapshot(ctx)
+	values, _, _ := h.configSnapshot(ctx)
 	if cfgInt(values, "ech_enabled", 1) == 0 {
 		return proofs, nil
 	}

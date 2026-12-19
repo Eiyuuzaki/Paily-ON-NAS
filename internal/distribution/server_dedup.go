@@ -2,7 +2,6 @@ package distribution
 
 import (
 	"net"
-	"sync/atomic"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cache"
 )
@@ -94,14 +93,12 @@ func entryPort(e *cache.NodeCacheEntry) (int, bool) {
 	return p, true
 }
 
-// sameServerDedup is the runtime switch for dedupeSameServer (config
-// dist_dedupe_same_server, default on). Off restores the pre-2026-12-01
-// behaviour where dist_per_path_max alone bounded same-host multiplicity.
-var sameServerDedup atomic.Bool
+// SetSameServerDedup toggles (server, region) collapsing. The runtime switch
+// for dedupeSameServer (config dist_dedupe_same_server, default on) lives in
+// the one selection snapshot: off restores the pre-2026-12-01 behaviour where
+// dist_per_path_max alone bounded same-host multiplicity.
+func SetSameServerDedup(on bool) {
+	updateSelectionConfig(func(c *selectionConfig) { c.SameServerDedup = on })
+}
 
-func init() { sameServerDedup.Store(true) }
-
-// SetSameServerDedup toggles (server, region) collapsing.
-func SetSameServerDedup(on bool) { sameServerDedup.Store(on) }
-
-func sameServerDedupEnabled() bool { return sameServerDedup.Load() }
+func sameServerDedupEnabled() bool { return currentSelection().SameServerDedup }

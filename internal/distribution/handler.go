@@ -2,6 +2,7 @@ package distribution
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -62,6 +63,10 @@ type Handler struct {
 // alternative is one query per config key per request.
 const configCacheTTL = 30 * time.Second
 
+// configFailBackoff is how long a failed refresh waits before retrying — a
+// DB outage would otherwise be retried on every request.
+const configFailBackoff = 5 * time.Second
+
 // NewHandler creates a distribution Handler.
 func NewHandler(c *cache.AliveCache, db *gorm.DB, cfg *config.Config) *Handler {
 	return &Handler{cache: c, db: db, cfg: cfg}
@@ -71,30 +76,35 @@ func NewHandler(c *cache.AliveCache, db *gorm.DB, cfg *config.Config) *Handler {
 // per configCacheTTL. The bool reports whether this call refreshed the snapshot,
 // so the caller can publish the selection knobs once instead of rewriting them
 // on every request.
-func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, bool) {
+func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, bool, error) {
 	now := time.Now()
 	h.cfgMu.RLock()
 	if h.cfgValues != nil && now.Before(h.cfgExpire) {
 		values := h.cfgValues
 		h.cfgMu.RUnlock()
-		return values, false
+		return values, false, nil
 	}
 	h.cfgMu.RUnlock()
 
 	h.cfgMu.Lock()
 	defer h.cfgMu.Unlock()
 	if h.cfgValues != nil && now.Before(h.cfgExpire) {
-		return h.cfgValues, false
+		return h.cfgValues, false, nil
 	}
 	var rows []model.Config
 	if err := h.db.WithContext(ctx).Select("key", "value").Find(&rows).Error; err != nil {
 		// Keep serving the previous snapshot: an empty map would silently fall
-		// back to every built-in default and change what gets distributed.
+		// back to every built-in default and change what gets distributed. A
+		// failed refresh also backs off before retrying instead of hammering
+		// the DB on every request (P1-A).
 		log.Warn().Err(err).Msg("distribution: config snapshot failed, keeping previous values")
+		h.cfgExpire = now.Add(configFailBackoff)
 		if h.cfgValues != nil {
-			return h.cfgValues, false
+			return h.cfgValues, false, nil
 		}
-		return map[string]string{}, false
+		// No previous snapshot: refuse the request (503) rather than serve the
+		// factory defaults, which can only widen the selection policy.
+		return nil, false, err
 	}
 	values := make(map[string]string, len(rows))
 	for _, r := range rows {
@@ -102,18 +112,39 @@ func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, bool) 
 	}
 	h.cfgValues = values
 	h.cfgExpire = now.Add(configCacheTTL)
-	return values, true
+	return values, true, nil
 }
 
-// applySelectionConfig publishes the knobs the selector reads from package
-// state. It runs only when the snapshot refreshes: setting them on every request
-// made concurrent subscriptions rewrite process-wide state they all share.
+// applySelectionConfig publishes one whole generation of the selection knobs.
+// Storing one pointer swaps all five together: the old per-knob atomics let a
+// request see a half-applied refresh (new floor with old cap) (P1-A).
 func applySelectionConfig(values map[string]string) {
-	SetPerEgressCap(cfgInt(values, "distribute_per_egress_max", DefaultPerEgressMax))
-	SetOtherMinScore(cfgFloat(values, "dist_other_min_score", DefaultOtherMinScore))
-	SetSelfBuiltMinScore(cfgFloat(values, "dist_selfbuilt_min_score", DefaultSelfBuiltMinScore))
-	SetOtherFallbackMin(cfgFloat(values, "dist_other_fallback_min", DefaultOtherFallbackMin))
-	SetSameServerDedup(cfgInt(values, "dist_dedupe_same_server", 1) != 0)
+	perCap := cfgInt(values, "distribute_per_egress_max", DefaultPerEgressMax)
+	if perCap < 0 {
+		perCap = 0
+	}
+	other := cfgFloat(values, "dist_other_min_score", DefaultOtherMinScore)
+	if other < 0 {
+		other = 0
+	}
+	self := cfgFloat(values, "dist_selfbuilt_min_score", DefaultSelfBuiltMinScore)
+	if self < 0 {
+		self = 0
+	}
+	if self > 1 {
+		self = 1
+	}
+	fb := cfgFloat(values, "dist_other_fallback_min", DefaultOtherFallbackMin)
+	if fb < 0 {
+		fb = 0
+	}
+	selectionCfg.Store(&selectionConfig{
+		PerEgressCap:      int32(perCap),
+		OtherMinScore:     other,
+		FallbackMin:       fb,
+		SelfBuiltMinScore: self,
+		SameServerDedup:   cfgInt(values, "dist_dedupe_same_server", 1) != 0,
+	})
 }
 
 // Distribute handles GET /{format} with region, filter_unlock, filter_mode params.
@@ -130,7 +161,11 @@ func (h *Handler) Distribute(
 
 	// One snapshot per request: every knob below is read from the same configs
 	// table, and the snapshot refreshes at most every configCacheTTL.
-	values, refreshed := h.configSnapshot(c.Request.Context())
+	values, refreshed, err := h.configSnapshot(c.Request.Context())
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "config snapshot unavailable"})
+		return
+	}
 	if refreshed {
 		applySelectionConfig(values)
 	}
@@ -449,7 +484,11 @@ func (h *Handler) Distribute(
 	}
 
 	// ── 4. Load format config and generate output ─────────────────────────────
-	fmtConfig := loadFormatConfig(h.db, string(formatName), factory)
+	fmtConfig, ferr := loadFormatConfig(c.Request.Context(), h.db, string(formatName), factory)
+	if ferr != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "format config unavailable"})
+		return
+	}
 
 	output, err := gen.Generate(fmtConfig)
 	if err != nil {
@@ -751,13 +790,23 @@ func capitalizeFirst(s string) string {
 	return string(unicode.ToUpper(r)) + s[size:]
 }
 
-// loadFormatConfig reads a format's JSON config from DB, falling back to the factory default.
-func loadFormatConfig(db *gorm.DB, formatName string, factory format.FormatFactory) format.FormatConfig {
+// loadFormatConfig reads a format's JSON config from DB. A missing row (never
+// customised) falls back to the factory default; any other DB error is a
+// failure the caller reports as 503 — it must not read as "use the default"
+// (P1-A: 区分「不存在」与「故障」).
+func loadFormatConfig(ctx context.Context, db *gorm.DB, formatName string, factory format.FormatFactory) (format.FormatConfig, error) {
 	var row model.FormatConfig
-	if err := db.First(&row, "format_name = ?", formatName).Error; err == nil && row.Config != "" {
-		return format.FormatConfig(row.Config)
+	err := db.WithContext(ctx).First(&row, "format_name = ?", formatName).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return factory.DefaultConfig(), nil
 	}
-	return factory.DefaultConfig()
+	if err != nil {
+		return nil, fmt.Errorf("load format config %q: %w", formatName, err)
+	}
+	if row.Config == "" {
+		return factory.DefaultConfig(), nil
+	}
+	return format.FormatConfig(row.Config), nil
 }
 
 // cfgInt reads an integer from a config snapshot, falling back to def.

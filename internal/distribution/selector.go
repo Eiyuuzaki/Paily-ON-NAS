@@ -9,7 +9,6 @@ import (
 	"net"
 	"sort"
 	"strings"
-	"sync/atomic"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cache"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/naming"
@@ -48,12 +47,8 @@ func commonRegionSet() map[string]bool {
 // the Worker's single daily request quota. Measured 2026-11-13: 272 CF
 // entry IPs -> one cfnew Worker exhausted its free 100k/day budget and
 // every one of them went 429 at once. 0 disables the cap.
-var perEgressCap atomic.Int32
-
 // DefaultPerEgressMax is how many nodes share one egress by default.
 const DefaultPerEgressMax = 16
-
-func init() { perEgressCap.Store(DefaultPerEgressMax) }
 
 // SetPerEgressCap updates the cap (0 = unlimited). Called by the handler
 // after reading distribute_per_egress_max from the configs table.
@@ -61,7 +56,7 @@ func SetPerEgressCap(n int) {
 	if n < 0 {
 		n = 0
 	}
-	perEgressCap.Store(int32(n))
+	updateSelectionConfig(func(c *selectionConfig) { c.PerEgressCap = int32(n) })
 }
 
 // otherMinScore is a quality floor for third-party (non-CF) exits only.
@@ -77,8 +72,6 @@ func SetPerEgressCap(n int) {
 // CF nodes are deliberately exempt: they all hang off one Worker, so when the
 // Worker degrades every CF score falls together and a shared floor would evict
 // the entire CF half of the pool at once. 0 disables the floor.
-var otherMinScore atomic.Uint64
-
 // DefaultOtherMinScore is the third-party exit floor (0..1 score).
 const DefaultOtherMinScore = 0.70
 
@@ -88,8 +81,6 @@ const DefaultOtherMinScore = 0.70
 // whose best entry is near-zero offers nothing usable: on 2026-11-26 the
 // fallback alone kept EE at 0.061, PL at 0.114 and ES at 0.223, which a client
 // can only ever fail to connect to. Below this bar the region is dropped whole.
-var fallbackMin atomic.Uint64
-
 // DefaultOtherFallbackMin is the minimum best-score for keeping a fallback node.
 const DefaultOtherFallbackMin = 0.35
 
@@ -103,14 +94,6 @@ const DefaultOtherFallbackMin = 0.35
 // shippable without opening the door to third-party junk.
 const DefaultSelfBuiltMinScore = 0.35
 
-var selfBuiltMinScore atomic.Uint64
-
-func init() {
-	otherMinScore.Store(math.Float64bits(DefaultOtherMinScore))
-	fallbackMin.Store(math.Float64bits(DefaultOtherFallbackMin))
-	selfBuiltMinScore.Store(math.Float64bits(DefaultSelfBuiltMinScore))
-}
-
 // SetSelfBuiltMinScore sets the self-built floor (0 disables it).
 func SetSelfBuiltMinScore(v float64) {
 	if v < 0 {
@@ -119,24 +102,20 @@ func SetSelfBuiltMinScore(v float64) {
 	if v > 1 {
 		v = 1
 	}
-	selfBuiltMinScore.Store(math.Float64bits(v))
+	updateSelectionConfig(func(c *selectionConfig) { c.SelfBuiltMinScore = v })
 }
 
-func currentSelfBuiltMinScore() float64 {
-	return math.Float64frombits(selfBuiltMinScore.Load())
-}
+func currentSelfBuiltMinScore() float64 { return currentSelection().SelfBuiltMinScore }
 
 // SetOtherFallbackMin updates the fallback bar (0 = always keep one).
 func SetOtherFallbackMin(v float64) {
 	if v < 0 {
 		v = 0
 	}
-	fallbackMin.Store(math.Float64bits(v))
+	updateSelectionConfig(func(c *selectionConfig) { c.FallbackMin = v })
 }
 
-func currentOtherFallbackMin() float64 {
-	return math.Float64frombits(fallbackMin.Load())
-}
+func currentOtherFallbackMin() float64 { return currentSelection().FallbackMin }
 
 // SetOtherMinScore updates the floor (0 = off). Called by the handler after
 // reading dist_other_min_score from the configs table.
@@ -144,12 +123,10 @@ func SetOtherMinScore(v float64) {
 	if v < 0 {
 		v = 0
 	}
-	otherMinScore.Store(math.Float64bits(v))
+	updateSelectionConfig(func(c *selectionConfig) { c.OtherMinScore = v })
 }
 
-func currentOtherMinScore() float64 {
-	return math.Float64frombits(otherMinScore.Load())
-}
+func currentOtherMinScore() float64 { return currentSelection().OtherMinScore }
 
 // applyOtherScoreFloor drops non-CF entries below the floor but never empties a
 // region: when nothing clears the bar it keeps the single best-scoring entry, so
@@ -291,7 +268,7 @@ func applyWorkerBreaker(candidates []*cache.NodeCacheEntry, openWorkers, throttl
 // capByEgress keeps at most perEgressCap nodes per egress identity,
 // preferring the highest-scoring ones. Input order is preserved otherwise.
 func capByEgress(entries []*cache.NodeCacheEntry) []*cache.NodeCacheEntry {
-	limit := int(perEgressCap.Load())
+	limit := int(currentSelection().PerEgressCap)
 	if limit <= 0 || len(entries) == 0 {
 		return entries
 	}
