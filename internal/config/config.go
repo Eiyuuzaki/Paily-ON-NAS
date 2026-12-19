@@ -137,9 +137,11 @@ func Load(cfgFile string) (*Config, error) {
 	// env values over as strings, which mapstructure cannot decode into
 	// []CheckerEntry on its own.
 	if raw, ok := v.Get("checkers").(string); ok {
-		var entries []CheckerEntry
-		if err := json.Unmarshal([]byte(raw), &entries); err != nil {
-			return nil, fmt.Errorf("config: checkers must be a JSON array: %w", err)
+		entries := []CheckerEntry{}
+		if strings.TrimSpace(raw) != "" {
+			if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+				return nil, fmt.Errorf("config: checkers must be a JSON array: %w", err)
+			}
 		}
 		v.Set("checkers", entries)
 	}
@@ -157,6 +159,18 @@ func Load(cfgFile string) (*Config, error) {
 // minJWTSecretLen is the shortest JWT secret accepted at startup. HS256 keys
 // shorter than this are guessable.
 const minJWTSecretLen = 32
+
+// minServiceSecretLen is the shortest service secret accepted at startup.
+const minServiceSecretLen = 16
+
+// minCheckerSecretLen is the shortest checker secret accepted at startup.
+const minCheckerSecretLen = 16
+
+// minAdminPasswordLen is the shortest plaintext admin password accepted at startup.
+const minAdminPasswordLen = 12
+
+// minSubscribeTokenLen is the shortest non-empty subscription token accepted at startup.
+const minSubscribeTokenLen = 16
 
 // weakSecrets are placeholder values that ship in examples and docs. Accepting
 // them in production would leave the deployment wide open.
@@ -221,14 +235,21 @@ func (c *Config) validate() error {
 	if err := validateTrustedProxies(c.Server.TrustedProxies); err != nil {
 		return err
 	}
+	if c.Server.Port < 1 || c.Server.Port > 65535 {
+		return fmt.Errorf("server.port must be between 1 and 65535")
+	}
+	if strings.TrimSpace(c.Database.DSN) == "" {
+		return fmt.Errorf("database.dsn is required: an empty DSN falls back to driver defaults and may connect to the wrong database")
+	}
 	// 9-F08: the checks below measure the trimmed form while the runtime
 	// compares the raw config string (bearerToken trims the presented token).
 	// A secret with surrounding whitespace passes validation and then matches
 	// nothing; refuse it at startup instead of silently trimming.
 	for name, v := range map[string]string{
-		"auth.jwt_secret":     c.Auth.JWTSecret,
-		"auth.service_secret": c.Auth.ServiceSecret,
-		"auth.admin_password": c.Auth.AdminPassword,
+		"auth.jwt_secret":      c.Auth.JWTSecret,
+		"auth.service_secret":  c.Auth.ServiceSecret,
+		"auth.admin_password":  c.Auth.AdminPassword,
+		"auth.subscribe_token": c.Auth.SubscribeToken,
 	} {
 		if v != strings.TrimSpace(v) {
 			return fmt.Errorf("%s must not have leading or trailing whitespace", name)
@@ -237,8 +258,25 @@ func (c *Config) validate() error {
 	// Checker secrets are bearer-compared after trimming the presented
 	// token, so surrounding whitespace here is equally unmatchable (9-8).
 	for i, checker := range c.Checkers {
+		tag := strings.TrimSpace(checker.Tag)
+		if tag == "" {
+			return fmt.Errorf("checkers[%d].tag is required: a checker secret without a tag can never authenticate", i)
+		}
+		if checker.Tag != tag {
+			return fmt.Errorf("checkers[%d].tag must not have leading or trailing whitespace", i)
+		}
 		if checker.Secret != strings.TrimSpace(checker.Secret) {
 			return fmt.Errorf("checkers[%d].secret must not have leading or trailing whitespace", i)
+		}
+		secret := strings.TrimSpace(checker.Secret)
+		if secret == "" {
+			return fmt.Errorf("checkers[%d].secret is required", i)
+		}
+		if isWeakSecret(secret) {
+			return fmt.Errorf("checkers[%d].secret must not be a placeholder value", i)
+		}
+		if len(secret) < minCheckerSecretLen {
+			return fmt.Errorf("checkers[%d].secret must be at least %d characters", i, minCheckerSecretLen)
 		}
 	}
 	jwt := strings.TrimSpace(c.Auth.JWTSecret)
@@ -258,6 +296,9 @@ func (c *Config) validate() error {
 	if isWeakSecret(svc) {
 		return fmt.Errorf("auth.service_secret must not be a placeholder value")
 	}
+	if len(svc) < minServiceSecretLen {
+		return fmt.Errorf("auth.service_secret must be at least %d characters", minServiceSecretLen)
+	}
 	admin := strings.TrimSpace(c.Auth.AdminPassword)
 	if admin == "" {
 		return fmt.Errorf("auth.admin_password is required")
@@ -271,6 +312,17 @@ func (c *Config) validate() error {
 	if isBcryptHashString(admin) {
 		if _, err := bcrypt.Cost([]byte(admin)); err != nil {
 			return fmt.Errorf("auth.admin_password is a malformed bcrypt hash: %w", err)
+		}
+	} else if len(admin) < minAdminPasswordLen {
+		return fmt.Errorf("auth.admin_password must be at least %d characters", minAdminPasswordLen)
+	}
+	subscribe := strings.TrimSpace(c.Auth.SubscribeToken)
+	if subscribe != "" {
+		if isWeakSecret(subscribe) {
+			return fmt.Errorf("auth.subscribe_token must not be a placeholder value")
+		}
+		if len(subscribe) < minSubscribeTokenLen {
+			return fmt.Errorf("auth.subscribe_token must be at least %d characters", minSubscribeTokenLen)
 		}
 	}
 	return nil

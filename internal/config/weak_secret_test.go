@@ -14,6 +14,15 @@ func validAuth() AuthConfig {
 	}
 }
 
+// validConfig is a base configuration that passes startup validation.
+func validConfig() Config {
+	return Config{
+		Server:   ServerConfig{Port: 21380},
+		Database: DatabaseConfig{Type: "postgres", DSN: "host=db.example dbname=example"},
+		Auth:     validAuth(),
+	}
+}
+
 // The shipped .env.example spells placeholders with underscores
 // (CHANGE_ME_admin_password) while the blacklist used hyphens, so a plain
 // lowercased compare never matched and the example values started a server
@@ -44,7 +53,8 @@ func TestValidateRejectsUnderscorePlaceholders(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			auth := validAuth()
 			tc.mutate(&auth)
-			cfg := Config{Auth: auth}
+			cfg := validConfig()
+			cfg.Auth = auth
 			if err := cfg.validate(); err == nil {
 				t.Fatalf("validate accepted placeholder: %+v", auth)
 			}
@@ -53,7 +63,7 @@ func TestValidateRejectsUnderscorePlaceholders(t *testing.T) {
 }
 
 func TestValidateAcceptsRealSecrets(t *testing.T) {
-	cfg := Config{Auth: validAuth()}
+	cfg := validConfig()
 	if err := cfg.validate(); err != nil {
 		t.Fatalf("validate rejected non-placeholder secrets: %v", err)
 	}

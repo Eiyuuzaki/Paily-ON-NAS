@@ -20,7 +20,8 @@ func TestValidateRejectsWhitespaceSecrets(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			auth := validAuth()
 			mutate(&auth)
-			cfg := Config{Auth: auth}
+			cfg := validConfig()
+			cfg.Auth = auth
 			if err := cfg.validate(); err == nil {
 				t.Fatalf("validate accepted a whitespace-bearing %s secret", name)
 			}
@@ -33,9 +34,10 @@ func TestValidateRejectsWhitespaceSecrets(t *testing.T) {
 func TestValidateRejectsMalformedBcryptHash(t *testing.T) {
 	auth := validAuth()
 	auth.AdminPassword = fmt.Sprintf("$2a$10$%s", strings.Repeat("x", 5))
-	cfg := Config{Auth: auth}
-	if err := cfg.validate(); err == nil {
-		t.Fatal("validate accepted a malformed bcrypt hash")
+	cfg := validConfig()
+	cfg.Auth = auth
+	if err := cfg.validate(); err == nil || !strings.Contains(err.Error(), "auth.admin_password is a malformed bcrypt hash") {
+		t.Fatalf("validate() = %v, want malformed bcrypt hash error", err)
 	}
 }
 
@@ -47,7 +49,8 @@ func TestValidateAcceptsValidBcryptHash(t *testing.T) {
 	hashStr := string(hash)
 	auth := validAuth()
 	auth.AdminPassword = hashStr
-	cfg := Config{Auth: auth}
+	cfg := validConfig()
+	cfg.Auth = auth
 	if err := cfg.validate(); err != nil {
 		t.Fatalf("validate rejected a valid bcrypt hash: %v", err)
 	}
