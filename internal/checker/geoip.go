@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"time"
@@ -41,10 +42,18 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 		return
 	}
 
-	// Fetch server addresses
+	// Fetch server addresses (chunked: the IN list is unbounded, audit 1-7 class)
 	var nodes []model.Node
-	if err := db.WithContext(ctx).Where("id IN ?", need).Find(&nodes).Error; err != nil {
-		return
+	for start := 0; start < len(need); start += 500 {
+		end := start + 500
+		if end > len(need) {
+			end = len(need)
+		}
+		var chunk []model.Node
+		if err := db.WithContext(ctx).Where("id IN ?", need[start:end]).Find(&chunk).Error; err != nil {
+			return
+		}
+		nodes = append(nodes, chunk...)
 	}
 
 	// Resolve hostnames → IPs. One IP can back several node rows: keep the
@@ -100,7 +109,18 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 		}
 		if resp.StatusCode != http.StatusOK {
 			log.Warn().Msgf("geoip: ip-api batch returned %s; skipping batch", resp.Status)
+			// Drain before close so the connection can be reused, and pace
+			// like the success path: a sustained 429 must not turn the batch
+			// loop into a back-to-back hammer (cross-audit residual).
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
+			if start+batchSize < len(ips) {
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(1500 * time.Millisecond):
+				}
+			}
 			continue
 		}
 		var results []geoipEntry
