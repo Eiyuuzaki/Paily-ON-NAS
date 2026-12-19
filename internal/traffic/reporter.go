@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -282,6 +283,10 @@ func periodBytes(seen bool, last [2]int64, proxy mihomoProxy) (up, down int64, o
 	return up, down, true
 }
 
+// mihomoProxiesMaxBody bounds the /proxies response body (a few hundred proxy
+// entries is tens of KB; 4 MiB is far above and still refuses runaways).
+const mihomoProxiesMaxBody = 4 << 20
+
 // fetchProxies queries the mihomo /proxies endpoint.
 func (r *Reporter) fetchProxies(ctx context.Context) (map[string]mihomoProxy, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.mihomoURL+"/proxies", nil)
@@ -302,9 +307,22 @@ func (r *Reporter) fetchProxies(ctx context.Context) (map[string]mihomoProxy, er
 		return nil, fmt.Errorf("mihomo API returned %d", resp.StatusCode)
 	}
 
-	var result mihomoProxiesResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, mihomoProxiesMaxBody+1))
+	if err != nil {
 		return nil, err
+	}
+	if len(body) > mihomoProxiesMaxBody {
+		return nil, fmt.Errorf("mihomo /proxies body exceeds %d bytes", mihomoProxiesMaxBody)
+	}
+	var result mihomoProxiesResponse
+	if err := json.Unmarshal(body, &result); err != nil {
+		return nil, err
+	}
+	// A 200 with a missing/null "proxies" field is a STRUCTURE error, not zero
+	// traffic: decoding it as an empty map would clear the snapshot and reset
+	// the baselines as if nothing was flowing (P1-B 4-11/4-12).
+	if result.Proxies == nil {
+		return nil, fmt.Errorf("mihomo /proxies: required field \"proxies\" missing")
 	}
 
 	return result.Proxies, nil

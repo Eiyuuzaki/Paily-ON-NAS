@@ -12,6 +12,7 @@ import (
 	sourcePkg "github.com/Eiyuuzaki/paily-on-nas/internal/source"
 	"github.com/gin-gonic/gin"
 	openapi_types "github.com/oapi-codegen/runtime/types"
+	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 )
 
@@ -181,18 +182,23 @@ func (h *SourceHandler) Update(c *gin.Context, id openapi_types.UUID) {
 		}
 		return
 	}
-	aliveCounts, err := h.svc.AliveNodeCounts(c.Request.Context(), []openapi_types.UUID{id})
-	if err != nil {
-		response.InternalError(c, "failed to query alive counts")
-		return
-	}
-	alive := aliveCounts[id]
 	// A changed source changes what is distributed. Without this, the new
 	// content only reaches the snapshot at the next 10-minute rebuild tick,
 	// which is exactly the "distributed immediately" promise Delete keeps.
+	// Triggered before the auxiliary count read: a failed count must not gate
+	// the rebuild (P1-B 7-2).
 	if h.cache != nil {
 		h.cache.TriggerRebuild(c.Request.Context())
 	}
+	aliveCounts, err := h.svc.AliveNodeCounts(c.Request.Context(), []openapi_types.UUID{id})
+	if err != nil {
+		// Partial success: the update landed and the snapshot was triggered;
+		// only the auxiliary count is missing from the response.
+		log.Warn().Err(err).Msg("sources: alive count failed after update")
+		c.JSON(http.StatusOK, sourceToDetail(src, nil))
+		return
+	}
+	alive := aliveCounts[id]
 	c.JSON(http.StatusOK, sourceToDetail(src, &alive))
 }
 

@@ -159,6 +159,15 @@ ON CONFLICT (ip) DO UPDATE SET colo = EXCLUDED.colo`, ep.IP, colo).Error; err !=
 		ev = ev.Str("skip_"+r, fmt.Sprint(n))
 	}
 	ev.Msg("entryip: colo probe finished")
+	// Report cancellations and total failure as errors: "updated 0, nil error"
+	// read as success and hid a probe run where every target failed (P1-B
+	// 5-4/5-5). A cancelled probe says so instead of looking complete.
+	if err := ctx.Err(); err != nil {
+		return okCount, err
+	}
+	if okCount == 0 {
+		return 0, fmt.Errorf("entryip: colo probe: all %d targets failed", len(eps))
+	}
 	return okCount, nil
 }
 
