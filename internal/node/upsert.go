@@ -627,11 +627,25 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, so
 		Hash       string
 		IsArchived bool
 	}
-	if err := u.db.WithContext(ctx).Model(&model.Node{}).
-		Select("hash, archived_at IS NOT NULL AS is_archived").
-		Where("hash IN ?", hashes).Scan(&rows).Error; err != nil {
-		return nil, fmt.Errorf("read existing node hashes: %w", err)
-	} else {
+	// Chunked: an unbounded IN list can exceed PostgreSQL's 65535-parameter
+	// cap on a firehose snapshot (audit 1-7).
+	for start := 0; start < len(hashes); start += 500 {
+		end := start + 500
+		if end > len(hashes) {
+			end = len(hashes)
+		}
+		var chunkRows []struct {
+			Hash       string
+			IsArchived bool
+		}
+		if err := u.db.WithContext(ctx).Model(&model.Node{}).
+			Select("hash, archived_at IS NOT NULL AS is_archived").
+			Where("hash IN ?", hashes[start:end]).Scan(&chunkRows).Error; err != nil {
+			return nil, fmt.Errorf("read existing node hashes: %w", err)
+		}
+		rows = append(rows, chunkRows...)
+	}
+	{
 		for _, r := range rows {
 			if r.IsArchived {
 				retired[r.Hash] = struct{}{}
