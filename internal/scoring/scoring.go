@@ -325,6 +325,15 @@ type scoreParams struct {
 	gradeCMin           float64
 }
 
+var aggregateParamKeys = []string{
+	"grade_s_min",
+	"grade_a_min",
+	"grade_b_min",
+	"grade_c_min",
+	"grade_jitter_weight",
+	"grade_fail_cost_ms",
+}
+
 const scoreParamsTTL = time.Minute
 
 // NewService creates a scoring Service.
@@ -720,42 +729,127 @@ func (s *Service) computeAndUpdateTagScore(ctx context.Context, nodeID uuid.UUID
 			}
 		}
 
-		// Recompute nodes.score = AVG of every evidence-bearing tag score.
-		var avg float64
-		if err := tx.
-			Model(&model.NodeTagScore{}).
-			Select("COALESCE(AVG(score), 0)").
-			Where("node_id = ?", nodeID).
-			Scan(&avg).Error; err != nil {
-			return err
-		}
-
-		// Effective latency stays a display figure; the band now comes from the score
-		// so a node cannot be labelled D while its quality number says A.
-		// It is derived from the node's newest direct observation across
-		// tags, not from whichever tag recomputed last: refresh workers
-		// finish in nondeterministic order, and the field breaks score
-		// ties in distribution (audit 4-3).
-		var eff float64
-		var latest model.NodeDeepCheck
-		if err := tx.
-			Where("node_id = ? AND source = ?", nodeID, "direct").
-			Order("checked_at DESC, checker_tag ASC, id DESC").
-			Limit(1).
-			Find(&latest).Error; err != nil {
-			return err
-		}
-		if !latest.CheckedAt.IsZero() {
-			ok, tot := parsePingMeta(latest.Metadata)
-			eff = effLatency(latest.AvgLatencyMs, latest.JitterMs, ok, tot, params.jitterWeight, params.failCostMs)
-		}
-		grade := gradeForScore(avg, params.gradeSMin, params.gradeAMin, params.gradeBMin, params.gradeCMin)
-
-		return tx.
-			Model(&model.Node{}).
-			Where("id = ?", nodeID).
-			Updates(map[string]any{"score": avg, "eff_latency_ms": int(eff), "grade": grade}).Error
+		return recomputeNodeAggregate(tx, nodeID, params)
 	})
+}
+
+// recomputeNodeAggregate writes the materialized node aggregate from all
+// evidence-bearing tag scores and the newest direct observation.
+//
+// Keeping this query sequence shared is required by C-L14: pruning and normal
+// scoring must use exactly the same AVG, effective-latency, and grade rules.
+func recomputeNodeAggregate(tx *gorm.DB, nodeID uuid.UUID, params scoreParams) error {
+	// Recompute nodes.score = AVG of every evidence-bearing tag score.
+	var avg float64
+	if err := tx.
+		Model(&model.NodeTagScore{}).
+		Select("COALESCE(AVG(score), 0)").
+		Where("node_id = ?", nodeID).
+		Scan(&avg).Error; err != nil {
+		return err
+	}
+
+	// Effective latency stays a display figure; the band now comes from the score
+	// so a node cannot be labelled D while its quality number says A.
+	// It is derived from the node's newest direct observation across
+	// tags, not from whichever tag recomputed last: refresh workers
+	// finish in nondeterministic order, and the field breaks score
+	// ties in distribution (audit 4-3).
+	var eff float64
+	var latest model.NodeDeepCheck
+	if err := tx.
+		Where("node_id = ? AND source = ?", nodeID, "direct").
+		Order("checked_at DESC, checker_tag ASC, id DESC").
+		Limit(1).
+		Find(&latest).Error; err != nil {
+		return err
+	}
+	if !latest.CheckedAt.IsZero() {
+		ok, tot := parsePingMeta(latest.Metadata)
+		eff = effLatency(latest.AvgLatencyMs, latest.JitterMs, ok, tot, params.jitterWeight, params.failCostMs)
+	}
+	grade := gradeForScore(avg, params.gradeSMin, params.gradeAMin, params.gradeBMin, params.gradeCMin)
+
+	return tx.
+		Model(&model.Node{}).
+		Where("id = ?", nodeID).
+		Updates(map[string]any{"score": avg, "eff_latency_ms": int(eff), "grade": grade}).Error
+}
+
+// RecomputeNodeAggregates recomputes materialized aggregates for the supplied
+// nodes using the transaction supplied by the caller.
+//
+// Cleanup calls this after locking nodes and deleting orphan evidence. Loading
+// the grade parameters through the same transaction makes a settings-read
+// failure roll back the prune instead of leaving nodes with stale scores (C-L14).
+func RecomputeNodeAggregates(ctx context.Context, tx *gorm.DB, nodeIDs []uuid.UUID) error {
+	if len(nodeIDs) == 0 {
+		return nil
+	}
+	params, err := loadAggregateParams(ctx, tx)
+	if err != nil {
+		return err
+	}
+	for _, nodeID := range nodeIDs {
+		if err := recomputeNodeAggregate(tx, nodeID, params); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func loadAggregateParams(ctx context.Context, tx *gorm.DB) (scoreParams, error) {
+	params := scoreParams{
+		jitterWeight: defaultJitterWeight,
+		failCostMs:   defaultFailCostMs,
+		gradeSMin:    defaultGradeSMin,
+		gradeAMin:    defaultGradeAMin,
+		gradeBMin:    defaultGradeBMin,
+		gradeCMin:    defaultGradeCMin,
+	}
+	var rows []model.Config
+	if err := tx.WithContext(ctx).
+		Where("key IN ?", aggregateParamKeys).
+		Find(&rows).Error; err != nil {
+		return scoreParams{}, fmt.Errorf("read scoring settings: %w", err)
+	}
+	for _, row := range rows {
+		applyAggregateSetting(&params, row)
+	}
+	return params, nil
+}
+
+func applyAggregateSetting(params *scoreParams, row model.Config) bool {
+	switch row.Key {
+	case "grade_jitter_weight", "grade_fail_cost_ms",
+		"grade_s_min", "grade_a_min", "grade_b_min", "grade_c_min":
+	default:
+		return false
+	}
+
+	v, err := strconv.ParseFloat(strings.TrimSpace(row.Value), 64)
+	if err != nil || math.IsInf(v, 0) || math.IsNaN(v) || v < 0 {
+		// Keep the parameter default so one malformed setting cannot make
+		// cleanup delete evidence without a valid aggregate update (V4).
+		log.Warn().Str("key", row.Key).Str("value", row.Value).
+			Msg("scoring: invalid numeric setting; using default")
+		return true
+	}
+	switch row.Key {
+	case "grade_jitter_weight":
+		params.jitterWeight = v
+	case "grade_fail_cost_ms":
+		params.failCostMs = v
+	case "grade_s_min":
+		params.gradeSMin = v
+	case "grade_a_min":
+		params.gradeAMin = v
+	case "grade_b_min":
+		params.gradeBMin = v
+	case "grade_c_min":
+		params.gradeCMin = v
+	}
+	return true
 }
 
 // loadDirectRecords fetches the last 20 direct deep checks for one node+tag,
@@ -1354,6 +1448,9 @@ func (s *Service) loadParams(ctx context.Context) (scoreParams, error) {
 			}
 			continue
 		}
+		if applyAggregateSetting(&params, row) {
+			continue
+		}
 		v, err := strconv.ParseFloat(strings.TrimSpace(row.Value), 64)
 		if err != nil || math.IsInf(v, 0) || math.IsNaN(v) || v < 0 {
 			// One bad row must not block scoring for the whole pool:
@@ -1393,18 +1490,6 @@ func (s *Service) loadParams(ctx context.Context) (scoreParams, error) {
 			params.latencyAnchorMs = v
 		case "score_max_jitter_ms":
 			params.jitterAnchorMs = v
-		case "grade_jitter_weight":
-			params.jitterWeight = v
-		case "grade_fail_cost_ms":
-			params.failCostMs = v
-		case "grade_s_min":
-			params.gradeSMin = v
-		case "grade_a_min":
-			params.gradeAMin = v
-		case "grade_b_min":
-			params.gradeBMin = v
-		case "grade_c_min":
-			params.gradeCMin = v
 		case "check_speed_refresh_hours":
 			params.speedEvidenceMaxAge = speedEvidenceMaxAgeFor(v)
 		}

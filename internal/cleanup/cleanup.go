@@ -8,9 +8,11 @@ import (
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/scoring"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const deleteBatchSize = 5000
@@ -228,25 +230,117 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) (time.D
 	return interval, nil
 }
 
-// pruneOrphanTagScores deletes node_tag_scores rows whose (node, tag) has
-// no direct deep-check record left. The anti-join keeps it one set-based
-// pass (no per-row correlated subquery on a hot table).
+// pruneOrphanTagScores removes tag-score evidence whose (node, tag) has no
+// direct deep-check record left, then recomputes the affected node aggregates.
+//
+// The node lock and the lock-after recheck close the C-L14 snapshot race:
+// a direct check committed after the initial orphan scan must not be removed,
+// and score/grade/effective latency must be updated in the same transaction as
+// the deletion.
 func pruneOrphanTagScores(ctx context.Context, db *gorm.DB) (int64, error) {
-	result := db.WithContext(ctx).Exec(`
-		DELETE FROM node_tag_scores
-		WHERE (node_id, checker_tag) IN (
-			SELECT s.node_id, s.checker_tag
+	var pruned int64
+	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var affectedNodeIDs []uuid.UUID
+		if err := tx.Raw(`
+			SELECT DISTINCT s.node_id
 			FROM node_tag_scores s
 			LEFT JOIN node_deep_checks d
 				ON d.node_id = s.node_id
 				AND d.checker_tag = s.checker_tag
 				AND d.source = 'direct'
 			WHERE d.node_id IS NULL
-		)`)
-	if result.Error != nil {
-		return 0, result.Error
+			ORDER BY s.node_id`).Scan(&affectedNodeIDs).Error; err != nil {
+			return err
+		}
+		if len(affectedNodeIDs) == 0 {
+			return nil
+		}
+
+		// Scoring locks nodes before writing tag scores. Cleanup uses the same
+		// order so prune and scoring cannot form a lock cycle (C-L14).
+		lock := tx
+		if tx.Dialector.Name() == "postgres" {
+			lock = lock.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		var lockedNodes []model.Node
+		if err := lock.Select("id").
+			Where("id IN ?", affectedNodeIDs).
+			Order("id ASC").
+			Find(&lockedNodes).Error; err != nil {
+			return err
+		}
+		if len(lockedNodes) == 0 {
+			return nil
+		}
+
+		lockedNodeIDs := make([]uuid.UUID, 0, len(lockedNodes))
+		for _, node := range lockedNodes {
+			lockedNodeIDs = append(lockedNodeIDs, node.ID)
+		}
+
+		// A direct check does not take the node lock. Re-run the anti-join after
+		// locking so a check committed after the first scan is retained (C-M1).
+		type orphanPair struct {
+			NodeID     uuid.UUID `gorm:"column:node_id"`
+			CheckerTag string    `gorm:"column:checker_tag"`
+		}
+		var orphanPairs []orphanPair
+		if err := tx.Raw(`
+			SELECT DISTINCT s.node_id, s.checker_tag
+			FROM node_tag_scores s
+			LEFT JOIN node_deep_checks d
+				ON d.node_id = s.node_id
+				AND d.checker_tag = s.checker_tag
+				AND d.source = 'direct'
+			WHERE d.node_id IS NULL
+				AND s.node_id IN ?
+			ORDER BY s.node_id, s.checker_tag`, lockedNodeIDs).Scan(&orphanPairs).Error; err != nil {
+			return err
+		}
+		if len(orphanPairs) == 0 {
+			return nil
+		}
+
+		result := tx.Exec(`
+			DELETE FROM node_tag_scores
+			WHERE (node_id, checker_tag) IN (
+				SELECT s.node_id, s.checker_tag
+				FROM node_tag_scores s
+				LEFT JOIN node_deep_checks d
+					ON d.node_id = s.node_id
+					AND d.checker_tag = s.checker_tag
+					AND d.source = 'direct'
+				WHERE d.node_id IS NULL
+					AND s.node_id IN ?
+			)`, lockedNodeIDs)
+		if result.Error != nil {
+			return result.Error
+		}
+		pruned = result.RowsAffected
+		if pruned == 0 {
+			return nil
+		}
+
+		// The rechecked pairs identify the nodes whose aggregate may have
+		// changed. Recomputing in this transaction makes the materialized node
+		// score agree with the remaining evidence immediately (C-L14).
+		recomputeIDs := make([]uuid.UUID, 0, len(orphanPairs))
+		seen := make(map[uuid.UUID]struct{}, len(orphanPairs))
+		for _, pair := range orphanPairs {
+			if _, ok := seen[pair.NodeID]; ok {
+				continue
+			}
+			seen[pair.NodeID] = struct{}{}
+			recomputeIDs = append(recomputeIDs, pair.NodeID)
+		}
+		return scoring.RecomputeNodeAggregates(ctx, tx, recomputeIDs)
+	})
+	if err != nil {
+		// The delete and the aggregate updates are one transaction. Returning
+		// zero on rollback keeps the caller's row count truthful (C-L14).
+		return 0, err
 	}
-	return result.RowsAffected, nil
+	return pruned, nil
 }
 
 // refreshTimeHealth recomputes node_time_health from the last 7 days of
