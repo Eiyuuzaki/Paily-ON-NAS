@@ -69,10 +69,11 @@ var DefaultConfigs = map[string]string{
 	// Force distributable nodes with no data-path verdict into the probe set, so a
 	// sampled-out node cannot sit unverified in a subscription. Score floor as a
 	// percentage; 0 disables the rule.
-	"check_unverified_min_score_pct": "70",
-	"cleanup_interval_minutes":       "30",
-	"default_sponsor_text":           "",
-	"node_distribute_filter":         "",
+	"check_unverified_min_score_pct":  "70",
+	"cleanup_interval_minutes":        "30",
+	"default_sponsor_text":            "",
+	"node_distribute_filter":          "",
+	"node_distribute_filter_hard_ban": "0",
 	// Must stay identical to naming.defaultTemplate: the seed is what the
 	// naming package reads, and it only falls back to its own constant when
 	// this row is missing or empty.
