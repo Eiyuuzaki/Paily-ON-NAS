@@ -419,21 +419,23 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 			score := tagScoreMap[n.ID][tag]
 
 			srcInfos := srcInfosByNode[n.ID]
-			latency := latestLatencyByTag[n.ID][tag]
-			nodeEnv := filter.NodeFilterEnv{
+			latency, hasLatency := latestLatencyByTag[n.ID][tag]
+			nodeEnv := filter.NewNodeEnv(filter.NodeEnvInputs{
 				Server:         n.Server,
 				Protocol:       n.Protocol,
+				Password:       n.Password,
 				Hash:           n.Hash,
 				Region:         region,
-				Alive:          true,
+				Alive:          n.Alive,
 				Score:          score,
 				Latency:        latency,
+				HasLatency:     hasLatency,
 				SourceIDs:      sourceIDsByNode[n.ID],
 				Sources:        srcInfos,
 				RawConfig:      sharedRawConfig[n.ID],
 				Streaming:      streaming,
 				SourcePriority: priorityByNode[n.ID],
-			}
+			})
 
 			chainEntryOnly := false
 			if distributeFilterExpr != "" {
@@ -598,23 +600,14 @@ func decodeStreaming(raw string) map[string]bool {
 	return m
 }
 
-// unsupportedAIRegions are countries OpenAI does not serve. Reaching
-// chatgpt.com from one of them is not "access".
-var unsupportedAIRegions = map[string]struct{}{
-	"CN": {}, "HK": {}, "MO": {}, "RU": {}, "IR": {}, "KP": {}, "CU": {}, "SY": {},
-}
-
 // applyAIGate clears access-chatgpt at READ time for a node whose measured
 // exit region is not served by OpenAI. The old checker gate UPDATED the
 // historical measurement rows (node_deep_checks.streaming_result) — rewriting
-// evidence; a verdict now filters how the evidence is read (P1-C).
+// evidence; a verdict now filters how the evidence is read (P1-C). The gate
+// itself lives in filter.ApplyAIGate so preview/search read the same gated
+// evidence distribution does (A-02).
 func applyAIGate(region string, streaming map[string]bool) {
-	if streaming == nil || !streaming["access-chatgpt"] {
-		return
-	}
-	if _, bad := unsupportedAIRegions[strings.ToUpper(region)]; bad {
-		streaming["access-chatgpt"] = false
-	}
+	filter.ApplyAIGate(region, streaming)
 }
 
 // buildSourceInfos converts a slice of model.Source into filter.SourceInfo values.
@@ -622,9 +615,9 @@ func buildSourceInfos(srcs []model.Source) []filter.SourceInfo {
 	if len(srcs) == 0 {
 		return nil
 	}
-	out := make([]filter.SourceInfo, len(srcs))
+	out := make([]filter.SourceData, len(srcs))
 	for i, s := range srcs {
-		out[i] = filter.SourceInfo{
+		out[i] = filter.SourceData{
 			ID:         s.ID.String(),
 			Type:       s.Type,
 			Identifier: s.Identifier,
@@ -634,7 +627,7 @@ func buildSourceInfos(srcs []model.Source) []filter.SourceInfo {
 			Priority:   s.Priority,
 		}
 	}
-	return out
+	return filter.BuildSourceInfos(out)
 }
 
 func chunkUUIDs(ids []uuid.UUID, batchSize int) [][]uuid.UUID {
