@@ -48,6 +48,14 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("get sql.DB: %w", err)
 	}
+	// Any failure below must close the pool — a half-initialised Service
+	// otherwise leaks its connections until process exit (P1-H).
+	ok := false
+	defer func() {
+		if !ok {
+			_ = sqlDB.Close()
+		}
+	}()
 	maxOpenConns, maxIdleConns, connMaxLifetime := connectionPoolSettings(cfg)
 	sqlDB.SetMaxOpenConns(maxOpenConns)
 	sqlDB.SetMaxIdleConns(maxIdleConns)
@@ -85,6 +93,7 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 		Int("max_idle_conns", maxIdleConns).
 		Dur("conn_max_lifetime", connMaxLifetime).
 		Msg("database initialised")
+	ok = true
 	return db, nil
 }
 
