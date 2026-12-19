@@ -120,7 +120,15 @@ func betterTie(a, b *cache.NodeCacheEntry) bool {
 	if a.SpeedKbps != b.SpeedKbps {
 		return a.SpeedKbps > b.SpeedKbps
 	}
-	if a.EffLatencyMs != b.EffLatencyMs {
+	// EffLatencyMs <= 0 means unknown (latest direct check failed or no
+	// direct history): it must rank after every measured latency, not as
+	// 0 ms ahead of them (cross-review P2-6).
+	aKnown := a.EffLatencyMs > 0
+	bKnown := b.EffLatencyMs > 0
+	if aKnown != bKnown {
+		return aKnown
+	}
+	if aKnown && a.EffLatencyMs != b.EffLatencyMs {
 		return a.EffLatencyMs < b.EffLatencyMs
 	}
 	if a.Server != b.Server {
