@@ -61,6 +61,10 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) (time.D
 		interval = 30 * time.Minute
 	}
 	now := time.Now()
+	// changed accumulates committed archive work across passes: a pass
+	// that archives some batches then fails still changed the pool, and
+	// the rebuild trigger must not be lost with its error (audit 10-4).
+	changed := false
 
 	// ── Source fetch history ──────────────────────────────────────────────
 	fetchWindowDays := limits["fetch_history_window_days"]
@@ -77,12 +81,21 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) (time.D
 	}
 
 	// ── Checker runs (cascades to initial + deep checks) ──────────────────
-	// Retention must cover the node-dead evaluation window so the dead-source
-	// evaluator never sees incomplete history. Add one day as safety buffer.
+	// Retention must cover EVERY consumer of check history, not just the
+	// node-dead window (B10#1): the fixed 7-day time-health aggregation,
+	// the stale-dead retention, the never-alive age window and the
+	// exhausted archive horizon all read these rows, and pruning a success
+	// record early makes an ever-succeeded node look never-alive. The
+	// derived retention is the largest consumer window plus one day.
 	runHistoryDays := limits["check_run_history_days"]
 	nodeDeadDays := limits["node_dead_window_days"]
 	if runHistoryDays > 0 {
-		effectiveRunDays := maxInt(runHistoryDays, nodeDeadDays) + 1
+		effectiveRunDays := max(
+			runHistoryDays, nodeDeadDays, 7,
+			limits["node_dead_retention_days"], limits["node_never_alive_retention_days"],
+			(limits["node_exhausted_archive_hours"]+23)/24,
+			int((probeEvidenceWindow+24*time.Hour-1)/(24*time.Hour)),
+		) + 1
 		runCutoff := now.AddDate(0, 0, -effectiveRunDays)
 
 		if rows, err := deleteOldUintRows[model.NodeInitialCheck](ctx, db, "checked_at", runCutoff); err != nil {
@@ -115,11 +128,10 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) (time.D
 		archived, err := archiveNeverAliveNodes(ctx, db, now.AddDate(0, 0, -neverAliveDays))
 		if err != nil {
 			log.Warn().Err(err).Msg("cleanup: archive never-alive nodes failed")
-		} else if archived > 0 {
+		}
+		if archived > 0 {
+			changed = true
 			log.Info().Int64("rows", archived).Int("older_than_days", neverAliveDays).Msg("cleanup: archived never-alive nodes")
-			if rebuild != nil {
-				rebuild.TriggerRebuild(ctx)
-			}
 		}
 	}
 
@@ -140,12 +152,11 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) (time.D
 		archived, err := archiveNeverAliveByChecks(ctx, db, neverAliveMinChecks)
 		if err != nil {
 			log.Warn().Err(err).Msg("cleanup: archive never-alive-by-checks failed")
-		} else if archived > 0 {
+		}
+		if archived > 0 {
+			changed = true
 			log.Info().Int64("rows", archived).Int("min_checks", neverAliveMinChecks).
 				Msg("cleanup: archived never-alive nodes by check count")
-			if rebuild != nil {
-				rebuild.TriggerRebuild(ctx)
-			}
 		}
 	}
 
@@ -164,11 +175,10 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) (time.D
 		archived, err := archiveStaleDeadNodes(ctx, db, deadCutoff)
 		if err != nil {
 			log.Warn().Err(err).Msg("cleanup: archive stale-dead nodes failed")
-		} else if archived > 0 {
+		}
+		if archived > 0 {
+			changed = true
 			log.Info().Int64("rows", archived).Int("retention_days", deadRetentionDays).Msg("cleanup: archived stale-dead nodes")
-			if rebuild != nil {
-				rebuild.TriggerRebuild(ctx)
-			}
 		}
 	}
 	// Exhausted nodes: once worked, then stopped succeeding across many attempts.
@@ -184,13 +194,16 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) (time.D
 		n, err := archiveExhaustedNodes(ctx, db, exhaustedCutoff, exhaustedMinChecks)
 		if err != nil {
 			log.Warn().Err(err).Msg("cleanup: archive exhausted nodes failed")
-		} else if n > 0 {
+		}
+		if n > 0 {
+			changed = true
 			log.Info().Int64("rows", n).Int("no_success_hours", exhaustedHours).
 				Int("min_checks", exhaustedMinChecks).Msg("cleanup: archived exhausted nodes")
-			if rebuild != nil {
-				rebuild.TriggerRebuild(ctx)
-			}
 		}
+	}
+
+	if changed && rebuild != nil {
+		rebuild.TriggerRebuild(ctx)
 	}
 
 	// ── Time-of-day health aggregation ─────────────────────────────
@@ -325,12 +338,19 @@ func archiveNeverAliveNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) 
 	// made about it. Without this, an account whose quota is spent stops being
 	// probed, its nodes then look like they have "never succeeded recently",
 	// and retirement would turn a temporary account outage into permanent loss.
-	query := "UPDATE nodes SET archived_at = NOW() WHERE id IN (" +
-		"SELECT id FROM nodes n WHERE n.alive = false AND n.archived_at IS NULL" +
-		" AND n.created_at < ? AND NOT EXISTS (SELECT 1 FROM node_initial_checks c" +
-		" WHERE c.node_id = n.id AND c.latency_ms <> -1)" +
-		" AND EXISTS (SELECT 1 FROM node_initial_checks p WHERE p.node_id = n.id" +
-		" AND p.checked_at > ?) LIMIT ?)"
+	// The state predicates repeat on the UPDATE's outer WHERE: under READ
+	// COMMITTED the IN subquery is evaluated on the statement snapshot,
+	// so only outer predicates are re-checked against the newest row
+	// version after a lock wait (B10#2). Evidence aggregates join once
+	// instead of correlating against the hot check table.
+	query := "UPDATE nodes SET archived_at = NOW() WHERE alive = false AND archived_at IS NULL AND id IN (" +
+		"SELECT n.id FROM nodes n JOIN (" +
+		"SELECT node_id, MAX(CASE WHEN latency_ms <> -1 THEN 1 ELSE 0 END) AS has_success," +
+		" MAX(checked_at) AS last_probe FROM node_initial_checks GROUP BY node_id" +
+		") c ON c.node_id = n.id" +
+		" WHERE n.alive = false AND n.archived_at IS NULL" +
+		" AND n.created_at < ? AND c.has_success = 0" +
+		" AND c.last_probe > ? LIMIT ?)"
 	var total int64
 	for {
 		res := db.WithContext(ctx).Exec(query, cutoff, probeCutoff(time.Now()), deleteBatchSize)
@@ -356,13 +376,15 @@ func archiveNeverAliveNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) 
 // quota is never probed, so it accumulates no fresh evidence; retiring it on
 // that silence would convert a temporary account outage into permanent loss.
 func archiveNeverAliveByChecks(ctx context.Context, db *gorm.DB, minChecks int) (int64, error) {
-	query := "UPDATE nodes SET archived_at = NOW() WHERE id IN (" +
-		"SELECT n.id FROM nodes n WHERE n.alive = false AND n.archived_at IS NULL" +
-		" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c" +
-		"  WHERE c.node_id = n.id AND c.latency_ms <> -1)" +
-		" AND (SELECT count(*) FROM node_initial_checks c2 WHERE c2.node_id = n.id) >= ?" +
-		" AND EXISTS (SELECT 1 FROM node_initial_checks p WHERE p.node_id = n.id" +
-		"  AND p.checked_at > ?) LIMIT ?)"
+	query := "UPDATE nodes SET archived_at = NOW() WHERE alive = false AND archived_at IS NULL AND id IN (" +
+		"SELECT n.id FROM nodes n JOIN (" +
+		"SELECT node_id, COUNT(*) AS checks," +
+		" MAX(CASE WHEN latency_ms <> -1 THEN 1 ELSE 0 END) AS has_success," +
+		" MAX(checked_at) AS last_probe FROM node_initial_checks GROUP BY node_id" +
+		") c ON c.node_id = n.id" +
+		" WHERE n.alive = false AND n.archived_at IS NULL" +
+		" AND c.has_success = 0 AND c.checks >= ?" +
+		" AND c.last_probe > ? LIMIT ?)"
 	var total int64
 	for {
 		res := db.WithContext(ctx).Exec(query, minChecks, probeCutoff(time.Now()), deleteBatchSize)
@@ -382,17 +404,25 @@ func archiveNeverAliveByChecks(ctx context.Context, db *gorm.DB, minChecks int) 
 // moments ago cannot be retired before it was ever given a fair chance, and the
 // success-exists guard keeps it disjoint from archiveNeverAliveNodes.
 func archiveExhaustedNodes(ctx context.Context, db *gorm.DB, cutoff time.Time, minChecks int) (int64, error) {
-	query := "UPDATE nodes SET archived_at = NOW() WHERE id IN (" +
-		"SELECT n.id FROM nodes n WHERE n.alive = false AND n.archived_at IS NULL" +
-		" AND (SELECT count(*) FROM node_initial_checks c WHERE c.node_id = n.id) >= ?" +
-		" AND EXISTS (SELECT 1 FROM node_initial_checks c2 WHERE c2.node_id = n.id AND c2.latency_ms >= 0)" +
-		" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c3 WHERE c3.node_id = n.id" +
-		" AND c3.latency_ms >= 0 AND c3.checked_at > ?)" +
-		// Same rule as the never-alive pass: only retire what was actually
-		// measured. An account out of quota is not probed, so its nodes carry no
-		// fresh evidence and must not be retired on the absence of it.
-		" AND EXISTS (SELECT 1 FROM node_initial_checks p WHERE p.node_id = n.id" +
-		" AND p.checked_at > ?) LIMIT ?)"
+	// The check floor counts failures AFTER the last success, not lifetime
+	// checks: a lifetime count is permanently true for old nodes and let
+	// this pass retire them inside the stale-dead retention window
+	// (B10#5). Same probe-evidence rule as the never-alive pass: an
+	// account out of quota is not probed, so its nodes carry no fresh
+	// evidence and must not be retired on the absence of it.
+	query := "WITH evidence AS (" +
+		"SELECT node_id, MAX(CASE WHEN latency_ms >= 0 THEN checked_at END) AS last_success," +
+		" MAX(checked_at) AS last_probe FROM node_initial_checks GROUP BY node_id" +
+		"), failures AS (" +
+		"SELECT c.node_id, COUNT(*) AS checks FROM node_initial_checks c" +
+		" JOIN evidence e ON e.node_id = c.node_id" +
+		" WHERE c.latency_ms < 0 AND c.checked_at > e.last_success GROUP BY c.node_id" +
+		") UPDATE nodes SET archived_at = NOW() WHERE alive = false AND archived_at IS NULL AND id IN (" +
+		"SELECT n.id FROM nodes n JOIN evidence e ON e.node_id = n.id" +
+		" JOIN failures f ON f.node_id = n.id" +
+		" WHERE n.alive = false AND n.archived_at IS NULL" +
+		" AND f.checks >= ? AND e.last_success <= ?" +
+		" AND e.last_probe > ? LIMIT ?)"
 	var total int64
 	for {
 		res := db.WithContext(ctx).Exec(query, minChecks, cutoff, probeCutoff(time.Now()), deleteBatchSize)
@@ -411,13 +441,20 @@ func archiveExhaustedNodes(ctx context.Context, db *gorm.DB, cutoff time.Time, m
 // the unique hash index keeps blocking re-ingestion of the same dead
 // endpoint by free sources, same contract as archiveNeverAliveNodes.
 func archiveStaleDeadNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) (int64, error) {
-	query := "UPDATE nodes SET archived_at = NOW() WHERE id IN (" +
-		"SELECT n.id FROM nodes n WHERE n.alive = false AND n.archived_at IS NULL" +
-		" AND EXISTS (SELECT 1 FROM node_initial_checks c0 WHERE c0.node_id = n.id AND c0.latency_ms <> -1)" +
-		" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c WHERE c.node_id = n.id AND c.latency_ms <> -1 AND c.checked_at > ?) LIMIT ?)"
+	// Recent-probe evidence is required here too (audit 10-3): without
+	// it, a node whose probing stopped (quota, paused scheduler) was
+	// retired on an old alive=false alone, bypassing the protection the
+	// other passes apply.
+	query := "UPDATE nodes SET archived_at = NOW() WHERE alive = false AND archived_at IS NULL AND id IN (" +
+		"SELECT n.id FROM nodes n JOIN (" +
+		"SELECT node_id, MAX(CASE WHEN latency_ms <> -1 THEN checked_at END) AS last_success," +
+		" MAX(checked_at) AS last_probe FROM node_initial_checks GROUP BY node_id" +
+		") c ON c.node_id = n.id" +
+		" WHERE n.alive = false AND n.archived_at IS NULL" +
+		" AND c.last_success <= ? AND c.last_probe > ? LIMIT ?)"
 	var total int64
 	for {
-		res := db.WithContext(ctx).Exec(query, cutoff, deleteBatchSize)
+		res := db.WithContext(ctx).Exec(query, cutoff, probeCutoff(time.Now()), deleteBatchSize)
 		if res.Error != nil {
 			return total, res.Error
 		}

@@ -192,6 +192,12 @@ func (h *Handler) Distribute(
 	filterMode := ""
 	if params.FilterMode != nil {
 		filterMode = string(*params.FilterMode)
+		if filterMode != "" && !params.FilterMode.Valid() {
+			// An unknown mode used to fall through the switch below and
+			// silently serve the unfiltered set (S6).
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid filter_mode"})
+			return
+		}
 	}
 
 	// Path verification gate. On by default: a node that cannot complete a

@@ -229,20 +229,41 @@ func validateScoringCrossFields(values map[string]string) error {
 }
 
 func validateWindowConstraints(previous, incoming map[string]string) error {
-	for _, pair := range [][]string{{"fetch_history_window_days", "fetch_dead_window_days"}, {"check_run_history_days", "node_dead_window_days"}} {
-		if !touchesGroup(incoming, pair) {
+	// Each group's first key is a history-retention window; the rest are
+	// consumers that read that history. The check-run group covers every
+	// archive/evaluation window plus the fixed 7-day time-health
+	// aggregation, mirroring the derived retention in cleanup (B10#1).
+	groups := [][]string{
+		{"fetch_history_window_days", "fetch_dead_window_days"},
+		{"check_run_history_days", "node_dead_window_days", "node_dead_retention_days", "node_never_alive_retention_days", "node_exhausted_archive_hours"},
+	}
+	for _, group := range groups {
+		if !touchesGroup(incoming, group) {
 			continue
 		}
-		hist, err := strconv.Atoi(effectiveValue(previous, incoming, pair[0]))
-		if err != nil || !settings.ValidLimit(pair[0], hist) {
-			return fmt.Errorf("invalid window %q", pair[0])
+		windows := make(map[string]int, len(group))
+		for _, key := range group {
+			value, err := strconv.Atoi(effectiveValue(previous, incoming, key))
+			if err != nil || !settings.ValidLimit(key, value) {
+				return fmt.Errorf("invalid window %q", key)
+			}
+			windows[key] = value
 		}
-		dead, err := strconv.Atoi(effectiveValue(previous, incoming, pair[1]))
-		if err != nil || !settings.ValidLimit(pair[1], dead) {
-			return fmt.Errorf("invalid window %q", pair[1])
+		hist := windows[group[0]]
+		if hist == 0 {
+			continue // zero disables pruning for this history
 		}
-		if hist != 0 && hist < dead {
-			return fmt.Errorf("%s must cover %s", pair[0], pair[1])
+		for _, key := range group[1:] {
+			days := windows[key]
+			if key == "node_exhausted_archive_hours" {
+				days = (days + 23) / 24
+			}
+			if hist < days {
+				return fmt.Errorf("%s must cover %s", group[0], key)
+			}
+		}
+		if group[0] == "check_run_history_days" && hist < 7 {
+			return fmt.Errorf("check_run_history_days must cover the 7-day time health statistics")
 		}
 	}
 	return nil

@@ -122,4 +122,3 @@ func entryPort(e *cache.NodeCacheEntry) (int, bool) {
 func SetSameServerDedup(on bool) {
 	updateSelectionConfig(func(c *selectionConfig) { c.SameServerDedup = on })
 }
-

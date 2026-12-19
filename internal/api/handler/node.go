@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 
@@ -59,6 +60,16 @@ func (h *NodeHandler) List(c *gin.Context, params api.NodeListParams) {
 	}
 	if params.MaxScore != nil {
 		f.MaxScore = params.MaxScore
+	}
+	// NaN bounds silently match nothing in SQL comparisons, and an
+	// inverted range is a client error, not an empty page (S9).
+	if (f.MinScore != nil && math.IsNaN(*f.MinScore)) || (f.MaxScore != nil && math.IsNaN(*f.MaxScore)) {
+		response.BadRequest(c, "score bounds must not be NaN")
+		return
+	}
+	if f.MinScore != nil && f.MaxScore != nil && *f.MinScore > *f.MaxScore {
+		response.BadRequest(c, "min_score must not exceed max_score")
+		return
 	}
 	if params.HasStreaming != nil && *params.HasStreaming != "" {
 		f.HasStreaming = splitCSV(*params.HasStreaming)

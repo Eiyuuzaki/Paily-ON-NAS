@@ -7,6 +7,7 @@ import (
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/paging"
 	sponsorPkg "github.com/Eiyuuzaki/paily-on-nas/internal/sponsor"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -32,6 +33,9 @@ func (h *SponsorHandler) List(c *gin.Context, params api.SponsorListParams) {
 		}
 	}
 
+	// Echo the normalised page/limit actually queried, not the raw
+	// request values (verify 7-9 note).
+	page, limit = paging.Normalise(page, limit)
 	sponsors, total, err := h.svc.List(c.Request.Context(), page, limit)
 	if err != nil {
 		response.InternalError(c, "failed to list sponsors")
@@ -59,6 +63,10 @@ func (h *SponsorHandler) Create(c *gin.Context) {
 
 	sp, err := h.svc.Create(c.Request.Context(), req.Name, req.Text, req.FilterExpr, req.Priority)
 	if err != nil {
+		if errors.Is(err, sponsorPkg.ErrValidation) {
+			response.BadRequest(c, err.Error())
+			return
+		}
 		response.InternalError(c, "failed to create sponsor")
 		return
 	}
@@ -72,6 +80,8 @@ func (h *SponsorHandler) Get(c *gin.Context, id openapi_types.UUID) {
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			response.NotFound(c, "sponsor not found")
+		} else if errors.Is(err, sponsorPkg.ErrValidation) {
+			response.BadRequest(c, err.Error())
 		} else {
 			response.InternalError(c, "failed to get sponsor")
 		}

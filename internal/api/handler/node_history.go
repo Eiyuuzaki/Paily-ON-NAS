@@ -25,7 +25,7 @@ func (h *NodeHandler) GetInitialChecks(c *gin.Context, id openapi_types.UUID, pa
 	records := make([]api.InitialCheckRecord, len(checks))
 	for i, ch := range checks {
 		rec := api.InitialCheckRecord{
-			Id:        int(ch.ID),
+			Id:        int64(ch.ID),
 			LatencyMs: ch.LatencyMs,
 			CheckedAt: ch.CheckedAt,
 		}
@@ -90,7 +90,7 @@ func deepCheckToRecord(ch *model.NodeDeepCheck) api.DeepCheckRecord {
 	}
 
 	return api.DeepCheckRecord{
-		Id:              int(ch.ID),
+		Id:              int64(ch.ID),
 		AvgLatencyMs:    ch.AvgLatencyMs,
 		JitterMs:        ch.JitterMs,
 		SpeedKbps:       ch.SpeedKbps,
