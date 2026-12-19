@@ -223,13 +223,36 @@ func (snap *scoringSnapshot) unmeasuredCap() float64 {
 	return snap.UnmeasuredCap
 }
 
-// speedEvidenceMaxAge bounds how old the newest speed reading may be, relative
-// to the newest latency record, before it stops counting as evidence. Speed is
-// measured once per check_speed_refresh_hours while latency is checked every
-// cycle, so seven days covers normal refresh intervals; beyond that the node
-// returns to the unmeasured path instead of being pinned forever by an
-// ancient reading (audit 4-4).
-const speedEvidenceMaxAge = 7 * 24 * time.Hour
+// defaultSpeedEvidenceMaxAge is the floor for the speed-evidence window:
+// how old the newest speed reading may be, relative to the newest latency
+// record, before it stops counting as evidence. Speed is measured once per
+// check_speed_refresh_hours while latency is checked every cycle, so the
+// window derives from that period (see speedEvidenceMaxAgeFor); beyond it
+// the node returns to the unmeasured path instead of being pinned forever
+// by an ancient reading (audit 4-4, cross-review M4).
+const defaultSpeedEvidenceMaxAge = 7 * 24 * time.Hour
+
+// speedEvidenceMaxAgeFor derives the evidence window from the configured
+// speed refresh period: max(2*refresh, 7d), matching the cache-side speed
+// cutoff (2*check_speed_refresh_hours). refresh<=0 means speed is measured
+// every round, so the 7d floor applies. A fixed 7d window silently expired
+// every reading once an operator raised the refresh period past a week.
+func speedEvidenceMaxAgeFor(refreshHours float64) time.Duration {
+	if !(refreshHours > 0) {
+		return defaultSpeedEvidenceMaxAge
+	}
+	// Cap before converting so an absurd config value cannot overflow
+	// time.Duration into a negative window.
+	const maxRefreshHours = 24 * 365 * 5
+	if refreshHours > maxRefreshHours {
+		refreshHours = maxRefreshHours
+	}
+	refreshWindow := time.Duration(2 * refreshHours * float64(time.Hour))
+	if refreshWindow < defaultSpeedEvidenceMaxAge {
+		return defaultSpeedEvidenceMaxAge
+	}
+	return refreshWindow
+}
 
 // defaultLatencyAnchorMs / defaultJitterAnchorMs are used when the config table
 // has no override. Chosen from the measured warm-connection distribution
@@ -275,30 +298,31 @@ type Service struct {
 // so the pool sat at 2.0-2.6s; afterwards the same nodes read 0.3-0.5s. Mixing
 // the two would drag every score down for many cycles. Empty means no cutoff.
 type scoreParams struct {
-	historySince      time.Time
-	alpha             float64
-	wLatency          float64
-	wStability        float64
-	wSpeed            float64
-	speedAnchorKbps   float64
-	speedNeutralKbps  float64
-	speedMultMin      float64
-	speedMultMax      float64
-	speedUnusableKbps float64
-	speedGateKbps     float64
-	speedGatePenalty  float64
-	unmeasuredCap     float64
-	latencyCurveK     float64
-	jitterThresholdMs float64
-	latencyAnchorMs   float64
-	jitterAnchorMs    float64
-	curve             string
-	jitterWeight      float64
-	failCostMs        float64
-	gradeSMin         float64
-	gradeAMin         float64
-	gradeBMin         float64
-	gradeCMin         float64
+	historySince        time.Time
+	speedEvidenceMaxAge time.Duration
+	alpha               float64
+	wLatency            float64
+	wStability          float64
+	wSpeed              float64
+	speedAnchorKbps     float64
+	speedNeutralKbps    float64
+	speedMultMin        float64
+	speedMultMax        float64
+	speedUnusableKbps   float64
+	speedGateKbps       float64
+	speedGatePenalty    float64
+	unmeasuredCap       float64
+	latencyCurveK       float64
+	jitterThresholdMs   float64
+	latencyAnchorMs     float64
+	jitterAnchorMs      float64
+	curve               string
+	jitterWeight        float64
+	failCostMs          float64
+	gradeSMin           float64
+	gradeAMin           float64
+	gradeBMin           float64
+	gradeCMin           float64
 }
 
 const scoreParamsTTL = time.Minute
@@ -439,6 +463,9 @@ var scoreAffectingKeys = map[string]struct{}{
 	"grade_a_min":                      {},
 	"grade_b_min":                      {},
 	"grade_c_min":                      {},
+	// The evidence window derives from the speed refresh period, so
+	// changing it changes scores (cross-review M4).
+	"check_speed_refresh_hours": {},
 }
 
 // affectsStoredScores reports whether any changed key feeds the score or grade.
@@ -628,7 +655,7 @@ func (s *Service) computeAndUpdateTagScore(ctx context.Context, nodeID uuid.UUID
 	if len(records) > 0 {
 		newestRecordAt = records[0].CheckedAt
 	}
-	speed, err := s.loadSpeedEvidence(ctx, nodeID, checkerTag, params.historySince, newestRecordAt)
+	speed, err := s.loadSpeedEvidence(ctx, nodeID, checkerTag, params.historySince, newestRecordAt, params.speedEvidenceMaxAge)
 	if err != nil {
 		return err
 	}
@@ -759,19 +786,19 @@ func (s *Service) loadDirectRecords(ctx context.Context, nodeID uuid.UUID, check
 }
 
 // speedEvidenceFresh reports whether a speed reading still counts as evidence
-// against the newest latency record.
-func speedEvidenceFresh(evidenceAt, newestAt time.Time) bool {
-	return newestAt.Sub(evidenceAt) <= speedEvidenceMaxAge
+// against the newest latency record under the given window.
+func speedEvidenceFresh(evidenceAt, newestAt time.Time, maxAge time.Duration) bool {
+	return newestAt.Sub(evidenceAt) <= maxAge
 }
 
 // loadSpeedEvidence returns the newest direct speed reading for one node+tag,
 // independently of the 20-row latency window (audit 4-4). The reading used to
 // be searched inside that window, so twenty latency-only cycles silently
 // turned a measured-unusable node back into an "unmeasured" one. Evidence
-// older than speedEvidenceMaxAge relative to the newest record expires to the
+// older than maxAge relative to the newest record expires to the
 // unmeasured path (0). The history cutoff and its fallback mirror
 // loadDirectRecords so scoring and explanation select the same evidence.
-func (s *Service) loadSpeedEvidence(ctx context.Context, nodeID uuid.UUID, checkerTag string, since, newestRecordAt time.Time) (int, error) {
+func (s *Service) loadSpeedEvidence(ctx context.Context, nodeID uuid.UUID, checkerTag string, since, newestRecordAt time.Time, maxAge time.Duration) (int, error) {
 	var records []model.NodeDeepCheck
 	load := func(cutoff time.Time) error {
 		records = nil
@@ -790,7 +817,7 @@ func (s *Service) loadSpeedEvidence(ctx context.Context, nodeID uuid.UUID, check
 			return 0, err
 		}
 	}
-	if len(records) == 0 || !speedEvidenceFresh(records[0].CheckedAt, newestRecordAt) {
+	if len(records) == 0 || !speedEvidenceFresh(records[0].CheckedAt, newestRecordAt, maxAge) {
 		return 0, nil
 	}
 	return records[0].SpeedKbps, nil
@@ -1019,7 +1046,7 @@ func (s *Service) ExplainNode(ctx context.Context, nodeID uuid.UUID, checkerTag 
 	if len(records) > 0 {
 		newestRecordAt = records[0].CheckedAt
 	}
-	speed, err := s.loadSpeedEvidence(ctx, nodeID, checkerTag, params.historySince, newestRecordAt)
+	speed, err := s.loadSpeedEvidence(ctx, nodeID, checkerTag, params.historySince, newestRecordAt, params.speedEvidenceMaxAge)
 	if err != nil {
 		return Breakdown{}, err
 	}
@@ -1221,7 +1248,7 @@ func paramsFingerprint(p scoreParams, snap *scoringSnapshot) string {
 		// fingerprint identically (P1-D).
 		historySince = p.historySince.UTC().Format(time.RFC3339Nano)
 	}
-	raw := fmt.Sprintf("%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%s|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%s|%s", p.alpha, p.wLatency, p.wStability, p.speedAnchorKbps, p.speedNeutralKbps, p.speedMultMin, p.speedMultMax, p.speedUnusableKbps, p.speedGateKbps, p.speedGatePenalty, p.unmeasuredCap, p.latencyCurveK, p.jitterThresholdMs, p.latencyAnchorMs, p.curve, p.jitterAnchorMs, p.jitterWeight, p.failCostMs, p.gradeSMin, p.gradeAMin, p.gradeBMin, p.gradeCMin, jitterMode, historySince)
+	raw := fmt.Sprintf("%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%s|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%s|%s|%d", p.alpha, p.wLatency, p.wStability, p.speedAnchorKbps, p.speedNeutralKbps, p.speedMultMin, p.speedMultMax, p.speedUnusableKbps, p.speedGateKbps, p.speedGatePenalty, p.unmeasuredCap, p.latencyCurveK, p.jitterThresholdMs, p.latencyAnchorMs, p.curve, p.jitterAnchorMs, p.jitterWeight, p.failCostMs, p.gradeSMin, p.gradeAMin, p.gradeBMin, p.gradeCMin, jitterMode, historySince, p.speedEvidenceMaxAge.Nanoseconds())
 	h := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(h[:])
 }
@@ -1243,29 +1270,30 @@ func (s *Service) loadParams(ctx context.Context) (scoreParams, error) {
 	}
 
 	defaults := scoreParams{
-		alpha:             0.7,
-		wLatency:          0.7,
-		wStability:        0.3,
-		wSpeed:            0.55,
-		speedAnchorKbps:   defaultSpeedAnchorKbps,
-		speedNeutralKbps:  defaultSpeedNeutralKbps,
-		speedMultMin:      defaultSpeedMultMin,
-		speedMultMax:      defaultSpeedMultMax,
-		speedUnusableKbps: defaultSpeedUnusableKbps,
-		speedGateKbps:     defaultSpeedGateKbps,
-		speedGatePenalty:  defaultSpeedGatePenalty,
-		unmeasuredCap:     defaultUnmeasuredScoreCap,
-		latencyCurveK:     0.3,
-		jitterThresholdMs: 70,
-		latencyAnchorMs:   defaultLatencyAnchorMs,
-		jitterAnchorMs:    defaultJitterAnchorMs,
-		curve:             curveLog,
-		jitterWeight:      defaultJitterWeight,
-		failCostMs:        defaultFailCostMs,
-		gradeSMin:         defaultGradeSMin,
-		gradeAMin:         defaultGradeAMin,
-		gradeBMin:         defaultGradeBMin,
-		gradeCMin:         defaultGradeCMin,
+		speedEvidenceMaxAge: defaultSpeedEvidenceMaxAge,
+		alpha:               0.7,
+		wLatency:            0.7,
+		wStability:          0.3,
+		wSpeed:              0.55,
+		speedAnchorKbps:     defaultSpeedAnchorKbps,
+		speedNeutralKbps:    defaultSpeedNeutralKbps,
+		speedMultMin:        defaultSpeedMultMin,
+		speedMultMax:        defaultSpeedMultMax,
+		speedUnusableKbps:   defaultSpeedUnusableKbps,
+		speedGateKbps:       defaultSpeedGateKbps,
+		speedGatePenalty:    defaultSpeedGatePenalty,
+		unmeasuredCap:       defaultUnmeasuredScoreCap,
+		latencyCurveK:       0.3,
+		jitterThresholdMs:   70,
+		latencyAnchorMs:     defaultLatencyAnchorMs,
+		jitterAnchorMs:      defaultJitterAnchorMs,
+		curve:               curveLog,
+		jitterWeight:        defaultJitterWeight,
+		failCostMs:          defaultFailCostMs,
+		gradeSMin:           defaultGradeSMin,
+		gradeAMin:           defaultGradeAMin,
+		gradeBMin:           defaultGradeBMin,
+		gradeCMin:           defaultGradeCMin,
 	}
 	keys := make([]string, 0, len(scoreAffectingKeys))
 	for key := range scoreAffectingKeys {
@@ -1362,6 +1390,8 @@ func (s *Service) loadParams(ctx context.Context) (scoreParams, error) {
 			params.gradeBMin = v
 		case "grade_c_min":
 			params.gradeCMin = v
+		case "check_speed_refresh_hours":
+			params.speedEvidenceMaxAge = speedEvidenceMaxAgeFor(v)
 		}
 	}
 	// Publish the whole generation in one pointer swap (P1-A): a scorer that

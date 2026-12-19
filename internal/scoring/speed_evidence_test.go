@@ -25,10 +25,51 @@ func TestSpeedEvidenceFresh(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := speedEvidenceFresh(c.evidenceAt, newestAt); got != c.want {
+			if got := speedEvidenceFresh(c.evidenceAt, newestAt, defaultSpeedEvidenceMaxAge); got != c.want {
 				t.Fatalf("speedEvidenceFresh(%s, %s) = %v, want %v", c.evidenceAt, newestAt, got, c.want)
 			}
 		})
+	}
+}
+
+// Cross-review M4: the evidence window derives from the configured speed
+// refresh period — max(2*refresh, 7d) — so raising the period cannot
+// silently expire every reading at seven days.
+func TestSpeedEvidenceMaxAgeFor(t *testing.T) {
+	tests := []struct {
+		name         string
+		refreshHours float64
+		want         time.Duration
+	}{
+		{"zero refresh uses floor", 0, 7 * 24 * time.Hour},
+		{"168 hours uses twice refresh", 168, 14 * 24 * time.Hour},
+		{"720 hours uses twice refresh", 720, 60 * 24 * time.Hour},
+		{"24 hours uses floor", 24, 7 * 24 * time.Hour},
+		{"extremely large refresh is capped", 1e300, 10 * 365 * 24 * time.Hour},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := speedEvidenceMaxAgeFor(tt.refreshHours)
+			if got != tt.want {
+				t.Fatalf("speedEvidenceMaxAgeFor(%v) = %v, want %v", tt.refreshHours, got, tt.want)
+			}
+			if got <= 0 {
+				t.Fatalf("speedEvidenceMaxAgeFor(%v) = %v, want a positive duration", tt.refreshHours, got)
+			}
+		})
+	}
+}
+
+func TestSpeedEvidenceFreshWithConfiguredRefreshWindow(t *testing.T) {
+	now := time.Date(2026, time.December, 19, 12, 0, 0, 0, time.UTC)
+	evidenceAt := now.Add(-10 * 24 * time.Hour)
+
+	if !speedEvidenceFresh(evidenceAt, now, speedEvidenceMaxAgeFor(720)) {
+		t.Fatal("10-day-old evidence should be fresh with a 720-hour refresh period")
+	}
+	// The previous fixed 7-day window would have rejected this evidence.
+	if speedEvidenceFresh(evidenceAt, now, defaultSpeedEvidenceMaxAge) {
+		t.Fatal("10-day-old evidence should be stale under the previous 7-day window")
 	}
 }
 
