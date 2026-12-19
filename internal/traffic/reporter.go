@@ -46,6 +46,8 @@ var individualProxyTypes = map[string]bool{
 // mihomoProxy is the subset of mihomo's proxy object we care about. The
 // credential fields feed the traffic key (reaudit V7): server:port:type alone
 // collides for distinct nodes sharing an endpoint with different credentials.
+// Stock mihomo does not emit the credential fields at all (cross-review M2),
+// so they may all be empty; matching then falls back to a unique endpoint.
 type mihomoProxy struct {
 	Server     string `json:"server"`
 	Port       int    `json:"port"`
@@ -56,6 +58,8 @@ type mihomoProxy struct {
 	Password   string `json:"password"`
 	PrivateKey string `json:"private-key"`
 	PSK        string `json:"psk"`
+	Username   string `json:"username"`
+	Key        string `json:"key"`
 }
 
 // counterBaseline is one proxy's previous-poll counters plus how many
@@ -139,8 +143,9 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 		return
 	}
 
-	// Build a map of server:port:protocol:fingerprint → node ID for alive nodes.
-	nodeMap, err := r.buildNodeMap(ctx)
+	// Build a map of server:port:protocol:fingerprint → node ID for alive nodes,
+	// plus the per-endpoint node lists the credential-less fallback needs.
+	nodeMap, endpointNodes, err := r.buildNodeMap(ctx)
 	if err != nil {
 		log.Warn().Err(err).Msg("traffic reporter: failed to build node map")
 		return
@@ -157,13 +162,20 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 	var deltas []nodeDelta
 	nodeIDs := make([]uuid.UUID, 0, len(proxies))
 	seenNode := make(map[uuid.UUID]struct{}, len(proxies))
+	// Match outcomes for proxies that moved bytes: a proxy matching no node
+	// used to vanish silently, which is exactly how a mihomo build that
+	// omits credential fields would zero the whole attribution (M2).
+	fallbackMatched, ambiguous, unmatched := 0, 0, 0
 	for _, proxy := range proxies {
 		if !individualProxyTypes[proxy.Type] {
 			continue // skip proxy groups
 		}
 
-		key := proxyKey(proxy.Server, proxy.Port, proxy.Type,
-			credentialFingerprint(proxy.UUID, proxy.Password, proxy.PrivateKey, proxy.PSK))
+		// The fingerprint field set grew (username/key), so every key
+		// changed once at deploy: baselines reset for one poll, then
+		// counting resumes. Accepted; the alternative is a dual-key
+		// transition for a 10-minute statistic.
+		key := proxyKey(proxy.Server, proxy.Port, proxy.Type, proxy.fingerprint())
 		// Baseline for the next poll, recorded before any filtering so a proxy
 		// whose node row is missing, or that moved nothing, still has one.
 		last, seen := r.lastCounters[key]
@@ -172,8 +184,15 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 		if !ok {
 			continue
 		}
-		nodeID, ok := nodeMap[key]
-		if !ok {
+		nodeID, match := matchProxyNode(proxy, nodeMap, endpointNodes)
+		switch match {
+		case matchEndpointFallback:
+			fallbackMatched++
+		case matchAmbiguousEndpoint:
+			ambiguous++
+			continue
+		case matchNone:
+			unmatched++
 			continue
 		}
 		deltas = append(deltas, nodeDelta{nodeID: nodeID, up: up, down: down})
@@ -181,6 +200,13 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 			seenNode[nodeID] = struct{}{}
 			nodeIDs = append(nodeIDs, nodeID)
 		}
+	}
+	if unmatched > 0 || ambiguous > 0 {
+		log.Warn().
+			Int("unmatched", unmatched).
+			Int("ambiguous_endpoint", ambiguous).
+			Int("fallback_matched", fallbackMatched).
+			Msg("traffic reporter: some proxies matched no node; their bytes are unattributed")
 	}
 
 	// Attribute every delta to the node's highest-priority source in one
@@ -370,12 +396,69 @@ func proxyKey(server string, port int, protocol, fingerprint string) string {
 	return fmt.Sprintf("%s:%d:%s:%s", server, port, protocol, fingerprint)
 }
 
+// endpointKey identifies one proxy endpoint without credentials; it keys the
+// fallback index used when mihomo omits credential fields.
+func endpointKey(server string, port int, protocol string) string {
+	return fmt.Sprintf("%s:%d:%s", server, port, protocol)
+}
+
 // credentialFingerprint hashes the credential fields that distinguish nodes
 // sharing a server:port:type endpoint. The same field set is read from the
 // mihomo proxy object and from the stored node raw, so both sides agree.
-func credentialFingerprint(uuid, password, privateKey, psk string) string {
-	sum := sha256.Sum256([]byte(strings.Join([]string{uuid, password, privateKey, psk}, "\x00")))
+func credentialFingerprint(uuid, password, privateKey, psk, username, key string) string {
+	sum := sha256.Sum256([]byte(strings.Join([]string{uuid, password, privateKey, psk, username, key}, "\x00")))
 	return hex.EncodeToString(sum[:])[:16]
+}
+
+// hasCredentials reports whether mihomo emitted any credential field for
+// this proxy. Stock mihomo emits none (cross-review M2), which is the only
+// case the endpoint fallback may engage.
+func (p mihomoProxy) hasCredentials() bool {
+	return p.UUID != "" || p.Password != "" || p.PrivateKey != "" ||
+		p.PSK != "" || p.Username != "" || p.Key != ""
+}
+
+func (p mihomoProxy) fingerprint() string {
+	return credentialFingerprint(p.UUID, p.Password, p.PrivateKey, p.PSK, p.Username, p.Key)
+}
+
+// proxyMatch is the outcome of attributing one mihomo proxy to a node.
+type proxyMatch int
+
+const (
+	matchNone proxyMatch = iota
+	matchExact
+	matchEndpointFallback
+	matchAmbiguousEndpoint
+)
+
+// matchProxyNode attributes a mihomo proxy to a stored node. The exact key
+// (endpoint + credential fingerprint) wins first. When mihomo emitted no
+// credential fields at all — stock mihomo never does, and the non-stock
+// build's contract is unverified (cross-review M2) — the fingerprint side
+// of the key can never agree for credentialed nodes, so attribution falls
+// back to the endpoint, but only when exactly one alive node sits there:
+// with two or more, guessing would bill one node's bytes to another. A
+// proxy that DID carry credentials never falls back; a key miss there
+// means the node row is absent or its credentials rotated, and the caller
+// logs it instead of misattributing.
+func matchProxyNode(proxy mihomoProxy, nodeMap map[string]uuid.UUID, endpointNodes map[string][]uuid.UUID) (uuid.UUID, proxyMatch) {
+	key := proxyKey(proxy.Server, proxy.Port, proxy.Type, proxy.fingerprint())
+	if nodeID, ok := nodeMap[key]; ok {
+		return nodeID, matchExact
+	}
+	if proxy.hasCredentials() {
+		return uuid.Nil, matchNone
+	}
+	nodes := endpointNodes[endpointKey(proxy.Server, proxy.Port, proxy.Type)]
+	switch len(nodes) {
+	case 1:
+		return nodes[0], matchEndpointFallback
+	case 0:
+		return uuid.Nil, matchNone
+	default:
+		return uuid.Nil, matchAmbiguousEndpoint
+	}
 }
 
 // rawString reads a credential field from a decoded node raw; non-string
@@ -392,17 +475,20 @@ func rawString(raw map[string]any, key string) string {
 	return fmt.Sprint(value)
 }
 
-// buildNodeMap queries alive nodes and returns a map of
-// "server:port:protocol:fingerprint" → node ID.
-func (r *Reporter) buildNodeMap(ctx context.Context) (map[string]uuid.UUID, error) {
+// buildNodeMap queries alive nodes and returns the exact-key map
+// ("server:port:protocol:fingerprint" → node ID) plus the per-endpoint node
+// lists the credential-less fallback matches against.
+func (r *Reporter) buildNodeMap(ctx context.Context) (map[string]uuid.UUID, map[string][]uuid.UUID, error) {
 	var nodes []model.Node
 	if err := r.db.WithContext(ctx).
 		Where("alive = ?", true).
 		Find(&nodes).Error; err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	nodeMap := make(map[string]uuid.UUID, len(nodes))
+	endpointNodes := make(map[string][]uuid.UUID, len(nodes))
+	collisions := 0
 	for _, n := range nodes {
 		var raw map[string]any
 		// A raw that fails to decode fingerprints as credential-less, matching
@@ -413,8 +499,23 @@ func (r *Reporter) buildNodeMap(ctx context.Context) (map[string]uuid.UUID, erro
 			rawString(raw, "password"),
 			rawString(raw, "private-key"),
 			rawString(raw, "psk"),
+			rawString(raw, "username"),
+			rawString(raw, "key"),
 		))
+		if _, exists := nodeMap[key]; exists {
+			// Two alive rows with identical endpoint+credentials are
+			// indistinguishable to mihomo; the later row wins the exact
+			// key (existing behavior), but the collision is no longer
+			// silent — the endpoint fallback sees both and refuses to guess.
+			collisions++
+		}
 		nodeMap[key] = n.ID
+		endpoint := endpointKey(n.Server, n.Port, n.Protocol)
+		endpointNodes[endpoint] = append(endpointNodes[endpoint], n.ID)
 	}
-	return nodeMap, nil
+	if collisions > 0 {
+		log.Warn().Int("collisions", collisions).
+			Msg("traffic reporter: duplicate full proxy keys; later node overwrote earlier node")
+	}
+	return nodeMap, endpointNodes, nil
 }
