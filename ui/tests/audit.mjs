@@ -1,0 +1,157 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { registerHooks } from 'node:module'
+import { ref, reactive, computed, createSSRApp, h } from 'vue'
+import { renderToString } from 'vue/server-renderer'
+import ts from 'typescript'
+
+// UI race regression suite transplanted from the friend-Codex package and
+// adapted to fix2's implementations (editSessionSeq/editDetailLoading,
+// double sequence guards in NodeDetailDrawer, backend-driven machine keys
+// in Config, three-way traffic split). It executes the components' own
+// setup code with controlled API promises; bindings track production
+// identifiers, so a failure means either a real race regressed or the
+// binding needs re-pointing after a refactor.
+
+const src = path => readFileSync(new URL('../src/' + path, import.meta.url), 'utf8').replaceAll('\r\n', '\n')
+function block(source, from, until) {
+  const start = source.indexOf(from)
+  const end = source.indexOf(until, start)
+  assert.ok(start >= 0 && end > start, from)
+  return source.slice(start, end)
+}
+// Execute the component's own setup functions with controlled API promises.
+function setup(code, names, api = {}) {
+  const deps = { ref, reactive, computed, ...api }
+  const js = ts.transpile(code, {target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext})
+  return Function(...Object.keys(deps), js + '\nreturn {' + names + '}')(...Object.values(deps))
+}
+
+test('08 editor blocks premature saves and ignores stale detail', async () => {
+  const s = src('pages/Sources.vue')
+  assert.match(s, /v-model="editForm\.content"[\s\S]*?:disabled="editDetailLoading"/)
+  const waiting = {}, writes = []
+  const e = setup(block(s,'const editDialogVisible','// ── fetch') + block(s,'function closeEdit','const headers'),
+    'editForm,openEdit,submitEdit,editDialogVisible', {
+      getSource: id => new Promise(resolve => { waiting[id] = resolve }),
+      updateSource: (...args) => writes.push(args), notify() {}, fetchSources() {}
+    })
+  const a = e.openEdit({id:'a',type:'subscribe',identifier:'a',info:'',priority:0})
+  await e.submitEdit()
+  assert.equal(writes.length,0)
+  e.editDialogVisible.value = false
+  const b = e.openEdit({id:'b',type:'subscribe',identifier:'b',info:'',priority:0})
+  waiting.b({data:{content:'B'}})
+  await b
+  e.editForm.content = 'edited'
+  waiting.a({data:{content:'A'}})
+  await a
+  await e.submitEdit()
+  assert.deepEqual([writes.length,writes[0][0],writes[0][1].content],[1,'b','edited'])
+})
+
+test('15 all server pages display all 20 rows', async () => {
+  registerHooks({load(url,context,next) {
+    if(url.endsWith('.css')) return {format:'module',source:'',shortCircuit:true}
+    return next(url,context)
+  }})
+  const {createVuetify} = await import('vuetify')
+  const {VDataTable} = await import('vuetify/components/VDataTable')
+  for (const [name,count] of [['Sources',1],['Sponsors',1],['Logs',2]]) {
+    const tables = src('pages/'+name+'.vue').match(/<v-data-table\b[^>]*>/g).filter(t=>!t.includes('previewNodes'))
+    assert.equal(tables.length,count)
+    for(const table of tables) {
+      const itemsPerPage = Number(table.match(/:items-per-page="(-?\d+)"/)?.[1] ?? 10)
+      const items = Array.from({length:20},(_,id)=>({id:'auditrow'+id}))
+      const app = createSSRApp({render:()=>h(VDataTable,{headers:[{title:'ID',key:'id'}],items,itemsPerPage,hideDefaultFooter:true})})
+      app.use(createVuetify({ssr:true}))
+      assert.equal((await renderToString(app)).match(/>auditrow\d+</g)?.length,20)
+    }
+  }
+})
+
+for (const kind of ['Initial','Deep']) test('16 latest page and tag win: '+kind, async () => {
+  const s = src('components/NodeDetailDrawer.vue')
+  const wait = {}
+  const api = (_,p)=>new Promise(resolve=>{ wait[p.tag]=()=>resolve({data:{data:[p.tag],pagination:{total:p.page}}}) })
+  const k = kind.toLowerCase()
+  const fields = [k+'TagFilter', k+'Checks', k+'Total', k+'Page', 'load'+kind+'Checks']
+  const d = setup(block(s,'const initialChecks','watch('), fields.join(','), {
+    props:{nodeId:'n'}, ['get'+kind+'Checks']:api,
+    getNode: async () => ({data:{}}), detail: ref(null), loadingDetail: ref(false),
+    notify() {}, errMsg: e => String(e),
+  })
+  const [tag,data,total,page,load] = fields.map(f=>d[f])
+  tag.value='A'
+  const a=load(1)
+  tag.value='B'
+  const b=load(2)
+  wait.B()
+  await b
+  wait.A()
+  await a
+  assert.deepEqual([data.value[0],total.value,page.value],['B',2,2])
+})
+
+test('17 IPv6 and userinfo round trip',()=>{
+  const {rawToShareUri} = setup(src('utils/share.ts').replaceAll('export function','function'),'rawToShareUri')
+  for (const type of ['vless','trojan']) for (const server of ['2001:db8::1','[2001:db8::1]']) {
+    const secret = 'a#b@/?%:'
+    const url = new URL(rawToShareUri({type,server,port:443,uuid:secret,password:secret}))
+    assert.deepEqual([url.hostname,url.port,decodeURIComponent(url.username)],['[2001:db8::1]','443',secret])
+  }
+})
+
+test('18 disabled accounts and explicit zero quota',async()=>{
+  const summary = ref({quota_daily:100,quota_total:100,probes_today:10})
+  const accounts = ref([{id:'a',name:'a',enabled:true},{id:'b',name:'b',enabled:false}])
+  const card = setup(block(src('components/CFQuotaCard.vue'),'const accounts','onMounted('),
+    'fetchData,rows,totalQuota',{
+      getCFSummary:async()=>({data:summary.value}),getCFAccounts:async()=>({data:{data:accounts.value}}),
+      getAccountUsage:async id=>{assert.equal(id,'a');return {data:{total_today:50}}}
+    })
+  const panel = setup(block(src('pages/CFPanel.vue'),'const quotaDaily','const probeOnBarPct'),
+    'quotaTotal,poolUsagePct,probeSharePct',{summary,accounts,usageMap:ref({a:50,b:60})})
+  await card.fetchData()
+  assert.deepEqual([card.rows.value.length,card.rows.value[0].pct,panel.poolUsagePct.value],[1,50,50])
+  summary.value.quota_total=0
+  await card.fetchData()
+  assert.deepEqual([card.totalQuota.value,card.rows.value[0].pct,panel.quotaTotal.value,panel.poolUsagePct.value,panel.probeSharePct.value],[0,0,0,0,0])
+})
+
+test('19 machine keys omitted from payload and in-flight edits retained',async()=>{
+  const s=src('pages/Config.vue')
+  const localConfig=reactive({a:'1',b:'2'})
+  let payload, message
+  const code = block(s,'const HIDE_KEYS','const FALLBACK_OPTS') +
+    block(s,'const DEFAULTS','function replaceConfig') +
+    block(s,'function replaceConfig','async function loadConfig') +
+    block(s,'const editableKeys','\n\n') + '\n' + block(s,'async function saveConfig','const configDocs')
+  const {saveConfig}=setup(code,'saveConfig',{
+      serverKeys:ref(['a','b','cf_exhausted_day','subscribe_token','extaccess_public_host']),
+      loading:ref(false),saving:ref(false),validate:()=>true,configEtag:ref('v'),localConfig,
+      notify:m=>{message=m},updateConfig:async p=>{
+        payload=p
+        localConfig.b='editing'
+        return {headers:{},data:{a:'0',b:'2'}}
+      }})
+  await saveConfig()
+  assert.deepEqual(payload,{a:'1',b:'2'})
+  assert.equal(localConfig.a,'0')
+  assert.equal(localConfig.b,'editing')
+  assert.match(message,/新的未保存修改/)
+})
+
+test('20/21 subscription usage preserves unknown sources separately',()=>{
+  const traffic=ref({sources:[{priority:null,source_deleted:true,upload:30,download:0}]})
+  const {trafficSplit}=setup(block(src('pages/Dashboard.vue'),'const trafficSplit','async function copyUrl'),'trafficSplit',{traffic})
+  assert.equal(trafficSplit.value.unknownPct,100)
+  assert.equal(trafficSplit.value.free,0)
+  traffic.value.sources.push({priority:1,upload:25,download:10},{priority:0,upload:36,download:0})
+  const v=trafficSplit.value
+  assert.deepEqual([v.airport,v.free,v.unknown,v.airportPct+v.freePct+v.unknownPct],[35,36,30,100])
+  const card=src('components/DashboardTraffic.vue')
+  assert.match(card,/订阅用量增量/)
+  assert.doesNotMatch(card,/trafficConfigured|实际流量统计/)
+})
