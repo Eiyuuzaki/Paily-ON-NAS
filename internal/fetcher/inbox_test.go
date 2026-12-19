@@ -73,3 +73,32 @@ func TestProcessInboxNextBadPayloadMarksProcessed(t *testing.T) {
 		t.Fatalf("bad payload should be consumed with its decode error: more=%v err=%v", more, err)
 	}
 }
+
+func TestProcessedInboxUpdateUsesNonNilEmptyPayload(t *testing.T) {
+	updates := inboxProcessedUpdates(time.Now())
+	payload, ok := updates["payload"].([]byte)
+	if !ok {
+		t.Fatalf("processed inbox payload has type %T, want []byte", updates["payload"])
+	}
+	if payload == nil {
+		t.Fatal("processed inbox payload must not be nil")
+	}
+	if len(payload) != 0 {
+		t.Fatalf("processed inbox payload length=%d, want 0", len(payload))
+	}
+}
+
+func TestProcessInboxNextBadPayloadUpdateFailureIsReturned(t *testing.T) {
+	rowID := uuid.New()
+	now := time.Now()
+	db := dbtest.Open(t,
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id created_at payload attempts last_error next_attempt_at processed_at",
+			Rows: []dbtest.Row{{rowID.String(), now, []byte("not-json"), 0, "", now, nil}}},
+		dbtest.Step{SQL: `UPDATE "fetch_inbox" SET "last_error"=$1,"payload"=$2,"processed_at"=$3 WHERE id = $4`, Write: true},
+	)
+	h := NewHandler(nil, nil, nil, nil, db)
+	more, err := h.processInboxNext(context.Background())
+	if !more || err == nil {
+		t.Fatalf("failed processed update should be returned: more=%v err=%v", more, err)
+	}
+}
