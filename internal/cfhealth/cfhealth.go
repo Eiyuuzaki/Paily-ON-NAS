@@ -155,10 +155,10 @@ func ComputeAccount(db *gorm.DB, accountID uuid.UUID, workerURL string) (health 
 		// or remark merely contained the host string.
 		suffix := suffixPattern(host)
 		where := `lower(server) = ? OR lower(server) LIKE ? ESCAPE '\'
-			OR lower(coalesce(nullif(raw::jsonb->>'server',''), '')) = ?
-			OR lower(coalesce(nullif(raw::jsonb->>'server',''), '')) LIKE ? ESCAPE '\'
-			OR lower(coalesce(nullif(raw::jsonb->>'servername',''), nullif(raw::jsonb->>'sni',''), '')) = ?
-			OR lower(coalesce(nullif(raw::jsonb->>'servername',''), nullif(raw::jsonb->>'sni',''), '')) LIKE ? ESCAPE '\'`
+			OR lower(coalesce(nullif(paily_safe_jsonb(raw)->>'server',''), '')) = ?
+			OR lower(coalesce(nullif(paily_safe_jsonb(raw)->>'server',''), '')) LIKE ? ESCAPE '\'
+			OR lower(coalesce(nullif(paily_safe_jsonb(raw)->>'servername',''), nullif(paily_safe_jsonb(raw)->>'sni',''), '')) = ?
+			OR lower(coalesce(nullif(paily_safe_jsonb(raw)->>'servername',''), nullif(paily_safe_jsonb(raw)->>'sni',''), '')) LIKE ? ESCAPE '\'`
 		if alive, total, err = countAliveTotal(db, where, host, suffix, host, suffix, host, suffix); err != nil {
 			return "", 0, 0, err
 		}

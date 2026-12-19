@@ -83,12 +83,12 @@ func ProbeColos(ctx context.Context, db *gorm.DB, opt ProbeOptions) (updated int
 	q := `
 SELECT DISTINCT n.server AS ip,
        n.port AS port,
-       coalesce(nullif(n.raw::jsonb->>'servername',''), nullif(n.raw::jsonb->>'sni','')) AS sni,
-       coalesce(nullif(n.raw::jsonb->'ws-opts'->>'path',''), '/') AS path
+       coalesce(nullif(paily_safe_jsonb(n.raw)->>'servername',''), nullif(paily_safe_jsonb(n.raw)->>'sni','')) AS sni,
+       coalesce(nullif(paily_safe_jsonb(n.raw)->'ws-opts'->>'path',''), '/') AS path
 FROM nodes n
 WHERE n.archived_at IS NULL
   AND n.alive
-  AND coalesce(nullif(n.raw::jsonb->>'servername',''), nullif(n.raw::jsonb->>'sni',''), '') <> ''
+  AND coalesce(nullif(paily_safe_jsonb(n.raw)->>'servername',''), nullif(paily_safe_jsonb(n.raw)->>'sni',''), '') <> ''
   AND (n.server ~ '^[0-9]{1,3}([.][0-9]{1,3}){3}$' OR n.server LIKE '%:%')
   AND EXISTS (SELECT 1 FROM node_sources ns JOIN sources s ON s.id = ns.source_id
               WHERE ns.node_id = n.id AND (s.origin = 'self-built' OR s.identifier = 'cf-apex-sub'))

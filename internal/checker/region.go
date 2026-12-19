@@ -238,10 +238,10 @@ func (h *Handler) overrideCFRegionFromEntryColo(
 	var rows []row
 	if err := h.db.WithContext(ctx).Raw(`
 SELECT n.id,
-       coalesce(nullif(n.raw::jsonb->>'servername',''), nullif(n.raw::jsonb->>'sni',''), '') AS sni,
+       coalesce(nullif(paily_safe_jsonb(n.raw)->>'servername',''), nullif(paily_safe_jsonb(n.raw)->>'sni',''), '') AS sni,
        coalesce(e.colo,'') AS colo
 FROM nodes n
-LEFT JOIN entry_ips e ON e.ip = COALESCE(n.raw::jsonb->>'server', n.server)
+LEFT JOIN entry_ips e ON e.ip = COALESCE(paily_safe_jsonb(n.raw)->>'server', n.server)
 WHERE n.id IN ?`, ids).Scan(&rows).Error; err != nil {
 		return err
 	}
@@ -366,12 +366,12 @@ func (h *Handler) siblingSNIs(ctx context.Context, rawServer string) ([]siblingS
 	var rows []siblingSNI
 	err := h.db.WithContext(ctx).Model(&model.Node{}).
 		Select(`id,
-		        COALESCE(NULLIF(raw::jsonb->>'servername',''), NULLIF(raw::jsonb->>'sni',''), '') AS sni,
+		        COALESCE(NULLIF(paily_safe_jsonb(raw)->>'servername',''), NULLIF(paily_safe_jsonb(raw)->>'sni',''), '') AS sni,
 		        port,
 		        protocol,
 		        COALESCE(region_source, '') AS region_source,
 		        region_checked_at`).
-		Where("archived_at IS NULL AND COALESCE(raw::jsonb->>'server', server) = ?", rawServer).
+		Where("archived_at IS NULL AND COALESCE(paily_safe_jsonb(raw)->>'server', server) = ?", rawServer).
 		Scan(&rows).Error
 	return rows, err
 }
@@ -426,8 +426,8 @@ func (h *Handler) applyRegionUpdates(
 	var probes []regionProbeRow
 	if err := h.db.WithContext(ctx).Model(&model.Node{}).
 		Select(`id,
-		        COALESCE(raw::jsonb->>'server', server) AS raw_server,
-		        COALESCE(NULLIF(raw::jsonb->>'servername',''), NULLIF(raw::jsonb->>'sni',''), '') AS sni,
+		        COALESCE(paily_safe_jsonb(raw)->>'server', server) AS raw_server,
+		        COALESCE(NULLIF(paily_safe_jsonb(raw)->>'servername',''), NULLIF(paily_safe_jsonb(raw)->>'sni',''), '') AS sni,
 		        port,
 		        protocol`).
 		Where("id IN ?", ids).Scan(&probes).Error; err != nil {
@@ -541,7 +541,7 @@ func (h *Handler) applyRegionUpdates(
 			UPDATE nodes
 			SET region = ?, region_source = ?, region_checked_at = ?, updated_at = NOW()
 			WHERE archived_at IS NULL
-			  AND COALESCE(raw::jsonb->>'server', server) = ?
+			  AND COALESCE(paily_safe_jsonb(raw)->>'server', server) = ?
 			  AND id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(keep)), ",") + `)
 			  AND (
 				region IS DISTINCT FROM ?

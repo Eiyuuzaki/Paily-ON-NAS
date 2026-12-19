@@ -31,11 +31,11 @@ const probeSetQuery = `
 		               -- servername=relay.example.com across distinct entry IPs, i.e. one
 		               -- Worker and one quota. Matches distribution.egressIdentity(),
 		               -- which has always used the SNI+IP test.
-		               WHEN coalesce(nullif(raw::jsonb->>'servername',''),
-		                             nullif(raw::jsonb->>'sni',''), '') <> ''
+		               WHEN coalesce(nullif(paily_safe_jsonb(raw)->>'servername',''),
+		                             nullif(paily_safe_jsonb(raw)->>'sni',''), '') <> ''
 		                    AND (server ~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' OR server LIKE '%:%')
-		               THEN coalesce(nullif(raw::jsonb->>'servername',''),
-		                             nullif(raw::jsonb->>'sni',''),
+		               THEN coalesce(nullif(paily_safe_jsonb(raw)->>'servername',''),
+		                             nullif(paily_safe_jsonb(raw)->>'sni',''),
 		                             server) || '|' || coalesce(region,'')
 		               ELSE server
 		           END AS egress_key
