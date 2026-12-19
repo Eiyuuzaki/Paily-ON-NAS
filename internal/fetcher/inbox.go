@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	inboxBackoffCap         = time.Minute
+	inboxBackoffCap        = time.Minute
 	inboxProcessedRetention = 7 * 24 * time.Hour
 )
 
@@ -72,6 +72,7 @@ func inboxProcessedUpdates(finished time.Time) map[string]any {
 	return map[string]any{
 		"processed_at": &finished,
 		"payload":      []byte{},
+		"dedupe_key":   nil,
 	}
 }
 
@@ -95,23 +96,30 @@ func (h *Handler) processInboxNext(ctx context.Context) (bool, error) {
 		// A payload that cannot decode will never succeed: mark the row done
 		// with the error recorded instead of retrying forever.
 		finished := time.Now()
-		updateErr := h.db.WithContext(ctx).Model(&model.FetchInbox{}).Where("id = ?", row.ID).
+		result := h.db.WithContext(ctx).Model(&model.FetchInbox{}).
+			Where("id = ? AND processed_at IS NULL", row.ID).
 			Updates(map[string]any{
 				"processed_at": &finished,
 				"last_error":   err.Error(),
 				"payload":      []byte{},
-			}).Error
-		if updateErr != nil {
+				"dedupe_key":   nil,
+			})
+		if result.Error != nil {
 			log.Error().
-				Err(updateErr).
+				Err(result.Error).
 				Str("fetch_inbox_id", row.ID.String()).
 				Msg("fetcher: failed to mark invalid inbox item processed")
-			return true, updateErr
+			return true, result.Error
+		}
+		if result.RowsAffected == 0 {
+			log.Info().Str("fetch_inbox_id", row.ID.String()).
+				Msg("fetcher: invalid inbox item was already processed")
+			return true, nil
 		}
 		return true, err
 	}
 
-	if err := h.processOne(ctx, r); err != nil {
+	if err := h.processOne(ctx, row.ID, r); err != nil {
 		attempts := row.Attempts + 1
 		backoff := time.Duration(attempts) * 15 * time.Second
 		if backoff > inboxBackoffCap {
@@ -129,16 +137,23 @@ func (h *Handler) processInboxNext(ctx context.Context) (bool, error) {
 	}
 
 	finished := time.Now()
-	if err := h.db.WithContext(ctx).Model(&model.FetchInbox{}).Where("id = ?", row.ID).
-		Updates(inboxProcessedUpdates(finished)).Error; err != nil {
+	result := h.db.WithContext(ctx).Model(&model.FetchInbox{}).
+		Where("id = ? AND processed_at IS NULL", row.ID).
+		Updates(inboxProcessedUpdates(finished))
+	if result.Error != nil {
 		log.Error().
-			Err(err).
+			Err(result.Error).
 			Str("fetch_inbox_id", row.ID.String()).
 			Msg("fetcher: failed to mark inbox item processed")
-		return true, err
+		return true, result.Error
 	}
-	// The processed result changed what should be distributed: rebuild the
-	// snapshot (the trigger debounces internally).
+	if result.RowsAffected == 0 {
+		log.Info().Str("fetch_inbox_id", row.ID.String()).
+			Msg("fetcher: inbox item was already processed")
+		return true, nil
+	}
+
+	// Trigger the rebuild only when this worker performed the state transition.
 	if h.rebuild != nil {
 		h.rebuild.TriggerRebuild(ctx)
 	}

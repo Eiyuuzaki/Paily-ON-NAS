@@ -41,11 +41,15 @@ type Source struct {
 
 // SourceFetchHistory records each fetch attempt for a subscribe-type source.
 type SourceFetchHistory struct {
-	ID        uint      `gorm:"primaryKey;autoIncrement"`
-	SourceID  uuid.UUID `gorm:"type:uuid;not null;index"`
-	Success   bool      `gorm:"not null"`
-	NodeCount int       `gorm:"not null;default:0"`
-	FetchedAt time.Time `gorm:"not null"`
+	// InboxID is set for history rows written by the durable fetch inbox.
+	// Its unique index makes a replay of the same inbox row idempotent; NULL
+	// keeps older callers and existing history rows compatible.
+	InboxID   *uuid.UUID `gorm:"type:uuid;uniqueIndex"`
+	ID        uint       `gorm:"primaryKey;autoIncrement"`
+	SourceID  uuid.UUID  `gorm:"type:uuid;not null;index"`
+	Success   bool       `gorm:"not null"`
+	NodeCount int        `gorm:"not null;default:0"`
+	FetchedAt time.Time  `gorm:"not null"`
 }
 
 // originRankTable orders source origins from most to least authoritative. A node
