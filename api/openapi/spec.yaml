@@ -1520,6 +1520,12 @@ paths:
             schema: { type: string },
             description: "Filter by checker tag",
           }
+        - {
+            name: region,
+            in: query,
+            schema: { type: string, pattern: "^[A-Za-z]{2}$" },
+            description: "Restrict exits to one two-letter region code (case-insensitive); takes precedence over preset region filtering",
+          }
       responses:
         "200":
           description: Subscription file content

@@ -1020,6 +1020,9 @@ type DistributeParams struct {
 
 	// Tag Filter by checker tag
 	Tag *string `form:"tag,omitempty" json:"tag,omitempty"`
+
+	// Region Restrict exits to one two-letter region code (case-insensitive); takes precedence over preset region filtering
+	Region *string `form:"region,omitempty" json:"region,omitempty"`
 }
 
 // DistributeParamsPreset defines parameters for Distribute.
@@ -2462,6 +2465,14 @@ func (siw *ServerInterfaceWrapper) Distribute(c *gin.Context) {
 	err = runtime.BindQueryParameterWithOptions("form", true, false, "tag", c.Request.URL.Query(), &params.Tag, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
 	if err != nil {
 		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter tag: %w", err), http.StatusBadRequest)
+		return
+	}
+
+	// ------------- Optional query parameter "region" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "region", c.Request.URL.Query(), &params.Region, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		siw.ErrorHandler(c, fmt.Errorf("Invalid format for parameter region: %w", err), http.StatusBadRequest)
 		return
 	}
 

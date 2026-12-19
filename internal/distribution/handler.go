@@ -176,6 +176,18 @@ func (h *Handler) Distribute(
 	if params.Tag != nil && *params.Tag != "" {
 		tag = *params.Tag
 	}
+	// Region restriction (B3-S3): the parameter existed in the handler
+	// contract long before it existed in the spec, so ?region= was
+	// silently ignored. It now restricts exits to one region and takes
+	// precedence over preset region filtering.
+	regionReq := ""
+	if params.Region != nil && *params.Region != "" {
+		regionReq = strings.ToUpper(strings.TrimSpace(*params.Region))
+		if len(regionReq) != 2 || regionReq[0] < 'A' || regionReq[0] > 'Z' || regionReq[1] < 'A' || regionReq[1] > 'Z' {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid region"})
+			return
+		}
+	}
 	all := h.cache.ForTag(tag)
 	requireIPv4 := cfgInt(values, "dist_require_ipv4", 0) != 0
 
@@ -324,6 +336,20 @@ func (h *Handler) Distribute(
 			openWorkers[w.WorkerID] = struct{}{}
 		case "degraded", "half_open":
 			throttledWorkers[w.WorkerID] = struct{}{}
+		}
+	}
+
+	if regionReq != "" {
+		kept := candidates[:0]
+		for _, e := range candidates {
+			if e.Region == regionReq {
+				kept = append(kept, e)
+			}
+		}
+		candidates = kept
+		if preset == "other" {
+			// An explicit region wins over the preset's region exclusion.
+			preset = "all"
 		}
 	}
 
