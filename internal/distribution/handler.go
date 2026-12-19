@@ -199,6 +199,11 @@ func (h *Handler) Distribute(
 			return
 		}
 	}
+	if len(requestedUnlocks) > 0 && filterMode == "" {
+		// filter_unlock without filter_mode used to fall through the
+		// switch and silently serve the unfiltered set (B3-S3).
+		filterMode = "select"
+	}
 
 	// Path verification gate. On by default: a node that cannot complete a
 	// request is useless to a client no matter how good its latency looks.
@@ -361,15 +366,25 @@ func (h *Handler) Distribute(
 	// domestic hop, otherwise the client times out and the node looks dead.
 	// When no CN node survived, chainPlan is nil and the output is flat —
 	// identical to the pre-chain behaviour.
-	// Chain entries: every alive CN node, including entry-only ones that the
-	// exit filter rejected (they exist purely to relay).
+	// Chain entries: alive CN nodes, including entry-only ones that the
+	// exit filter rejected (they exist purely to relay). They pass the
+	// same dialability gates as exits (B3-S2): a relay that cannot
+	// complete a data-path request, has no renderable proxy, is T0, or
+	// is unreachable under the IPv4 requirement must not be emitted.
 	cnEntries := make([]*cache.NodeCacheEntry, 0, len(all))
 	for _, e := range all {
-		if e.Region == "CN" {
-			cnEntries = append(cnEntries, e)
+		if e.Region != "CN" || e.ProxyNode == nil || e.TrustTier == "T0" {
+			continue
 		}
+		if pathFilterEnabled && e.PathChecked && !e.PathVerified {
+			continue
+		}
+		if requireIPv4 && !reachableByFamily(c.Request.Context(), e.Server) {
+			continue
+		}
+		cnEntries = append(cnEntries, e)
 	}
-	chainPlan, entryNames := buildChainPlan(
+	chainPlan, usedEntries, entryNames := buildChainPlan(
 		c.Request.Context(), selected, cnEntries,
 		chainRenderFunc(c.Request.Context(), h.db, preset, filterMode),
 	)
@@ -387,14 +402,14 @@ func (h *Handler) Distribute(
 	// Entries are emitted first so every "dialer-proxy" target exists in the
 	// output before the exits that reference it (mihomo resolves by name).
 	for i, name := range entryNames {
-		if i < len(cnEntries) {
-			gen.Push(cnEntries[i].ProxyNode, name)
+		if i < len(usedEntries) && usedEntries[i].ProxyNode != nil {
+			gen.Push(usedEntries[i].ProxyNode, name)
 		}
 	}
 	// Resolve source origins once for the whole batch: a subscription may emit
 	// hundreds of nodes, and a per-node query would mean hundreds of round-trips
 	// on the hottest request path.
-	originPrefix, isWorkerEntry := h.originPrefixResolver(c.Request.Context(), selected)
+	originPrefix := h.originPrefixResolver(c.Request.Context(), selected)
 	// ECH is added only for this node's fresh, same-path A/B evidence.
 	// DNS capability alone never enables it; source-supplied ECH is preserved.
 	proofs, err := h.loadECHProofs(c.Request.Context(), selected, tag)
@@ -424,6 +439,10 @@ func (h *Handler) Distribute(
 		takenNames[name] = struct{}{}
 	}
 	for i, sn := range selected {
+		if sn.Entry.ProxyNode == nil {
+			log.Warn().Str("node_id", sn.Entry.ID.String()).Msg("distribution: entry has no proxy node; skipped")
+			continue
+		}
 		proxy, err := proxyWithRequiredECH(proxyWithChain(sn.Entry.ProxyNode, chainPlan[i]), proofs[sn.Entry.ID])
 		if err != nil {
 			// A node whose ECH config cannot be rendered stays broken until its row
@@ -463,7 +482,10 @@ func (h *Handler) Distribute(
 		}
 		// Same Worker, another TLS port: a port-level block on 443 then
 		// costs one member of the group instead of the whole pool.
-		curPort, isCF := cfEntryPort(sn.Entry, isWorkerEntry(sn.Entry))
+		// Worker identity comes from the cache (node_hosts/IsWorkerHost
+		// verified), not from source origin alone: a self-built VPS with
+		// a decoy SNI does not answer on CF ports (B3-S5).
+		curPort, isCF := cfEntryPort(sn.Entry, sn.Entry.WorkerEntry)
 		if !isCF {
 			continue
 		}
@@ -562,11 +584,10 @@ func (h *Handler) Distribute(
 // query-per-node implementation multiplied one request into hundreds of
 // round-trips.
 //
-// The second return value answers "is this a self-built entry?" — that is the
-// only shape whose backend is a Worker the project operates, and the only shape
-// where a second Cloudflare port is known to exist. It is resolved here, from
-// the same rows, so callers never pay a second query.
-func (h *Handler) originPrefixResolver(ctx context.Context, selected []SelectedNode) (func(*cache.NodeCacheEntry) string, func(*cache.NodeCacheEntry) bool) {
+// Worker identity for port variants is NOT derived here: origin alone
+// misclassifies self-built VPS exits as Workers (B3-S5); callers use the
+// cache-computed NodeCacheEntry.WorkerEntry.
+func (h *Handler) originPrefixResolver(ctx context.Context, selected []SelectedNode) func(*cache.NodeCacheEntry) string {
 	seen := make(map[string]struct{}, 64)
 	ids := make([]string, 0, 64)
 	for _, sn := range selected {
@@ -602,23 +623,6 @@ func (h *Handler) originPrefixResolver(ctx context.Context, selected []SelectedN
 		}
 	}
 
-	// bestOrigin reports the highest-ranked origin across an entry's sources,
-	// plus whether any source is the CF apex subscription.
-	bestOrigin := func(entry *cache.NodeCacheEntry) (string, bool) {
-		if entry == nil || len(entry.SourceIDs) == 0 {
-			return "", false
-		}
-		best, bestRank := "", -1
-		for _, id := range entry.SourceIDs {
-			if isApex[id] {
-				return "self-built", true
-			}
-			if r := model.OriginRank(origin[id]); r > bestRank {
-				bestRank, best = r, origin[id]
-			}
-		}
-		return best, false
-	}
 	prefix := func(entry *cache.NodeCacheEntry) string {
 		if len(entry.SourceIDs) == 0 {
 			return "[免费]"
@@ -651,11 +655,7 @@ func (h *Handler) originPrefixResolver(ctx context.Context, selected []SelectedN
 		}
 		return "[免费]"
 	}
-	isWorkerEntry := func(entry *cache.NodeCacheEntry) bool {
-		best, _ := bestOrigin(entry)
-		return best == "self-built"
-	}
-	return prefix, isWorkerEntry
+	return prefix
 }
 
 func (h *Handler) subscriptionUserinfo(ctx context.Context) string {
