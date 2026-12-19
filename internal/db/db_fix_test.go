@@ -1,6 +1,7 @@
 package db
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -31,5 +32,36 @@ func TestConnectionPoolSettingsClampsLifetime(t *testing.T) {
 	_, _, lifetime = connectionPoolSettings(cfg)
 	if lifetime != 45*time.Minute {
 		t.Fatalf("lifetime = %v, want 45m", lifetime)
+	}
+}
+
+// Cross-review M3: the source unique index must be inside the INVALID
+// patrol set — outside it, a cancelled CONCURRENTLY build left the index
+// INVALID forever and dedup silently fell back to check-then-insert.
+func TestPatrolIndexesIncludeSourceUniqueIndex(t *testing.T) {
+	indexes := patrolIndexes()
+	seen := make(map[string]struct{}, len(indexes))
+	found := false
+	for _, ix := range indexes {
+		if _, exists := seen[ix.name]; exists {
+			t.Fatalf("patrolIndexes contains duplicate index name %q", ix.name)
+		}
+		seen[ix.name] = struct{}{}
+		if ix.name != "idx_sources_type_content_hash" {
+			continue
+		}
+		found = true
+		if ix.table != "sources" {
+			t.Fatalf("source unique index has table %q, want %q", ix.table, "sources")
+		}
+		if !strings.Contains(ix.ddl, "CREATE UNIQUE INDEX") {
+			t.Fatalf("source unique index DDL %q does not contain CREATE UNIQUE INDEX", ix.ddl)
+		}
+		if !strings.Contains(ix.ddl, "CONCURRENTLY") {
+			t.Fatalf("source unique index DDL %q does not contain CONCURRENTLY", ix.ddl)
+		}
+	}
+	if !found {
+		t.Fatal("patrolIndexes does not contain idx_sources_type_content_hash")
 	}
 }

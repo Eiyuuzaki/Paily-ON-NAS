@@ -285,6 +285,36 @@ func managedIndexes(concurrently string) []managedIndex {
 	}
 }
 
+// sourceUniqueIndex is the (type, content_hash) unique index as a managed
+// index, so the INVALID patrol covers it like every other index. It used to
+// be created after the patrol and outside byName: a cancelled CONCURRENTLY
+// build left it INVALID forever and source dedup silently fell back to
+// check-then-insert (cross-review M3).
+func sourceUniqueIndex(concurrently string) managedIndex {
+	return managedIndex{"idx_sources_type_content_hash", "sources",
+		fmt.Sprintf("CREATE UNIQUE INDEX%s IF NOT EXISTS idx_sources_type_content_hash ON sources (type, content_hash)", concurrently)}
+}
+
+// patrolIndexes returns every index the Postgres INVALID patrol verifies:
+// the base set, the Postgres-only appends, and the source unique index.
+func patrolIndexes() []managedIndex {
+	indexes := managedIndexes(" CONCURRENTLY")
+	indexes = append(indexes,
+		managedIndex{"idx_sfh_source_success_only_time", "source_fetch_histories", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sfh_source_success_only_time
+		     ON source_fetch_histories (source_id, fetched_at DESC)
+		     WHERE success = true`},
+		managedIndex{"idx_nic_run_tag_node_alive", "node_initial_checks", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nic_run_tag_node_alive
+		     ON node_initial_checks (check_run_id, checker_tag, node_id)
+		     WHERE latency_ms != -1`},
+		managedIndex{"idx_nic_checked_at_brin", "node_initial_checks", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nic_checked_at_brin
+		     ON node_initial_checks USING BRIN (checked_at)`},
+		managedIndex{"idx_ndc_checked_at_brin", "node_deep_checks", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ndc_checked_at_brin
+		     ON node_deep_checks USING BRIN (checked_at)`},
+		sourceUniqueIndex(" CONCURRENTLY"),
+	)
+	return indexes
+}
+
 // createIndexes creates composite indexes that AutoMigrate cannot create.
 // Safe to call on every startup (IF NOT EXISTS guards).
 //
@@ -305,26 +335,25 @@ func createIndexes(db *gorm.DB) error {
 		return ensureSourceUniqueIndex(db, "")
 	}
 
-	indexes := managedIndexes(" CONCURRENTLY")
-	indexes = append(indexes,
-		managedIndex{"idx_sfh_source_success_only_time", "source_fetch_histories", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_sfh_source_success_only_time
-		     ON source_fetch_histories (source_id, fetched_at DESC)
-		     WHERE success = true`},
-		managedIndex{"idx_nic_run_tag_node_alive", "node_initial_checks", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nic_run_tag_node_alive
-		     ON node_initial_checks (check_run_id, checker_tag, node_id)
-		     WHERE latency_ms != -1`},
-		managedIndex{"idx_nic_checked_at_brin", "node_initial_checks", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_nic_checked_at_brin
-		     ON node_initial_checks USING BRIN (checked_at)`},
-		managedIndex{"idx_ndc_checked_at_brin", "node_deep_checks", `CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ndc_checked_at_brin
-		     ON node_deep_checks USING BRIN (checked_at)`},
-	)
+	indexes := patrolIndexes()
 	byName := make(map[string]managedIndex, len(indexes))
 	for _, ix := range indexes {
 		byName[ix.name] = ix
+		if ix.name == "idx_sources_type_content_hash" {
+			// First creation goes through ensureSourceUniqueIndex below:
+			// its duplicate precheck must run before the index exists.
+			continue
+		}
 		if err := db.Exec(ix.ddl).Error; err != nil {
 			log.Warn().Err(err).Str("index", ix.name).Msg("db: concurrent index build failed; dropping partial index")
 			dropManagedIndex(db, ix.name)
 		}
+	}
+
+	// The unique index is built before the patrol so an INVALID leftover
+	// from a cancelled build is verified (and rebuilt) in the same start.
+	if err := ensureSourceUniqueIndex(db, " CONCURRENTLY"); err != nil {
+		return err
 	}
 
 	// A cancelled build can leave INVALID behind without an error above,
@@ -354,6 +383,12 @@ func createIndexes(db *gorm.DB) error {
 			}
 			if err := db.Exec(ix.ddl).Error; err != nil {
 				log.Warn().Err(err).Str("index", ix.name).Msg("db: rebuild of invalid index failed; will retry next start")
+				// An INVALID unique index does not enforce uniqueness: if
+				// duplicate rows appeared while it was invalid, the rebuild
+				// fails here. Dropping it makes the next start rerun
+				// ensureSourceUniqueIndex's duplicate precheck, which
+				// reports the rows for merging instead of leaving a
+				// permanently INVALID index (cross-review M3).
 				dropManagedIndex(db, ix.name)
 			}
 		}
@@ -379,7 +414,7 @@ func createIndexes(db *gorm.DB) error {
 			log.Warn().Err(err).Msg("db: autovacuum tuning skipped (needs table ownership)")
 		}
 	}
-	return ensureSourceUniqueIndex(db, " CONCURRENTLY")
+	return nil
 }
 
 func dropManagedIndex(db *gorm.DB, name string) {
@@ -435,11 +470,11 @@ func ensureSourceUniqueIndex(db *gorm.DB, concurrently string) error {
 			Msg("db: duplicate (type, content) sources exist; unique index skipped until they are merged")
 		return nil
 	}
-	ddl := fmt.Sprintf("CREATE UNIQUE INDEX%s IF NOT EXISTS idx_sources_type_content_hash ON sources (type, content_hash)", concurrently)
-	if err := db.Exec(ddl).Error; err != nil {
+	ix := sourceUniqueIndex(concurrently)
+	if err := db.Exec(ix.ddl).Error; err != nil {
 		log.Warn().Err(err).Msg("db: source unique index build failed; dedup stays check-then-insert")
 		if concurrently != "" {
-			dropManagedIndex(db, "idx_sources_type_content_hash")
+			dropManagedIndex(db, ix.name)
 		}
 	}
 	return nil
