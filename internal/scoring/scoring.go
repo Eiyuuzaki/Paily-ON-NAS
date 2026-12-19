@@ -1127,7 +1127,9 @@ func paramsFingerprint(p scoreParams) string {
 	}
 	historySince := "none"
 	if !p.historySince.IsZero() {
-		historySince = p.historySince.UTC().Format(time.RFC3339)
+		// RFC3339 truncates to seconds: two cutoffs inside one second would
+		// fingerprint identically (P1-D).
+		historySince = p.historySince.UTC().Format(time.RFC3339Nano)
 	}
 	raw := fmt.Sprintf("%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%s|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%.17g|%s|%s", p.alpha, p.wLatency, p.wStability, p.speedAnchorKbps, p.speedNeutralKbps, p.speedMultMin, p.speedMultMax, p.speedUnusableKbps, p.speedGateKbps, p.speedGatePenalty, p.unmeasuredCap, p.latencyCurveK, p.jitterThresholdMs, p.latencyAnchorMs, p.curve, p.jitterAnchorMs, p.jitterWeight, p.failCostMs, p.gradeSMin, p.gradeAMin, p.gradeBMin, p.gradeCMin, jitterMode, historySince)
 	h := sha256.Sum256([]byte(raw))
