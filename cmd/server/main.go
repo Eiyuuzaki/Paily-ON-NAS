@@ -145,8 +145,12 @@ func main() {
 		// entry that actually lands on HKG at 41ms. After this change the same
 		// scan wrote 227 v6 colos, HKG entries included.
 		var inUse []string
-		database.Raw(`SELECT DISTINCT server FROM nodes
-			WHERE archived_at IS NULL AND (raw::jsonb->>'name') LIKE 'CF-%'`).Scan(&inUse)
+		if err := database.Raw(`SELECT DISTINCT server FROM nodes
+			WHERE archived_at IS NULL AND (raw::jsonb->>'name') LIKE 'CF-%'`).Scan(&inUse).Error; err != nil {
+			// Scanning without the pinned in-use entries would silently
+			// drop the addresses that must always be re-probed (9-12).
+			log.Fatal().Err(err).Msg("ipscan: failed to query in-use nodes")
+		}
 		// 2000 rather than 320: the .0/.1 expansion alone is 8192 addresses, and at
 		// 320/run a full cover takes 26 weeks. 2000 covers it in ~5 runs.
 		limit := envIntOr("IPSCAN_LIMIT", 2000)
@@ -511,7 +515,13 @@ func main() {
 				ids = append(ids, id)
 			}
 			var sources []model.Source
-			database.WithContext(c.Request.Context()).Where("id IN ?", ids).Find(&sources)
+			if err := database.WithContext(c.Request.Context()).Where("id IN ?", ids).Find(&sources).Error; err != nil {
+				// A failed lookup is not "all sources deleted": returning
+				// blank identifiers would present a DB failure as data (9-10).
+				log.Error().Err(err).Msg("traffic stats: failed to query sources")
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "query failed"})
+				return
+			}
 			srcMap := make(map[uuid.UUID]model.Source, len(sources))
 			for _, s := range sources {
 				srcMap[s.ID] = s

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/subtle"
 	"errors"
 	"net/http"
@@ -23,6 +24,11 @@ const (
 	loginThrottleStep  = 30 * time.Second
 	loginThrottleMax   = 5 * time.Minute
 )
+
+// loginBcryptSlots bounds concurrent bcrypt comparisons process-wide: the
+// login endpoint is public, and bcrypt's cost makes unbounded concurrency
+// a CPU amplifier (verify 9-S06). Plaintext logins do not take a slot.
+var loginBcryptSlots = make(chan struct{}, 4)
 
 // Handler handles auth-related HTTP endpoints.
 type Handler struct {
@@ -133,6 +139,22 @@ func isBcryptHash(s string) bool {
 		strings.HasPrefix(s, "$2y$")
 }
 
+// compareLoginBcrypt waits for a global bcrypt slot or request
+// cancellation. Once the comparison starts it cannot be interrupted;
+// the wait is the cancellable part.
+func compareLoginBcrypt(ctx context.Context, hash, password string) error {
+	select {
+	case loginBcryptSlots <- struct{}{}:
+		defer func() { <-loginBcryptSlots }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password))
+}
+
 type loginRequest struct {
 	Password string `json:"password" binding:"required"`
 }
@@ -160,7 +182,13 @@ func (h *Handler) Login(c *gin.Context) {
 	// let anyone who obtained the hash log in by submitting the hash itself,
 	// which defeats the point of storing a hash.
 	if isBcryptHash(h.adminPassword) {
-		if err := bcrypt.CompareHashAndPassword([]byte(h.adminPassword), []byte(req.Password)); err != nil {
+		if err := compareLoginBcrypt(c.Request.Context(), h.adminPassword, req.Password); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				// The client went away while queued; that is not a
+				// failed password and must not feed the throttle.
+				c.Status(http.StatusRequestTimeout)
+				return
+			}
 			h.throttle.fail(key, time.Now())
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid password"})
 			return
