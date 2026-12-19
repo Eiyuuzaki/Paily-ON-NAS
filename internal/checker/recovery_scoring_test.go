@@ -65,6 +65,7 @@ func scoringRecoverySteps(runID, nodeID uuid.UUID, created time.Time, payload []
 		{SQL: `FROM "configs"`, Columns: "key value"},
 		{SQL: `BEGIN`, Write: true},
 		{SQL: `WITH ranked AS`, Columns: "node_id ok_count bad_count", Rows: []dbtest.Row{votes}},
+		{SQL: `FOR UPDATE`, Columns: "id", Rows: []dbtest.Row{{nodeID.String()}}},
 		{SQL: `UPDATE "nodes"`, Write: true},
 		{SQL: `COMMIT`, Write: true},
 		{SQL: `FROM "nodes"`, Columns: "id"},

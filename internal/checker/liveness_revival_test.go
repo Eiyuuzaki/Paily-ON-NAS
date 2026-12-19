@@ -22,15 +22,44 @@ func TestAliveVotesReviveArchivedNodesAndDeadVotesKeepGuard(t *testing.T) {
 			},
 		},
 		dbtest.Step{
+			SQL:     "FOR UPDATE",
+			Columns: "id",
+			Rows: []dbtest.Row{
+				{aliveID.String()},
+				{deadID.String()},
+			},
+			Check: func(query string) {
+				// C-M1 (defect A): Lock both verdict groups in cleanup
+				// prune's id ASC order before either UPDATE can take locks.
+				if !strings.Contains(query, "ORDER BY id") || !strings.Contains(query, "FOR UPDATE") {
+					t.Fatalf("alive votes must lock nodes in id order: %s", query)
+				}
+			},
+		},
+		dbtest.Step{
 			SQL:   "UPDATE",
 			Write: true,
 			Check: func(query string) {
-				set := strings.SplitN(query, " WHERE ", 2)[0]
+				parts := strings.SplitN(query, " WHERE ", 2)
+				set := parts[0]
 				if !strings.Contains(set, `"alive"`) || !strings.Contains(set, `"archived_at"`) {
 					t.Fatalf("alive vote must update alive and archived_at: %s", query)
 				}
-				if strings.Contains(query, "archived_at IS NULL") {
-					t.Fatalf("alive vote must not retain the archive guard: %s", query)
+				if len(parts) != 2 {
+					t.Fatalf("alive vote must have a guarded WHERE clause: %s", query)
+				}
+				where := parts[1]
+				if !strings.Contains(where, "EXISTS") || !strings.Contains(where, "node_sources") {
+					t.Fatalf("alive vote lost the mapping guard: %s", query)
+				}
+
+				// C-M1 (defect B): Merge the unmapped-archive regression
+				// into this SQL-contract test because dbtest does not
+				// execute predicates. The correlated guard must exclude
+				// archived nodes without mappings from the entire UPDATE,
+				// preserving both archived_at and alive.
+				if !strings.Contains(where, "archived_at IS NULL OR EXISTS (SELECT 1 FROM node_sources WHERE node_id = nodes.id)") {
+					t.Fatalf("alive vote must leave unmapped archived nodes untouched: %s", query)
 				}
 			},
 		},

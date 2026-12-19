@@ -6,6 +6,7 @@ import (
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/google/uuid"
+	"gorm.io/gorm/clause"
 )
 
 // Anchor the vote at the node's latest measurement, not delivery time. Limit
@@ -55,6 +56,26 @@ func (h *Handler) batchAliveDecision(ctx context.Context, nodeIDs []uuid.UUID, r
 				dead = append(dead, row.NodeID)
 			}
 		}
+
+		if db.Dialector.Name() == "postgres" {
+			ids := make([]uuid.UUID, 0, len(alive)+len(dead)-start)
+			ids = append(ids, alive...)
+			ids = append(ids, dead[start:]...)
+			if len(ids) > 0 {
+				// C-M1 (defect A): Match cleanup prune's id ASC lock order
+				// across both updates, since UPDATE scan order is not
+				// guaranteed and could otherwise create a lock cycle.
+				var lockedIDs []uuid.UUID
+				if err := db.Model(&model.Node{}).
+					Where("id IN ?", ids).
+					Order("id").
+					Clauses(clause.Locking{Strength: "UPDATE"}).
+					Pluck("id", &lockedIDs).Error; err != nil {
+					return nil, fmt.Errorf("lock alive votes: %w", err)
+				}
+			}
+		}
+
 		for i, ids := range [][]uuid.UUID{alive, dead[start:]} {
 			if len(ids) == 0 {
 				continue
@@ -65,12 +86,16 @@ func (h *Handler) batchAliveDecision(ctx context.Context, nodeIDs []uuid.UUID, r
 				// vote window, so an in-flight new success contradicts the
 				// archive evidence. Archived nodes are excluded from probes;
 				// their alive votes are from rounds already in flight when
-				// cleanup archived them. Clear the archive to close that race.
+				// cleanup archived them. Only revive mapped archived nodes:
+				// pruneMappings would immediately reclaim an unmapped node
+				// and release its hash, causing node and hash churn.
 				// processRound is retried until check_works.finished_at is set,
 				// including a crash after persistRound but before this update;
 				// no extra revival scan is needed.
-				result = result.Where("id IN ?", ids).
-					Updates(map[string]any{"alive": true, "archived_at": nil})
+				result = result.Where(
+					"id IN ? AND (archived_at IS NULL OR EXISTS (SELECT 1 FROM node_sources WHERE node_id = nodes.id))",
+					ids,
+				).Updates(map[string]any{"alive": true, "archived_at": nil})
 			} else {
 				result = result.Where("archived_at IS NULL AND id IN ?", ids).Update("alive", i == 0)
 			}
