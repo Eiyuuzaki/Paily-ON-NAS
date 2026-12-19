@@ -386,7 +386,10 @@ func entryRegionOf(raw, server string) string {
 	if rr, ok := coloRegion[m[1]]; ok {
 		return rr
 	}
-	return m[1]
+	// The colo table has no entry: the entry region is UNKNOWN, not the name's
+	// region fragment — the name is where the IP was sourced, not a fact
+	// (P1-C).
+	return ""
 }
 
 // gradeFromScore maps a numeric score to a letter grade using thresholds from
