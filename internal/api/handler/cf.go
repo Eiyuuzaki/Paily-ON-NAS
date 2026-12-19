@@ -190,6 +190,15 @@ func (h *CFHandler) CreateAccount(c *gin.Context) {
 		response.InternalError(c, "failed to create account")
 		return
 	}
+	if body.Enabled != nil && !*body.Enabled {
+		// GORM's `default:true` tag wins over the false zero value in Create;
+		// force the explicit false back so the round-trip preserves it (P1-F).
+		if err := h.db.WithContext(c).Model(&model.CFAccount{}).Where("id = ?", req.ID).Update("enabled", false).Error; err != nil {
+			response.InternalError(c, "failed to set account disabled")
+			return
+		}
+		req.Enabled = false
+	}
 	response.OK(c, req)
 }
 
