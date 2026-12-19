@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	inboxBackoffCap        = time.Minute
+	inboxBackoffCap         = time.Minute
 	inboxProcessedRetention = 7 * 24 * time.Hour
 )
 
