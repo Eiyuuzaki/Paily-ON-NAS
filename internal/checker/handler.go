@@ -368,6 +368,11 @@ func (h *Handler) GetNodes(c *gin.Context) {
 		checkDBError(c, "failed to query nodes", err)
 		return
 	}
+	// B1-2: revalidate hostname servers before dispatch so a name that
+	// rebounded into reserved space since ingest is not handed to the
+	// checker to dial. Runs before the speed queries so excluded nodes
+	// cost nothing further.
+	nodes = dispatchableNodes(ctx, nodes, nodePkg.ReservedHostClasses)
 
 	type nodeEntry struct {
 		Hash     string                  `json:"hash"`

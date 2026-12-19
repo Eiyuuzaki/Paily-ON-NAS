@@ -3,8 +3,11 @@ package distribution
 import (
 	"context"
 	"net"
+	"strings"
 	"sync"
 	"time"
+
+	nodePkg "github.com/Eiyuuzaki/paily-on-nas/internal/node"
 )
 
 // IPv4-less endpoints are useless to almost every client on this line: the
@@ -13,13 +16,23 @@ import (
 // produces a list where a tap on the node times out immediately, which is what
 // happened on 2026-11-17 for the Singapore trojan group.
 //
-// Resolution is cached and only ever used to DROP a node when a lookup
-// positively succeeds with zero A records; a DNS error keeps the node, so a
-// transient resolver hiccup cannot empty the pool.
+// Resolution is cached and only ever used to DROP a node on positive
+// evidence: a lookup that succeeds with zero A records, or (B1-2) a lookup
+// whose answers include a reserved address. A DNS error keeps the node, so
+// a transient resolver hiccup cannot empty the pool.
 type familyEntry struct {
-	hasV4   bool
-	checked time.Time
+	hasV4 bool
+	// reserved reports whether any resolved address falls in reserved
+	// space (B1-2): the same lookup that answers the family question also
+	// feeds the rebinding guard, so a host is resolved once per TTL.
+	reserved bool
+	checked  time.Time
 }
+
+// lookupIP is the resolver seam for the family/reserved checks, mirroring
+// extaccess's lookupProbeHost: production uses the system resolver, tests
+// stub it so no test depends on real DNS answers.
+var lookupIP = net.DefaultResolver.LookupIP
 
 var (
 	familyMu    sync.Mutex
@@ -39,13 +52,15 @@ const (
 	familyEvictBatch = 256
 )
 
-// hasIPv4 reports whether a domain server publishes an A record.
-func hasIPv4(parent context.Context, host string) bool {
+// lookupFamily returns the cached DNS facts for a hostname (A-record
+// presence and reserved-space membership). Lookup errors are returned
+// uncached, and a result obtained for a cancelled parent is not shared.
+func lookupFamily(parent context.Context, host string) (familyEntry, error) {
 	familyMu.Lock()
 	ent, ok := familyCache[host]
 	familyMu.Unlock()
 	if ok && time.Since(ent.checked) < familyTTL {
-		return ent.hasV4
+		return ent, nil
 	}
 
 	ctx, cancel := context.WithTimeout(parent, familyTimeout)
@@ -53,23 +68,22 @@ func hasIPv4(parent context.Context, host string) bool {
 	// Look up every address and filter here: an "ip4"-only query returns an
 	// error for an AAAA-only host on Go's resolver, which would be mistaken for a
 	// transient failure and keep the node.
-	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	ips, err := lookupIP(ctx, "ip", host)
 	if err != nil {
-		// Fail open for this request only. Caching the failure as a
-		// confirmed "has IPv4" for an hour let one cancelled request
-		// disable the check for every later request (audit 2-8).
-		return true
+		return familyEntry{}, err
 	}
-	has := false
+	ent = familyEntry{}
 	for _, ip := range ips {
 		if ip.To4() != nil {
-			has = true
-			break
+			ent.hasV4 = true
+		}
+		if nodePkg.IsUnroutableServer(ip.String()) {
+			ent.reserved = true
 		}
 	}
 	if parent.Err() != nil {
 		// The caller is gone; its answer must not become shared state.
-		return has
+		return ent, nil
 	}
 
 	now := time.Now()
@@ -113,9 +127,43 @@ func hasIPv4(parent context.Context, host string) bool {
 			}
 		}
 	}
-	familyCache[host] = familyEntry{hasV4: has, checked: now}
+	ent.checked = now
+	familyCache[host] = ent
 	familyMu.Unlock()
-	return has
+	return ent, nil
+}
+
+// hasIPv4 reports whether a domain server publishes an A record.
+func hasIPv4(parent context.Context, host string) bool {
+	ent, err := lookupFamily(parent, host)
+	if err != nil {
+		// Fail open for this request only. Caching the failure as a
+		// confirmed "has IPv4" for an hour let one cancelled request
+		// disable the check for every later request (audit 2-8).
+		return true
+	}
+	return ent.hasV4
+}
+
+// resolvesToReserved reports whether a server is known to sit in reserved
+// address space: a reserved literal IP, or a hostname whose current
+// resolution includes a reserved address (mixed answers fail closed for
+// that host, like the extaccess probe guard). It is the distribution-side
+// half of the B1-2 rebinding guard: clients dial the shipped hostname on
+// their own networks, so a name that rebinds after ingest must stop being
+// shipped. DNS errors fail open — distribution drops only on positive
+// evidence, mirroring reachableByFamily, so a resolver hiccup cannot
+// empty subscriptions.
+func resolvesToReserved(ctx context.Context, server string) bool {
+	server = strings.TrimSpace(server)
+	if server == "" {
+		return false
+	}
+	if net.ParseIP(server) != nil {
+		return nodePkg.IsUnroutableServer(server)
+	}
+	ent, err := lookupFamily(ctx, server)
+	return err == nil && ent.reserved
 }
 
 // reachableByFamily reports whether the node's endpoint can be dialled over IPv4.

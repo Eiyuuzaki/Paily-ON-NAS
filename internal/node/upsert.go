@@ -789,6 +789,11 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, so
 	return out, nil
 }
 
+// lookupHost is the resolver seam for the hostname guard, mirroring
+// extaccess's lookupProbeHost: production uses the system resolver, tests
+// stub it so no test depends on real DNS answers.
+var lookupHost = net.DefaultResolver.LookupHost
+
 // reservedHosts resolves every hostname in the batch and classifies it:
 // "reserved" for names that resolve into reserved space (dangerous — prune
 // their old mappings), "failed" for names the resolver could not answer
@@ -816,7 +821,7 @@ func reservedHosts(ctx context.Context, hosts []string) map[string]string {
 			defer wg.Done()
 			for host := range jobs {
 				rctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-				addrs, err := net.DefaultResolver.LookupHost(rctx, host)
+				addrs, err := lookupHost(rctx, host)
 				cancel()
 				if err != nil || len(addrs) == 0 {
 					// Fail closed: an unresolvable name is skipped rather than
@@ -846,11 +851,21 @@ func reservedHosts(ctx context.Context, hosts []string) map[string]string {
 	return out
 }
 
+// ReservedHostClasses resolves hostnames and returns the same classifications
+// used during ingest ("reserved", "failed"; absent = passed). The checker
+// dispatch path re-runs it at dispatch time so a name that answered public at
+// ingest but rebinds into reserved space before the external checker dials
+// it is withheld from that round (B1-2).
+func ReservedHostClasses(ctx context.Context, hosts []string) map[string]string {
+	return reservedHosts(ctx, hosts)
+}
+
 // IsUnroutableServer reports whether a node's server address is structurally
 // undialable: loopback, unspecified, private, link-local, CGNAT or multicast
-// space. Only literal IPs are judged; hostnames are left alone because
-// resolving them is the dialer's job and a name may legitimately point
-// anywhere. Hostnames are gated separately by reservedHosts at ingest time.
+// space. Only literal IPs are judged; hostnames are left alone because a
+// name may legitimately point anywhere. Hostnames are gated by
+// reservedHosts at ingest time and revalidated at dispatch time in the
+// checker and distribution paths.
 func IsUnroutableServer(srv string) bool {
 	s := strings.TrimSpace(srv)
 	if s == "" {

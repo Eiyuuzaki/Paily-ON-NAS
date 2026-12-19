@@ -1,0 +1,88 @@
+package checker
+
+import (
+	"context"
+	"net"
+	"strings"
+
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	nodePkg "github.com/Eiyuuzaki/paily-on-nas/internal/node"
+	"github.com/rs/zerolog/log"
+)
+
+// dispatchableNodes revalidates node servers at dispatch time (B1-2). The
+// pool stores hostnames, and the external checker re-resolves them when it
+// dials via mihomo, so the ingest-time DNS guard alone leaves a rebinding
+// window: a name that answered public at ingest can answer reserved space
+// at dial time and turn the probe into an SSRF against the NAS LAN.
+// Re-running the guard here compresses that window from hours to the
+// seconds between dispatch and dial.
+//
+// Literal IPs are judged directly (defense in depth for legacy rows).
+// Hostnames fail closed on both guard classes, mirroring ingest: a
+// "reserved" name must never be dialed, and a "failed" name is skipped for
+// this round instead of collecting a failure vote during a resolver
+// outage; either way the node keeps its mappings and history. An empty
+// server is kept: pool nodes always carry one (nodeHash requires it), so
+// empty only appears in test fixtures.
+//
+// The guard is a parameter so tests can classify without real DNS.
+func dispatchableNodes(
+	ctx context.Context,
+	nodes []model.Node,
+	guard func(context.Context, []string) map[string]string,
+) []model.Node {
+	hosts := make([]string, 0, len(nodes))
+	seenHosts := make(map[string]struct{}, len(nodes))
+	for _, n := range nodes {
+		server := strings.TrimSpace(n.Server)
+		if server == "" || net.ParseIP(server) != nil {
+			continue
+		}
+		if _, seen := seenHosts[server]; seen {
+			continue
+		}
+		seenHosts[server] = struct{}{}
+		hosts = append(hosts, server)
+	}
+
+	classes := make(map[string]string)
+	if len(hosts) > 0 {
+		classes = guard(ctx, hosts)
+	}
+
+	out := make([]model.Node, 0, len(nodes))
+	reservedLiteral, reservedHost, failedHost := 0, 0, 0
+	for _, n := range nodes {
+		server := strings.TrimSpace(n.Server)
+		if server == "" {
+			out = append(out, n)
+			continue
+		}
+		if net.ParseIP(server) != nil {
+			if nodePkg.IsUnroutableServer(server) {
+				reservedLiteral++
+				continue
+			}
+			out = append(out, n)
+			continue
+		}
+		switch classes[server] {
+		case "reserved":
+			reservedHost++
+		case "failed":
+			failedHost++
+		default:
+			out = append(out, n)
+		}
+	}
+
+	if dropped := reservedLiteral + reservedHost + failedHost; dropped > 0 {
+		log.Warn().
+			Int("reserved_literal", reservedLiteral).
+			Int("reserved_host", reservedHost).
+			Int("dns_failed_host", failedHost).
+			Msg("checker dispatch: skipped nodes by DNS guard")
+	}
+	return out
+}

@@ -279,6 +279,13 @@ func (h *Handler) Distribute(
 		if hc, ok := timeHealth[e.ID]; ok && hc.Total >= minHourlySamples && hc.Rate < minHourlyAliveRate {
 			continue
 		}
+		// B1-2: revalidate DNS at distribution time — a hostname that
+		// answered public at ingest can rebind into reserved space before
+		// a client dials it. Resolver errors fail open (see
+		// resolvesToReserved) so a DNS hiccup cannot empty subscriptions.
+		if resolvesToReserved(c.Request.Context(), e.Server) {
+			continue
+		}
 		// Optional: drop endpoints that publish no A record. Off by default because
 		// the line's IPv6 does reach them (measured 70-77ms from the NAS on the
 		// v6-only Singapore trojan), so removing them wastes good capacity for any
@@ -399,6 +406,11 @@ func (h *Handler) Distribute(
 			continue
 		}
 		if pathFilterEnabled && e.PathChecked && !e.PathVerified {
+			continue
+		}
+		// B1-2: chain entries are dialed by clients too; same reserved
+		// revalidation as the exit candidate loop above.
+		if resolvesToReserved(c.Request.Context(), e.Server) {
 			continue
 		}
 		if requireIPv4 && !reachableByFamily(c.Request.Context(), e.Server) {
