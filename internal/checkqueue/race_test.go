@@ -32,6 +32,8 @@ func TestSameClaimAfterDroppedResponse(t *testing.T) {
 	node, run := id(1), id(2)
 	db := dbtest.Open(t, append(startQueue(),
 		dbtest.Step{SQL: "lease_until >", Args: dbtest.Row{run.String(), "one"}, Columns: "node_id", Rows: []dbtest.Row{{node.String()}}},
+		// Retry drops held rows whose node died after the claim (audit 1-11).
+		dbtest.Step{SQL: "DELETE FROM urgent_checks", Write: true},
 		dbtest.Step{SQL: "nodes", Columns: "id", Rows: []dbtest.Row{{node.String()}}}, dbtest.Step{SQL: "COMMIT", Write: true})...)
 	got, err := Claim(db, "one", run, time.Minute)
 	if err != nil || len(got) != 1 || got[0].ID != node {

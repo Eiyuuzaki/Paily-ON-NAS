@@ -52,6 +52,9 @@ func TestFailedCheckReadsNeverReportSuccessOrConsumeWork(t *testing.T) {
 	lock := dbtest.Step{SQL: "pg_advisory_xact_lock", Write: true}
 	rollback := dbtest.Step{SQL: "ROLLBACK", Write: true}
 	held := dbtest.Step{SQL: "urgent_checks", Columns: "node_id", Rows: []dbtest.Row{{sampleID}}}
+	// Claim's retry path first drops held rows whose node was archived or
+	// deleted after the claim (audit 1-11).
+	dropDead := dbtest.Step{SQL: "DELETE FROM urgent_checks", Write: true}
 	settings := dbtest.Step{SQL: "configs", Columns: "key value"}
 	nodes := dbtest.Step{SQL: "WITH eg AS", Columns: "id", Rows: []dbtest.Row{{sampleID}}}
 	fresh := dbtest.Step{SQL: "node_deep_checks", Columns: "node_id"}
@@ -66,7 +69,7 @@ func TestFailedCheckReadsNeverReportSuccessOrConsumeWork(t *testing.T) {
 		{"quota count", "/urgent", enqueue, []dbtest.Step{fail("SELECT count(*) FROM nodes")}},
 		{"queue merge", "/urgent", enqueue, []dbtest.Step{count, begin, lock, fail("urgent_checks"), rollback}},
 		{"urgent queue", "/nodes?mode=urgent", "", []dbtest.Step{begin, lock, fail("urgent_checks"), rollback}},
-		{"urgent nodes", "/nodes?mode=urgent", "", []dbtest.Step{begin, lock, held, fail("nodes"), rollback}},
+		{"urgent nodes", "/nodes?mode=urgent", "", []dbtest.Step{begin, lock, held, dropDead, fail("nodes"), rollback}},
 		{"settings", "/nodes", "", []dbtest.Step{fail("configs")}},
 		{"rotation", "/nodes", "", []dbtest.Step{settings, fail("WITH eg AS")}},
 		{"speed history", "/nodes", "", []dbtest.Step{settings, nodes, fail("node_deep_checks")}},
@@ -94,7 +97,7 @@ func TestEmptyAndPopulatedQueues(t *testing.T) {
 			t.Fatal("incorrect available count")
 		}
 	}
-	w := serveCheck(t, "/nodes?mode=urgent", "", dbtest.Step{SQL: "BEGIN", Write: true}, dbtest.Step{SQL: "pg_advisory_xact_lock", Write: true}, dbtest.Step{SQL: "urgent_checks", Columns: "node_id", Rows: []dbtest.Row{{sampleID}}}, dbtest.Step{SQL: "nodes", Columns: "id", Rows: []dbtest.Row{{sampleID}}}, dbtest.Step{SQL: "COMMIT", Write: true})
+	w := serveCheck(t, "/nodes?mode=urgent", "", dbtest.Step{SQL: "BEGIN", Write: true}, dbtest.Step{SQL: "pg_advisory_xact_lock", Write: true}, dbtest.Step{SQL: "urgent_checks", Columns: "node_id", Rows: []dbtest.Row{{sampleID}}}, dbtest.Step{SQL: "DELETE FROM urgent_checks", Write: true}, dbtest.Step{SQL: "nodes", Columns: "id", Rows: []dbtest.Row{{sampleID}}}, dbtest.Step{SQL: "COMMIT", Write: true})
 	if w.Code != 200 || !strings.Contains(w.Body.String(), sampleID) || w.Header().Get("X-Check-Run-Id") != sampleID {
 		t.Fatal("retry lost lease or node")
 	}

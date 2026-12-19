@@ -22,17 +22,31 @@ import (
 // Only the region evidence is not already available in the observation tables.
 // Keep it until processing succeeds, not the submitted JSON or any credentials.
 type regionEvidence struct {
-	Regions map[uuid.UUID]string
-	Sources map[uuid.UUID]string
-	Egress  map[uuid.UUID]string
+	Regions   map[uuid.UUID]string
+	Sources   map[uuid.UUID]string
+	Egress    map[uuid.UUID]string
+	CheckedAt map[uuid.UUID]time.Time
 }
 
 func newWork(id uuid.UUID, at time.Time, results []api.CheckResult) (model.CheckWork, error) {
-	e := regionEvidence{Regions: make(map[uuid.UUID]string), Sources: make(map[uuid.UUID]string), Egress: collectEgressIPs(results)}
+	e := regionEvidence{
+		Regions:   make(map[uuid.UUID]string),
+		Sources:   make(map[uuid.UUID]string),
+		Egress:    collectEgressIPs(results),
+		CheckedAt: make(map[uuid.UUID]time.Time),
+	}
 	for _, r := range results {
 		if d := r.Deep; d != nil && d.Region != nil && *d.Region != "" {
 			e.Regions[r.NodeId] = *d.Region
 			e.Sources[r.NodeId] = normalizeRegionSource(d.RegionSource)
+			// Carry the measurement time: without it a late submission of an
+			// older round can overwrite a newer region (audit 2-2). The wire
+			// format carries one checked_at per result, deep included.
+			checkedAt := at
+			if r.CheckedAt != nil {
+				checkedAt = *r.CheckedAt
+			}
+			e.CheckedAt[r.NodeId] = checkedAt
 		}
 	}
 	payload, err := json.Marshal(e)
@@ -161,7 +175,7 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 	if err := h.overrideCFRegionFromEntryColo(ctx, ids, evidence.Regions, evidence.Sources); err != nil {
 		return err
 	}
-	if err := h.applyRegionUpdates(ctx, evidence.Regions, evidence.Sources); err != nil {
+	if err := h.applyRegionUpdates(ctx, evidence.Regions, evidence.Sources, evidence.CheckedAt, run.CompletedAt); err != nil {
 		return err
 	}
 	for _, id := range deep {
