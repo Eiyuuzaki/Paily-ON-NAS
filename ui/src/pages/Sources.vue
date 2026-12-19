@@ -48,6 +48,7 @@ function openNodeDrawer(id: string) {
 // ── create dialog ───────────────────────────────────────────────────────
 const createDialogVisible = ref(false)
 const createLoading = ref(false)
+let createSessionSeq = 0
 const createForm = reactive({
   type: 'subscribe' as SourceType,
   content: '',
@@ -62,6 +63,9 @@ const nodeForm = reactive({
 // ── edit dialog ─────────────────────────────────────────────────────────
 const editDialogVisible = ref(false)
 const editLoading = ref(false)
+const editDetailLoading = ref(false)
+const editContentBaseline = ref('')
+let editSessionSeq = 0
 const editingId = ref('')
 const editForm = reactive({
   identifier: '',
@@ -115,28 +119,42 @@ const priorityItems = [
   { title: '最高（2）', value: 2 },
 ]
 
+const priorityInFlight = new Set<string>()
+const ignoreDeadInFlight = new Set<string>()
+
 async function changePriority(row: SourceSummary, val: number) {
+  const id = row.id
+  if (priorityInFlight.has(id)) return
+  priorityInFlight.add(id)
   const prev = row.priority ?? 0
   row.priority = val
   try {
-    await updateSource(row.id, { priority: val })
+    await updateSource(id, { priority: val })
     notify(`优先级已改为 ${val}`)
   } catch (e) {
-    row.priority = prev
+    if (row.priority === val) row.priority = prev
     // The response interceptor already surfaces the backend's reason
     // (paily-api-error → snackbar); a second generic "修改失败" only hid it.
     console.warn('[Sources] priority change failed', e)
+  } finally {
+    priorityInFlight.delete(id)
   }
 }
 
 async function handleIgnoreDead(row: SourceSummary, val: boolean) {
+  const id = row.id
+  if (ignoreDeadInFlight.has(id)) return
+  ignoreDeadInFlight.add(id)
+  const prev = row.ignore_dead
+  row.ignore_dead = val
   try {
-    await ignoreDeadSource(row.id, val)
-    row.ignore_dead = val
+    await ignoreDeadSource(id, val)
   } catch (e) {
-    row.ignore_dead = !val
+    if (row.ignore_dead === val) row.ignore_dead = prev
     console.warn('[Sources] ignore-dead failed', e)
     notify('修改失败', 'error')
+  } finally {
+    ignoreDeadInFlight.delete(id)
   }
 }
 
@@ -175,12 +193,21 @@ function openDetail(row: SourceSummary) {
 
 // ── create ────────────────────────────────────────────────────────────────
 function openCreate() {
+  createSessionSeq++
   Object.assign(createForm, { type: 'subscribe', content: '', identifier: '', info: '' })
   Object.assign(nodeForm, { formatType: 'mixed', nodeContent: '' })
   createDialogVisible.value = true
 }
 
+function closeCreate() {
+  createSessionSeq++
+  createDialogVisible.value = false
+  createLoading.value = false
+}
+
 async function submitCreate() {
+  if (createLoading.value || !createDialogVisible.value) return
+  const session = createSessionSeq
   let content: string
   if (createForm.type === 'node') {
     if (!nodeForm.nodeContent.trim()) {
@@ -203,17 +230,30 @@ async function submitCreate() {
       ...(createForm.identifier ? { identifier: createForm.identifier } : {}),
       ...(createForm.info ? { info: createForm.info } : {}),
     })
+    if (session !== createSessionSeq) return
     notify('来源已创建')
-    createDialogVisible.value = false
+    closeCreate()
     fetchSources()
   } finally {
-    createLoading.value = false
+    if (session === createSessionSeq) createLoading.value = false
   }
 }
 
 // ── edit ──────────────────────────────────────────────────────────────────
+function closeEdit() {
+  editSessionSeq++
+  editDialogVisible.value = false
+  editDetailLoading.value = false
+  editLoading.value = false
+}
+
 async function openEdit(row: SourceSummary) {
-  editingId.value = row.id
+  const seq = ++editSessionSeq
+  const sourceId = row.id
+  editingId.value = sourceId
+  editLoading.value = false
+  editDetailLoading.value = true
+  editContentBaseline.value = ''
   editForm.identifier = row.identifier
   editForm.info = row.info
   editForm.type = row.type
@@ -223,16 +263,24 @@ async function openEdit(row: SourceSummary) {
   // 列表只带 content_preview（截断），编辑必须回填全文：先取详情再打开输入。
   // 直接拿预览当正文保存会把整份订阅截断写回库里。
   try {
-    const res = await getSource(row.id)
-    editForm.content = res.data.content ?? ''
+    const res = await getSource(sourceId)
+    if (seq !== editSessionSeq || sourceId !== editingId.value) return
+    editContentBaseline.value = res.data.content ?? ''
+    editForm.content = editContentBaseline.value
   } catch (e) {
+    if (seq !== editSessionSeq || sourceId !== editingId.value) return
     console.warn('[Sources] load detail for edit failed', e)
     notify('读取来源内容失败，未打开编辑', 'error')
-    editDialogVisible.value = false
+    closeEdit()
+  } finally {
+    if (seq === editSessionSeq && sourceId === editingId.value) editDetailLoading.value = false
   }
 }
 
 async function submitEdit() {
+  if (!editDialogVisible.value || editDetailLoading.value || editLoading.value) return
+  const seq = editSessionSeq
+  const sourceId = editingId.value
   editLoading.value = true
   try {
     const payload: { identifier?: string; info?: string; content?: string; priority?: number } = {
@@ -240,13 +288,16 @@ async function submitEdit() {
       info: editForm.info,
       priority: editForm.priority,
     }
-    if (editForm.type === 'subscribe') payload.content = editForm.content
-    await updateSource(editingId.value, payload)
+    if (editForm.type === 'subscribe' && editForm.content !== editContentBaseline.value) {
+      payload.content = editForm.content
+    }
+    await updateSource(sourceId, payload)
+    if (seq !== editSessionSeq || sourceId !== editingId.value) return
     notify('已保存')
-    editDialogVisible.value = false
+    closeEdit()
     fetchSources()
   } finally {
-    editLoading.value = false
+    if (seq === editSessionSeq && sourceId === editingId.value) editLoading.value = false
   }
 }
 
@@ -270,6 +321,7 @@ const priorityIcon = (p: number) => (p >= 2 ? 'mdi-star' : p === 1 ? 'mdi-airpla
 
 /** 点击循环切换优先级 0 → 1 → 2 → 0 */
 async function cyclePriority(row: SourceSummary) {
+  if (priorityInFlight.has(row.id)) return
   const cur = row.priority ?? 0
   const next = cur >= 2 ? 0 : cur + 1
   await changePriority(row, next)
@@ -379,6 +431,7 @@ onMounted(fetchSources)
         :items="tableData"
         :loading="loading"
         item-value="id"
+        :items-per-page="-1"
         hide-default-footer
         class="sources-table"
       >
@@ -505,7 +558,7 @@ onMounted(fetchSources)
     </v-card>
 
     <!-- 新建对话框 -->
-    <v-dialog v-model="createDialogVisible" max-width="620" scrollable>
+    <v-dialog :model-value="createDialogVisible" max-width="620" scrollable @update:model-value="!$event && closeCreate()">
       <v-card flat rounded="xl" class="bg-surface-container-low">
         <v-card-title>新建来源</v-card-title>
         <v-card-text>
@@ -557,28 +610,29 @@ onMounted(fetchSources)
         </v-card-text>
         <v-card-actions>
           <v-spacer />
-          <v-btn variant="text" @click="createDialogVisible = false">取消</v-btn>
+          <v-btn variant="text" @click="closeCreate">取消</v-btn>
           <v-btn color="primary" :loading="createLoading" @click="submitCreate">创建</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>
 
     <!-- 编辑对话框 -->
-    <v-dialog v-model="editDialogVisible" max-width="620" scrollable>
+    <v-dialog :model-value="editDialogVisible" max-width="620" scrollable @update:model-value="!$event && closeEdit()">
       <v-card flat rounded="xl" class="bg-surface-container-low">
         <v-card-title>编辑来源</v-card-title>
         <v-card-text>
           <v-row dense>
             <v-col cols="12" sm="6">
-              <v-text-field v-model="editForm.identifier" label="标识符" />
+              <v-text-field v-model="editForm.identifier" label="标识符" :disabled="editDetailLoading" />
             </v-col>
             <v-col cols="12" sm="6">
-              <v-text-field v-model="editForm.info" label="描述" />
+              <v-text-field v-model="editForm.info" label="描述" :disabled="editDetailLoading" />
             </v-col>
             <v-col cols="12">
               <v-select
                 v-model="editForm.priority"
                 :items="priorityItems"
+                :disabled="editDetailLoading"
                 label="优先级"
                 hint="仅支持带额度头的机场自动识别；不带额度头的机场需手动切换"
                 persistent-hint
@@ -587,7 +641,14 @@ onMounted(fetchSources)
           </v-row>
 
           <template v-if="editForm.type === 'subscribe'">
-            <v-textarea v-model="editForm.content" label="内容（每行一个条目）" rows="6" class="mono mt-2" />
+            <v-textarea
+              v-model="editForm.content"
+              label="内容（每行一个条目）"
+              rows="6"
+              class="mono mt-2"
+              :disabled="editDetailLoading"
+              :loading="editDetailLoading"
+            />
             <v-alert type="info" variant="tonal" density="compact" class="text-caption mt-2">
               支持 https:// / expr: / exprdate: / extract: 四种格式
             </v-alert>
@@ -595,8 +656,8 @@ onMounted(fetchSources)
         </v-card-text>
         <v-card-actions>
           <v-spacer />
-          <v-btn variant="text" @click="editDialogVisible = false">取消</v-btn>
-          <v-btn color="primary" :loading="editLoading" @click="submitEdit">保存</v-btn>
+          <v-btn variant="text" @click="closeEdit">取消</v-btn>
+          <v-btn color="primary" :loading="editLoading" :disabled="editDetailLoading || editLoading" @click="submitEdit">保存</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>

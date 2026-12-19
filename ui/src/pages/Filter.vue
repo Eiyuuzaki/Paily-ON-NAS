@@ -16,29 +16,34 @@ const activeTab = ref<FilterTarget>('node')
 const nodeExpr = ref('')
 const nodeResults = ref<NodeSummary[]>([])
 const nodeLoading = ref(false)
+let previewNodesSeq = 0
 
 // source tab
 const sourceExpr = ref('')
 const sourceResults = ref<SourceSummary[]>([])
 const sourceLoading = ref(false)
+let previewSourcesSeq = 0
 
 async function previewNodes() {
   if (!nodeExpr.value.trim()) {
     notify('请输入表达式', 'warning')
     return
   }
+  const seq = ++previewNodesSeq
   nodeLoading.value = true
   try {
     const res = await previewFilter({ expr: nodeExpr.value.trim(), target: 'node' })
+    if (seq !== previewNodesSeq) return
     nodeResults.value = res.data.nodes ?? []
     notify(`匹配 ${nodeResults.value.length} 个节点`)
   } catch (e: unknown) {
+    if (seq !== previewNodesSeq) return
     // Clearing the table on failure made a broken expression look like "no
     // matches": the empty-state text says "输入表达式后点击预览", implying the user
     // had not run anything. Keep the previous results and say what went wrong.
     notify(errMsg(e), 'error')
   } finally {
-    nodeLoading.value = false
+    if (seq === previewNodesSeq) nodeLoading.value = false
   }
 }
 
@@ -47,15 +52,18 @@ async function previewSources() {
     notify('请输入表达式', 'warning')
     return
   }
+  const seq = ++previewSourcesSeq
   sourceLoading.value = true
   try {
     const res = await previewFilter({ expr: sourceExpr.value.trim(), target: 'source' })
+    if (seq !== previewSourcesSeq) return
     sourceResults.value = res.data.sources ?? []
     notify(`匹配 ${sourceResults.value.length} 个来源`)
   } catch (e: unknown) {
+    if (seq !== previewSourcesSeq) return
     notify(errMsg(e), 'error')
   } finally {
-    sourceLoading.value = false
+    if (seq === previewSourcesSeq) sourceLoading.value = false
   }
 }
 

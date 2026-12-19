@@ -10,6 +10,7 @@ import {
   type ExtTestResult,
 } from '../api/extaccess'
 import { copyText } from '../utils/clipboard'
+import { formatPublicHostForUrl } from '../utils/share'
 import { errMsg } from '../utils/error'
 import { useOneShot } from '../utils/oneShot'
 
@@ -48,7 +49,7 @@ const linkRows = computed(() => {
   // into https:///clash - a URL with no host.
   // 不再回退到写死的域名：那一个被封后会拼出死链，而这里本该反映用户的配置。
   const host = (info.value?.public_host || '').trim()
-  const base = mode.value === 'lan' || !host ? lanBase.value : `https://${host.split('://').pop()}`
+  const base = mode.value === 'lan' || !host ? lanBase.value : `https://${formatPublicHostForUrl(host)}`
   return [
     { key: 'clash', label: 'Clash', url: `${base}/clash${q}` },
     { key: 'singbox', label: 'Sing-box', url: `${base}/singbox${q}` },

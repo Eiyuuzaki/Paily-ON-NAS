@@ -42,6 +42,8 @@ const deepTagFilter = ref('')
 
 const checkerTags = ref<string[]>([])
 let requestVersion = 0
+let loadInitialChecksSeq = 0
+let loadDeepChecksSeq = 0
 
 async function loadDetail() {
   const version = requestVersion
@@ -61,6 +63,7 @@ async function loadDetail() {
 }
 
 async function loadInitialChecks(p = 1) {
+  const seq = ++loadInitialChecksSeq
   const version = requestVersion
   const nodeId = props.nodeId
   loadingInitial.value = true
@@ -68,22 +71,25 @@ async function loadInitialChecks(p = 1) {
     const params: Record<string, unknown> = { page: p, limit: 20 }
     if (initialTagFilter.value) params.tag = initialTagFilter.value
     const res = await getInitialChecks(nodeId, params)
-    if (version === requestVersion && nodeId === props.nodeId) {
+    if (seq === loadInitialChecksSeq && version === requestVersion && nodeId === props.nodeId) {
       initialChecks.value = res.data.data
       initialTotal.value = res.data.pagination.total
       initialPage.value = p
     }
   } catch (e) {
-    if (version === requestVersion && nodeId === props.nodeId) {
+    if (seq === loadInitialChecksSeq && version === requestVersion && nodeId === props.nodeId) {
       console.warn('[NodeDetailDrawer] initial checks failed', e)
       notify('加载初筛记录失败：' + errMsg(e), 'error')
     }
   } finally {
-    if (version === requestVersion && nodeId === props.nodeId) loadingInitial.value = false
+    if (seq === loadInitialChecksSeq && version === requestVersion && nodeId === props.nodeId) {
+      loadingInitial.value = false
+    }
   }
 }
 
 async function loadDeepChecks(p = 1) {
+  const seq = ++loadDeepChecksSeq
   const version = requestVersion
   const nodeId = props.nodeId
   loadingDeep.value = true
@@ -91,25 +97,27 @@ async function loadDeepChecks(p = 1) {
     const params: Record<string, unknown> = { page: p, limit: 20 }
     if (deepTagFilter.value) params.tag = deepTagFilter.value
     const res = await getDeepChecks(nodeId, params)
-    if (version === requestVersion && nodeId === props.nodeId) {
+    if (seq === loadDeepChecksSeq && version === requestVersion && nodeId === props.nodeId) {
       deepChecks.value = res.data.data
       deepTotal.value = res.data.pagination.total
       deepPage.value = p
     }
   } catch (e) {
-    if (version === requestVersion && nodeId === props.nodeId) {
+    if (seq === loadDeepChecksSeq && version === requestVersion && nodeId === props.nodeId) {
       console.warn('[NodeDetailDrawer] deep checks failed', e)
       notify('加载复筛记录失败：' + errMsg(e), 'error')
     }
   } finally {
-    if (version === requestVersion && nodeId === props.nodeId) loadingDeep.value = false
+    if (seq === loadDeepChecksSeq && version === requestVersion && nodeId === props.nodeId) {
+      loadingDeep.value = false
+    }
   }
 }
 
 watch(
   () => [props.modelValue, props.nodeId] as const,
   ([open]) => {
-    requestVersion++
+    const version = ++requestVersion
     if (open) {
       activeTab.value = 'info'
       detail.value = null
@@ -123,8 +131,14 @@ watch(
       // Kept as a warning rather than new UI state - the dropdowns already show an
       // empty list, and the console is enough to answer "why is it empty".
       getCheckers()
-        .then((r) => { checkerTags.value = r.data.checkers })
-        .catch((e: unknown) => { console.warn('[NodeDetailDrawer] getCheckers failed', e) })
+        .then((r) => {
+          if (version !== requestVersion) return
+          checkerTags.value = r.data.checkers
+        })
+        .catch((e: unknown) => {
+          if (version !== requestVersion) return
+          console.warn('[NodeDetailDrawer] getCheckers failed', e)
+        })
     }
   },
   { immediate: true },

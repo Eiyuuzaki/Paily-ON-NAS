@@ -13,6 +13,7 @@ import {
 import { getExtAccess } from '../api/extaccess'
 import { getTrafficStats, type TrafficStatsResponse, type TrafficRange } from '../api/traffic'
 import { copyText } from '../utils/clipboard'
+import { formatPublicHostForUrl } from '../utils/share'
 import TrafficSetupGuide from '../components/TrafficSetupGuide.vue'
 import DashboardObservability from '../components/DashboardObservability.vue'
 import DashboardOverview from '../components/DashboardOverview.vue'
@@ -80,7 +81,7 @@ const subscriptions = computed(() => {
   const configured = publicHost.value.trim()
   const lanBase = `${window.location.protocol}//${window.location.hostname}:${lanPort.value}`
   const base = linkMode.value === 'public' && configured
-    ? `https://${configured.split('://').pop()}`
+    ? `https://${formatPublicHostForUrl(configured)}`
     : lanBase
   return [
     { key: 'clash', label: 'Clash', url: `${base}/clash${q}`, desc: 'Clash / Mihomo YAML', icon: 'mdi-shield-half-full' },
