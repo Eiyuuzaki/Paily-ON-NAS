@@ -39,11 +39,24 @@ func (h *FilterHandler) Preview(c *gin.Context) {
 
 	const maxPreview = 100
 
+	// Compile the expression before looking at data: an empty dataset would
+	// otherwise accept any syntax error (P1-G).
+	var validateEnv any = filter.NodeFilterEnv{}
+	if req.Target == api.FilterPreviewRequestTargetSource {
+		validateEnv = filter.SourceFilterEnv{}
+	}
+	if err := filter.ValidateBool(req.Expr, validateEnv); err != nil {
+		response.BadRequest(c, "filter expression error: "+err.Error())
+		return
+	}
+
 	switch req.Target {
 	case api.FilterPreviewRequestTargetNode:
 		nodes, err := previewNodes(c.Request.Context(), h.db, req.Expr, maxPreview)
 		if err != nil {
-			response.BadRequest(c, "filter expression error: "+err.Error())
+			// A load failure is a server-side fault, not a bad expression: do
+			// not echo the underlying error text (P1-G).
+			response.InternalError(c, "failed to load filter preview data")
 			return
 		}
 		summaries := make([]api.NodeSummary, len(nodes))
@@ -64,7 +77,7 @@ func (h *FilterHandler) Preview(c *gin.Context) {
 	case api.FilterPreviewRequestTargetSource:
 		sources, err := previewSources(c.Request.Context(), h.db, req.Expr, maxPreview)
 		if err != nil {
-			response.BadRequest(c, "filter expression error: "+err.Error())
+			response.InternalError(c, "failed to load filter preview data")
 			return
 		}
 		summaries := make([]api.SourceSummary, len(sources))

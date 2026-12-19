@@ -42,6 +42,14 @@ func compiled(expression string, cacheKey string, opts ...expr.Option) (*vm.Prog
 	return prog, nil
 }
 
+// ValidateBool compiles an expression against the env shape without running
+// it, so a syntax error is rejected even when the dataset to preview is empty
+// (P1-G).
+func ValidateBool(expression string, env any) error {
+	_, err := compiled(expression, expression+"\x00"+envKey(env)+"\x00bool", expr.Env(env), expr.AsBool())
+	return err
+}
+
 // EvalBool evaluates expression against env, expecting a bool result.
 // env must be a struct compatible with the expression.
 func EvalBool(expression string, env any) (bool, error) {
