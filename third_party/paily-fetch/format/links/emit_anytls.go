@@ -17,6 +17,10 @@ func emitAnyTLS(clash map[string]any, name string) (string, bool) {
 	if port == 0 {
 		port = 443
 	}
+	authority, ok := hostPort(server, port)
+	if !ok {
+		return "", false
+	}
 
 	q := url.Values{}
 	if sni := lStr(clash, "sni"); sni != "" {
@@ -27,8 +31,8 @@ func emitAnyTLS(clash map[string]any, name string) (string, bool) {
 	}
 
 	link := fmt.Sprintf("anytls://%s@%s/?%s#%s",
-		url.QueryEscape(password),
-		hostPort(server, port),
+		url.User(password).String(),
+		authority,
 		q.Encode(),
 		fragment(name),
 	)

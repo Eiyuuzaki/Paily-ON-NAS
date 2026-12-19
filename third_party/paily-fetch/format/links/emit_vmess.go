@@ -12,10 +12,10 @@ import (
 // v2rayn preference → base64(JSON v=2 format)
 // subconverter preference → same (subconverter also parses base64 JSON)
 func emitVMess(clash map[string]any, name, _ string) (string, bool) {
-	server := lStr(clash, "server")
+	server, ok := validateServer(lStr(clash, "server"))
 	port := lInt(clash, "port")
 	uuid := lStr(clash, "uuid")
-	if server == "" || port == 0 || uuid == "" {
+	if !ok || port == 0 || uuid == "" {
 		return "", false
 	}
 
@@ -112,6 +112,10 @@ func emitVLESS(clash map[string]any, name string) (string, bool) {
 	if server == "" || port == 0 || uuid == "" {
 		return "", false
 	}
+	authority, ok := hostPort(server, port)
+	if !ok {
+		return "", false
+	}
 
 	q := url.Values{}
 	setTLSParams(q, clash, "servername")
@@ -129,8 +133,8 @@ func emitVLESS(clash map[string]any, name string) (string, bool) {
 	}
 
 	link := fmt.Sprintf("vless://%s@%s?%s#%s",
-		url.QueryEscape(uuid),
-		hostPort(server, port),
+		url.User(uuid).String(),
+		authority,
 		q.Encode(),
 		fragment(name),
 	)
@@ -145,6 +149,10 @@ func emitTrojan(clash map[string]any, name string) (string, bool) {
 	if server == "" || port == 0 || password == "" {
 		return "", false
 	}
+	authority, ok := hostPort(server, port)
+	if !ok {
+		return "", false
+	}
 
 	q := url.Values{}
 	setTLSParams(q, clash, "sni")
@@ -154,8 +162,8 @@ func emitTrojan(clash map[string]any, name string) (string, bool) {
 	}
 
 	link := fmt.Sprintf("trojan://%s@%s?%s#%s",
-		url.QueryEscape(password),
-		hostPort(server, port),
+		url.User(password).String(),
+		authority,
 		q.Encode(),
 		fragment(name),
 	)

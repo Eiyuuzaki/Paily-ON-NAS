@@ -13,6 +13,10 @@ func emitHysteria(clash map[string]any, name string) (string, bool) {
 	if server == "" || port == 0 {
 		return "", false
 	}
+	authority, ok := hostPort(server, port)
+	if !ok {
+		return "", false
+	}
 
 	q := url.Values{}
 	if authStr := lStr(clash, "auth-str"); authStr != "" {
@@ -45,7 +49,7 @@ func emitHysteria(clash map[string]any, name string) (string, bool) {
 	}
 
 	link := fmt.Sprintf("hysteria://%s?%s#%s",
-		hostPort(server, port),
+		authority,
 		q.Encode(),
 		fragment(name),
 	)
@@ -59,6 +63,10 @@ func emitHysteria2(clash map[string]any, name, pref string) (string, bool) {
 	port := lInt(clash, "port")
 	password := lStr(clash, "password")
 	if server == "" || port == 0 {
+		return "", false
+	}
+	authority, ok := hostPort(server, port)
+	if !ok {
 		return "", false
 	}
 
@@ -89,10 +97,10 @@ func emitHysteria2(clash map[string]any, name, pref string) (string, bool) {
 		}
 	}
 
-	userinfo := url.QueryEscape(password)
+	userinfo := url.User(password).String()
 	link := fmt.Sprintf("hy2://%s@%s?%s#%s",
 		userinfo,
-		hostPort(server, port),
+		authority,
 		q.Encode(),
 		fragment(name),
 	)
@@ -106,6 +114,10 @@ func emitTUIC(clash map[string]any, name string) (string, bool) {
 	uuid := lStr(clash, "uuid")
 	password := lStr(clash, "password")
 	if server == "" || port == 0 || uuid == "" {
+		return "", false
+	}
+	authority, ok := hostPort(server, port)
+	if !ok {
 		return "", false
 	}
 
@@ -127,10 +139,10 @@ func emitTUIC(clash map[string]any, name string) (string, bool) {
 	}
 
 	// uuid:password in userinfo
-	userinfo := url.QueryEscape(uuid) + ":" + url.QueryEscape(password)
+	userinfo := url.UserPassword(uuid, password).String()
 	link := fmt.Sprintf("tuic://%s@%s?%s#%s",
 		userinfo,
-		hostPort(server, port),
+		authority,
 		q.Encode(),
 		fragment(name),
 	)
@@ -144,6 +156,10 @@ func emitWireGuard(clash map[string]any, name string) (string, bool) {
 	privateKey := lStr(clash, "private-key")
 	publicKey := lStr(clash, "public-key")
 	if server == "" || port == 0 || privateKey == "" || publicKey == "" {
+		return "", false
+	}
+	authority, ok := hostPort(server, port)
+	if !ok {
 		return "", false
 	}
 
@@ -189,8 +205,8 @@ func emitWireGuard(clash map[string]any, name string) (string, bool) {
 	}
 
 	link := fmt.Sprintf("wg://%s@%s?%s#%s",
-		url.QueryEscape(privateKey),
-		hostPort(server, port),
+		url.User(privateKey).String(),
+		authority,
 		q.Encode(),
 		fragment(name),
 	)

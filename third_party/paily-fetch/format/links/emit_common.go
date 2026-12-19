@@ -2,10 +2,11 @@ package links
 
 import (
 	"encoding/base64"
-	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
 )
@@ -100,13 +101,31 @@ func lAnyString(m map[string]any, key string) string {
 
 // ─── URL construction helpers ─────────────────────────────────────────────────
 
-// hostPort formats server:port, quoting IPv6 hosts.
-func hostPort(server string, port int) string {
-	if strings.ContainsRune(server, ':') {
-		// IPv6
-		return fmt.Sprintf("[%s]:%d", server, port)
+// validateServer rejects authority delimiters and returns a bare host.
+func validateServer(server string) (string, bool) {
+	if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") {
+		server = server[1 : len(server)-1]
+		if !strings.ContainsRune(server, ':') {
+			return "", false
+		}
 	}
-	return fmt.Sprintf("%s:%d", server, port)
+	if server == "" || strings.ContainsAny(server, `@/?#\[]%`) ||
+		strings.IndexFunc(server, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return "", false
+	}
+	if strings.ContainsRune(server, ':') && net.ParseIP(server) == nil {
+		return "", false
+	}
+	return server, true
+}
+
+// hostPort formats server:port, quoting IPv6 hosts.
+func hostPort(server string, port int) (string, bool) {
+	server, ok := validateServer(server)
+	if !ok {
+		return "", false
+	}
+	return net.JoinHostPort(server, strconv.Itoa(port)), true
 }
 
 // setTLSParams appends TLS-related query params to q.

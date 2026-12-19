@@ -14,10 +14,10 @@ import (
 // - If the clash map has "port-range" it is used as the port value; otherwise "port" is used.
 // - The profile name is taken from the clash "name" field (which is the profileName set during parsing).
 func emitMieru(clash map[string]any, name string) (string, bool) {
-	server := lStr(clash, "server")
+	server, ok := validateServer(lStr(clash, "server"))
 	username := lStr(clash, "username")
 	password := lStr(clash, "password")
-	if server == "" || username == "" || password == "" {
+	if !ok || username == "" || password == "" {
 		return "", false
 	}
 
@@ -53,16 +53,14 @@ func emitMieru(clash map[string]any, name string) (string, bool) {
 		q.Set("traffic-pattern", tp)
 	}
 
-	// IPv6 hosts must be enclosed in brackets (url.URL handles this automatically,
-	// but we build the URL manually to avoid double-encoding).
+	// The authority needs brackets; the query carries the port separately.
 	host := server
 	if strings.ContainsRune(host, ':') {
 		host = "[" + host + "]"
 	}
 
-	link := fmt.Sprintf("mierus://%s:%s@%s?%s",
-		url.QueryEscape(username),
-		url.QueryEscape(password),
+	link := fmt.Sprintf("mierus://%s@%s?%s",
+		url.UserPassword(username, password).String(),
 		host,
 		q.Encode(),
 	)
