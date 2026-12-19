@@ -70,3 +70,30 @@ func TestMergeGlobalBucketsUnknownRegion(t *testing.T) {
 		t.Fatalf("empty region must bucket as unknown, got buckets %v", len(got.byRegion))
 	}
 }
+
+// Audit C1: a path verdict alone is deep evidence — the global view must keep
+// the copy carrying path_ok=false instead of the never-checked one.
+func TestMergeGlobalKeepsPathVerdict(t *testing.T) {
+	id := uuid.New()
+	empty := deepEntry(id, "HK", 0.5, nil, 0)
+	pathFailed := deepEntry(id, "HK", 0.5, nil, 0)
+	pathFailed.PathChecked = true
+	pathFailed.PathVerified = false
+	newTags := map[string]*tagSubCache{
+		"default": {entries: map[uuid.UUID]*NodeCacheEntry{id: empty}},
+		"local":   {entries: map[uuid.UUID]*NodeCacheEntry{id: pathFailed}},
+	}
+	tagSet := map[string]struct{}{"default": {}, "local": {}}
+	global := mergeGlobal(newTags, tagSet, nil)
+	got := global.entries[id]
+	if got == nil || !got.PathChecked || got.PathVerified {
+		t.Fatalf("global view lost the path failure verdict: %+v", got)
+	}
+	// The global copy must not alias the per-tag entry's streaming map.
+	if got.StreamingResult != nil {
+		got.StreamingResult["x"] = true
+		if pathFailed.StreamingResult["x"] {
+			t.Fatal("global copy aliases the per-tag streaming map")
+		}
+	}
+}

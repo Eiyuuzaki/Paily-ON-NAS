@@ -212,18 +212,11 @@ func filterWorkerColoTargets(eps []coloEndpoint, hosts map[string]struct{}) []co
 	return filtered
 }
 
-// isWorkerColoTarget applies the host identity condition used by
-// cache.isWorkerEntry. The SQL query already restricts sources to self-built
-// or cf-apex-sub, matching that function's source condition.
+// isWorkerColoTarget applies the shared Worker-entry identity test. The SQL
+// query already restricts sources to self-built or cf-apex-sub, which is the
+// selfBuilt condition cache.isWorkerEntry derives from loaded sources.
 func isWorkerColoTarget(ep coloEndpoint, hosts map[string]struct{}) bool {
-	sni := strings.ToLower(strings.TrimSpace(ep.SNI))
-	if sni == "" || net.ParseIP(strings.TrimSpace(ep.IP)) == nil {
-		return false
-	}
-	if _, ok := hosts[sni]; ok {
-		return true
-	}
-	return cfhost.IsWorkerHost(sni)
+	return cfhost.IsWorkerEntry(ep.IP, ep.SNI, true, hosts)
 }
 
 func classify(err error) string {

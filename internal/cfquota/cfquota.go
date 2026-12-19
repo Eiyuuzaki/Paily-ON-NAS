@@ -94,13 +94,18 @@ func Exhausted(db *gorm.DB) (map[uuid.UUID]struct{}, error) {
 		return nil, err
 	}
 	out := make(map[uuid.UUID]struct{})
-	dayStart := utcDayStart(time.Now())
+	now := time.Now()
+	dayStart := utcDayStart(now)
 	for _, r := range rows {
 		var e entry
 		if json.Unmarshal([]byte(r.Value), &e) != nil || len(e.Payload) == 0 {
 			continue
 		}
-		if ts, ok := parseFetchedAt(e.FetchedAt); !ok || ts.Before(dayStart) {
+		// A reading must describe TODAY: before the UTC boundary it is
+		// yesterday's spend, and a timestamp ahead of now (beyond a small
+		// clock-skew allowance) is a bad write that must not be republished
+		// as today's exhaustion for days (audit C3).
+		if ts, ok := parseFetchedAt(e.FetchedAt); !ok || ts.Before(dayStart) || ts.After(now.Add(5*time.Minute)) {
 			continue
 		}
 		var p payload
@@ -123,6 +128,13 @@ func Exhausted(db *gorm.DB) (map[uuid.UUID]struct{}, error) {
 // and the refresher republishes it on every cycle.
 const IDsKey = "cf_exhausted_ids"
 
+// DayKey holds the UTC date (YYYY-MM-DD) the IDsKey list was published for.
+// The list alone carries no validity window: after the UTC midnight reset a
+// stale list kept filtering accounts until the next successful publish
+// (audit C2). Readers must treat a list whose day is not today as absent —
+// unknown is not exhausted.
+const DayKey = "cf_exhausted_day"
+
 // StoreExhausted republishes the exhausted set for SQL readers and reports which
 // accounts left it since the previous publish - those are the accounts whose
 // quota just reset, and the ones that deserve an immediate full retest.
@@ -132,7 +144,10 @@ func StoreExhausted(db *gorm.DB) ([]uuid.UUID, error) {
 	if err != nil {
 		return nil, err
 	}
-	previous, err := ExhaustedSet(db)
+	// The release diff reads the RAW previous list, not the day-gated one:
+	// at the first publish after midnight the gated set is empty, and the
+	// accounts that just reset would lose their retest event.
+	previous, err := readPublishedIDs(db)
 	if err != nil {
 		return nil, err
 	}
@@ -146,20 +161,28 @@ func StoreExhausted(db *gorm.DB) ([]uuid.UUID, error) {
 	for id := range set {
 		ids = append(ids, id.String())
 	}
-	err = db.Exec(
-		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) "+
-			"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-		IDsKey, strings.Join(ids, ",")).Error
+	day := time.Now().UTC().Format("2006-01-02")
+	err = db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(
+			"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) "+
+				"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+			IDsKey, strings.Join(ids, ",")).Error; err != nil {
+			return err
+		}
+		return tx.Exec(
+			"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) "+
+				"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+			DayKey, day).Error
+	})
 	if err != nil {
 		return nil, err
 	}
 	return released, nil
 }
 
-// ExhaustedSet reads back the published list. A missing or blank value yields an
-// empty set, which keeps every node in play: the filter may only ever remove
-// nodes, so a cold start must not hide the pool.
-func ExhaustedSet(db *gorm.DB) (map[uuid.UUID]struct{}, error) {
+// readPublishedIDs returns the published list exactly as stored, with no
+// date validity applied. StoreExhausted's release diff is its only caller.
+func readPublishedIDs(db *gorm.DB) (map[uuid.UUID]struct{}, error) {
 	var stored string
 	if err := db.Raw("SELECT value FROM configs WHERE key = ?", IDsKey).Scan(&stored).Error; err != nil {
 		return nil, err
@@ -175,6 +198,21 @@ func ExhaustedSet(db *gorm.DB) (map[uuid.UUID]struct{}, error) {
 		}
 	}
 	return out, nil
+}
+
+// ExhaustedSet reads back the published list. A missing or blank value yields an
+// empty set, which keeps every node in play: the filter may only ever remove
+// nodes, so a cold start must not hide the pool. A list published for a
+// previous UTC day is likewise empty — the quota it described has reset.
+func ExhaustedSet(db *gorm.DB) (map[uuid.UUID]struct{}, error) {
+	var day string
+	if err := db.Raw("SELECT value FROM configs WHERE key = ?", DayKey).Scan(&day).Error; err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(day) != time.Now().UTC().Format("2006-01-02") {
+		return map[uuid.UUID]struct{}{}, nil
+	}
+	return readPublishedIDs(db)
 }
 
 // RetestKey holds the accounts that just left the exhausted set. Their nodes are

@@ -143,6 +143,8 @@ func (h *Handler) UrgentEnqueue(c *gin.Context) {
 		      SELECT 1 FROM configs q
 		      WHERE q.key = 'cf_exhausted_ids'
 		        AND strpos(',' || q.value || ',', ',' || n.cf_account_id::text || ',') > 0
+		        AND EXISTS (SELECT 1 FROM configs d WHERE d.key = 'cf_exhausted_day'
+		          AND d.value = to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD'))
 		  )`, ids).Scan(&exhausted).Error; err != nil {
 		checkDBError(c, "failed to read exhausted accounts", err)
 		return

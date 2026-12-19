@@ -10,6 +10,7 @@ package model
 var ConfigDocs = map[string]string{
 	"cf_account_min_alive":             "账号存活节点低于该值时的处理门槛",
 	"cf_exhausted_ids":                 "额度已耗尽的 CF 账号 id(逗号分隔, 系统维护)",
+	"cf_exhausted_day":                 "耗尽名单对应的 UTC 日期, 过期名单不生效(系统维护)",
 	"cf_module":                        "CF 账号模块元数据(系统维护)",
 	"cf_per_worker_max":                "同一个 Worker 最多分发几个入口",
 	"cf_retest_ids":                    "刚离开耗尽名单、待全量重测的账号(系统维护)",

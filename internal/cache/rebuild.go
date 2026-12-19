@@ -468,6 +468,15 @@ func mergeGlobal(newTags map[string]*tagSubCache, tagSet map[string]struct{}, no
 				continue
 			}
 			cp := *e // copy entry; override score with the global AVG
+			// The global copy must not alias the per-tag entry's mutable
+			// map: published entries are read-only, and an aliased map is
+			// the one place a future mutation would leak across views.
+			if e.StreamingResult != nil {
+				cp.StreamingResult = make(map[string]bool, len(e.StreamingResult))
+				for k, v := range e.StreamingResult {
+					cp.StreamingResult[k] = v
+				}
+			}
 			if n, ok := nodeByID[id]; ok {
 				cp.Score = n.Score
 			}
@@ -486,13 +495,16 @@ func mergeGlobal(newTags map[string]*tagSubCache, tagSet map[string]struct{}, no
 }
 
 // hasDeepEvidence reports whether an entry carries anything that only a deep
-// check can produce: unlock flags or a measured speed. Used to decide which
-// per-tag copy represents a node in the global view.
+// check can produce: unlock flags, a measured speed, or a data-path verdict.
+// A path_ok=false verdict is evidence too — without it the global merge kept
+// a never-checked copy and silently dropped an explicit path failure
+// (audit C1). Used to decide which per-tag copy represents a node in the
+// global view.
 func hasDeepEvidence(e *NodeCacheEntry) bool {
 	if e == nil {
 		return false
 	}
-	return len(e.StreamingResult) > 0 || e.SpeedKbps > 0
+	return len(e.StreamingResult) > 0 || e.SpeedKbps > 0 || e.PathChecked
 }
 
 // decodeStreaming parses a JSON streaming result string into map[string]bool.
@@ -631,10 +643,6 @@ func loadWorkerHosts(db *gorm.DB) (map[string]struct{}, error) {
 // must therefore be one of ours: registered in node_hosts, or a
 // pages.dev/workers.dev name for a Worker that was just deployed.
 func isWorkerEntry(server, sni string, srcs []model.Source, hosts map[string]struct{}) bool {
-	sni = strings.ToLower(strings.TrimSpace(sni))
-	if sni == "" || net.ParseIP(strings.TrimSpace(server)) == nil {
-		return false
-	}
 	selfBuilt := false
 	for _, s := range srcs {
 		if s.Origin == "self-built" || s.Identifier == "cf-apex-sub" {
@@ -642,13 +650,7 @@ func isWorkerEntry(server, sni string, srcs []model.Source, hosts map[string]str
 			break
 		}
 	}
-	if !selfBuilt {
-		return false
-	}
-	if _, ok := hosts[sni]; ok {
-		return true
-	}
-	return cfhost.IsWorkerHost(sni)
+	return cfhost.IsWorkerEntry(server, sni, selfBuilt, hosts)
 }
 
 // ParsePathVerdict reads the data-path verdict the checker stored in a deep

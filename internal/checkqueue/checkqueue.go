@@ -189,6 +189,7 @@ func Claim(db *gorm.DB, tag string, run uuid.UUID, duration time.Duration) ([]mo
 		}
 		if err := tx.Exec(`UPDATE urgent_checks SET lease_until=CURRENT_TIMESTAMP + interval '5 minutes', run_id=NULL, checker_tag=''
     WHERE ` + available + ` AND node_id IN (SELECT n.id FROM nodes n JOIN configs q ON q.key='cf_exhausted_ids'
+      JOIN configs d ON d.key='cf_exhausted_day' AND d.value = to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD')
       WHERE strpos(',' || q.value || ',', ',' || n.cf_account_id::text || ',') > 0)`).Error; err != nil {
 			return err
 		}

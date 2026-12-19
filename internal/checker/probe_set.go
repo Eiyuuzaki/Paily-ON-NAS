@@ -145,6 +145,10 @@ const probeSetQuery = `
 		      SELECT 1 FROM configs q
 		      WHERE q.key = 'cf_exhausted_ids'
 		        AND strpos(',' || q.value || ',', ',' || n.cf_account_id::text || ',') > 0
+		      -- The published list is only valid for its UTC day (cfquota.DayKey):
+		      -- after the midnight reset a stale list must not keep filtering.
+		      AND EXISTS (SELECT 1 FROM configs d WHERE d.key = 'cf_exhausted_day'
+		        AND d.value = to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD'))
 		  ))
 		  AND (
 		       -- One rule for dead nodes, in dead_due. A second "fewer than
