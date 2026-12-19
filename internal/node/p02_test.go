@@ -46,3 +46,21 @@ func TestDNSFailedSnapshotKeepsOldMappings(t *testing.T) {
 		t.Fatal("all-DNS-failed snapshot must surface as an error (old mappings kept)")
 	}
 }
+
+func TestMixedReservedAndIncompleteSnapshotDoesNotPruneOldMappings(t *testing.T) {
+	src := uuid.New()
+	db := dbtest.Open(t,
+		dbtest.Step{SQL: "sources", Columns: "status priority", Rows: []dbtest.Row{{"active", int64(1)}}},
+	)
+	err := NewUpsertService(db).UpsertFromFetchResult(context.Background(), src, true,
+		[]json.RawMessage{
+			json.RawMessage(`{"type":"http","server":"127.0.0.1","port":443}`),
+			json.RawMessage(`{}`),
+		})
+	if err == nil {
+		t.Fatal("mixed reserved and incomplete snapshot must return a no-usable-entries error")
+	}
+	if got := err.Error(); got != "node upsert: no usable entries in non-empty snapshot" {
+		t.Fatalf("unexpected error: %q", got)
+	}
+}
