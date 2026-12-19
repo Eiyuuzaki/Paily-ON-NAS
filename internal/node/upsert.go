@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,7 +42,11 @@ func (u *UpsertService) ensureMappingAfterConflict(ctx context.Context, sourceID
 	var nodeID uuid.UUID
 	err := u.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var existing model.Node
-		if err := tx.Where("hash = ?", hash).First(&existing).Error; err != nil {
+		lock := tx
+		if tx.Dialector.Name() == "postgres" {
+			lock = lock.Clauses(clause.Locking{Strength: "KEY SHARE"})
+		}
+		if err := lock.Select("id").Where("hash = ?", hash).First(&existing).Error; err != nil {
 			return err
 		}
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).
@@ -247,51 +252,7 @@ func (u *UpsertService) UpsertFromFetchResult(
 	// INSERT fails with a UNIQUE constraint violation.
 	newNodeIDs := make(map[uuid.UUID]struct{}, len(incoming))
 	for _, p := range incoming {
-		var nodeID uuid.UUID
-		err := u.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			var existing model.Node
-			if err := tx.Where("hash = ?", p.hash).First(&existing).Error; err == nil {
-				// Exists: refresh raw content and ensure mapping.
-				if err := tx.Model(&existing).Updates(map[string]interface{}{
-					"raw":        string(p.rawJSON),
-					"port":       p.port,
-					"server":     p.server, // identity is stable, address is not: refresh the dial target
-					"updated_at": time.Now(),
-				}).Error; err != nil {
-					return fmt.Errorf("refresh existing node: %w", err)
-				}
-				nodeID = existing.ID
-			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-				return fmt.Errorf("read existing node: %w", err)
-			} else {
-				// New node: insert.
-				n := &model.Node{
-					ID:        uuid.New(),
-					Hash:      p.hash,
-					Server:    p.server,
-					Port:      p.port,
-					Password:  p.password,
-					Protocol:  p.protocol,
-					Raw:       string(p.rawJSON),
-					Alive:     false,
-					Score:     0,
-					CreatedAt: time.Now(),
-					UpdatedAt: time.Now(),
-				}
-				if err2 := tx.Create(n).Error; err2 != nil {
-					return err2
-				}
-				nodeID = n.ID
-			}
-			// Ensure source → node mapping (idempotent).
-			// A failed write used to end the closure with nil, so the transaction
-			// committed as if the refresh and the mapping had both happened.
-			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).
-				Create(&model.NodeSource{NodeID: nodeID, SourceID: sourceID}).Error; err != nil {
-				return fmt.Errorf("ensure source mapping: %w", err)
-			}
-			return nil
-		})
+		nodeID, err := u.upsertOne(ctx, sourceID, p)
 		if err != nil {
 			// Two sources can introduce the same new node at the same time. The
 			// loser hits the hash unique index and its whole transaction rolls
@@ -345,7 +306,19 @@ func removeSourceMappings(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) 
 }
 
 func pruneMappings(tx *gorm.DB, mappings []model.NodeSource) error {
-	for _, m := range mappings {
+	// Keep node row locks in one global order when several mappings are
+	// pruned in one transaction. This matches persistRound's multi-node lock
+	// order and prevents a cross-node deadlock (Astra-05).
+	ordered := append([]model.NodeSource(nil), mappings...)
+	sort.Slice(ordered, func(i, j int) bool {
+		left, right := ordered[i], ordered[j]
+		if left.NodeID.String() == right.NodeID.String() {
+			return left.SourceID.String() < right.SourceID.String()
+		}
+		return left.NodeID.String() < right.NodeID.String()
+	})
+
+	for _, m := range ordered {
 		result := tx.Delete(&model.NodeSource{}, "node_id = ? AND source_id = ?", m.NodeID, m.SourceID)
 		if result.Error != nil {
 			return fmt.Errorf("delete source mapping: %w", result.Error)
@@ -353,20 +326,96 @@ func pruneMappings(tx *gorm.DB, mappings []model.NodeSource) error {
 		if result.RowsAffected == 0 {
 			continue
 		}
-		orphan := tx.Exec("DELETE FROM nodes WHERE id = ? AND NOT EXISTS (SELECT 1 FROM node_sources WHERE node_id = ?)", m.NodeID, m.NodeID)
+		// B-M1: archived nodes are hash-blocking tombstones. The archived_at
+		// guard keeps physical deletion from releasing that hash and starting
+		// a re-ingestion loop; node_sources mapping cleanup remains independent.
+		orphan := tx.Exec("DELETE FROM nodes WHERE id = ? AND archived_at IS NULL AND NOT EXISTS (SELECT 1 FROM node_sources WHERE node_id = ?)", m.NodeID, m.NodeID)
 		if orphan.Error != nil {
 			return fmt.Errorf("delete orphan: %w", orphan.Error)
 		}
 		if orphan.RowsAffected == 0 {
 			continue
 		}
-		for _, table := range []any{&model.NodeInitialCheck{}, &model.NodeDeepCheck{}, &model.NodeTagScore{}, &model.NodeTimeHealth{}} {
+		for _, table := range []any{&model.NodeInitialCheck{}, &model.NodeDeepCheck{}, &model.NodeTagScore{}, &model.NodeTimeHealth{}, &model.UrgentCheck{}} {
 			if err := tx.Delete(table, "node_id = ?", m.NodeID).Error; err != nil {
 				return fmt.Errorf("delete orphan history: %w", err)
 			}
 		}
 	}
 	return nil
+}
+
+// upsertOne performs one node refresh and mapping write in one transaction.
+// The parent row is locked before updating it so node deletion cannot
+// interleave between the refresh and mapping insert (Astra-05).
+func (u *UpsertService) upsertOne(ctx context.Context, sourceID uuid.UUID, p parsedNode) (uuid.UUID, error) {
+	var nodeID uuid.UUID
+	err := u.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		createNode := func() error {
+			n := &model.Node{
+				ID:        uuid.New(),
+				Hash:      p.hash,
+				Server:    p.server,
+				Port:      p.port,
+				Password:  p.password,
+				Protocol:  p.protocol,
+				Raw:       string(p.rawJSON),
+				Alive:     false,
+				Score:     0,
+				CreatedAt: time.Now(),
+				UpdatedAt: time.Now(),
+			}
+			if err := tx.Create(n).Error; err != nil {
+				return err
+			}
+			nodeID = n.ID
+			return nil
+		}
+
+		var existing model.Node
+		lock := tx
+		if tx.Dialector.Name() == "postgres" {
+			lock = lock.Clauses(clause.Locking{Strength: "KEY SHARE"})
+		}
+		err := lock.Select("id").Where("hash = ?", p.hash).First(&existing).Error
+		if err == nil {
+			result := tx.Model(&existing).Updates(map[string]interface{}{
+				"raw":        string(p.rawJSON),
+				"port":       p.port,
+				"server":     p.server, // identity is stable, address is not: refresh the dial target
+				"updated_at": time.Now(),
+			})
+			if result.Error != nil {
+				return fmt.Errorf("refresh existing node: %w", result.Error)
+			}
+			if result.RowsAffected == 0 {
+				// A zero-row update means the parent disappeared or the lock
+				// was bypassed. Re-enter the new-node branch so no orphan
+				// mapping can be committed (Astra-05(3) / B-L3).
+				if err := createNode(); err != nil {
+					return err
+				}
+			} else {
+				nodeID = existing.ID
+			}
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("read existing node: %w", err)
+		} else {
+			if err := createNode(); err != nil {
+				return err
+			}
+		}
+
+		// Ensure source → node mapping (idempotent).
+		// A failed write used to end the closure with nil, so the transaction
+		// committed as if the refresh and the mapping had both happened.
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).
+			Create(&model.NodeSource{NodeID: nodeID, SourceID: sourceID}).Error; err != nil {
+			return fmt.Errorf("ensure source mapping: %w", err)
+		}
+		return nil
+	})
+	return nodeID, err
 }
 
 // nodeHash returns a stable, content-based identifier for a proxy node.

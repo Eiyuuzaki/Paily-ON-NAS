@@ -11,6 +11,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/sourcelock"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Service manages the node pool and implements source.NodeCleanupPort.
@@ -158,7 +159,16 @@ func (s *Service) Get(ctx context.Context, id uuid.UUID) (*model.Node, []model.S
 // only the last statement ever reported an error.
 func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("id = ?", id).First(&model.Node{}).Error; err != nil {
+		// Astra-05: take FOR UPDATE before child cleanup. This makes
+		// persistRound and upsert's KEY SHARE reads wait on the parent; a
+		// writer that already holds KEY SHARE finishes first, so cleanup
+		// includes its children, while later writes cannot appear after it.
+		lock := tx
+		if tx.Dialector.Name() == "postgres" {
+			lock = lock.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		var node model.Node
+		if err := lock.Select("id").Where("id = ?", id).First(&node).Error; err != nil {
 			return err
 		}
 		for _, m := range []any{&model.NodeSource{}, &model.NodeInitialCheck{}, &model.NodeDeepCheck{}, &model.NodeTagScore{}, &model.UrgentCheck{}, &model.NodeTimeHealth{}} {

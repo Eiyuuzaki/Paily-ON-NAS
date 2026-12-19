@@ -32,6 +32,7 @@ func NewService(db *gorm.DB, cleanup NodeCleanupPort) *Service {
 var (
 	ErrEmptyContent    = errors.New("source content must not be empty")
 	ErrContentConflict = errors.New("source content duplicates another source")
+	ErrSourceDeleted   = errors.New("source was deleted before fetch history could be written")
 )
 
 // Create creates a new source, deduplicating by type+content.
@@ -333,8 +334,16 @@ func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
 	unlock := sourcelock.Lock(id)
 	defer unlock()
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Astra-05: lock the parent before child cleanup. A history writer
+		// already holding KEY SHARE finishes first and its row is included in
+		// cleanup; a writer arriving after FOR UPDATE waits, then sees the
+		// missing-parent sentinel and creates no orphan history.
 		var src model.Source
-		if err := tx.First(&src, "id = ?", id).Error; err != nil {
+		lock := tx
+		if tx.Dialector.Name() == "postgres" {
+			lock = lock.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := lock.Select("id").Where("id = ?", id).First(&src).Error; err != nil {
 			return err
 		}
 		if err := s.cleanup.RemoveSourceMappingsTx(ctx, tx, id); err != nil {
@@ -343,6 +352,9 @@ func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
 		}
 		if err := tx.Where("source_id = ?", id).Delete(&model.SourceFetchHistory{}).Error; err != nil {
 			return fmt.Errorf("delete fetch history: %w", err)
+		}
+		if err := tx.Where("source_id = ?", id).Delete(&model.SourceTrafficDaily{}).Error; err != nil {
+			return fmt.Errorf("delete source traffic: %w", err)
 		}
 		return tx.Delete(&model.Source{}, "id = ?", id).Error
 	})
@@ -444,22 +456,37 @@ func (s *Service) AddFetchHistory(ctx context.Context, sourceID uuid.UUID, succe
 	// between a death verdict's evidence read and its status flip (9-5).
 	unlock := sourcelock.Lock(sourceID)
 	defer unlock()
-	h := &model.SourceFetchHistory{
-		SourceID:  sourceID,
-		Success:   success,
-		NodeCount: nodeCount,
-		FetchedAt: time.Now(),
-	}
-	if len(inboxIDs) > 0 {
-		h.InboxID = &inboxIDs[0]
-		return s.db.WithContext(ctx).
-			Clauses(clause.OnConflict{
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Astra-05: KEY SHARE on the parent serializes this write with
+		// Delete's FOR UPDATE. A missing parent is the sentinel that returns
+		// ErrSourceDeleted instead of allowing an orphan history row.
+		lock := tx
+		if tx.Dialector.Name() == "postgres" {
+			lock = lock.Clauses(clause.Locking{Strength: "KEY SHARE"})
+		}
+		var src model.Source
+		if err := lock.Select("id").Where("id = ?", sourceID).First(&src).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrSourceDeleted
+			}
+			return err
+		}
+
+		h := &model.SourceFetchHistory{
+			SourceID:  sourceID,
+			Success:   success,
+			NodeCount: nodeCount,
+			FetchedAt: time.Now(),
+		}
+		if len(inboxIDs) > 0 {
+			h.InboxID = &inboxIDs[0]
+			return tx.Clauses(clause.OnConflict{
 				Columns:   []clause.Column{{Name: "inbox_id"}},
 				DoNothing: true,
-			}).
-			Create(h).Error
-	}
-	return s.db.WithContext(ctx).Create(h).Error
+			}).Create(h).Error
+		}
+		return tx.Create(h).Error
+	})
 }
 
 // LatestFetchNodeCounts returns the node_count from the most recent successful

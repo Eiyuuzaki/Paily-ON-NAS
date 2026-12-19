@@ -226,6 +226,11 @@ func (h *Handler) processOne(ctx context.Context, inboxID uuid.UUID, r api.Fetch
 
 	// 1. Record fetch history. InboxID makes this write safe to replay.
 	if err := h.sourceSvc.AddFetchHistory(ctx, sourceID, r.Success, nodeCount, inboxID); err != nil {
+		if errors.Is(err, source.ErrSourceDeleted) {
+			log.Info().Str("source_id", sourceID.String()).
+				Msg("fetch result discarded: source was deleted")
+			return nil
+		}
 		return fmt.Errorf("save fetch history: %w", err)
 	}
 

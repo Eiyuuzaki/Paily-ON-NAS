@@ -3,6 +3,7 @@ package checker
 import (
 	"encoding/json"
 	"errors"
+	"sort"
 	"time"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
@@ -10,6 +11,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Decode required numeric fields as pointers. Zero is a valid observation;
@@ -76,11 +78,43 @@ func (d *batchDeduper) Recent(key [32]byte, now time.Time) bool {
 // claimant cannot insert a second set of observations or delete new work.
 func persistRound(db *gorm.DB, run model.CheckerRun, initial []model.NodeInitialCheck, deep []model.NodeDeepCheck, work model.CheckWork, urgent bool) error {
 	return db.Transaction(func(tx *gorm.DB) error {
+		ids := persistNodeIDs(initial, deep)
+		known := make(map[uuid.UUID]struct{}, len(ids))
+		if len(ids) > 0 {
+			// Astra-05: recheck existence under lock inside the write
+			// transaction, closing the deletion window between onlyKnownNodes
+			// discovery and the inserts. KEY SHARE conflicts with node
+			// Delete's FOR UPDATE, so deleted nodes are absent from known or
+			// deletion waits for this transaction to finish.
+			lock := tx
+			if tx.Dialector.Name() == "postgres" {
+				lock = lock.Clauses(clause.Locking{Strength: "KEY SHARE"})
+			}
+			for _, batch := range chunkUUIDs(ids, 5000) {
+				var found []uuid.UUID
+				if err := lock.Model(&model.Node{}).
+					Select("id").
+					Where("id IN ?", batch).
+					Order("id").
+					Pluck("id", &found).Error; err != nil {
+					return err
+				}
+				for _, id := range found {
+					known[id] = struct{}{}
+				}
+			}
+		}
+
+		initial, deep = filterPersistChecks(initial, deep, known)
+		run.NodeCount = len(initial)
+
 		if err := tx.Create(&run).Error; err != nil {
 			return err
 		}
-		if err := tx.CreateInBatches(initial, 500).Error; err != nil {
-			return err
+		if len(initial) > 0 {
+			if err := tx.CreateInBatches(initial, 500).Error; err != nil {
+				return err
+			}
 		}
 		if len(deep) > 0 {
 			if err := tx.CreateInBatches(deep, 500).Error; err != nil {
@@ -92,10 +126,52 @@ func persistRound(db *gorm.DB, run model.CheckerRun, initial []model.NodeInitial
 			for i := range initial {
 				ids[i] = initial[i].NodeID
 			}
-			if err := checkqueue.Acknowledge(tx, run.CheckerTag, run.ID, ids); err != nil {
-				return err
+			if len(ids) > 0 {
+				if err := checkqueue.Acknowledge(tx, run.CheckerTag, run.ID, ids); err != nil {
+					return err
+				}
 			}
 		}
 		return tx.Create(&work).Error
 	})
+}
+
+func persistNodeIDs(initial []model.NodeInitialCheck, deep []model.NodeDeepCheck) []uuid.UUID {
+	seen := make(map[uuid.UUID]struct{}, len(initial)+len(deep))
+	ids := make([]uuid.UUID, 0, len(initial)+len(deep))
+	for _, row := range initial {
+		if _, ok := seen[row.NodeID]; ok {
+			continue
+		}
+		seen[row.NodeID] = struct{}{}
+		ids = append(ids, row.NodeID)
+	}
+	for _, row := range deep {
+		if _, ok := seen[row.NodeID]; ok {
+			continue
+		}
+		seen[row.NodeID] = struct{}{}
+		ids = append(ids, row.NodeID)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		return ids[i].String() < ids[j].String()
+	})
+	return ids
+}
+
+func filterPersistChecks(initial []model.NodeInitialCheck, deep []model.NodeDeepCheck, known map[uuid.UUID]struct{}) ([]model.NodeInitialCheck, []model.NodeDeepCheck) {
+	keptInitial := make([]model.NodeInitialCheck, 0, len(initial))
+	for _, row := range initial {
+		if _, ok := known[row.NodeID]; ok {
+			keptInitial = append(keptInitial, row)
+		}
+	}
+
+	keptDeep := make([]model.NodeDeepCheck, 0, len(deep))
+	for _, row := range deep {
+		if _, ok := known[row.NodeID]; ok {
+			keptDeep = append(keptDeep, row)
+		}
+	}
+	return keptInitial, keptDeep
 }
