@@ -91,7 +91,9 @@ const probeSetQuery = `
 		      AND NOT EXISTS (
 		          SELECT 1 FROM node_deep_checks d
 		          WHERE d.node_id = n.id AND d.source = 'direct'
-		            AND jsonb_typeof(d.metadata::jsonb->'path_ok') = 'boolean'
+		            -- Dirty legacy metadata carries no verdict, not a query
+		            -- failure that stops fleet probing (audit2 Astra-06).
+		            AND jsonb_typeof(paily_safe_jsonb(d.metadata)->'path_ok') = 'boolean'
 		      )
 		      AND n.score * 100 >= ?
 		), dead_stats AS (

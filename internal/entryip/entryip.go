@@ -86,8 +86,13 @@ SELECT server,
        percentile_disc(0.5) WITHIN GROUP (ORDER BY lat) AS rtt_ms,
        count(*) AS samples,
        avg(CASE
+           -- Only JSON booleans are verdicts; other metadata stays unchecked
+           -- rather than aborting the refresh (audit2 Astra-06).
            WHEN lat > 0
-            AND COALESCE((paily_safe_jsonb(metadata) ->> 'path_ok')::boolean, true)
+            AND COALESCE(CASE
+                WHEN jsonb_typeof(paily_safe_jsonb(metadata) -> 'path_ok') = 'boolean'
+                THEN (paily_safe_jsonb(metadata) ->> 'path_ok')::boolean
+                END, true)
            THEN 1.0 ELSE 0.0 END) AS success
 FROM latest
 GROUP BY server`, int(window.Seconds())).Scan(&rows).Error

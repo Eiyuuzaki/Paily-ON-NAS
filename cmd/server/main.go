@@ -52,6 +52,11 @@ import (
 	_ "github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/format/singbox"
 )
 
+// ipscanInUseQuery skips unreadable names rather than aborting discovery on
+// legacy malformed raw JSON (audit2 Astra-06).
+const ipscanInUseQuery = `SELECT DISTINCT server FROM nodes
+	WHERE archived_at IS NULL AND (paily_safe_jsonb(raw)->>'name') LIKE 'CF-%'`
+
 // splitList parses a comma-separated environment value, dropping blanks.
 func splitList(v string) []string {
 	if v == "" {
@@ -145,8 +150,7 @@ func main() {
 		// entry that actually lands on HKG at 41ms. After this change the same
 		// scan wrote 227 v6 colos, HKG entries included.
 		var inUse []string
-		if err := database.Raw(`SELECT DISTINCT server FROM nodes
-			WHERE archived_at IS NULL AND (raw::jsonb->>'name') LIKE 'CF-%'`).Scan(&inUse).Error; err != nil {
+		if err := database.Raw(ipscanInUseQuery).Scan(&inUse).Error; err != nil {
 			// Scanning without the pinned in-use entries would silently
 			// drop the addresses that must always be re-probed (9-12).
 			log.Fatal().Err(err).Msg("ipscan: failed to query in-use nodes")
