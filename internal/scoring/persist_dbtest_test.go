@@ -20,6 +20,8 @@ func TestTagScorePersistIsTransactional(t *testing.T) {
 		{SQL: `FROM "node_deep_checks"`, Columns: deepCols, Rows: []dbtest.Row{deepRow}},
 		{SQL: `FROM "node_deep_checks"`, Columns: deepCols, Rows: []dbtest.Row{deepRow}},
 		{SQL: "BEGIN", Write: true},
+		// P2-3: the transaction locks the node row before writing.
+		{SQL: "FOR UPDATE", Columns: "id", Rows: []dbtest.Row{{uuid.New().String()}}},
 		{SQL: `INSERT INTO "node_tag_scores"`, Write: true},
 		{SQL: `FROM "node_tag_scores"`, Columns: "coalesce", Rows: []dbtest.Row{{0.45}}},
 		// Node-level eff latency reads the newest direct observation (4-3).
@@ -45,6 +47,8 @@ func TestTagScorePersistRollsBackOnNodeFailure(t *testing.T) {
 		{SQL: `FROM "node_deep_checks"`, Columns: deepCols, Rows: []dbtest.Row{deepRow}},
 		{SQL: `FROM "node_deep_checks"`, Columns: deepCols, Rows: []dbtest.Row{deepRow}},
 		{SQL: "BEGIN", Write: true},
+		// P2-3: the transaction locks the node row before writing.
+		{SQL: "FOR UPDATE", Columns: "id", Rows: []dbtest.Row{{uuid.New().String()}}},
 		{SQL: `INSERT INTO "node_tag_scores"`, Write: true},
 		{SQL: `FROM "node_tag_scores"`, Columns: "coalesce", Rows: []dbtest.Row{{0.45}}},
 		{SQL: `FROM "node_deep_checks"`, Columns: deepCols, Rows: []dbtest.Row{deepRow}},

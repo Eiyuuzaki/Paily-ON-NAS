@@ -684,6 +684,21 @@ func (s *Service) computeAndUpdateTagScore(ctx context.Context, nodeID uuid.UUID
 	// unusable floor), and the AVG counts it; a tag with no direct records
 	// at all has no row, so "no evidence" never masquerades as a zero.
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Lock the node row first: lockNode serializes this process only,
+		// and under READ COMMITTED two instances computing different tags
+		// for one node would each average without seeing the other's
+		// uncommitted upsert, leaving a stale avg from the last writer
+		// (cross-review P2-3). A missing row fails the transaction rather
+		// than writing a tag score for a deleted node.
+		lock := tx
+		if tx.Dialector.Name() == "postgres" {
+			lock = lock.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		var nodeRow model.Node
+		if err := lock.Select("id").Where("id = ?", nodeID).First(&nodeRow).Error; err != nil {
+			return err
+		}
+
 		if len(records) == 0 {
 			if err := tx.Where("node_id = ? AND checker_tag = ?", nodeID, checkerTag).
 				Delete(&model.NodeTagScore{}).Error; err != nil {
