@@ -1369,6 +1369,11 @@ paths:
       responses:
         "200":
           description: OK
+          headers:
+            X-Paily-Machine-Keys:
+              description: >-
+                Comma-separated machine-owned exact keys and prefixes ending in '*'.
+              schema: { type: string }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ConfigMap" }
@@ -1386,6 +1391,21 @@ paths:
       responses:
         "200":
           description: OK
+          headers:
+            X-Paily-Machine-Keys:
+              description: >-
+                Comma-separated machine-owned exact keys and prefixes ending in '*'.
+              schema: { type: string }
+            X-Paily-Ignored-Keys:
+              description: >-
+                Comma-separated machine-owned request keys that were not applied.
+                Present only when non-empty; only header-safe key names are included.
+              schema: { type: string }
+            X-Paily-Unrecognized-Keys:
+              description: >-
+                Comma-separated unrecognized request keys that were not written.
+                Present only when non-empty; only header-safe key names are included.
+              schema: { type: string }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ConfigMap" }

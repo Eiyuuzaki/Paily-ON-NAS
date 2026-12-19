@@ -765,7 +765,9 @@ func corsMiddleware(allowedOrigins []string) gin.HandlerFunc {
 		if allowed {
 			c.Header("Access-Control-Allow-Origin", origin)
 			c.Header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Api-Key, X-Request-ID, If-Match")
-			c.Header("Access-Control-Expose-Headers", "ETag")
+			// The config page reads ETag plus the Astra-19 key-ownership
+			// headers; without exposure a cross-origin UI cannot see them.
+			c.Header("Access-Control-Expose-Headers", "ETag, X-Paily-Machine-Keys, X-Paily-Ignored-Keys, X-Paily-Unrecognized-Keys")
 			c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		}
 

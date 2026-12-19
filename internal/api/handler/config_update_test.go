@@ -61,6 +61,15 @@ func TestConfigUpdateKeepsSystemQueueAndDescription(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &values) != nil || values["check_urgent_ids"] != "new" || values["dist_max_nodes"] != "40" || w.Header().Get("ETag") == "" {
 		t.Fatalf("save: %d %s", w.Code, w.Body.String())
 	}
+	if got := w.Header().Get("X-Paily-Machine-Keys"); got != machineConfigKeysHeader() {
+		t.Fatalf("machine keys header: %q", got)
+	}
+	if got := w.Header().Get("X-Paily-Ignored-Keys"); got != "check_urgent_ids" {
+		t.Fatalf("ignored keys header: %q", got)
+	}
+	if got := w.Header().Get("X-Paily-Unrecognized-Keys"); got != "" {
+		t.Fatalf("unexpected unrecognized keys header: %q", got)
+	}
 }
 
 // P1-A: the ETag describes the operator-editable settings only — machine

@@ -430,9 +430,17 @@ func isMachineConfigKey(k string) bool {
 	// extaccess_public_host is likewise owned by the extaccess endpoint
 	// (its doc says to modify it there): a generic PUT restoring a stale
 	// dashboard copy would silently revert the public host (reaudit RA-9).
-	return k == "check_urgent_ids" || k == "cf_exhausted_ids" || k == "cf_exhausted_day" || k == "cf_retest_ids" ||
-		k == "cf_module" || k == "subscribe_token" || k == "extaccess_public_host" || strings.HasPrefix(k, "cf_usage_") ||
-		strings.HasPrefix(k, "cf_retest_claim_")
+	for _, key := range machineConfigExactKeys {
+		if k == key {
+			return true
+		}
+	}
+	for _, prefix := range machineConfigKeyPrefixes {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func configETag(rows []model.Config) string {
@@ -466,6 +474,7 @@ func (h *ConfigHandler) Get(c *gin.Context) {
 		cm[r.Key] = r.Value
 	}
 	c.Header("ETag", configETag(rows))
+	c.Header("X-Paily-Machine-Keys", machineConfigKeysHeader())
 	c.JSON(http.StatusOK, cm)
 }
 
@@ -503,16 +512,10 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 		response.BadRequest(c, "config must be an object")
 		return
 	}
-	// Older dashboards send back all keys they read. Ignore machine-owned
-	// rows rather than restoring a stale queue or quota snapshot.
-	for k := range req {
-		if isMachineConfigKey(k) {
-			delete(req, k)
-		}
-	}
 	var previous map[string]string
 	var changed map[string]struct{}
 	var rows []model.Config
+	var ignored, unrecognized []string
 	// Validate and write inside one transaction: a half-applied batch would
 	// leave the cleanup window shorter than the dead-evaluation window, and the
 	// cleanup goroutine would then delete records the dead logic still needs.
@@ -536,9 +539,14 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 			return errConfigConflict
 		}
 		previous = make(map[string]string, len(beforeRows))
+		existing := make(map[string]bool, len(beforeRows))
 		for _, row := range beforeRows {
 			previous[row.Key] = row.Value
+			existing[row.Key] = true
 		}
+		// Astra-19 / A-15: old clients may send machine state or typos. Only
+		// accepted settings participate in validation, writes and refreshes.
+		req, ignored, unrecognized = partitionConfigKeys(req, existing)
 		if err := validateNumericConfigs(req); err != nil {
 			validationErr = err
 			return err
@@ -596,5 +604,12 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 		cm[r.Key] = r.Value
 	}
 	c.Header("ETag", configETag(rows))
+	c.Header("X-Paily-Machine-Keys", machineConfigKeysHeader())
+	if value := configKeyListHeader(ignored); value != "" {
+		c.Header("X-Paily-Ignored-Keys", value)
+	}
+	if value := configKeyListHeader(unrecognized); value != "" {
+		c.Header("X-Paily-Unrecognized-Keys", value)
+	}
 	c.JSON(http.StatusOK, cm)
 }
