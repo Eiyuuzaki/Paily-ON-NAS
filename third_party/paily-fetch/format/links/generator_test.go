@@ -1,0 +1,81 @@
+package links
+
+import (
+	"errors"
+	"testing"
+
+	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
+)
+
+func TestGeneratorGenerate(t *testing.T) {
+	tests := []struct {
+		name        string
+		raw         map[string]any
+		wantNoLinks bool
+		wantCount   int
+	}{
+		{
+			name: "unemittable",
+			raw: map[string]any{
+				"name":   "test",
+				"type":   "ss",
+				"server": "example.com",
+				"port":   443,
+				"cipher": "aes-128-gcm",
+			},
+			wantNoLinks: true,
+		},
+		{
+			name: "skipped",
+			raw: map[string]any{
+				"name":   "test",
+				"type":   "snell",
+				"server": "example.com",
+				"port":   443,
+				"psk":    "test-psk",
+			},
+			wantNoLinks: true,
+		},
+		{name: "empty"},
+		{
+			name: "vless",
+			raw: map[string]any{
+				"name":   "test",
+				"type":   "vless",
+				"server": "example.com",
+				"port":   443,
+				"uuid":   "11111111-1111-4111-8111-111111111111",
+			},
+			wantCount: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var g Generator
+			if tt.raw != nil {
+				n, err := node.New(tt.raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				g.Push(n, "")
+			}
+			if got := g.EntryCount(); got != 0 {
+				t.Fatalf("EntryCount() before Generate = %d, want 0", got)
+			}
+			output, err := g.Generate(nil)
+			if tt.wantNoLinks {
+				if !errors.Is(err, ErrNoLinksEmitted) {
+					t.Fatalf("Generate() error = %v, want ErrNoLinksEmitted", err)
+				}
+			} else if err != nil {
+				t.Fatalf("Generate() error = %v", err)
+			}
+			if got := g.EntryCount(); got != tt.wantCount {
+				t.Fatalf("EntryCount() = %d, want %d", got, tt.wantCount)
+			}
+			if (len(output) > 0) != (tt.wantCount > 0) {
+				t.Fatalf("Generate() output = %q, wantCount = %d", output, tt.wantCount)
+			}
+		})
+	}
+}

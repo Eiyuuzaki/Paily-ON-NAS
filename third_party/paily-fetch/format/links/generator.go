@@ -2,6 +2,7 @@ package links
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -14,6 +15,9 @@ const (
 	prefV2rayN       = "v2rayn"
 	prefSubconverter = "subconverter"
 )
+
+// ErrNoLinksEmitted means nodes were pushed but none could be encoded.
+var ErrNoLinksEmitted = errors.New("no links emitted")
 
 // skipTypes are types that have no standard link format.
 var skipTypes = map[string]bool{
@@ -34,6 +38,7 @@ type linksEntry struct {
 // changes are free (no re-Push needed).
 type Generator struct {
 	entries []linksEntry
+	pushed  int
 	emitted int
 }
 
@@ -42,6 +47,7 @@ var _ format.FormatGenerator = (*Generator)(nil)
 // Push defers link generation; only stores the clash map + resolved name.
 // Unsupported protocols are logged and skipped.
 func (g *Generator) Push(n *node.ProxyNode, name string) {
+	g.pushed++
 	resolvedName := name
 	if resolvedName == "" {
 		resolvedName = n.Name()
@@ -83,6 +89,9 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 		out = append(out, link)
 	}
 	g.emitted = len(out)
+	if g.pushed > 0 && g.emitted == 0 {
+		return nil, fmt.Errorf("links generator: %w (pushed=%d, emitted=%d)", ErrNoLinksEmitted, g.pushed, g.emitted)
+	}
 	return []byte(strings.Join(out, "\n")), nil
 }
 

@@ -20,6 +20,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/naming"
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/format"
+	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/format/links"
 	node "github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -570,6 +571,11 @@ func (h *Handler) Distribute(
 
 	output, err := gen.Generate(fmtConfig)
 	if err != nil {
+		if errors.Is(err, links.ErrNoLinksEmitted) {
+			log.Warn().Err(err).Str("format", string(formatName)).Msg("no nodes could be rendered in the requested format")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "no nodes could be rendered in the requested format"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "generate failed: " + err.Error()})
 		return
 	}
