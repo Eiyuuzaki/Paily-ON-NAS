@@ -128,29 +128,30 @@ func (s *Service) Get(ctx context.Context, id uuid.UUID) (*model.Sponsor, error)
 	return &sp, nil
 }
 
-// Update partially updates a sponsor. Only non-nil fields are changed.
+// Update partially updates a sponsor. Only non-nil fields are changed — a
+// column-level UPDATE of the fields given (P1-H): the old read-modify-Save
+// wrote the whole row back and could clobber a concurrent edit.
 func (s *Service) Update(ctx context.Context, id uuid.UUID, name, text, filterExpr *string, priority *int) (*model.Sponsor, error) {
-	sp, err := s.Get(ctx, id)
-	if err != nil {
+	if _, err := s.Get(ctx, id); err != nil {
 		return nil, err
 	}
+	fields := map[string]any{"updated_at": time.Now()}
 	if name != nil {
-		sp.Name = *name
+		fields["name"] = *name
 	}
 	if text != nil {
-		sp.Text = *text
+		fields["text"] = *text
 	}
 	if filterExpr != nil {
-		sp.FilterExpr = *filterExpr
+		fields["filter_expr"] = *filterExpr
 	}
 	if priority != nil {
-		sp.Priority = *priority
+		fields["priority"] = *priority
 	}
-	sp.UpdatedAt = time.Now()
-	if err := s.db.WithContext(ctx).Save(sp).Error; err != nil {
+	if err := s.db.WithContext(ctx).Model(&model.Sponsor{}).Where("id = ?", id).Updates(fields).Error; err != nil {
 		return nil, err
 	}
-	return sp, nil
+	return s.Get(ctx, id)
 }
 
 // Delete removes a sponsor by ID.
