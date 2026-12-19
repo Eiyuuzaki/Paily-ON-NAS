@@ -27,6 +27,13 @@ func NewService(db *gorm.DB, cleanup NodeCleanupPort) *Service {
 	return &Service{db: db, cleanup: cleanup}
 }
 
+// Sentinel errors the handler maps to 400/409 instead of a blanket 500
+// (cross-review P2-7).
+var (
+	ErrEmptyContent    = errors.New("source content must not be empty")
+	ErrContentConflict = errors.New("source content duplicates another source")
+)
+
 // Create creates a new source, deduplicating by type+content.
 // Returns (source, alreadyExisted, error).
 //
@@ -157,7 +164,8 @@ func (s *Service) Get(ctx context.Context, id uuid.UUID) (*model.Source, error) 
 
 // Update updates a source's identifier, info, content and/or priority.
 func (s *Service) Update(ctx context.Context, id uuid.UUID, identifier, info, content *string, priority *int) (*model.Source, error) {
-	if _, err := s.Get(ctx, id); err != nil {
+	current, err := s.Get(ctx, id)
+	if err != nil {
 		return nil, err
 	}
 	updates := map[string]any{"updated_at": time.Now()}
@@ -168,8 +176,27 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, identifier, info, co
 		updates["info"] = *info
 	}
 	if content != nil {
+		// Create rejects empty content; Update used to accept it and
+		// blank the source (cross-review P2-7).
+		if *content == "" {
+			return nil, ErrEmptyContent
+		}
+		hash := model.ContentHashFor(*content)
+		// Precheck the (type, content_hash) dedup key so a duplicate
+		// edit is a 409, not a unique-index 500. Hash equality alone is
+		// not duplication — Create's find() also requires the content
+		// itself to match (hash collision is not the same source).
+		var count int64
+		if err := s.db.WithContext(ctx).Model(&model.Source{}).
+			Where("type = ? AND content_hash = ? AND id <> ? AND content = ?", current.Type, hash, id, *content).
+			Count(&count).Error; err != nil {
+			return nil, err
+		}
+		if count > 0 {
+			return nil, ErrContentConflict
+		}
 		updates["content"] = *content
-		updates["content_hash"] = model.ContentHashFor(*content)
+		updates["content_hash"] = hash
 	}
 	if priority != nil {
 		p := *priority
@@ -182,6 +209,13 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, identifier, info, co
 		updates["priority"] = p
 	}
 	if err := s.db.WithContext(ctx).Model(&model.Source{}).Where("id = ?", id).Updates(updates).Error; err != nil {
+		// A concurrent edit can still win the race between precheck and
+		// update; the unique index is the backstop, mapped to the same
+		// conflict instead of a 500.
+		message := strings.ToLower(err.Error())
+		if strings.Contains(message, "duplicate key") || strings.Contains(message, "unique constraint") {
+			return nil, ErrContentConflict
+		}
 		return nil, err
 	}
 	return s.Get(ctx, id)

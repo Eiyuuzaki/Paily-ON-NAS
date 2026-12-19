@@ -192,7 +192,11 @@ func (h *SourceHandler) Update(c *gin.Context, id openapi_types.UUID) {
 	}
 	src, err := h.svc.Update(c.Request.Context(), id, req.Identifier, req.Info, req.Content, req.Priority)
 	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+		if errors.Is(err, sourcePkg.ErrEmptyContent) {
+			response.BadRequest(c, "source content must not be empty")
+		} else if errors.Is(err, sourcePkg.ErrContentConflict) {
+			response.Conflict(c, "source content duplicates another source")
+		} else if errors.Is(err, gorm.ErrRecordNotFound) {
 			response.NotFound(c, "source not found")
 		} else {
 			response.InternalError(c, "failed to update source")

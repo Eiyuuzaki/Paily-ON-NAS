@@ -51,3 +51,44 @@ func TestCreateFreshSource(t *testing.T) {
 		t.Fatalf("content hash = %q", src.ContentHash)
 	}
 }
+
+// Cross-review P2-7: Update rejects empty content (Create always did) and
+// reports a duplicate-content edit as a conflict instead of a 500.
+func TestUpdateRejectsEmptyContent(t *testing.T) {
+	id := uuid.New()
+	db := dbtest.Open(t, dbtest.Step{
+		SQL:     "sources",
+		Columns: sourceCols,
+		Rows: []dbtest.Row{
+			{id.String(), "subscribe", "", "", "https://example.invalid/feed", "hash", "active", false, "free-list", int64(0), int64(0), int64(0), int64(0), int64(0), nil, nil},
+		},
+	})
+	empty := ""
+	_, err := NewService(db, nil).Update(context.Background(), id, nil, nil, &empty, nil)
+	if !errors.Is(err, ErrEmptyContent) {
+		t.Fatalf("Update() error = %v, want %v", err, ErrEmptyContent)
+	}
+}
+
+func TestUpdateContentConflict(t *testing.T) {
+	id := uuid.New()
+	content := "https://example.invalid/feed"
+	db := dbtest.Open(t,
+		dbtest.Step{
+			SQL:     "sources",
+			Columns: sourceCols,
+			Rows: []dbtest.Row{
+				{id.String(), "subscribe", "", "", "https://example.invalid/other", "otherhash", "active", false, "free-list", int64(0), int64(0), int64(0), int64(0), int64(0), nil, nil},
+			},
+		},
+		dbtest.Step{
+			SQL:     "content_hash",
+			Columns: "count",
+			Rows:    []dbtest.Row{{int64(1)}},
+		},
+	)
+	_, err := NewService(db, nil).Update(context.Background(), id, nil, nil, &content, nil)
+	if !errors.Is(err, ErrContentConflict) {
+		t.Fatalf("Update() error = %v, want %v", err, ErrContentConflict)
+	}
+}
