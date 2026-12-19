@@ -202,6 +202,19 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) (time.D
 		}
 	}
 
+	// ── Orphan tag scores ────────────────────────────────────────────
+	// A node_tag_scores row is evidence only while a direct record backs
+	// it (audit 4-3). Refresh/recompute only visit tags that still have
+	// records, so rows orphaned by retention pruning above — or left by
+	// the pre-4-3 unconditional upsert — would otherwise press the node
+	// AVG down forever with no path that deletes them (cross-review P2-9).
+	if pruned, err := pruneOrphanTagScores(ctx, db); err != nil {
+		log.Warn().Err(err).Msg("cleanup: prune orphan tag scores failed")
+	} else if pruned > 0 {
+		changed = true
+		log.Info().Int64("rows", pruned).Msg("cleanup: pruned orphan tag scores")
+	}
+
 	if changed && rebuild != nil {
 		rebuild.TriggerRebuild(ctx)
 	}
@@ -213,6 +226,27 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) (time.D
 		log.Warn().Err(err).Msg("cleanup: refresh time health failed")
 	}
 	return interval, nil
+}
+
+// pruneOrphanTagScores deletes node_tag_scores rows whose (node, tag) has
+// no direct deep-check record left. The anti-join keeps it one set-based
+// pass (no per-row correlated subquery on a hot table).
+func pruneOrphanTagScores(ctx context.Context, db *gorm.DB) (int64, error) {
+	result := db.WithContext(ctx).Exec(`
+		DELETE FROM node_tag_scores
+		WHERE (node_id, checker_tag) IN (
+			SELECT s.node_id, s.checker_tag
+			FROM node_tag_scores s
+			LEFT JOIN node_deep_checks d
+				ON d.node_id = s.node_id
+				AND d.checker_tag = s.checker_tag
+				AND d.source = 'direct'
+			WHERE d.node_id IS NULL
+		)`)
+	if result.Error != nil {
+		return 0, result.Error
+	}
+	return result.RowsAffected, nil
 }
 
 // refreshTimeHealth recomputes node_time_health from the last 7 days of
