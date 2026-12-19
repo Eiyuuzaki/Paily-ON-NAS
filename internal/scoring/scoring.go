@@ -384,7 +384,10 @@ func (s *Service) RecomputeUnmeasuredCappedScores(ctx context.Context) (int, err
 		CheckerTag string    `gorm:"column:checker_tag"`
 	}
 	var rows []row
-	err = s.db.WithContext(ctx).Raw("SELECT DISTINCT d.node_id, d.checker_tag FROM node_deep_checks d JOIN nodes n ON n.id = d.node_id WHERE n.archived_at IS NULL AND n.alive AND n.score > ? AND d.source = 'direct' AND NOT EXISTS (SELECT 1 FROM node_deep_checks measured WHERE measured.node_id = d.node_id AND measured.source = 'direct' AND measured.speed_kbps > 0)", cap).Scan(&rows).Error
+	// No per-node NOT EXISTS speed filter: the cap binds per tag, and a node
+	// whose other tag has a reading still needs its unmeasured tag repaired
+	// (audit 4-5). Recomputing an evidence-bearing tag is idempotent.
+	err = s.db.WithContext(ctx).Raw("SELECT DISTINCT d.node_id, d.checker_tag FROM node_deep_checks d JOIN nodes n ON n.id = d.node_id WHERE n.archived_at IS NULL AND n.alive AND n.score > ? AND d.source = 'direct'", cap).Scan(&rows).Error
 	if err != nil {
 		return 0, err
 	}
@@ -487,17 +490,10 @@ func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[stri
 FROM node_deep_checks d
 JOIN nodes n ON n.id = d.node_id
 WHERE n.archived_at IS NULL AND n.alive AND d.source = 'direct'`
-	// Raising the unmeasured ceiling is the one change whose affected set is
-	// precisely known (nodes with no speed reading), so keep the narrow query
-	// when that is the only key that moved.
-	if _, capOnly := changed["score_unmeasured_max"]; capOnly && len(changed) == 1 {
-		query += ` AND NOT EXISTS (
-  SELECT 1 FROM node_deep_checks measured
-  WHERE measured.node_id = d.node_id
-    AND measured.source = 'direct'
-    AND measured.speed_kbps > 0
-)`
-	}
+	// No narrow query for a score_unmeasured_max-only change: the cap applies
+	// per tag, but the old NOT EXISTS filter was per node, so a node whose
+	// other tag had a speed reading kept its unmeasured tag at the stale cap
+	// forever (audit 4-5). A full rescore is the reliable set.
 	var rows []struct {
 		NodeID     uuid.UUID `gorm:"column:node_id"`
 		CheckerTag string    `gorm:"column:checker_tag"`
@@ -636,45 +632,61 @@ func (s *Service) computeAndUpdateTagScore(ctx context.Context, nodeID uuid.UUID
 		speed,
 	)
 
-	// UPSERT node_tag_scores.
-	upsert := model.NodeTagScore{
-		NodeID:            nodeID,
-		CheckerTag:        checkerTag,
-		Score:             tagScore,
-		ParamsFingerprint: paramsFingerprint(params, snap),
-		UpdatedAt:         time.Now(),
-	}
-	if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "node_id"}, {Name: "checker_tag"}},
-		DoUpdates: clause.AssignmentColumns([]string{"score", "updated_at", "params_fingerprint"}),
-	}).Create(&upsert).Error; err != nil {
-		return err
-	}
+	// Persist the tag verdict and the node aggregate as one decision: a
+	// failure between them used to leave a fresh tag row beside a stale node
+	// score that ExplainNode then reported as current (audit 4-6).
+	//
+	// Row presence IS the evidence marker (audit 4-3): a tag with records
+	// keeps a row even when its score is a measured zero (speed below the
+	// unusable floor), and the AVG counts it; a tag with no direct records
+	// at all has no row, so "no evidence" never masquerades as a zero.
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if len(records) == 0 {
+			if err := tx.Where("node_id = ? AND checker_tag = ?", nodeID, checkerTag).
+				Delete(&model.NodeTagScore{}).Error; err != nil {
+				return err
+			}
+		} else {
+			upsert := model.NodeTagScore{
+				NodeID:            nodeID,
+				CheckerTag:        checkerTag,
+				Score:             tagScore,
+				ParamsFingerprint: paramsFingerprint(params, snap),
+				UpdatedAt:         time.Now(),
+			}
+			if err := tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "node_id"}, {Name: "checker_tag"}},
+				DoUpdates: clause.AssignmentColumns([]string{"score", "updated_at", "params_fingerprint"}),
+			}).Create(&upsert).Error; err != nil {
+				return err
+			}
+		}
 
-	// Recompute nodes.score = AVG of all tag scores > 0 for this node.
-	var avg float64
-	if err := s.db.WithContext(ctx).
-		Model(&model.NodeTagScore{}).
-		Select("COALESCE(AVG(score), 0)").
-		Where("node_id = ? AND score > 0", nodeID).
-		Scan(&avg).Error; err != nil {
-		return err
-	}
+		// Recompute nodes.score = AVG of every evidence-bearing tag score.
+		var avg float64
+		if err := tx.
+			Model(&model.NodeTagScore{}).
+			Select("COALESCE(AVG(score), 0)").
+			Where("node_id = ?", nodeID).
+			Scan(&avg).Error; err != nil {
+			return err
+		}
 
-	// Effective latency stays a display figure; the band now comes from the score
-	// so a node cannot be labelled D while its quality number says A.
-	var eff float64
-	if len(records) > 0 {
-		lat, jit, ok, tot := records[0].AvgLatencyMs, records[0].JitterMs, 0, 0
-		ok, tot = parsePingMeta(records[0].Metadata)
-		eff = effLatency(lat, jit, ok, tot, params.jitterWeight, params.failCostMs)
-	}
-	grade := gradeForScore(avg, params.gradeSMin, params.gradeAMin, params.gradeBMin, params.gradeCMin)
+		// Effective latency stays a display figure; the band now comes from the score
+		// so a node cannot be labelled D while its quality number says A.
+		var eff float64
+		if len(records) > 0 {
+			lat, jit, ok, tot := records[0].AvgLatencyMs, records[0].JitterMs, 0, 0
+			ok, tot = parsePingMeta(records[0].Metadata)
+			eff = effLatency(lat, jit, ok, tot, params.jitterWeight, params.failCostMs)
+		}
+		grade := gradeForScore(avg, params.gradeSMin, params.gradeAMin, params.gradeBMin, params.gradeCMin)
 
-	return s.db.WithContext(ctx).
-		Model(&model.Node{}).
-		Where("id = ?", nodeID).
-		Updates(map[string]any{"score": avg, "eff_latency_ms": int(eff), "grade": grade}).Error
+		return tx.
+			Model(&model.Node{}).
+			Where("id = ?", nodeID).
+			Updates(map[string]any{"score": avg, "eff_latency_ms": int(eff), "grade": grade}).Error
+	})
 }
 
 // loadDirectRecords fetches the last 20 direct deep checks for one node+tag,
