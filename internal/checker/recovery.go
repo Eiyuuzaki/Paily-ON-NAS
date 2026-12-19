@@ -16,7 +16,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
+)
+
+const (
+	// checkWorkMaxAttempts follows the fetcher inbox precedent. The one-minute
+	// recovery ticker provides retry pacing while strict head order is retained:
+	// breaker verdicts must apply in round order, so retries are not reordered.
+	checkWorkMaxAttempts = 5
 )
 
 // Only the region evidence is not already available in the observation tables.
@@ -89,47 +95,144 @@ func (h *Handler) StartRecovery(ctx context.Context) {
 }
 
 func (h *Handler) processNext(parent context.Context) (more bool, err error) {
-	// Recover per iteration, not only at the goroutine boundary: later retries
-	// must still run after a panic in an optional enrichment provider.
-	defer func() {
-		if p := recover(); p != nil {
-			err = fmt.Errorf("round processing panic: %T", p)
-		}
-	}()
 	ctx, cancel := context.WithTimeout(parent, 30*time.Minute)
 	defer cancel()
+
 	var work model.CheckWork
+	workFound := false
+
+	// Recover per iteration, not only at the goroutine boundary: later retries
+	// must still run after a panic in an optional enrichment provider. A panic
+	// after the head was identified is a failed processing attempt and must not
+	// bypass the B-L11 dead-letter transition.
+	defer func() {
+		if p := recover(); p != nil {
+			panicErr := fmt.Errorf("round processing panic: %T", p)
+			if workFound {
+				more, err = h.recordFailedAttempt(ctx, work, panicErr)
+			} else {
+				more, err = false, panicErr
+			}
+		}
+	}()
+
 	res := h.db.WithContext(ctx).Where("finished_at IS NULL").Order("created_at, run_id").Limit(1).Find(&work)
 	if res.Error != nil || res.RowsAffected == 0 {
 		return false, res.Error
 	}
+	workFound = true
+	if work.Attempts >= checkWorkMaxAttempts {
+		return h.deadLetterExhausted(ctx, work)
+	}
+
 	var run model.CheckerRun
 	if err := h.db.WithContext(ctx).First(&run, "id = ?", work.RunID).Error; err != nil {
-		return false, err
+		return h.recordFailedAttempt(ctx, work, err)
 	}
 	if err := h.processRound(ctx, work, run); err != nil {
-		return false, fmt.Errorf("run %s: %w", run.ID, err)
+		return h.recordFailedAttempt(ctx, work, fmt.Errorf("run %s: %w", run.ID, err))
 	}
 	return true, nil
 }
 
-// The breaker advances counters; replaying it is not idempotent. Commit the
-// transition and its checkpoint together. Remaining operations derive absolute
-// values from the observation tables and can safely be repeated.
+// The breaker advances counters; replaying it is not idempotent. Each worker
+// now commits independently inside EvaluateRun, and its last_evaluated_run_id
+// guard makes replaying already-applied workers a no-op after another worker
+// fails (D-01). StartRecovery has one recovery goroutine, so there is no
+// concurrent advanceBreaker competing for this checkpoint.
 func (h *Handler) advanceBreaker(ctx context.Context, id uuid.UUID) error {
-	return h.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var work model.CheckWork
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("run_id", "breaker_done").First(&work, "run_id = ?", id).Error; err != nil {
-			return err
-		}
-		if work.BreakerDone {
-			return nil
-		}
-		if err := workerhealth.EvaluateRun(ctx, tx, id.String()); err != nil {
-			return err
-		}
-		return tx.Model(&work).Update("breaker_done", true).Error
-	})
+	var work model.CheckWork
+	if err := h.db.WithContext(ctx).
+		Select("run_id", "breaker_done").
+		First(&work, "run_id = ?", id).Error; err != nil {
+		return err
+	}
+	if work.BreakerDone {
+		return nil
+	}
+	if err := workerhealth.EvaluateRun(ctx, h.db, id.String()); err != nil {
+		return err
+	}
+	return h.db.WithContext(ctx).
+		Model(&model.CheckWork{}).
+		Where("run_id = ? AND breaker_done = ?", id, false).
+		Update("breaker_done", true).Error
+}
+
+// recordFailedAttempt preserves the failed payload and records the error under
+// a compare-and-swap on the attempts value. At the cap, the same update marks
+// the row finished so a deterministic poison pill cannot hold the queue head.
+func (h *Handler) recordFailedAttempt(ctx context.Context, work model.CheckWork, original error) (bool, error) {
+	attempts := work.Attempts + 1
+	updates := map[string]any{
+		"attempts":   attempts,
+		"last_error": original.Error(),
+	}
+	if attempts >= checkWorkMaxAttempts {
+		now := time.Now()
+		updates["finished_at"] = &now
+		updates["dead_lettered_at"] = &now
+	}
+
+	result := h.db.WithContext(ctx).
+		Model(&model.CheckWork{}).
+		Where("run_id = ? AND finished_at IS NULL AND attempts = ?", work.RunID, work.Attempts).
+		Updates(updates)
+	if result.Error != nil {
+		log.Error().
+			Err(result.Error).
+			Str("run_id", work.RunID.String()).
+			Msg("checker: failed to update round retry state")
+		return false, original
+	}
+	if result.RowsAffected == 0 {
+		log.Info().
+			Str("run_id", work.RunID.String()).
+			Msg("checker: round retry state was already transitioned")
+		return true, nil
+	}
+	if attempts >= checkWorkMaxAttempts {
+		log.Error().
+			Err(original).
+			Str("run_id", work.RunID.String()).
+			Int("attempts", attempts).
+			Msgf("checker: round dead-lettered after %d attempts", attempts)
+		return true, nil
+	}
+	return false, original
+}
+
+// deadLetterExhausted handles rows left unfinished by an older build or a
+// crash between the retry update and its terminal transition.
+func (h *Handler) deadLetterExhausted(ctx context.Context, work model.CheckWork) (bool, error) {
+	now := time.Now()
+	result := h.db.WithContext(ctx).
+		Model(&model.CheckWork{}).
+		Where("run_id = ? AND finished_at IS NULL AND attempts = ?", work.RunID, work.Attempts).
+		Updates(map[string]any{
+			"finished_at":      &now,
+			"dead_lettered_at": &now,
+		})
+	if result.Error != nil {
+		log.Error().
+			Err(result.Error).
+			Str("run_id", work.RunID.String()).
+			Int("attempts", work.Attempts).
+			Msg("checker: failed to dead-letter exhausted round")
+		return false, result.Error
+	}
+	if result.RowsAffected == 0 {
+		log.Info().
+			Str("run_id", work.RunID.String()).
+			Msg("checker: exhausted round was already transitioned")
+		return true, nil
+	}
+	log.Error().
+		Str("run_id", work.RunID.String()).
+		Int("attempts", work.Attempts).
+		Str("last_error", work.LastError).
+		Msgf("checker: round dead-lettered after %d attempts", work.Attempts)
+	return true, nil
 }
 
 func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run model.CheckerRun) error {
@@ -217,7 +320,7 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 		log.Warn().Err(err).Msg("checker: cf health refresh failed; finishing round without it")
 	}
 	h.cache.TriggerRebuild(ctx)
-	res := db.Model(&model.CheckWork{}).Where("run_id = ? AND finished_at IS NULL", run.ID).Updates(map[string]any{"finished_at": time.Now(), "payload": nil})
+	res := db.Model(&model.CheckWork{}).Where("run_id = ? AND finished_at IS NULL", run.ID).Updates(map[string]any{"finished_at": time.Now(), "payload": nil, "last_error": ""})
 	if res.Error != nil {
 		return res.Error
 	}

@@ -64,6 +64,14 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 	if err := autoMigrate(db); err != nil {
 		return nil, fmt.Errorf("auto migrate: %w", err)
 	}
+	// PostgreSQL's Migrator.MigrateColumn skips primary-key fields, so
+	// AutoMigrate cannot widen the existing worker_health primary key. D-01:
+	// attempt the explicit widening but keep startup available if an existing
+	// deployment cannot apply it; per-worker error isolation in EvaluateRun
+	// and the recovery attempts cap contain the failure until it is fixed.
+	if err := ensureWorkerIDColumns(db); err != nil {
+		log.Error().Err(err).Msg("db: failed to widen worker ID columns; continuing startup")
+	}
 	if err := ensureSafeJSONB(db); err != nil {
 		return nil, fmt.Errorf("ensure safe jsonb helper: %w", err)
 	}
@@ -158,6 +166,50 @@ func ensureSafeJSONB(db *gorm.DB) error {
 	}
 	return db.Exec(`CREATE OR REPLACE FUNCTION paily_safe_jsonb(t text) RETURNS jsonb
 		LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN t::jsonb; EXCEPTION WHEN others THEN RETURN NULL; END $$`).Error
+}
+
+// ensureWorkerIDColumns widens the worker SNI columns that AutoMigrate cannot
+// update because worker_health.worker_id is a primary key. D-01 is deliberately
+// PostgreSQL-only: SQLite does not enforce varchar lengths.
+func ensureWorkerIDColumns(db *gorm.DB) error {
+	if db.Dialector.Name() != "postgres" {
+		return nil
+	}
+
+	type columnInfo struct {
+		MaxLength *int `gorm:"column:character_maximum_length"`
+	}
+
+	var joined error
+	for _, table := range []string{"worker_health", "worker_health_history"} {
+		var column columnInfo
+		if err := db.Raw(`
+			SELECT character_maximum_length
+			FROM information_schema.columns
+			WHERE table_schema = current_schema()
+			  AND table_name = ?
+			  AND column_name = 'worker_id'`, table).Scan(&column).Error; err != nil {
+			joined = errors.Join(joined, fmt.Errorf("inspect %s.worker_id: %w", table, err))
+			continue
+		}
+		if column.MaxLength == nil || *column.MaxLength >= 253 {
+			continue
+		}
+
+		// These identifiers are compile-time constants. Keep the ALTER text
+		// hardcoded rather than interpolating database-derived names.
+		var alter string
+		switch table {
+		case "worker_health":
+			alter = `ALTER TABLE worker_health ALTER COLUMN worker_id TYPE varchar(253)`
+		case "worker_health_history":
+			alter = `ALTER TABLE worker_health_history ALTER COLUMN worker_id TYPE varchar(253)`
+		}
+		if err := db.Exec(alter).Error; err != nil {
+			joined = errors.Join(joined, fmt.Errorf("widen %s.worker_id: %w", table, err))
+		}
+	}
+	return joined
 }
 
 // autoMigrate creates or updates all tables.
