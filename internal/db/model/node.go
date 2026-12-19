@@ -60,6 +60,12 @@ type Node struct {
 	// public use (free lists, own builds); T0 = unauthorized third-party relay
 	// (observed, NOT for distribution); T2 = authorized shadow; T3 = owned.
 	TrustTier string `gorm:"size:8;not null;default:'public';index"`
+	// LastProbeAt is the timestamp of this node's most recent direct probe
+	// ATTEMPT (initial or deep). Rotation fairness keys on it: a node that
+	// keeps submitting initial-only results has been probed, and must not
+	// keep reading as never-measured (audit 2-4). Freshness semantics stay
+	// with LastDirectCheckAt.
+	LastProbeAt *time.Time
 	// LastDirectCheckAt is the timestamp of this node's own most recent DIRECT
 	// measurement. Inferred or borrowed data must never advance it: freshness has
 	// to describe what was actually observed on this node.

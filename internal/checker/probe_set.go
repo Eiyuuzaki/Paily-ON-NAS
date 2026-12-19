@@ -21,7 +21,7 @@ const probeSetQuery = `
 		    -- leaving every non-CF node on its own server key, unchanged.
 		    -- Decoded via jsonb->>'name', never a substring test on raw: the entry
 		    -- swap re-serialises the JSON with spaces (see egressIdentity).
-		    SELECT id, server, region, last_direct_check_at, score,
+		    SELECT id, server, region, last_probe_at, last_direct_check_at, score,
 		           CASE
 		               -- Judge by "has a real SNI and the dial target is an IP", never by
 		               -- the node's name prefix: one Worker is published under several
@@ -42,16 +42,28 @@ const probeSetQuery = `
 		    FROM nodes
 		    WHERE archived_at IS NULL AND alive = true
 		), ranked AS (
-		    SELECT id, egress_key,
+		    SELECT id, egress_key, last_probe_at, last_direct_check_at,
 		           row_number() OVER (PARTITION BY egress_key
-		               ORDER BY last_direct_check_at NULLS FIRST,
+		               ORDER BY coalesce(last_probe_at, last_direct_check_at) NULLS FIRST,
 		                        hashtext(id::text || floor(extract(epoch from now()) / 7200)::text)) AS rn,
 		           count(*) OVER (PARTITION BY egress_key) AS total
 		    FROM eg
 		), reps AS (
 		    SELECT id FROM ranked WHERE total <= ? OR rn <= ?
 		    UNION
-		    SELECT id FROM ranked WHERE rn <= ? * 5
+		    -- Exploration is a GLOBAL budget, not a per-group multiplier: the
+		    -- old branch (rn <= slots*5) silently turned the default 6 slots
+		    -- into "first 30 of every group", overriding the representative
+		    -- cap (audit 2-5). Candidates are the nodes the representative
+		    -- branch did not take, stalest first, capped in total.
+		    SELECT id FROM (
+		        SELECT id
+		        FROM ranked
+		        WHERE rn > ? AND total > ?
+		        ORDER BY coalesce(last_probe_at, last_direct_check_at) NULLS FIRST,
+		                 hashtext(id::text || floor(extract(epoch from now()) / 7200)::text)
+		        LIMIT ?
+		    ) explored
 		    UNION
 		    SELECT id FROM (
 		        SELECT id,

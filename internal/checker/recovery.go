@@ -146,6 +146,17 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 			return fmt.Errorf("breaker: %w", err)
 		}
 	}
+	if len(ids) > 0 {
+		// Advance the probe-attempt clock for every node this round actually
+		// probed, deep or not: rotation fairness must not keep reading an
+		// initial-only node as never-measured (audit 2-4).
+		if err := db.Exec(`UPDATE nodes n SET last_probe_at = d.last
+		 FROM (SELECT node_id, max(checked_at) AS last FROM node_initial_checks
+		 WHERE check_run_id = ? GROUP BY node_id) d
+		 WHERE n.id = d.node_id AND (n.last_probe_at IS NULL OR n.last_probe_at < d.last)`, run.ID).Error; err != nil {
+			return err
+		}
+	}
 	if len(deep) > 0 {
 		if err := db.Exec(`UPDATE nodes n SET last_direct_check_at = d.last
 		 FROM (SELECT node_id, max(checked_at) AS last FROM node_deep_checks

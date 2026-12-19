@@ -358,7 +358,7 @@ func (h *Handler) GetNodes(c *gin.Context) {
 	// sat at 0.734, and forcing the whole 0.35+ band would add 229 nodes to
 	// every round. 0 disables the rule and restores pure sampling.
 	unverifiedMinScorePct := cfg.Int("check_unverified_min_score_pct", 70)
-	if err := h.db.WithContext(ctx).Raw(probeSetQuery, repMinGroup, repPerServer, exploreSlots, unverifiedMinScorePct > 0, unverifiedMinScorePct, proofRounds, proofHours).Scan(&nodes).Error; err != nil {
+	if err := h.db.WithContext(ctx).Raw(probeSetQuery, repMinGroup, repPerServer, repPerServer, repMinGroup, exploreSlots, unverifiedMinScorePct > 0, unverifiedMinScorePct, proofRounds, proofHours).Scan(&nodes).Error; err != nil {
 		checkDBError(c, "failed to query nodes", err)
 		return
 	}
@@ -489,7 +489,18 @@ func (h *Handler) PostResults(c *gin.Context) {
 	const maxBodyBytes = 8 << 20
 	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, maxBodyBytes))
 	if err != nil {
-		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body exceeds 8 MiB"})
+		// Only a genuine size overflow is a 413; a truncated upload or a
+		// vanished client is not a permanent size verdict (audit 2-10).
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body exceeds 8 MiB"})
+			return
+		}
+		if c.Request.Context().Err() != nil {
+			return
+		}
+		log.Warn().Err(err).Msg("checker: failed to read results body")
+		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to read request body"})
 		return
 	}
 	req, err := decodeResults(body)
