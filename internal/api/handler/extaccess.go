@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
@@ -28,12 +29,16 @@ const extAccessHostKey = "extaccess_public_host"
 // fallback: if the configs table has no row yet it is seeded from yaml, after
 // which the panel owns the value. Reads are cached for 10s so the hot
 // subscription path does not hit the database on every request.
+type tokenSnapshot struct {
+	value string
+	until time.Time
+}
+
 type SubscribeTokenManager struct {
-	db       *gorm.DB
-	yamlVal  string
-	mu       sync.RWMutex
-	cache    string
-	cachedAt time.Time
+	db      *gorm.DB
+	yamlVal string
+	mu      sync.Mutex
+	snap    atomic.Pointer[tokenSnapshot]
 }
 
 func NewSubscribeTokenManager(db *gorm.DB, yamlVal string) *SubscribeTokenManager {
@@ -44,17 +49,13 @@ func NewSubscribeTokenManager(db *gorm.DB, yamlVal string) *SubscribeTokenManage
 // configuration store. Serialize cache misses with rotation, so an older read
 // cannot publish its result after Set has returned.
 func (m *SubscribeTokenManager) Get() (string, error) {
-	m.mu.RLock()
-	if time.Since(m.cachedAt) < 10*time.Second {
-		v := m.cache
-		m.mu.RUnlock()
-		return v, nil
+	if s := m.snap.Load(); s != nil && time.Now().Before(s.until) {
+		return s.value, nil
 	}
-	m.mu.RUnlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if time.Since(m.cachedAt) < 10*time.Second {
-		return m.cache, nil
+	if s := m.snap.Load(); s != nil && time.Now().Before(s.until) {
+		return s.value, nil
 	}
 	var stored string
 	read := func() *gorm.DB {
@@ -82,7 +83,7 @@ func (m *SubscribeTokenManager) Get() (string, error) {
 			}
 		}
 	}
-	m.cache, m.cachedAt = stored, time.Now()
+	m.snap.Store(&tokenSnapshot{value: stored, until: time.Now().Add(10 * time.Second)})
 	return stored, nil
 }
 
@@ -94,7 +95,7 @@ func (m *SubscribeTokenManager) Set(tok string) error {
 		subscribeTokenKey, tok).Error; err != nil {
 		return err
 	}
-	m.cache, m.cachedAt = tok, time.Now()
+	m.snap.Store(&tokenSnapshot{value: tok, until: time.Now().Add(10 * time.Second)})
 	return nil
 }
 
