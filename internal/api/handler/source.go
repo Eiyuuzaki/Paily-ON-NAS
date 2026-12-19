@@ -47,8 +47,15 @@ func (h *SourceHandler) Create(c *gin.Context) {
 		return
 	}
 
-	// 新建的源还没有节点，存活数直接给 0。
-	detail := sourceToDetail(src, ptr(0))
+	// 新建的源还没有节点，存活数直接给 0；已存在的源要回真实存活数，
+	// 不能永远报 0（P1-G）。
+	alive := 0
+	if existed {
+		if counts, err := h.svc.AliveNodeCounts(c.Request.Context(), []openapi_types.UUID{src.ID}); err == nil {
+			alive = counts[src.ID]
+		}
+	}
+	detail := sourceToDetail(src, ptr(alive))
 	if existed {
 		c.JSON(http.StatusOK, detail)
 	} else {
