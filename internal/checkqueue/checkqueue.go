@@ -48,6 +48,11 @@ func ImportPending(db *gorm.DB) error {
 			}
 			rows = append(rows, model.UrgentCheck{NodeID: id, CreatedAt: old.UpdatedAt})
 		}
+		if len(rows) > MaxQueue {
+			// The legacy queue predates the cap; keep the oldest entries only
+			// (MaxQueue is the queue's capacity everywhere else) (P1-E).
+			rows = rows[:MaxQueue]
+		}
 		if len(rows) > 0 {
 			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(rows, 500).Error; err != nil {
 				return err
@@ -156,7 +161,7 @@ func Claim(db *gorm.DB, tag string, run uuid.UUID, duration time.Duration) ([]mo
 			return err
 		}
 		var held []uuid.UUID
-		if err := tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ? AND lease_until > CURRENT_TIMESTAMP", run, tag).Pluck("node_id", &held).Error; err != nil {
+		if err := tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ? AND lease_until > CURRENT_TIMESTAMP AND version = claimed_version", run, tag).Pluck("node_id", &held).Error; err != nil {
 			return err
 		}
 		if len(held) > 0 {

@@ -735,41 +735,44 @@ func reservedHosts(ctx context.Context, hosts []string) map[string]string {
 		host  string
 		class string
 	}
-	sem := make(chan struct{}, 32)
+	// Fixed worker pool: one goroutine per host behind a semaphore was still
+	// O(hosts) goroutines when a feed carries thousands of hostnames (P1-E).
+	const workerCount = 32
+	jobs := make(chan string)
 	results := make(chan verdict, len(hosts))
 	var wg sync.WaitGroup
-	for _, h := range hosts {
+	for i := 0; i < workerCount; i++ {
 		wg.Add(1)
-		go func(host string) {
+		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			rctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-			defer cancel()
-			addrs, err := net.DefaultResolver.LookupHost(rctx, host)
-			if err != nil || len(addrs) == 0 {
-				// Fail closed: an unresolvable name is skipped rather than
-				// probed blind, but its class tells the prune pass to keep the
-				// existing mapping for a retry.
-				results <- verdict{host: host, class: "failed"}
-				return
-			}
-			for _, a := range addrs {
-				if IsUnroutableServer(a) {
-					results <- verdict{host: host, class: "reserved"}
-					return
+			for host := range jobs {
+				rctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+				addrs, err := net.DefaultResolver.LookupHost(rctx, host)
+				cancel()
+				if err != nil || len(addrs) == 0 {
+					// Fail closed: an unresolvable name is skipped rather than
+					// probed blind, but its class tells the prune pass to keep the
+					// existing mapping for a retry.
+					results <- verdict{host: host, class: "failed"}
+					continue
+				}
+				for _, a := range addrs {
+					if IsUnroutableServer(a) {
+						results <- verdict{host: host, class: "reserved"}
+						break
+					}
 				}
 			}
-		}(h)
+		}()
 	}
-	go func() {
-		wg.Wait()
-		close(results)
-	}()
+	for _, h := range hosts {
+		jobs <- h
+	}
+	close(jobs)
+	wg.Wait()
+	close(results)
 	for v := range results {
-		if v.class != "" {
-			out[v.host] = v.class
-		}
+		out[v.host] = v.class
 	}
 	return out
 }
