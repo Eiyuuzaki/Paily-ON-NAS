@@ -424,10 +424,10 @@ func (s *Service) RecomputeUnmeasuredCappedScores(ctx context.Context) (int, err
 		CheckerTag string    `gorm:"column:checker_tag"`
 	}
 	var rows []row
-	// No per-node NOT EXISTS speed filter: the cap binds per tag, and a node
-	// whose other tag has a reading still needs its unmeasured tag repaired
-	// (audit 4-5). Recomputing an evidence-bearing tag is idempotent.
-	err = s.db.WithContext(ctx).Raw("SELECT DISTINCT d.node_id, d.checker_tag FROM node_deep_checks d JOIN nodes n ON n.id = d.node_id WHERE n.archived_at IS NULL AND n.alive AND n.score > ? AND d.source = 'direct'", cap).Scan(&rows).Error
+	// Select by per-tag score: a node average can hide a violating tag
+	// (audit B2-M3). Row presence marks direct evidence; recomputing an
+	// evidence-bearing tag is idempotent, so no speed filter is needed.
+	err = s.db.WithContext(ctx).Raw("SELECT s.node_id, s.checker_tag FROM node_tag_scores s JOIN nodes n ON n.id = s.node_id WHERE n.archived_at IS NULL AND n.alive AND s.score > ?", cap).Scan(&rows).Error
 	if err != nil {
 		return 0, err
 	}
@@ -905,8 +905,9 @@ func speedEvidenceFresh(evidenceAt, newestAt time.Time, maxAge time.Duration) bo
 // be searched inside that window, so twenty latency-only cycles silently
 // turned a measured-unusable node back into an "unmeasured" one. Evidence
 // older than maxAge relative to the newest record expires to the
-// unmeasured path (0). The history cutoff and its fallback mirror
-// loadDirectRecords so scoring and explanation select the same evidence.
+// unmeasured path (0). Like loadDirectRecords, all-history fallback requires
+// no post-cutoff direct records, not merely no post-cutoff speed reading,
+// so old measurement methods remain isolated (audit B2-M4).
 func (s *Service) loadSpeedEvidence(ctx context.Context, nodeID uuid.UUID, checkerTag string, since, newestRecordAt time.Time, maxAge time.Duration) (int, error) {
 	var records []model.NodeDeepCheck
 	load := func(cutoff time.Time) error {
@@ -922,8 +923,16 @@ func (s *Service) loadSpeedEvidence(ctx context.Context, nodeID uuid.UUID, check
 		return 0, err
 	}
 	if len(records) == 0 && !since.IsZero() {
-		if err := load(time.Time{}); err != nil {
+		var directCount int64
+		if err := s.db.WithContext(ctx).Model(&model.NodeDeepCheck{}).
+			Where("node_id = ? AND checker_tag = ? AND source = ? AND checked_at >= ?", nodeID, checkerTag, "direct", since).
+			Count(&directCount).Error; err != nil {
 			return 0, err
+		}
+		if directCount == 0 {
+			if err := load(time.Time{}); err != nil {
+				return 0, err
+			}
 		}
 	}
 	if len(records) == 0 || !speedEvidenceFresh(records[0].CheckedAt, newestRecordAt, maxAge) {

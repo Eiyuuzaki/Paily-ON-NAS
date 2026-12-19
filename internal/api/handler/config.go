@@ -171,6 +171,7 @@ func validateScoringValues(incoming map[string]string) error {
 func validateScoringConfig(previous, incoming map[string]string) error {
 	for _, group := range [][]string{
 		{"score_speed_mult_min", "score_speed_mult_max"},
+		{"score_speed_unusable_kbps", "score_speed_neutral_kbps", "score_speed_gate_kbps", "score_speed_anchor_kbps"},
 		{"grade_s_min", "grade_a_min", "grade_b_min", "grade_c_min"},
 		{"score_weight_latency", "score_weight_stability"},
 		{"score_unmeasured_max", "grade_s_min"},
@@ -216,6 +217,19 @@ func validateScoringCrossFields(values map[string]string) error {
 	num := func(k string) float64 { n, _ := strconv.ParseFloat(strings.TrimSpace(values[k]), 64); return n }
 	if _, ok := values["score_unmeasured_max"]; ok {
 		return validateUnmeasuredScoreCap(values["score_unmeasured_max"], values["grade_s_min"])
+	}
+	if _, ok := values["score_speed_unusable_kbps"]; ok {
+		// Unmeasured scores use neutral speed; ordered thresholds avoid zeroing
+		// them or making the gate/multiplier ceiling unreachable (audit B-M4).
+		if num("score_speed_unusable_kbps") > num("score_speed_neutral_kbps") {
+			return fmt.Errorf("score_speed_unusable_kbps must be <= score_speed_neutral_kbps")
+		}
+		if gate := num("score_speed_gate_kbps"); gate > 0 && gate <= num("score_speed_unusable_kbps") {
+			return fmt.Errorf("score_speed_gate_kbps must be 0 or > score_speed_unusable_kbps")
+		}
+		if num("score_speed_anchor_kbps") <= num("score_speed_neutral_kbps") {
+			return fmt.Errorf("score_speed_anchor_kbps must be > score_speed_neutral_kbps")
+		}
 	}
 	if _, ok := values["score_speed_mult_min"]; ok && num("score_speed_mult_min") > num("score_speed_mult_max") {
 		return fmt.Errorf("score_speed_mult_min must be <= score_speed_mult_max")
