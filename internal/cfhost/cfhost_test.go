@@ -35,7 +35,7 @@ func TestIsWorkerEntry(t *testing.T) {
 	}{
 		{"104.19.0.1", "relay.example.com", true, true},
 		{"104.19.0.1", "RELAY.example.com", true, true},
-		{"104.19.0.1", "abc.workers.dev", true, true},
+		{"104.19.0.1", "dcf1.example.workers.dev", true, true},
 		{"104.19.0.1", "relay.example.com", false, false},
 		{"relay.example.com", "relay.example.com", true, false}, // server must be an IP
 		{"104.19.0.1", "", true, false},
@@ -62,7 +62,7 @@ func TestHostMatchesNormalisationAndSuffix(t *testing.T) {
 		{"relay.example.com", "relay.example.com", true},
 		{"RELAY.example.com.", "relay.example.com", true},
 		{"dcf1.example.workers.dev", "example.workers.dev", true},
-		{"notexample.workers.dev", "example.workers.dev", false},
+		{"dcf1-example.pages.dev", "example.workers.dev", false},
 		{"example.workers.dev.evil.com", "example.workers.dev", false},
 		{"", "example.workers.dev", false},
 		{"relay.example.com", "", false},
