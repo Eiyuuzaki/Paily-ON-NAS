@@ -534,14 +534,20 @@ GROUP BY cf_account_id`).Scan(&counts).Error; err != nil {
 		infos = append(infos, info)
 	}
 
-	// 2. today (UTC) probe burn on CF nodes
+	// Astra-18 / D-18: count initial and deep checks in the enabled-account
+	// pool, matching quota_total. Rows approximate probe requests; analytics
+	// total_today remains the ground truth where available.
 	var probes int64
 	if err := h.db.WithContext(c).Raw(
-		"SELECT count(*) FROM node_initial_checks ic JOIN nodes n ON n.id = ic.node_id " +
-			"WHERE ic.checked_at > (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') " +
-			// Ownership is a derived fact, not a name fragment: match the account a
-			// node belongs to instead of a deployment-specific host literal.
-			"AND n.cf_account_id IS NOT NULL").Scan(&probes).Error; err != nil {
+		"SELECT count(*) FROM (" +
+			"SELECT node_id, checked_at FROM node_initial_checks UNION ALL " +
+			// Deep rows inferred from a sibling never touched a Worker; only
+			// direct measurements burn quota.
+			"SELECT node_id, checked_at FROM node_deep_checks WHERE source = 'direct'" +
+			") probe_checks JOIN nodes n ON n.id = probe_checks.node_id " +
+			"JOIN cf_accounts a ON a.id = n.cf_account_id " +
+			"WHERE a.enabled = true " +
+			"AND probe_checks.checked_at > (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')").Scan(&probes).Error; err != nil {
 		// A failed count would otherwise be reported as a quiet day: zero probes.
 		log.Warn().Err(err).Msg("cf summary: probe count failed")
 		response.InternalError(c, "failed to count probes")
@@ -579,7 +585,7 @@ GROUP BY cf_account_id`).Scan(&counts).Error; err != nil {
 		return
 	}
 	// Disabled accounts serve nothing, so they must not inflate the pool's
-	// quota: the probes_today counter below is pool-wide.
+	// quota: probes_today counts checks in the same enabled-account pool.
 	enabledAccounts := 0
 	for _, a := range accounts {
 		if a.Enabled {
@@ -592,9 +598,8 @@ GROUP BY cf_account_id`).Scan(&counts).Error; err != nil {
 		"cf_total":     cfTotal,
 		"probes_today": probes,
 		"quota_daily":  100000,
-		// probes_today is counted across the whole CF pool, so its denominator
-		// has to be the pool's quota. Reporting one account's 100k made a
-		// two-account panel show double the real share.
+		// Astra-18: initial and deep checks share the enabled-account pool's
+		// quota; a single-account denominator would overstate their share.
 		"quota_total":       100000 * enabledAccounts,
 		"quota_reset_hours": math.Round(hoursLeft*10) / 10,
 		"ech_enabled":       echEnabledValue(ech),

@@ -57,12 +57,18 @@ const healthText = (h: string) =>
   ({ ok: "正常", degraded: "入口偏少", down: "宕机", exhausted: "配额耗尽", unknown: "未知" }[h] || h)
 const roleText = (r: string) => ({ main: "主力", backup: "备用", asset: "资产" }[r] || r)
 
+let accountsSeq = 0
+
 async function loadAccounts() {
+  const seq = ++accountsSeq
   loading.value = true
   try {
     const res = await getCFAccounts()
+    if (seq !== accountsSeq) return
     accounts.value = res.data.data
-  } finally { loading.value = false }
+  } finally {
+    if (seq === accountsSeq) loading.value = false
+  }
 }
 
 // 账号的完整字段（uuid / worker_name / subdomain / note）只在 /cf/accounts 里，
@@ -129,11 +135,16 @@ async function check(a: CFAccount) {
 // ── summary ──────────────────────────────────────────────────────────
 const summary = ref<CFSummary | null>(null)
 
+let summarySeq = 0
+
 async function loadSummary() {
+  const seq = ++summarySeq
   try {
     const res = await getCFSummary()
+    if (seq !== summarySeq) return
     summary.value = res.data
   } catch (e) {
+    if (seq !== summarySeq) return
     // The previous numbers stay on screen; say that they are no longer fresh.
     console.warn('[CFPanel] summary failed', e)
   }
@@ -148,15 +159,21 @@ const mergedAccounts = computed(() => {
 
 // 每号配额取自接口，而不是写死 100k。两个数字目前相同，所以写死时看不出问题；
 // 一旦后端调配额，比例与轴标会一起错，而且不会有任何报错。
-const quotaDaily = computed(() => summary.value?.quota_daily ?? 100000)
-// probes_today 是全池统计（所有 CF 节点今天的初筛次数），分母必须是全池额度：
-// 账号数 × 单号额度。用单号额度当分母时，两个号的面板会显示成两倍的占比。
-// 老后端没有 quota_total 时退回单号额度，至少不会除零。
-const quotaTotal = computed(() => {
-  const total = summary.value?.quota_total ?? 0
-  return total > 0 ? total : quotaDaily.value
+const quotaDaily = computed(() => {
+  const daily = summary.value?.quota_daily
+  return typeof daily === 'number' ? daily : 100000
 })
-const quotaTotalK = computed(() => quotaTotal.value / 1000)
+const enabledAccounts = computed(() => accounts.value.filter((a) => a.enabled))
+// Astra-18 / D-18：初筛和复筛都计入启用账号池。服务端明确返回的 0 不能回退；
+// 只有老后端缺少 quota_total 时，才按启用账号数推算同口径的额度。
+const quotaTotal = computed(() => {
+  const total = summary.value?.quota_total
+  return typeof total === 'number' ? total : enabledAccounts.value.length * quotaDaily.value
+})
+// 零额度态只在汇总已加载时成立：加载途中 accounts 为空会算出 0，
+// 那不是「无启用账号」，闪一下无可用额度只会误导。
+const zeroQuota = computed(() => summary.value !== null && quotaTotal.value === 0)
+const quotaTotalK = computed(() => quotaTotal.value === 0 ? 0 : quotaTotal.value / 1000)
 
 // 全池真实用量 = Σ 每号 analytics 用量（只计启用且读到的号）。
 //
@@ -179,9 +196,11 @@ const poolUsage = computed(() => {
   return { sum, known, enabled, partial: known < enabled }
 })
 const haveUsage = computed(() => poolUsage.value.known > 0)
-const poolUsagePct = computed(() => Math.min(100, (poolUsage.value.sum / quotaTotal.value) * 100))
+const poolUsagePct = computed(() =>
+  quotaTotal.value === 0 ? 0 : Math.min(100, (poolUsage.value.sum / quotaTotal.value) * 100),
+)
 const probeSharePct = computed(() =>
-  Math.min(100, ((summary.value?.probes_today ?? 0) / quotaTotal.value) * 100),
+  quotaTotal.value === 0 ? 0 : Math.min(100, ((summary.value?.probes_today ?? 0) / quotaTotal.value) * 100),
 )
 // 探针段永远不超过用量段：analytics 有延迟（或某个号没读到）时会短暂出现
 // 探针多于已统计用量，夹住即可，不额外解释。
@@ -244,14 +263,34 @@ async function openQr() {
 // ── 每号用量 ──
 const usageMap = ref<Record<string, number>>({})
 
+let usagesSeq = 0
+
 async function loadUsages() {
+  const seq = ++usagesSeq
+  const listSeq = accountsSeq
+  const accountSnapshot = accounts.value
+  const ids = enabledAccounts.value.map((a) => a.id)
+  // A newer refresh or account list must not receive usage from an older list.
+  const isCurrent = () =>
+    seq === usagesSeq && listSeq === accountsSeq && accounts.value === accountSnapshot &&
+    ids.length === enabledAccounts.value.length &&
+    ids.every((id, i) => id === enabledAccounts.value[i]?.id)
+
+  // 停用账号不拉用量，但用量列要落到「—」而不是永远停在加载中的「…」。
   for (const a of accounts.value) {
+    if (!a.enabled) usageMap.value[a.id] = -1
+  }
+  for (const id of ids) {
+    if (!isCurrent()) return
     try {
-      const res = await getAccountUsage(a.id)
-      usageMap.value[a.id] = (res.data as any)?.total_today ?? 0
+      const res = await getAccountUsage(id)
+      if (!isCurrent()) return
+      const value = (res.data as { total_today?: unknown } | null | undefined)?.total_today
+      usageMap.value[id] = typeof value === 'number' && Number.isFinite(value) ? value : -1
     } catch (e) {
-      usageMap.value[a.id] = -1
-      console.warn('[CFPanel] usage failed', a.id, e)
+      if (!isCurrent()) return
+      usageMap.value[id] = -1
+      console.warn('[CFPanel] usage failed', id, e)
     }
   }
 }
@@ -286,6 +325,7 @@ async function saveToken() {
   }
 }
 const remainingQuota = computed(() => {
+  if (zeroQuota.value) return 0
   if (!summary.value) return null
   // 有 analytics 就用真实用量算剩余；没有时退回探针数，并已在条上标明口径。
   const used = haveUsage.value ? poolUsage.value.sum : (summary.value.probes_today ?? 0)
@@ -420,7 +460,10 @@ onMounted(bootstrap)
           <span class="text-subtitle-2 font-weight-medium">配额</span>
           <v-spacer />
           <span class="text-body-2 text-medium-emphasis">
-            <template v-if="haveUsage">
+            <template v-if="zeroQuota">
+              <b>全池</b> 0（无可用额度）
+            </template>
+            <template v-else-if="haveUsage">
               <b>全池</b> {{ poolUsage.sum.toLocaleString() }}{{ poolUsage.partial ? '+' : '' }} / {{ quotaTotalK }}k（{{ poolUsagePct.toFixed(1) }}%）
               · 其中探针 {{ summary?.probes_today?.toLocaleString() ?? 0 }}（斜纹段 {{ probeSharePct.toFixed(1) }}%）
             </template>
@@ -435,7 +478,7 @@ onMounted(bootstrap)
         <div
           class="quota-track"
           role="img"
-          :aria-label="`全池额度 ${quotaTotalK}k，已用 ${barUsagePct.toFixed(1)}%，其中探针 ${probeSharePct.toFixed(1)}%`"
+          :aria-label="zeroQuota ? '全池无可用额度' : `全池额度 ${quotaTotalK}k，已用 ${barUsagePct.toFixed(1)}%，其中探针 ${probeSharePct.toFixed(1)}%`"
         >
           <div class="quota-seg quota-seg--usage" :class="`tone-${barTone}`" :style="{ width: barUsagePct + '%' }" />
           <div v-if="barProbePct > 0" class="quota-seg quota-seg--probe" :style="{ width: barProbePct + '%' }" />

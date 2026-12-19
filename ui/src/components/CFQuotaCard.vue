@@ -1,14 +1,16 @@
 <script setup lang="ts">
 import { ref, onMounted, computed } from 'vue'
-import { getCFSummary, getCFAccounts, getAccountUsage } from '../api/cf'
+import { getCFSummary, getCFAccounts, getAccountUsage, type CFAccount } from '../api/cf'
 
-const accounts = ref<{ id: string; name: string }[]>([])
+const accounts = ref<CFAccount[]>([])
 const usageMap = ref<Record<string, number>>({})
 const alive = ref<number | null>(null)
 const total = ref<number | null>(null)
 const loaded = ref(false)
 const loadFailed = ref(false)
 // 每号每日配额，来自接口的 quota_daily；100000 只是它当前的默认值。
+const serverQuota = ref<number | undefined>(undefined)
+const enabledAccounts = computed(() => accounts.value.filter((a) => a.enabled))
 const quotaPerAccount = ref(100000)
 
 // 段/圆点配色映射到左卡同款类（airport=primary / free=tertiary）
@@ -18,7 +20,7 @@ const DOTS = ['dot-airport', 'dot-free']
 const rows = computed(() => {
   const out: { name: string; used: number; pct: number; pctOfAccount: number; segClass: string; dotClass: string; unknown: boolean }[] = []
   let i = 0
-  for (const a of accounts.value) {
+  for (const a of enabledAccounts.value) {
     const u = usageMap.value[a.id]
     const unknown = u === undefined || u < 0
     const used = unknown ? 0 : u
@@ -26,22 +28,22 @@ const rows = computed(() => {
       name: a.name,
       used,
       pct: 0,
-      pctOfAccount: Math.min(100, Math.round((used / quotaPerAccount.value) * 1000) / 10),
+      pctOfAccount: quotaPerAccount.value === 0 ? 0 : Math.min(100, Math.round((used / quotaPerAccount.value) * 1000) / 10),
       segClass: SEGS[i % SEGS.length],
       dotClass: DOTS[i % DOTS.length],
       unknown,
     })
     i++
   }
-  const tq = out.length * quotaPerAccount.value
-  for (const r of out) r.pct = Math.min(100, Math.round(r.used / tq * 1000) / 10)
+  for (const r of out) r.pct = totalQuota.value === 0 ? 0 : Math.min(100, Math.round(r.used / totalQuota.value * 1000) / 10)
   return out.sort((x, y) => y.used - x.used)
 })
 
-// 总配额 = 每号配额 × 号数；条的总宽代表总配额池，每段宽 = 该号已用/总配额。
-// 每号配额读接口的 quota_daily，不再写死 100k：那个数字恰好等于当前值，
-// 所以写死时肉眼看不出问题，一旦后端调配额，比例、轴标、剩余量会同时错且无任何报错。
-const totalQuota = computed(() => accounts.value.length * quotaPerAccount.value)
+// Astra-18：服务端的 0 表示无可用额度，不能当作字段缺失；老后端才按启用账号推算。
+// 条宽和用量都只覆盖启用账号，避免禁用账号把配额池虚增。
+const totalQuota = computed(() =>
+  typeof serverQuota.value === 'number' ? serverQuota.value : enabledAccounts.value.length * quotaPerAccount.value,
+)
 
 const resetText = computed(() => {
   const now = new Date()
@@ -54,16 +56,18 @@ async function fetchData() {
   const [sum, acc] = await Promise.all([getCFSummary(), getCFAccounts()])
   alive.value = sum.data.cf_alive ?? 0
   total.value = sum.data.cf_total ?? 0
-  quotaPerAccount.value = sum.data.quota_daily ?? 100000
+  quotaPerAccount.value = typeof sum.data.quota_daily === 'number' ? sum.data.quota_daily : 100000
+  serverQuota.value = typeof sum.data.quota_total === 'number' ? sum.data.quota_total : undefined
   accounts.value = acc.data.data
   loaded.value = true
-  for (const a of accounts.value) {
+  for (const a of enabledAccounts.value) {
     let u: Awaited<ReturnType<typeof getAccountUsage>> | null = null
     for (let k = 0; k < 2; k++) {
       try { u = await getAccountUsage(a.id); break }
       catch (e) { console.warn('[CFQuotaCard] usage', a.name, 'attempt', k, e instanceof Error ? e.message : e) }
     }
-    usageMap.value[a.id] = u ? ((u.data as Record<string, unknown>).total_today as number ?? -1) : -1
+    const value = (u?.data as { total_today?: unknown } | null | undefined)?.total_today
+    usageMap.value[a.id] = typeof value === 'number' && Number.isFinite(value) ? value : -1
   }
 }
 
@@ -93,12 +97,15 @@ onMounted(async () => {
         <div v-for="r in rows" :key="r.name" class="split-seg" :class="r.segClass"
              :style="{ width: r.pct + '%' }" />
       </div>
-      <!-- 配额轴标：0 → 单号完整配额 -->
+      <!-- 配额轴标：0 → 启用账号的总配额 -->
       <div class="bar-axis md3-label-small">
         <span>0</span>
         <span>{{ totalQuota.toLocaleString() }}</span>
       </div>
-      <div class="split-legend" v-if="rows.length">
+      <div v-if="loaded && totalQuota === 0" class="md3-body-small" style="color: rgb(var(--v-theme-on-surface-variant))">
+        无可用额度（无启用账号）
+      </div>
+      <div class="split-legend" v-else-if="rows.length">
         <div class="legend-item" v-for="r in rows" :key="r.name">
           <span class="dot" :class="r.dotClass" />
           <div>
