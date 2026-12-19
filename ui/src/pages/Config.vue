@@ -231,7 +231,17 @@ async function saveConfig() {
     const response = await updateConfig(payload, configEtag.value)
     configEtag.value = response.headers.etag ?? configEtag.value
     refreshMachineKeys(response.headers['x-paily-machine-keys'])
+    // Edits made while the request was in flight are newer than the
+    // submitted snapshot: keep them instead of letting the refill
+    // overwrite them (friend item 19 tail).
+    const inFlightEdits: ConfigMap = {}
+    for (const [key, sent] of Object.entries(payload)) {
+      const current = String(localConfig[key] ?? '')
+      if (current !== sent) inFlightEdits[key] = current
+    }
     replaceConfig(response.data)
+    const retained = Object.keys(inFlightEdits).filter((key) => isEditableKey(key))
+    for (const key of retained) localConfig[key] = inFlightEdits[key]
     const ignored = headerKeys(response.headers['x-paily-ignored-keys'])
     const unrecognized = headerKeys(response.headers['x-paily-unrecognized-keys'])
     const warnings: string[] = []
@@ -239,6 +249,8 @@ async function saveConfig() {
     if (unrecognized.length) warnings.push(`未识别键：${unrecognized.join('、')}`)
     if (warnings.length) {
       notify(`以下键未保存（其余配置已保存）：${warnings.join('；')}`, 'warning')
+    } else if (retained.length) {
+      notify('已提交的配置已保存，仍有新的未保存修改')
     } else {
       notify('配置已保存')
     }

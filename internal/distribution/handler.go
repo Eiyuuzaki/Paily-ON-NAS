@@ -470,6 +470,13 @@ func (h *Handler) Distribute(
 	// Naming inputs are loaded once per generation: Render used to run five
 	// config queries per node (thousands of round trips on a big subscription).
 	nameCfg := naming.LoadNameConfig(c.Request.Context(), h.db)
+	// Served-set accounting follows actual emission, not Push: synchronous
+	// generators accept or reject at Push (EntryCount delta), while the
+	// deferred link encoders (links/base64) only reveal failures at
+	// Generate, so their pushed names are mapped back after generation.
+	counter, _ := gen.(interface{ EntryCount() int })
+	_, deferredEncoding := gen.(interface{ EmittedNames() []string })
+	emittedCandidates := make(map[string]uuid.UUID, len(selected))
 	rendered := 0
 	renderedIDs := make(map[uuid.UUID]struct{}, len(selected))
 	takenNames := make(map[string]struct{}, len(selected)+len(entryNames))
@@ -508,6 +515,10 @@ func (h *Handler) Distribute(
 		}
 		fallback, hasFallback := fallbackSpecForEntry(sn.Entry)
 		logicalFallback := regionMain && clashGen != nil && hasFallback
+		before := 0
+		if counter != nil {
+			before = counter.EntryCount()
+		}
 		if logicalFallback {
 			memberNames := clashGen.PushFallback(proxy, name, fallbackServers(sn.Entry, fallback))
 			for _, memberName := range memberNames {
@@ -520,7 +531,11 @@ func (h *Handler) Distribute(
 			gen.Push(proxy, name)
 		}
 		rendered++
-		recordRenderedEntry(renderedIDs, sn.Entry, err)
+		if deferredEncoding {
+			emittedCandidates[name] = sn.Entry.ID
+		} else {
+			recordRenderedEntry(renderedIDs, sn.Entry, counter == nil || counter.EntryCount() > before)
+		}
 		if logicalFallback {
 			continue
 		}
@@ -546,6 +561,9 @@ func (h *Handler) Distribute(
 				rg.PushWithRegion(variant, variantName, sn.Entry.Region)
 			} else {
 				gen.Push(variant, variantName)
+			}
+			if deferredEncoding {
+				emittedCandidates[variantName] = sn.Entry.ID
 			}
 		}
 	}
@@ -591,6 +609,9 @@ func (h *Handler) Distribute(
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "generate failed: " + err.Error()})
 		return
+	}
+	if emitter, ok := gen.(interface{ EmittedNames() []string }); ok {
+		recordEmittedNames(renderedIDs, emittedCandidates, emitter.EmittedNames())
 	}
 
 	contentType := contentTypeFor(string(formatName))

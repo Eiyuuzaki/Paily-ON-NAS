@@ -37,9 +37,10 @@ type linksEntry struct {
 // Links are generated lazily in Generate() so that FormatConfig preference
 // changes are free (no re-Push needed).
 type Generator struct {
-	entries []linksEntry
-	pushed  int
-	emitted int
+	entries      []linksEntry
+	pushed       int
+	emitted      int
+	emittedNames []string
 }
 
 var _ format.FormatGenerator = (*Generator)(nil)
@@ -79,6 +80,7 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 	}
 
 	out := make([]string, 0, len(g.entries))
+	g.emittedNames = g.emittedNames[:0]
 	for _, e := range g.entries {
 		link, ok := emitLink(e.raw, e.name, pref)
 		if !ok {
@@ -87,6 +89,7 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 			continue
 		}
 		out = append(out, link)
+		g.emittedNames = append(g.emittedNames, e.name)
 	}
 	g.emitted = len(out)
 	if g.pushed > 0 && g.emitted == 0 {
@@ -97,6 +100,13 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 
 // EntryCount counts successfully encoded links after Generate.
 func (g *Generator) EntryCount() int { return g.emitted }
+
+// EmittedNames returns the output names of entries that actually encoded
+// during the last Generate, so callers can account served entries by real
+// emission rather than by Push (friend item 09 tail).
+func (g *Generator) EmittedNames() []string {
+	return append([]string(nil), g.emittedNames...)
+}
 
 // emitLink dispatches to the per-protocol emit function.
 // Returns (link, true) on success or ("", false) when the protocol has no link format.

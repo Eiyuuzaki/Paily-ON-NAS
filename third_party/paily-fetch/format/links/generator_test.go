@@ -7,6 +7,33 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
 )
 
+func TestGeneratorEmittedNamesExcludesUnencoded(t *testing.T) {
+	good, err := node.New(map[string]any{
+		"name": "good", "type": "vless", "server": "example.com",
+		"port": 443, "uuid": "11111111-1111-4111-8111-111111111111",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad, err := node.New(map[string]any{
+		"name": "bad", "type": "ss", "server": "example.com",
+		"port": 443, "cipher": "aes-128-gcm",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var g Generator
+	g.Push(good, "node-good")
+	g.Push(bad, "node-bad")
+	if _, err := g.Generate(nil); err != nil {
+		t.Fatal(err)
+	}
+	got := g.EmittedNames()
+	if len(got) != 1 || got[0] != "node-good" {
+		t.Fatalf("EmittedNames() = %v, want [node-good]", got)
+	}
+}
+
 func TestGeneratorGenerate(t *testing.T) {
 	tests := []struct {
 		name        string

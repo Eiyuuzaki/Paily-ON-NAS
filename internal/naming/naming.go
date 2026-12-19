@@ -136,7 +136,15 @@ func nodeGrade(entry *cache.NodeCacheEntry, gradeS, gradeA, gradeB, gradeC float
 }
 
 // defaultTemplate is used when no node_name_template config entry exists.
-const defaultTemplate = `(unlock_flags != "" ? "[" + unlock_flags + "] " : "") + node.grade + (node.speed != "" ? " " + node.speed + (node.entry_kind == "relay" ? " R" : "") : "") + " · " + (node.entry_region == "" || node.entry_region == node.region ? node.region_flag + node.region : node.entry_region + "→" + node.region) + " " + node.seq + (node.sponsor != "" ? " [" + node.sponsor + "]" : "")`
+// The grade/speed block and its " · " separator are conditional so a node
+// with neither a grade nor a measured speed does not render a leading
+// separator (friend item 13 tail).
+const defaultTemplate = `(unlock_flags != "" ? "[" + unlock_flags + "] " : "") + (node.grade != "" ? node.grade + (node.speed != "" ? " " + node.speed + (node.entry_kind == "relay" ? " R" : "") : "") : node.speed + (node.speed != "" && node.entry_kind == "relay" ? " R" : "")) + (node.grade != "" || node.speed != "" ? " · " : "") + (node.entry_region == "" || node.entry_region == node.region ? node.region_flag + node.region : node.entry_region + "→" + node.region) + " " + node.seq + (node.sponsor != "" ? " [" + node.sponsor + "]" : "")`
+
+// legacyDefaultTemplate is the pre-fix default. Databases seeded before the
+// fix still hold it as their stored template, so Render normalizes its
+// orphan-separator output the same way.
+const legacyDefaultTemplate = `(unlock_flags != "" ? "[" + unlock_flags + "] " : "") + node.grade + (node.speed != "" ? " " + node.speed + (node.entry_kind == "relay" ? " R" : "") : "") + " · " + (node.entry_region == "" || node.entry_region == node.region ? node.region_flag + node.region : node.entry_region + "→" + node.region) + " " + node.seq + (node.sponsor != "" ? " [" + node.sponsor + "]" : "")`
 
 // cfNameRe extracts the region from a self-built CF node name like CF-HKG-245
 // (optional single-letter account segment, e.g. CF-C-SG-01).
@@ -545,6 +553,14 @@ func Render(ctx context.Context, entry *cache.NodeCacheEntry, seqNo int, unlockF
 			Str("seq", env.Node.Seq).Msg("naming: template failed; using fallback")
 		// Empty names can invalidate the client's whole subscription (D-03).
 		return fmt.Sprintf("%s %s", region, seqID(region, seqNo))
+	}
+	if cfg.Template == defaultTemplate || cfg.Template == legacyDefaultTemplate {
+		// The legacy default emits an orphan " · " when grade and speed are
+		// both empty; strip it so stored templates render cleanly too.
+		name = strings.TrimSpace(name)
+		name = strings.TrimPrefix(name, "· ")
+		name = strings.Replace(name, "]  · ", "] ", 1)
+		name = strings.TrimSpace(name)
 	}
 	return name
 }

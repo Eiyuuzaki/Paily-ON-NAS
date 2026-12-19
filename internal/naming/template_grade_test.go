@@ -2,6 +2,7 @@ package naming
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cache"
@@ -84,6 +85,38 @@ func TestRenderTemplateFallback(t *testing.T) {
 				t.Fatalf("Render() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestRenderDefaultTemplateEmptyGradeHasNoLeadingSeparator(t *testing.T) {
+	n, err := node.New(map[string]any{
+		"name": "sample", "type": "vless", "server": "sample.example",
+		"port": 443, "uuid": "00000000-0000-0000-0000-000000000001",
+		"tls": true,
+	})
+	if err != nil {
+		t.Fatalf("node.New: %v", err)
+	}
+	entry := &cache.NodeCacheEntry{
+		ProxyNode: n,
+		Region:    "HK",
+		Server:    "sample.example",
+		Protocol:  "vless",
+		Score:     0,
+		Alive:     true,
+	}
+	for _, tpl := range []string{defaultTemplate, legacyDefaultTemplate} {
+		cfg := &NameConfig{
+			GradeS: 0.85, GradeA: 0.78, GradeB: 0.60, GradeC: 0.35,
+			Template: tpl,
+		}
+		got := Render(context.Background(), entry, 1, "", "mark", "common", cfg)
+		if strings.HasPrefix(got, "·") || strings.HasPrefix(got, " ") || strings.Contains(got, " · ") {
+			t.Fatalf("Render(empty grade) = %q, want no orphan separator", got)
+		}
+		if !strings.HasSuffix(got, "HK 01") {
+			t.Fatalf("Render(empty grade) = %q, want HK 01 suffix", got)
+		}
 	}
 }
 

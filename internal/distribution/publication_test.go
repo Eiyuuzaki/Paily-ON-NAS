@@ -33,17 +33,43 @@ func TestRenderedSelectionExcludesSkippedEntries(t *testing.T) {
 	unrenderable.ProxyNode = nil
 
 	rendered := make(map[uuid.UUID]struct{})
-	recordRenderedEntry(rendered, nil, nil)
-	recordRenderedEntry(rendered, &unrenderable, nil)
-	recordRenderedEntry(rendered, &echFailed, errors.New("ECH render failed"))
-	recordRenderedEntry(rendered, good, nil)
-	recordRenderedEntry(rendered, good, nil)
+	recordRenderedEntry(rendered, nil, true)
+	recordRenderedEntry(rendered, &unrenderable, true)
+	recordRenderedEntry(rendered, &echFailed, false)
+	recordRenderedEntry(rendered, good, true)
+	recordRenderedEntry(rendered, good, true)
 
 	if len(rendered) != 1 {
 		t.Fatalf("collected %d IDs, want one successfully pushed entry", len(rendered))
 	}
 	if _, exists := rendered[good.ID]; !exists {
 		t.Fatal("successfully pushed entry missing from rendered set")
+	}
+}
+
+func TestRecordEmittedNamesCountsOnlyEncodedEntries(t *testing.T) {
+	encoded := uuid.MustParse("00000000-0000-0000-0000-000000000021")
+	variantOnly := uuid.MustParse("00000000-0000-0000-0000-000000000022")
+	unencoded := uuid.MustParse("00000000-0000-0000-0000-000000000023")
+	candidates := map[string]uuid.UUID{
+		"node-a":      encoded,
+		"node-b":      variantOnly,
+		"node-b-8443": variantOnly,
+		"node-c":      unencoded,
+	}
+	rendered := make(map[uuid.UUID]struct{})
+	recordEmittedNames(rendered, candidates, []string{"node-a", "node-b-8443", "dialer-entry"})
+	if len(rendered) != 2 {
+		t.Fatalf("recorded %d IDs, want the two encoded entries", len(rendered))
+	}
+	if _, ok := rendered[encoded]; !ok {
+		t.Fatal("encoded primary missing from served set")
+	}
+	if _, ok := rendered[variantOnly]; !ok {
+		t.Fatal("entry served through its port variant missing from served set")
+	}
+	if _, ok := rendered[unencoded]; ok {
+		t.Fatal("pushed-but-unencoded entry counted as served")
 	}
 }
 
