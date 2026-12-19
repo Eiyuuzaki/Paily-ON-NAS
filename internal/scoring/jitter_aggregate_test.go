@@ -25,14 +25,15 @@ func oneSpikeRecords() []model.NodeDeepCheck {
 // point of the 2026-12-11 change is that one ~2s sample among ~3ms samples keeps a
 // fast node's stability score. Mean (old) is measurably worse on the same window.
 func TestMedianJitterIgnoresSingleSpike(t *testing.T) {
-	defer jitterAggregateMedian.Store(jitterAggregateMedian.Load())
+	prev := *scoringSnap.Load()
+	defer scoringSnap.Store(&prev)
 
 	recs := oneSpikeRecords()
 
-	jitterAggregateMedian.Store(0) // mean (old behaviour)
+	updateScoringSnapshot(func(s *scoringSnapshot) { s.JitterMedian = false }) // mean (old behaviour)
 	meanScore := computeScore(recs, 0.7, 0.7, 0.3, 0.55, 0.3, 200, 775, 60, curveExp)
 
-	jitterAggregateMedian.Store(1) // median (robust)
+	updateScoringSnapshot(func(s *scoringSnapshot) { s.JitterMedian = true }) // median (robust)
 	medScore := computeScore(recs, 0.7, 0.7, 0.3, 0.55, 0.3, 200, 775, 60, curveExp)
 
 	if !(medScore > meanScore) {
@@ -43,8 +44,9 @@ func TestMedianJitterIgnoresSingleSpike(t *testing.T) {
 // computeScore and ExplainScore must agree under the median mode, or the UI's
 // score breakdown would disagree with the stored number.
 func TestComputeScoreAndExplainAgreeUnderMedian(t *testing.T) {
-	defer jitterAggregateMedian.Store(jitterAggregateMedian.Load())
-	jitterAggregateMedian.Store(1)
+	prev := *scoringSnap.Load()
+	defer scoringSnap.Store(&prev)
+	updateScoringSnapshot(func(s *scoringSnapshot) { s.JitterMedian = true })
 
 	recs := oneSpikeRecords()
 	score := computeScore(recs, 0.7, 0.7, 0.3, 0.55, 0.3, 200, 775, 60, curveExp)

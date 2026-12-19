@@ -10,13 +10,13 @@ import (
 // median and mean produce different numbers from the same records, so a row
 // computed under one and labelled as the other is misreported as up to date.
 func TestFingerprintTracksJitterMode(t *testing.T) {
-	prev := jitterAggregateMedian.Load()
-	defer jitterAggregateMedian.Store(prev)
+	prev := *scoringSnap.Load()
+	defer scoringSnap.Store(&prev)
 
 	p := scoreParams{alpha: 0.7}
-	jitterAggregateMedian.Store(0)
+	updateScoringSnapshot(func(s *scoringSnapshot) { s.JitterMedian = false })
 	mean := paramsFingerprint(p)
-	jitterAggregateMedian.Store(1)
+	updateScoringSnapshot(func(s *scoringSnapshot) { s.JitterMedian = true })
 	median := paramsFingerprint(p)
 
 	if mean == median {

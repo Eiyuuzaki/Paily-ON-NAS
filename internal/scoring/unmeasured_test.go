@@ -8,9 +8,9 @@ import (
 // setUnmeasuredCap pins the unmeasured ceiling for one test.
 func setUnmeasuredCap(t *testing.T, v float64) {
 	t.Helper()
-	prev := unmeasuredCapVal.Load()
-	unmeasuredCapVal.Store(math.Float64bits(v))
-	t.Cleanup(func() { unmeasuredCapVal.Store(prev) })
+	prev := *scoringSnap.Load()
+	updateScoringSnapshot(func(s *scoringSnapshot) { s.UnmeasuredCap = v })
+	t.Cleanup(func() { scoringSnap.Store(&prev) })
 }
 
 // TestUnmeasuredCappedBelowTopGrade is the regression for 2026-12-07: 11 alive

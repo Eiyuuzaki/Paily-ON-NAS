@@ -101,42 +101,54 @@ const (
 	defaultUnmeasuredScoreCap float64 = 0.84
 )
 
-// The four live values, refreshed from config. Atomic because loadParams runs on
-// the scoring path while concurrent scorers read them; the distribution package
-// uses the same pattern for its thresholds.
-var (
-	speedAnchorKbps   atomic.Uint64
-	speedNeutralKbps  atomic.Uint64
-	speedMultMin      atomic.Uint64
-	speedMultMax      atomic.Uint64
-	speedUnusableKbps atomic.Uint64
-	speedGateKbps     atomic.Uint64
-	speedGatePenalty  atomic.Uint64
-	unmeasuredCapVal  atomic.Uint64
-	// jitterAggregateMedian: 0 = EWMA mean (old), 1 = median (outlier-robust).
-	jitterAggregateMedian atomic.Uint64
-)
+// scoringSnapshot is one generation of the scoring tunables the package-level
+// getters read. One atomic pointer swap publishes all of them together — the
+// old per-field atomics could interleave a half-applied loadParams (P1-A).
+type scoringSnapshot struct {
+	SpeedAnchorKbps   float64
+	SpeedNeutralKbps  float64
+	SpeedMultMin      float64
+	SpeedMultMax      float64
+	SpeedUnusableKbps float64
+	SpeedGateKbps     float64
+	SpeedGatePenalty  float64
+	UnmeasuredCap     float64
+	JitterMedian      bool
+}
+
+var scoringSnap atomic.Pointer[scoringSnapshot]
+
+// updateScoringSnapshot publishes a modified copy in one pointer swap.
+func updateScoringSnapshot(fn func(*scoringSnapshot)) {
+	for {
+		old := scoringSnap.Load()
+		nw := *old
+		fn(&nw)
+		if scoringSnap.CompareAndSwap(old, &nw) {
+			return
+		}
+	}
+}
 
 func init() {
-	speedAnchorKbps.Store(math.Float64bits(defaultSpeedAnchorKbps))
-	speedNeutralKbps.Store(math.Float64bits(defaultSpeedNeutralKbps))
-	speedMultMin.Store(math.Float64bits(defaultSpeedMultMin))
-	speedMultMax.Store(math.Float64bits(defaultSpeedMultMax))
-	speedUnusableKbps.Store(math.Float64bits(defaultSpeedUnusableKbps))
-	speedGateKbps.Store(math.Float64bits(defaultSpeedGateKbps))
-	speedGatePenalty.Store(math.Float64bits(defaultSpeedGatePenalty))
-	unmeasuredCapVal.Store(math.Float64bits(defaultUnmeasuredScoreCap))
-	// Median matches the seeded default for score_jitter_aggregate. Starting at
-	// mean made any score written before loadParams ran differ in meaning from
-	// the configuration the pool is supposed to be scored under, and that value
-	// was persisted.
-	jitterAggregateMedian.Store(1)
+	scoringSnap.Store(&scoringSnapshot{
+		SpeedAnchorKbps:   defaultSpeedAnchorKbps,
+		SpeedNeutralKbps:  defaultSpeedNeutralKbps,
+		SpeedMultMin:      defaultSpeedMultMin,
+		SpeedMultMax:      defaultSpeedMultMax,
+		SpeedUnusableKbps: defaultSpeedUnusableKbps,
+		SpeedGateKbps:     defaultSpeedGateKbps,
+		SpeedGatePenalty:  defaultSpeedGatePenalty,
+		UnmeasuredCap:     defaultUnmeasuredScoreCap,
+		// Median matches the seeded default for score_jitter_aggregate.
+		JitterMedian: true,
+	})
 }
 
 // currentJitterAggregateMedian reports whether jitter is aggregated by median
 // instead of the EWMA mean. Median is outlier-robust: one ~2s probe spike among
 // otherwise ~1ms samples no longer drags a healthy node's stability score down.
-func currentJitterAggregateMedian() bool { return jitterAggregateMedian.Load() == 1 }
+func currentJitterAggregateMedian() bool { return scoringSnap.Load().JitterMedian }
 
 // medianFloat returns the median of xs (mean of the two middle values for even
 // length). Empty input yields 0.
@@ -154,21 +166,21 @@ func medianFloat(xs []float64) float64 {
 }
 
 func currentSpeedAnchorKbps() float64 {
-	if v := math.Float64frombits(speedAnchorKbps.Load()); v > 0 {
+	if v := scoringSnap.Load().SpeedAnchorKbps; v > 0 {
 		return v
 	}
 	return defaultSpeedAnchorKbps
 }
 
 func currentSpeedNeutralKbps() float64 {
-	if v := math.Float64frombits(speedNeutralKbps.Load()); v > 0 {
+	if v := scoringSnap.Load().SpeedNeutralKbps; v > 0 {
 		return v
 	}
 	return defaultSpeedNeutralKbps
 }
 
 func currentSpeedMultMin() float64 {
-	if v := math.Float64frombits(speedMultMin.Load()); v > 0 {
+	if v := scoringSnap.Load().SpeedMultMin; v > 0 {
 		return v
 	}
 	return defaultSpeedMultMin
@@ -177,7 +189,7 @@ func currentSpeedMultMin() float64 {
 // currentSpeedUnusableKbps is the reading below which a node scores as unusable
 // regardless of its latency. See speedMultiplier.
 func currentSpeedUnusableKbps() float64 {
-	if v := math.Float64frombits(speedUnusableKbps.Load()); v > 0 {
+	if v := scoringSnap.Load().SpeedUnusableKbps; v > 0 {
 		return v
 	}
 	return defaultSpeedUnusableKbps
@@ -186,25 +198,25 @@ func currentSpeedUnusableKbps() float64 {
 // currentSpeedGateKbps is the throughput below which the gate penalty applies.
 // Zero disables the gate, which is also the rollback switch.
 func currentSpeedGateKbps() float64 {
-	return math.Float64frombits(speedGateKbps.Load())
+	return scoringSnap.Load().SpeedGateKbps
 }
 
 // currentUnmeasuredScoreCap is the ceiling applied to a node whose speed reading
 // is absent. Zero means the cap is off.
 func currentUnmeasuredScoreCap() float64 {
-	return math.Float64frombits(unmeasuredCapVal.Load())
+	return scoringSnap.Load().UnmeasuredCap
 }
 
 // currentSpeedGatePenalty is the multiplier applied under the gate.
 func currentSpeedGatePenalty() float64 {
-	if v := math.Float64frombits(speedGatePenalty.Load()); v > 0 {
+	if v := scoringSnap.Load().SpeedGatePenalty; v > 0 {
 		return v
 	}
 	return defaultSpeedGatePenalty
 }
 
 func currentSpeedMultMax() float64 {
-	if v := math.Float64frombits(speedMultMax.Load()); v > 0 {
+	if v := scoringSnap.Load().SpeedMultMax; v > 0 {
 		return v
 	}
 	return defaultSpeedMultMax
@@ -241,6 +253,9 @@ type Service struct {
 	nodeLocks      map[uuid.UUID]*sync.Mutex
 	params         scoreParams
 	paramsExpireAt time.Time
+	// pendingChanged carries a superseded refresh's changed-key set to the next
+	// generation (P1-A); guarded by refreshMu.
+	pendingChanged map[string]struct{}
 }
 
 // scoreParams mirrors the configurable scoring tunables.
@@ -427,7 +442,22 @@ func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[stri
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
 	if generation != s.refreshGeneration.Load() {
+		// A newer request superseded this one before it ran: its changed-key
+		// set must not be lost — the newer run inherits it (P1-A).
+		s.recordPendingChanged(changed)
 		return 0, nil
+	}
+	// Merge any change sets inherited from superseded generations.
+	if len(s.pendingChanged) > 0 {
+		merged := make(map[string]struct{}, len(changed)+len(s.pendingChanged))
+		for k := range changed {
+			merged[k] = struct{}{}
+		}
+		for k := range s.pendingChanged {
+			merged[k] = struct{}{}
+		}
+		changed = merged
+		s.pendingChanged = nil
 	}
 	// Recompute whenever a setting that feeds the stored score or the grade
 	// changes. The earlier version only accepted three keys and documented the
@@ -510,9 +540,24 @@ WHERE n.archived_at IS NULL AND n.alive AND d.source = 'direct'`
 		return updated, err
 	}
 	if generation != s.refreshGeneration.Load() {
+		// Superseded mid-run: hand this round's change set to the newer one.
+		s.recordPendingChanged(changed)
 		return updated, context.Canceled
 	}
 	return updated, firstErr
+}
+
+// recordPendingChanged merges changed into pendingChanged; caller holds refreshMu.
+func (s *Service) recordPendingChanged(changed map[string]struct{}) {
+	if len(changed) == 0 {
+		return
+	}
+	if s.pendingChanged == nil {
+		s.pendingChanged = make(map[string]struct{}, len(changed))
+	}
+	for k := range changed {
+		s.pendingChanged[k] = struct{}{}
+	}
 }
 
 // lockNode serialises scoring of one node; the returned func releases it.
@@ -1215,18 +1260,19 @@ func (s *Service) loadParams(ctx context.Context) (scoreParams, error) {
 			params.gradeCMin = v
 		}
 	}
-	jitterAggregateMedian.Store(median)
-
-	speedAnchorKbps.Store(math.Float64bits(params.speedAnchorKbps))
-	speedNeutralKbps.Store(math.Float64bits(params.speedNeutralKbps))
-	speedMultMin.Store(math.Float64bits(params.speedMultMin))
-	speedMultMax.Store(math.Float64bits(params.speedMultMax))
-	speedUnusableKbps.Store(math.Float64bits(params.speedUnusableKbps))
-	// Stored unguarded: 0 is a meaningful value here (gate disabled), so the
-	// getter must not fall back to the default when it sees it.
-	speedGateKbps.Store(math.Float64bits(params.speedGateKbps))
-	speedGatePenalty.Store(math.Float64bits(params.speedGatePenalty))
-	unmeasuredCapVal.Store(math.Float64bits(params.unmeasuredCap))
+	// Publish the whole generation in one pointer swap (P1-A): a scorer that
+	// reads several of these getters never sees a half-applied loadParams.
+	scoringSnap.Store(&scoringSnapshot{
+		SpeedAnchorKbps:   params.speedAnchorKbps,
+		SpeedNeutralKbps:  params.speedNeutralKbps,
+		SpeedMultMin:      params.speedMultMin,
+		SpeedMultMax:      params.speedMultMax,
+		SpeedUnusableKbps: params.speedUnusableKbps,
+		SpeedGateKbps:     params.speedGateKbps,
+		SpeedGatePenalty:  params.speedGatePenalty,
+		UnmeasuredCap:     params.unmeasuredCap,
+		JitterMedian:      median == 1,
+	})
 
 	s.params = params
 	s.paramsExpireAt = time.Now().Add(scoreParamsTTL)

@@ -9,13 +9,9 @@ import (
 // afterwards, so a later test reading speedMultiplier sees the shipped default.
 func setGate(t *testing.T, kbps, penalty float64) {
 	t.Helper()
-	prevK, prevP := speedGateKbps.Load(), speedGatePenalty.Load()
-	speedGateKbps.Store(math.Float64bits(kbps))
-	speedGatePenalty.Store(math.Float64bits(penalty))
-	t.Cleanup(func() {
-		speedGateKbps.Store(prevK)
-		speedGatePenalty.Store(prevP)
-	})
+	prev := *scoringSnap.Load()
+	updateScoringSnapshot(func(s *scoringSnapshot) { s.SpeedGateKbps = kbps; s.SpeedGatePenalty = penalty })
+	t.Cleanup(func() { scoringSnap.Store(&prev) })
 }
 
 // TestSpeedGatePenalisesSlowNodes is the regression for the 2026-12-06 finding:
