@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/cfhost"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
@@ -60,12 +62,11 @@ type coloEndpoint struct {
 // the whole pool takes minutes, and an earlier inline version inside the
 // checker's PostResults stretched one cycle to 41 minutes (2026-11-26).
 func ProbeColos(ctx context.Context, db *gorm.DB, opt ProbeOptions) (updated int, err error) {
-	// Identity criterion for a Worker entry (same premise as cache.isWorkerEntry,
-	// minus its host-list arm): a self-built source, a non-empty SNI, and an IP
-	// server. The old CF- name-prefix whitelist was display text a third party
-	// could choose (P1-C). Only Worker entries have entry-colo == exit-region;
-	// stamping a colo onto a plain relay would relabel it as a cloud edge it is
-	// not.
+	// The SQL source condition and isWorkerColoTarget together apply the same
+	// identity requirements as cache.isWorkerEntry: a self-built source, a
+	// non-empty SNI, an IP server, and a registered node_hosts name or a
+	// pages.dev/workers.dev name. Keep this check aligned with that function;
+	// SNI and IP alone also match self-built VPS relays.
 	//
 	// Every alive CF endpoint, every run — deliberately not filtered by
 	// entry_ips.measured_at. RefreshPassive rewrites that column for every entry
@@ -73,6 +74,12 @@ func ProbeColos(ctx context.Context, db *gorm.DB, opt ProbeOptions) (updated int
 	// entry we actively use always looks "fresh" and a staleness filter would
 	// never re-probe exactly the entries whose colo can drift. The ticker is the
 	// schedule; the sweep is cheap and runs off the request path.
+	var hosts map[string]struct{}
+	hosts, err = loadColoWorkerHosts(ctx, db)
+	if err != nil {
+		return 0, fmt.Errorf("entryip: colo probe worker hosts: %w", err)
+	}
+
 	q := `
 SELECT DISTINCT n.server AS ip,
        n.port AS port,
@@ -96,6 +103,7 @@ ORDER BY 1`
 	if err := db.WithContext(ctx).Raw(q, args...).Scan(&eps).Error; err != nil {
 		return 0, fmt.Errorf("entryip: colo probe target query: %w", err)
 	}
+	eps = filterWorkerColoTargets(eps, hosts)
 	if len(eps) == 0 {
 		return 0, nil
 	}
@@ -175,6 +183,47 @@ ON CONFLICT (ip) DO UPDATE SET colo = EXCLUDED.colo`, ep.IP, colo).Error; err !=
 		return 0, fmt.Errorf("entryip: colo probe: all %d targets failed", len(eps))
 	}
 	return okCount, nil
+}
+
+func loadColoWorkerHosts(ctx context.Context, db *gorm.DB) (map[string]struct{}, error) {
+	var rows []model.CFAccount
+	if err := db.WithContext(ctx).Select("node_hosts").Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	hosts := make(map[string]struct{}, 8)
+	for _, row := range rows {
+		for _, host := range strings.Split(row.NodeHosts, ",") {
+			host = strings.ToLower(strings.TrimSpace(host))
+			if host != "" {
+				hosts[host] = struct{}{}
+			}
+		}
+	}
+	return hosts, nil
+}
+
+func filterWorkerColoTargets(eps []coloEndpoint, hosts map[string]struct{}) []coloEndpoint {
+	filtered := make([]coloEndpoint, 0, len(eps))
+	for _, ep := range eps {
+		if isWorkerColoTarget(ep, hosts) {
+			filtered = append(filtered, ep)
+		}
+	}
+	return filtered
+}
+
+// isWorkerColoTarget applies the host identity condition used by
+// cache.isWorkerEntry. The SQL query already restricts sources to self-built
+// or cf-apex-sub, matching that function's source condition.
+func isWorkerColoTarget(ep coloEndpoint, hosts map[string]struct{}) bool {
+	sni := strings.ToLower(strings.TrimSpace(ep.SNI))
+	if sni == "" || net.ParseIP(strings.TrimSpace(ep.IP)) == nil {
+		return false
+	}
+	if _, ok := hosts[sni]; ok {
+		return true
+	}
+	return cfhost.IsWorkerHost(sni)
 }
 
 func classify(err error) string {
