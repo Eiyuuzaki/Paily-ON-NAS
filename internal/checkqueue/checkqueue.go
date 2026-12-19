@@ -49,8 +49,11 @@ func ImportPending(db *gorm.DB) error {
 			rows = append(rows, model.UrgentCheck{NodeID: id, CreatedAt: old.UpdatedAt})
 		}
 		if len(rows) > MaxQueue {
-			// The legacy queue predates the cap; keep the oldest entries only
-			// (MaxQueue is the queue's capacity everywhere else) (P1-E).
+			// The legacy queue predates the cap; keep the oldest entries
+			// only (MaxQueue is the queue's capacity everywhere else)
+			// (P1-E). String order is enqueue order: the legacy writer
+			// appended new ids preserving order, and every row shares
+			// old.UpdatedAt, so position is the only age signal (RA-15).
 			rows = rows[:MaxQueue]
 		}
 		if len(rows) > 0 {

@@ -628,8 +628,10 @@ func (h *CFHandler) SetToken(c *gin.Context) {
 	// 整串写回会覆盖并发写入的 note（P1-F）。
 	if err := h.db.WithContext(c).Model(&model.CFAccount{}).Where("id = ?", id).
 		Update("note", gorm.Expr(
-			`CASE WHEN strpos(note, 'has_' || 'token' || chr(61)) > 0 THEN note
-			      WHEN note = '' THEN 'has_' || 'token' || chr(61) || 'true'
+			// COALESCE: note is nullable, and NULL would propagate
+			// through the CASE and silently drop the marker (RA-13).
+			`CASE WHEN strpos(COALESCE(note, ''), 'has_' || 'token' || chr(61)) > 0 THEN note
+			      WHEN COALESCE(note, '') = '' THEN 'has_' || 'token' || chr(61) || 'true'
 			      ELSE note || ' | has_' || 'token' || chr(61) || 'true' END`)).Error; err != nil {
 		log.Error().Err(err).Str("account", id.String()).Msg("cf: update account note failed")
 		response.InternalError(c, "failed to record token state")
