@@ -10,6 +10,7 @@ import (
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/format"
+	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
@@ -54,7 +55,8 @@ func (h *FormatConfigHandler) Get(c *gin.Context, formatName string) {
 
 // Update persists a new config JSON for one format.
 func (h *FormatConfigHandler) Update(c *gin.Context, formatName string) {
-	if _, ok := format.Get(formatName); !ok {
+	factory, ok := format.Get(formatName)
+	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "unknown format: " + formatName})
 		return
 	}
@@ -73,6 +75,15 @@ func (h *FormatConfigHandler) Update(c *gin.Context, formatName string) {
 		return
 	}
 
+	// Trial-generate before persisting: JSON validity alone let a config
+	// that breaks generation save cleanly and fail every subscription
+	// request afterwards (verify V-FormatConfig).
+	if err := trialGenerate(factory, raw); err != nil {
+		log.Warn().Err(err).Str("format", formatName).Msg("format-config: trial generation failed")
+		c.JSON(http.StatusBadRequest, gin.H{"error": "config fails trial generation: " + err.Error()})
+		return
+	}
+
 	now := time.Now()
 	row := model.FormatConfig{
 		FormatName: formatName,
@@ -86,6 +97,28 @@ func (h *FormatConfigHandler) Update(c *gin.Context, formatName string) {
 	}
 
 	c.JSON(http.StatusOK, api.FormatConfigEntry{FormatName: formatName, Config: req.Config, UpdatedAt: &row.UpdatedAt})
+}
+
+// trialGenerate runs one generation with a synthetic node under the
+// candidate config, so a config that parses as JSON but breaks the format's
+// template or option handling is rejected at save time.
+func trialGenerate(factory format.FormatFactory, raw []byte) error {
+	gen := factory.NewGenerator()
+	if n, err := node.New(map[string]any{
+		"name":       "trial",
+		"type":       "vless",
+		"server":     "example.com",
+		"port":       443,
+		"uuid":       "00000000-0000-0000-0000-000000000000",
+		"tls":        true,
+		"network":    "ws",
+		"servername": "example.com",
+		"ws-opts":    map[string]any{"path": "/"},
+	}); err == nil {
+		gen.Push(n, "trial")
+	}
+	_, err := gen.Generate(format.FormatConfig(raw))
+	return err
 }
 
 func formatReadError(c *gin.Context, err error) {

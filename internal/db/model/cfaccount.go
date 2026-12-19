@@ -21,8 +21,13 @@ type CFAccount struct {
 	// NodeHosts lists the hostnames (or suffixes) this account's Workers serve,
 	// comma separated. A node whose TLS servername matches one is attributed to
 	// this account. Deployment data: values live in the database, not the repo.
-	NodeHosts   string     `gorm:"" json:"node_hosts"`
-	UUID        string     `gorm:"" json:"uuid"`     // vless uuid
+	NodeHosts string `gorm:"" json:"node_hosts"`
+	UUID      string `gorm:"" json:"uuid"` // vless uuid
+	// AccountTag binds this local account to one Cloudflare account ID. An
+	// Analytics token may see several CF accounts; without a binding the
+	// usage query silently billed the first one to this account (audit 6-1).
+	// Empty means unbound: the first single-account resolution binds it.
+	AccountTag  string     `gorm:"" json:"account_tag"`
 	RepoURL     string     `gorm:"" json:"repo_url"` // GitHub repo (activation)
 	Enabled     bool       `gorm:"not null;default:true" json:"enabled"`
 	Health      string     `gorm:"not null;default:unknown" json:"health"` // ok | degraded | down | exhausted | unknown

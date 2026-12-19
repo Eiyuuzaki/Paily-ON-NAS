@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -14,6 +15,11 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
+
+// errPreviewExpr marks a runtime expression failure (as opposed to a data
+// load failure): the former is the caller's 400, the latter a 500 whose
+// underlying text must not leak (audit 6-15 / reaudit RA-14).
+var errPreviewExpr = errors.New("filter expression error")
 
 // FilterHandler implements the filter preview endpoint.
 type FilterHandler struct {
@@ -54,6 +60,10 @@ func (h *FilterHandler) Preview(c *gin.Context) {
 	case api.FilterPreviewRequestTargetNode:
 		nodes, err := previewNodes(c.Request.Context(), h.db, req.Expr, maxPreview)
 		if err != nil {
+			if errors.Is(err, errPreviewExpr) {
+				response.BadRequest(c, err.Error())
+				return
+			}
 			// A load failure is a server-side fault, not a bad expression: do
 			// not echo the underlying error text (P1-G).
 			response.InternalError(c, "failed to load filter preview data")
@@ -77,6 +87,10 @@ func (h *FilterHandler) Preview(c *gin.Context) {
 	case api.FilterPreviewRequestTargetSource:
 		sources, err := previewSources(c.Request.Context(), h.db, req.Expr, maxPreview)
 		if err != nil {
+			if errors.Is(err, errPreviewExpr) {
+				response.BadRequest(c, err.Error())
+				return
+			}
 			response.InternalError(c, "failed to load filter preview data")
 			return
 		}
@@ -201,7 +215,7 @@ func previewNodes(ctx context.Context, db *gorm.DB, expression string, max int) 
 		}
 		ok, err := filter.EvalBool(expression, env)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %v", errPreviewExpr, err)
 		}
 		if ok {
 			result = append(result, n)
@@ -232,7 +246,7 @@ func previewSources(ctx context.Context, db *gorm.DB, expression string, max int
 		}
 		ok, err := filter.EvalBool(expression, env)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("%w: %v", errPreviewExpr, err)
 		}
 		if ok {
 			result = append(result, s)

@@ -128,15 +128,28 @@ func TestRefreshRuntimeConfigOrdersScoringBeforeCache(t *testing.T) {
 	}
 }
 
-func TestRefreshRuntimeConfigSkipsCacheAfterScoreFailure(t *testing.T) {
+func TestRefreshRuntimeConfigKeepsCacheAfterScoreFailure(t *testing.T) {
+	// Audit 6-14: cache keys in the same batch are independent of the
+	// scoring outcome; their rebuild must survive a scoring failure.
 	events := make(chan string, 2)
 	refreshRuntimeConfig(context.Background(), map[string]struct{}{"grade_s_min": {}, "node_max_stale_hours": {}}, fakeScoreRefresh{events: events, fail: true}, fakeCacheRefresh{events: events})
 	if got := <-events; got != "score" {
 		t.Fatalf("first event = %q, want score", got)
 	}
+	if got := <-events; got != "cache" {
+		t.Fatalf("second event = %q, want cache", got)
+	}
+}
+
+func TestRefreshRuntimeConfigScoringOnlyFailureSkipsCache(t *testing.T) {
+	events := make(chan string, 2)
+	refreshRuntimeConfig(context.Background(), map[string]struct{}{"grade_s_min": {}}, fakeScoreRefresh{events: events, fail: true}, fakeCacheRefresh{events: events})
+	if got := <-events; got != "score" {
+		t.Fatalf("first event = %q, want score", got)
+	}
 	select {
 	case got := <-events:
-		t.Fatalf("unexpected event after failed scoring refresh: %q", got)
+		t.Fatalf("unexpected event for scoring-only batch: %q", got)
 	default:
 	}
 }

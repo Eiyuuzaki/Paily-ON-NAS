@@ -320,6 +320,12 @@ func refreshRuntimeConfig(ctx context.Context, changed map[string]struct{}, scor
 			n, err := scorer.RefreshAfterConfigChange(refreshCtx, changed)
 			if err != nil {
 				log.Error().Err(err).Int("updated", n).Msg("config: scoring refresh failed")
+				// The cache keys in the same batch are independent of the
+				// scoring outcome: their rebuild must not be skipped just
+				// because the rescore failed (audit 6-14).
+				if hasCache && cache != nil {
+					cache.TriggerRebuild(ctx)
+				}
 				return
 			}
 			log.Info().Int("updated", n).Msg("config: scoring refresh complete")
@@ -349,8 +355,15 @@ var errConfigConflict = errors.New("config changed since the client read it")
 // move when they change (P1-A: 人工字段 only; machine state is exposed via
 // the normal GET map).
 func isMachineConfigKey(k string) bool {
-	return k == "check_urgent_ids" || k == "cf_exhausted_ids" || k == "cf_retest_ids" ||
-		k == "cf_module" || strings.HasPrefix(k, "cf_usage_")
+	// subscribe_token is machine-owned for this endpoint's purposes: it is
+	// rotated through the TokenManager, which publishes to its cache on
+	// write. A generic PUT here updated the row behind the manager's back
+	// and the old token kept working until the cache aged out (audit 6-11).
+	// extaccess_public_host is likewise owned by the extaccess endpoint
+	// (its doc says to modify it there): a generic PUT restoring a stale
+	// dashboard copy would silently revert the public host (reaudit RA-9).
+	return k == "check_urgent_ids" || k == "cf_exhausted_ids" || k == "cf_exhausted_day" || k == "cf_retest_ids" ||
+		k == "cf_module" || k == "subscribe_token" || k == "extaccess_public_host" || strings.HasPrefix(k, "cf_usage_")
 }
 
 func configETag(rows []model.Config) string {
