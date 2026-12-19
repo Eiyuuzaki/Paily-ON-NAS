@@ -34,9 +34,22 @@ const cfModuleConfigKey = "cf_module"
 // the openapi spec - this is an opt-in advanced module).
 type CFHandler struct {
 	db *gorm.DB
+	// rebuild, when set, refreshes the distribution cache after account
+	// changes that alter which nodes may serve (enabled, node_hosts,
+	// deletion). Nil-safe: tests construct the handler without it.
+	rebuild func(context.Context)
 }
 
 func NewCFHandler(db *gorm.DB) *CFHandler { return &CFHandler{db: db} }
+
+// SetRebuildTrigger wires the cache rebuild trigger (audit 5-11).
+func (h *CFHandler) SetRebuildTrigger(fn func(context.Context)) { h.rebuild = fn }
+
+func (h *CFHandler) triggerRebuild(ctx context.Context) {
+	if h.rebuild != nil {
+		h.rebuild(ctx)
+	}
+}
 
 // tokenFileMu serialises token-file lifecycle operations (SetToken,
 // DeleteAccount) across handler instances: without it a SetToken that had
@@ -249,6 +262,7 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 	// are eligible then acted on that stale verdict, with nothing in the log to
 	// show it had been rolled back. No transaction and no version column, so the
 	// later write simply won.
+	prevEnabled, prevNodeHosts := row.Enabled, row.NodeHosts
 	updates := map[string]any{}
 	if req.Name != nil {
 		row.Name = *req.Name
@@ -300,6 +314,12 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 			return
 		}
 	}
+	if row.Enabled != prevEnabled || row.NodeHosts != prevNodeHosts {
+		// Enabled and node_hosts decide which nodes may serve and which
+		// are Worker entries; the cache must not keep serving the old
+		// answer until the next checker round (audit 5-11).
+		h.triggerRebuild(c.Request.Context())
+	}
 	if req.AccountTag != nil {
 		// A rebound tag invalidates the cached usage reading: it may have
 		// been billed to the previously resolved CF account (audit 6-1).
@@ -332,6 +352,7 @@ func (h *CFHandler) DeleteAccount(c *gin.Context) {
 		response.InternalError(c, "failed to delete account")
 		return
 	}
+	h.triggerRebuild(c.Request.Context())
 	response.OK(c, gin.H{"deleted": true})
 }
 

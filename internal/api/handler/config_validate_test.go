@@ -178,3 +178,23 @@ func (f fakeScoreRefresh) RefreshAfterConfigChange(context.Context, map[string]s
 type fakeCacheRefresh struct{ events chan<- string }
 
 func (f fakeCacheRefresh) TriggerRebuild(context.Context) { f.events <- "cache" }
+
+// Audit 5-5: a syntactically broken distribute filter is rejected at
+// save time instead of silently disabling filtering at rebuild.
+func TestValidateDistributeFilter(t *testing.T) {
+	if err := validateDistributeFilter(map[string]string{"node_distribute_filter": "Score > 0.5"}); err != nil {
+		t.Fatalf("valid expression rejected: %v", err)
+	}
+	if err := validateDistributeFilter(map[string]string{"node_distribute_filter": "Score >>"}); err == nil {
+		t.Fatal("broken expression accepted")
+	}
+	if err := validateDistributeFilter(map[string]string{"node_distribute_filter": "Nope > 1"}); err == nil {
+		t.Fatal("expression with unknown field accepted")
+	}
+	if err := validateDistributeFilter(map[string]string{"other": "x"}); err != nil {
+		t.Fatalf("unrelated key rejected: %v", err)
+	}
+	if err := validateDistributeFilter(map[string]string{"node_distribute_filter": ""}); err != nil {
+		t.Fatalf("empty filter rejected: %v", err)
+	}
+}

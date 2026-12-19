@@ -386,6 +386,7 @@ func main() {
 	// CF module (opt-in advanced) — registered before RegisterHandlers so the
 	// global auth middleware sees these paths and applies adminMW by default.
 	cfHandler := handler.NewCFHandler(database)
+	cfHandler.SetRebuildTrigger(aliveCache.TriggerRebuild)
 	// Keep each account's quota reading warm. Distribution uses it to drop an
 	// account whose Workers quota is spent, and that filter is only as good as
 	// the reading behind it; a reading refreshed on demand went stale whenever

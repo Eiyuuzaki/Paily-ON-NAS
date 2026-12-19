@@ -17,6 +17,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/filter"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog/log"
@@ -307,9 +308,24 @@ var scoringRefreshKeys = map[string]struct{}{
 }
 
 var cacheRefreshKeys = map[string]struct{}{
-	"node_max_stale_hours":   {},
-	"node_distribute_filter": {},
-	"default_sponsor_text":   {},
+	"node_max_stale_hours":            {},
+	"node_distribute_filter":          {},
+	"node_distribute_filter_hard_ban": {},
+	"default_sponsor_text":            {},
+}
+
+// validateDistributeFilter rejects a node_distribute_filter expression
+// that does not compile against the node env, so a syntax error cannot
+// be stored and silently disable filtering at rebuild time (audit 5-5).
+func validateDistributeFilter(incoming map[string]string) error {
+	expr, ok := incoming["node_distribute_filter"]
+	if !ok || strings.TrimSpace(expr) == "" {
+		return nil
+	}
+	if err := filter.ValidateBool(expr, filter.NodeFilterEnv{}); err != nil {
+		return fmt.Errorf("node_distribute_filter: %w", err)
+	}
+	return nil
 }
 
 func changedConfigKeys(previous, incoming map[string]string) map[string]struct{} {
@@ -504,6 +520,10 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 			return err
 		}
 		if err := validateWindowConstraints(previous, req); err != nil {
+			validationErr = err
+			return err
+		}
+		if err := validateDistributeFilter(req); err != nil {
 			validationErr = err
 			return err
 		}
