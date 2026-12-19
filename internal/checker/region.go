@@ -141,7 +141,7 @@ func (h *Handler) overrideCFRegionFromEntryColo(ctx context.Context, ids []uuid.
 	var rows []row
 	if err := h.db.WithContext(ctx).Raw(`
 SELECT n.id,
-       coalesce(n.raw::jsonb->>'servername', n.raw::jsonb->>'sni', '') AS sni,
+       coalesce(nullif(n.raw::jsonb->>'servername',''), nullif(n.raw::jsonb->>'sni',''), '') AS sni,
        coalesce(e.colo,'') AS colo
 FROM nodes n
 LEFT JOIN entry_ips e ON e.ip = COALESCE(n.raw::jsonb->>'server', n.server)
@@ -249,7 +249,7 @@ func siblingsForWrite(source string, rows []siblingSNI) []uuid.UUID {
 func (h *Handler) siblingSNIs(ctx context.Context, rawServer string) ([]siblingSNI, error) {
 	var rows []siblingSNI
 	err := h.db.WithContext(ctx).Model(&model.Node{}).
-		Select(`id, COALESCE(raw::jsonb->>'servername', raw::jsonb->>'sni', '') AS sni,
+		Select(`id, COALESCE(NULLIF(raw::jsonb->>'servername',''), NULLIF(raw::jsonb->>'sni',''), '') AS sni,
 		        COALESCE(region_source, '') AS region_source`).
 		Where("archived_at IS NULL AND COALESCE(raw::jsonb->>'server', server) = ?", rawServer).
 		Scan(&rows).Error
