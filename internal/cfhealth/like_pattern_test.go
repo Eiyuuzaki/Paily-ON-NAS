@@ -17,3 +17,10 @@ func TestLikePatternEscapesWildcards(t *testing.T) {
 		}
 	}
 }
+
+// Audit C8: the fallback matcher anchors on hostname boundaries.
+func TestSuffixPatternBoundaries(t *testing.T) {
+	if got := suffixPattern("a_b.example.com"); got != `%.a\_b.example.com` {
+		t.Fatalf("suffixPattern = %q", got)
+	}
+}

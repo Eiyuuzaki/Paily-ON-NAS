@@ -77,7 +77,7 @@ WITH latest AS (
     FROM nodes n
     JOIN node_deep_checks d ON d.node_id = n.id
     WHERE n.archived_at IS NULL AND n.alive = true AND d.checked_at > now() - (? * interval '1 second')
-    ORDER BY n.id, d.checked_at DESC
+    ORDER BY n.id, d.checked_at DESC, d.id DESC
 )
 SELECT server,
        percentile_disc(0.5) WITHIN GROUP (ORDER BY lat) AS rtt_ms,
@@ -172,14 +172,25 @@ func Discover(ctx context.Context, db *gorm.DB, opt ScanOptions) (found int, pro
 	all = append(all, opt.Pinned...)
 	all = append(all, cands...)
 	seen := map[string]bool{}
+dispatch:
 	for _, cidr := range all {
+		// Stop dispatching on cancellation instead of queueing the whole
+		// sweep behind a dead context (audit C4).
+		if err := ctx.Err(); err != nil {
+			break
+		}
 		ip := representativeIP(cidr)
 		if ip == "" || seen[ip] {
 			continue
 		}
 		seen[ip] = true
 		wg.Add(1)
-		sem <- struct{}{}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			wg.Done()
+			break dispatch
+		}
 		safe.Go("entryip-discover-worker", func() {
 			defer wg.Done()
 			defer func() { <-sem }()
@@ -221,6 +232,12 @@ SET colo = EXCLUDED.colo,
 		})
 	}
 	wg.Wait()
+
+	// A cancelled sweep reports its partial counts WITH the cancellation, so
+	// the caller cannot mistake it for a completed round (audit C4).
+	if err := ctx.Err(); err != nil {
+		return found, probed, err
+	}
 
 	// One measurement is not a ranking. The same address measured 2.70 s and
 	// 0.14 s on consecutive probes, so a single-sample sweep can promote an
@@ -273,10 +290,19 @@ func verifyStable(ctx context.Context, db *gorm.DB, cands []string, opt ScanOpti
 	for _, ip := range cands {
 		hits := 0
 		for i := 0; i < rounds; i++ {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if colo, ok := traceColo(ctx, ip); ok && target[colo] {
 				hits++
 			}
-			time.Sleep(300 * time.Millisecond)
+			// Cancellable spacing: a plain Sleep kept a cancelled sweep
+			// running for candidates × rounds × 300ms (audit C4).
+			select {
+			case <-time.After(300 * time.Millisecond):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 		// Latency is measured once, after the colo rounds, and with the bare TCP
 		// handshake the column is defined as — measurable once per round doubles the
@@ -347,19 +373,29 @@ func representativeIP(cidr string) string {
 	if err != nil {
 		return ""
 	}
+	// Pick the first host address (base+1) when it lies inside the range;
+	// small ranges (/32, /127, /128) may have none, and overwriting the
+	// last byte blindly probed an address outside the requested CIDR
+	// (audit C9). The network address itself is always in range.
 	if base := n.IP.To4(); base != nil {
 		ip := make(net.IP, 4)
 		copy(ip, base)
-		ip[3] = 1
-		return ip.String()
+		ip[3]++
+		if n.Contains(ip) {
+			return ip.String()
+		}
+		return base.String()
 	}
 	// IPv6 has no /24 to expand: probe the first address the same way the IPv4
 	// branch picks .1. Without this, v6 entry IPs never get a measured colo and
 	// naming falls back to the name prefix (the misleading "US→HK" display).
 	ip := make(net.IP, len(n.IP))
 	copy(ip, n.IP)
-	ip[len(ip)-1] = 1
-	return ip.String()
+	ip[len(ip)-1]++
+	if n.Contains(ip) {
+		return ip.String()
+	}
+	return n.IP.String()
 }
 
 func tcpRTT(ctx context.Context, ip string, maxMs int) (float64, bool) {
