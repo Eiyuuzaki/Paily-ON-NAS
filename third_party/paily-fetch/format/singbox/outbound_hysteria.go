@@ -6,7 +6,9 @@ func toSingboxHysteria(clash map[string]any, tag string) map[string]any {
 	if !outboundUsable(clash) || !realityUsable(clash) {
 		return nil
 	}
-	if parseMbps(clashStr(clash, "up")) <= 0 || parseMbps(clashStr(clash, "down")) <= 0 {
+	up, upOK := clashMbps(clash, "up")
+	down, downOK := clashMbps(clash, "down")
+	if !upOK || !downOK {
 		return nil
 	}
 	ob := map[string]any{
@@ -20,15 +22,16 @@ func toSingboxHysteria(clash map[string]any, tag string) map[string]any {
 		ob["auth_str"] = authStr
 	}
 
-	if up := clashStr(clash, "up"); up != "" {
-		if n := parseMbps(up); n > 0 {
-			ob["up_mbps"] = n
+	// up_mbps/down_mbps are required by sing-box; roundedMbps keeps a
+	// sub-1 Mbps value from rounding away to a missing field.
+	ob["up_mbps"] = roundedMbps(up)
+	ob["down_mbps"] = roundedMbps(down)
+	if raw, exists := clash["hop-interval"]; exists {
+		interval, ok := durationValue(raw)
+		if !ok {
+			return nil
 		}
-	}
-	if down := clashStr(clash, "down"); down != "" {
-		if n := parseMbps(down); n > 0 {
-			ob["down_mbps"] = n
-		}
+		ob["hop_interval"] = interval
 	}
 
 	if obfs := clashStr(clash, "obfs"); obfs != "" {

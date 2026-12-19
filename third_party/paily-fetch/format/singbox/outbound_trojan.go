@@ -18,6 +18,17 @@ func toSingboxTrojan(clash map[string]any, tag string) map[string]any {
 		"password":    clashStr(clash, "password"),
 	}
 
+	if clashExplicitFalse(clash, "udp") {
+		ob["network"] = "tcp"
+	}
+	mux, muxOK := sbMultiplex(clash)
+	if !muxOK {
+		return nil
+	}
+	if mux != nil {
+		ob["multiplex"] = mux
+	}
+
 	// Trojan always has TLS; use sbTLSAlways to force enabled=true
 	// even if clash map has tls:false (shouldn't happen for trojan, but be safe)
 	ob["tls"] = sbTLSAlways(clash, "sni")

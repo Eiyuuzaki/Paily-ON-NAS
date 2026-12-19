@@ -2,8 +2,11 @@ package singbox
 
 import (
 	"encoding/pem"
+	"math"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
 )
@@ -76,6 +79,21 @@ func clashMap(m map[string]any, key string) map[string]any {
 	}
 	sub, _ := v.(map[string]any)
 	return sub
+}
+
+// clashExplicitFalse distinguishes an explicit UDP opt-out from an omitted field.
+func clashExplicitFalse(m map[string]any, key string) bool {
+	v, ok := m[key]
+	if !ok {
+		return false
+	}
+	switch value := v.(type) {
+	case bool:
+		return !value
+	case string:
+		return value == "false" || value == "0"
+	}
+	return false
 }
 
 // validServerPort rejects values that would be truncated by clashInt.
@@ -167,6 +185,20 @@ func sbTLS(clash map[string]any, sniKey string) map[string]any {
 	return sbTLSAlways(clash, sniKey)
 }
 
+// sbFingerprint maps a clash client-fingerprint to a sing-box uTLS
+// fingerprint. sing-box rejects unknown fingerprints outright, so values
+// outside its set map to the closest supported hello (mihomo's chrome_psk
+// variants are Chrome hellos) or drop to "" (no uTLS) when unmappable.
+func sbFingerprint(fp string) string {
+	switch fp {
+	case "chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized":
+		return fp
+	case "chrome_psk", "chrome_psk_shuffle", "chrome_padding_psk_shuffle":
+		return "chrome"
+	}
+	return ""
+}
+
 // sbTLSAlways builds TLS options even when the input omits the tls flag.
 // Used for protocols that always use TLS (Trojan, TUIC, Hysteria, AnyTLS).
 func sbTLSAlways(clash map[string]any, sniKey string) map[string]any {
@@ -178,13 +210,16 @@ func sbTLSAlways(clash map[string]any, sniKey string) map[string]any {
 	if clashBool(clash, "skip-cert-verify") {
 		tls["insecure"] = true
 	}
+	if clashBool(clash, "disable-sni") {
+		tls["disable_sni"] = true
+	}
 	if alpn := clashStringSlice(clash, "alpn"); len(alpn) > 0 {
 		tls["alpn"] = alpn
 	}
-	if fp := clashStr(clash, "client-fingerprint"); fp != "" {
+	if fp := sbFingerprint(clashStr(clash, "client-fingerprint")); fp != "" {
 		tls["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
 	} else if clashMap(clash, "reality-opts") != nil {
-		// Reality requires uTLS even when no client fingerprint was supplied.
+		// Reality requires uTLS even when no usable fingerprint was supplied.
 		tls["utls"] = map[string]any{"enabled": true, "fingerprint": "chrome"}
 	}
 	if ech, ok := node.ExplicitECH(clash); ok {
@@ -227,19 +262,44 @@ func sbTransport(clash map[string]any, tlsEnabled bool) (map[string]any, bool) {
 			if upgrade, _ := wsOpts["v2ray-http-upgrade"].(bool); upgrade {
 				t["type"] = "httpupgrade"
 			}
+			finalType := t["type"].(string)
+			edDefault := 0
 			if path := clashStr(wsOpts, "path"); path != "" {
+				if finalType == "ws" {
+					var ok bool
+					path, edDefault, ok = wsPathAndEarlyData(path)
+					if !ok {
+						return nil, false
+					}
+				}
 				t["path"] = path
+			}
+			// Early data exists only on the ws transport; httpupgrade
+			// paths keep their query untouched.
+			if finalType == "ws" && !applyWSEarlyData(t, wsOpts, edDefault) {
+				return nil, false
 			}
 			if hdrs := clashMap(wsOpts, "headers"); hdrs != nil {
 				copied := map[string]any{}
 				for k, v := range hdrs {
-					if t["type"] == "httpupgrade" && strings.EqualFold(k, "Host") {
-						if host, ok := v.(string); ok && host != "" {
-							t["host"] = host
+					header, ok := normalizedHeaders(v)
+					if !ok {
+						return nil, false
+					}
+					if finalType == "httpupgrade" && strings.EqualFold(k, "Host") {
+						switch host := header.(type) {
+						case string:
+							if host != "" {
+								t["host"] = host
+							}
+						case []string:
+							if len(host) > 0 && host[0] != "" {
+								t["host"] = host[0]
+							}
 						}
 						continue
 					}
-					copied[k] = v
+					copied[k] = header
 				}
 				if len(copied) > 0 && t["type"] != "httpupgrade" {
 					t["headers"] = copied
@@ -293,14 +353,23 @@ func sbTransport(clash map[string]any, tlsEnabled bool) (map[string]any, bool) {
 	}
 }
 
-func sbMultiplex(clash map[string]any) map[string]any {
+// sbMultiplex converts clash smux options. The bool is false when smux is
+// enabled but cannot be expressed in sing-box (unknown protocol, or Brutal
+// without both bandwidths): multiplex framing must match the server, so
+// dropping it silently would emit a node that cannot connect.
+func sbMultiplex(clash map[string]any) (map[string]any, bool) {
 	smux := clashMap(clash, "smux")
 	if smux == nil || !clashBool(smux, "enabled") {
-		return nil
+		return nil, true
 	}
 	mux := map[string]any{"enabled": true}
 	if protocol := clashStr(smux, "protocol"); protocol != "" {
-		mux["protocol"] = protocol
+		switch protocol {
+		case "smux", "yamux", "h2mux":
+			mux["protocol"] = protocol
+		default:
+			return nil, false
+		}
 	}
 	if maxConnections := clashInt(smux, "max-connections"); maxConnections > 0 {
 		mux["max_connections"] = maxConnections
@@ -315,31 +384,117 @@ func sbMultiplex(clash map[string]any) map[string]any {
 		mux["padding"] = true
 	}
 	if brutalOpts := clashMap(smux, "brutal-opts"); brutalOpts != nil && clashBool(brutalOpts, "enabled") {
-		brutal := map[string]any{"enabled": true}
-		if up := clashInt(brutalOpts, "up"); up > 0 {
-			brutal["up_mbps"] = up
+		up := clashInt(brutalOpts, "up")
+		down := clashInt(brutalOpts, "down")
+		if up <= 0 || down <= 0 {
+			return nil, false
 		}
-		if down := clashInt(brutalOpts, "down"); down > 0 {
-			brutal["down_mbps"] = down
-		}
-		mux["brutal"] = brutal
+		mux["brutal"] = map[string]any{"enabled": true, "up_mbps": up, "down_mbps": down}
 	}
-	return mux
+	return mux, true
 }
 
 // ─── mbps parsing ─────────────────────────────────────────────────────────────
 
-// parseMbps parses a bandwidth string like "10 Mbps", "10mbps", or "10" to int.
-func parseMbps(s string) int {
+var bandwidthPattern = regexp.MustCompile(`^([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))\s*([a-zA-Z]*)$`)
+
+// parseMbps parses a bandwidth value into megabits per second.
+func parseMbps(s string) float64 {
 	s = strings.TrimSpace(s)
-	s = strings.TrimSuffix(strings.ToLower(s), " mbps")
-	s = strings.TrimSuffix(s, "mbps")
-	s = strings.TrimSpace(s)
-	if n, err := strconv.Atoi(s); err == nil {
-		return n
+	matches := bandwidthPattern.FindStringSubmatch(s)
+	if matches == nil {
+		return 0
 	}
-	if f, err := strconv.ParseFloat(s, 64); err == nil {
-		return int(f)
+	value, err := strconv.ParseFloat(matches[1], 64)
+	if err != nil || value <= 0 {
+		return 0
 	}
-	return 0
+	unit := strings.ToLower(matches[2])
+	if unit == "" {
+		return value
+	}
+	// Byte units carry an uppercase B before "ps" (Bps, KBps, MBps, ...);
+	// bit units use lowercase b. The check must run on the original case.
+	byteUnit := strings.HasSuffix(matches[2], "Bps")
+	multiplier := 1.0
+	switch strings.TrimSuffix(unit, "bps") {
+	case "":
+		multiplier = 1
+	case "k":
+		multiplier = 1e3
+	case "m":
+		multiplier = 1e6
+	case "g":
+		multiplier = 1e9
+	case "t":
+		multiplier = 1e12
+	default:
+		return 0
+	}
+	if byteUnit {
+		multiplier *= 8
+	}
+	return value * multiplier / 1e6
+}
+
+// clashMbps accepts common YAML scalar forms without silently losing fractions.
+func clashMbps(clash map[string]any, key string) (float64, bool) {
+	value, ok := clash[key]
+	if !ok {
+		return 0, false
+	}
+	var parsed float64
+	switch value := value.(type) {
+	case string:
+		parsed = parseMbps(value)
+	case int:
+		parsed = parseMbps(strconv.Itoa(value))
+	case int64:
+		parsed = parseMbps(strconv.FormatInt(value, 10))
+	case float64:
+		parsed = parseMbps(strconv.FormatFloat(value, 'f', -1, 64))
+	default:
+		return 0, false
+	}
+	return parsed, parsed > 0 && !math.IsInf(parsed, 0) && !math.IsNaN(parsed)
+}
+
+func roundedMbps(value float64) int {
+	n := int(math.Round(value))
+	if value > 0 && n < 1 {
+		return 1
+	}
+	return n
+}
+
+// durationValue converts integer seconds or a valid duration string to sing-box form.
+func durationValue(value any) (string, bool) {
+	switch value := value.(type) {
+	case int:
+		return strconv.Itoa(value) + "s", value >= 0
+	case int64:
+		return strconv.FormatInt(value, 10) + "s", value >= 0
+	case float64:
+		if value < 0 || value != math.Trunc(value) {
+			return "", false
+		}
+		return strconv.FormatInt(int64(value), 10) + "s", true
+	case string:
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return "", false
+		}
+		if n, err := strconv.ParseInt(value, 10, 64); err == nil {
+			if n < 0 {
+				return "", false
+			}
+			return strconv.FormatInt(n, 10) + "s", true
+		}
+		if _, err := time.ParseDuration(value); err != nil {
+			return "", false
+		}
+		return value, true
+	default:
+		return "", false
+	}
 }

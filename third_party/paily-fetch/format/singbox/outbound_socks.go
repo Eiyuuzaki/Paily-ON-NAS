@@ -2,7 +2,7 @@ package singbox
 
 // toSingboxSOCKS converts a clash socks5 proxy map to a sing-box socks outbound.
 func toSingboxSOCKS(clash map[string]any, tag string) map[string]any {
-	if !outboundUsable(clash) {
+	if !outboundUsable(clash) || (clashBool(clash, "tls") && !realityUsable(clash)) {
 		return nil
 	}
 	ob := map[string]any{
@@ -20,5 +20,8 @@ func toSingboxSOCKS(clash map[string]any, tag string) map[string]any {
 		ob["password"] = pass
 	}
 
+	if clashBool(clash, "tls") {
+		ob["tls"] = sbTLS(clash, "sni")
+	}
 	return ob
 }

@@ -13,24 +13,45 @@ func toSingboxHysteria2(clash map[string]any, tag string) map[string]any {
 		"password":    clashStr(clash, "password"),
 	}
 
+	if raw, exists := clash["hop-interval"]; exists {
+		interval, ok := durationValue(raw)
+		if !ok {
+			return nil
+		}
+		ob["hop_interval"] = interval
+	}
+	if network := clashStr(clash, "network"); network != "" {
+		if network != "tcp" && network != "udp" {
+			return nil
+		}
+		ob["network"] = network
+	}
+
 	// OBFS — clash: obfs (type string) + obfs-password; singbox: obfs object
 	if obfsType := clashStr(clash, "obfs"); obfsType != "" {
+		if obfsType != "salamander" && obfsType != "gecko" {
+			return nil
+		}
 		obfsObj := map[string]any{"type": obfsType}
 		if obfsPass := clashStr(clash, "obfs-password"); obfsPass != "" {
 			obfsObj["password"] = obfsPass
 		}
+		if obfsType == "gecko" {
+			if size := clashInt(clash, "obfs-min-packet-size"); size > 0 {
+				obfsObj["min_packet_size"] = size
+			}
+			if size := clashInt(clash, "obfs-max-packet-size"); size > 0 {
+				obfsObj["max_packet_size"] = size
+			}
+		}
 		ob["obfs"] = obfsObj
 	}
 
-	if up := clashStr(clash, "up"); up != "" {
-		if n := parseMbps(up); n > 0 {
-			ob["up_mbps"] = n
-		}
+	if up, ok := clashMbps(clash, "up"); ok {
+		ob["up_mbps"] = roundedMbps(up)
 	}
-	if down := clashStr(clash, "down"); down != "" {
-		if n := parseMbps(down); n > 0 {
-			ob["down_mbps"] = n
-		}
+	if down, ok := clashMbps(clash, "down"); ok {
+		ob["down_mbps"] = roundedMbps(down)
 	}
 
 	// Port hopping

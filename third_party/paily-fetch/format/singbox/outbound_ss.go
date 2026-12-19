@@ -1,6 +1,11 @@
 package singbox
 
-import "strings"
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+)
 
 // toSingboxSS converts a clash Shadowsocks proxy map to a sing-box shadowsocks outbound.
 // Unsupported methods and plugins are rejected rather than silently downgraded.
@@ -45,6 +50,31 @@ func toSingboxSS(clash map[string]any, tag string) map[string]any {
 		"server_port": clashInt(clash, "port"),
 		"method":      method,
 		"password":    clashStr(clash, "password"),
+	}
+
+	udpOverTCP := clashBool(clash, "udp-over-tcp")
+	mux, muxOK := sbMultiplex(clash)
+	if !muxOK {
+		return nil
+	}
+	if udpOverTCP && mux != nil {
+		return nil
+	}
+	if udpOverTCP {
+		version := 1
+		if _, exists := clash["udp-over-tcp-version"]; exists {
+			version = clashInt(clash, "udp-over-tcp-version")
+		}
+		if version != 1 && version != 2 {
+			return nil
+		}
+		ob["udp_over_tcp"] = map[string]any{"enabled": true, "version": version}
+	}
+	if clashExplicitFalse(clash, "udp") {
+		ob["network"] = "tcp"
+	}
+	if mux != nil {
+		ob["multiplex"] = mux
 	}
 
 	if plugin == "" {
@@ -100,5 +130,28 @@ func ssPluginOptsString(plugin string, opts map[string]any) string {
 		}
 		return strings.Join(parts, ";")
 	}
-	return ""
+	keys := make([]string, 0, len(opts))
+	for key := range opts {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		value := opts[key]
+		switch value := value.(type) {
+		case bool:
+			parts = append(parts, key+"="+strconv.FormatBool(value))
+		case float64:
+			if value == float64(int64(value)) {
+				parts = append(parts, key+"="+strconv.FormatInt(int64(value), 10))
+			} else {
+				parts = append(parts, key+"="+fmt.Sprint(value))
+			}
+		case string:
+			parts = append(parts, key+"="+value)
+		default:
+			parts = append(parts, key+"="+fmt.Sprint(value))
+		}
+	}
+	return strings.Join(parts, ";")
 }
