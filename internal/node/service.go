@@ -161,7 +161,7 @@ func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
 		if err := tx.Where("id = ?", id).First(&model.Node{}).Error; err != nil {
 			return err
 		}
-		for _, m := range []any{&model.NodeSource{}, &model.NodeInitialCheck{}, &model.NodeDeepCheck{}, &model.NodeTagScore{}} {
+		for _, m := range []any{&model.NodeSource{}, &model.NodeInitialCheck{}, &model.NodeDeepCheck{}, &model.NodeTagScore{}, &model.UrgentCheck{}, &model.NodeTimeHealth{}} {
 			if err := tx.Delete(m, "node_id = ?", id).Error; err != nil {
 				return err
 			}

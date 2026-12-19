@@ -614,6 +614,8 @@ func main() {
 	// unverified node is still allowed through. Answers "why is this node still
 	// shipping without proof" without a SQL session.
 	engine.GET("/api/v1/observability/path-coverage", pathQualityHandler.Coverage)
+	// Referential-consistency patrol (count-only orphan checks, verify 8-6).
+	engine.GET("/api/v1/observability/consistency", handler.NewConsistencyHandler(database).Get)
 
 	// GET /api/v1/observability/health-trend?hours=48
 	engine.GET("/api/v1/observability/health-trend", func(c *gin.Context) {
