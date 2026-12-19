@@ -22,8 +22,11 @@ func TestVoteTieSurvivesAndSilenceIsNotFailure(t *testing.T) {
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "FROM node_initial_checks", Columns: "node_id ok_count bad_count", Rows: []dbtest.Row{{id.String(), int64(1), int64(1)}}},
 		dbtest.Step{SQL: "UPDATE", Write: true, Check: func(q string) {
-			if !strings.Contains(q, "archived_at IS NULL") {
-				t.Fatal("would modify retired nodes")
+			if !strings.Contains(strings.SplitN(q, " WHERE ", 2)[0], `"archived_at"`) {
+				t.Fatal("alive vote did not clear archived_at")
+			}
+			if strings.Contains(q, "archived_at IS NULL") {
+				t.Fatal("archive guard would prevent an in-flight alive vote from reviving the node")
 			}
 		}},
 	)

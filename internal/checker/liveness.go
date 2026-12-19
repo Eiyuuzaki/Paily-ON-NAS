@@ -59,7 +59,22 @@ func (h *Handler) batchAliveDecision(ctx context.Context, nodeIDs []uuid.UUID, r
 			if len(ids) == 0 {
 				continue
 			}
-			if err := db.Model(&model.Node{}).Where("archived_at IS NULL AND id IN ?", ids).Update("alive", i == 0).Error; err != nil {
+			result := db.Model(&model.Node{})
+			if i == 0 {
+				// C-M1: alive needs ok > 0 && ok >= bad in the recent
+				// vote window, so an in-flight new success contradicts the
+				// archive evidence. Archived nodes are excluded from probes;
+				// their alive votes are from rounds already in flight when
+				// cleanup archived them. Clear the archive to close that race.
+				// processRound is retried until check_works.finished_at is set,
+				// including a crash after persistRound but before this update;
+				// no extra revival scan is needed.
+				result = result.Where("id IN ?", ids).
+					Updates(map[string]any{"alive": true, "archived_at": nil})
+			} else {
+				result = result.Where("archived_at IS NULL AND id IN ?", ids).Update("alive", i == 0)
+			}
+			if err := result.Error; err != nil {
 				return nil, fmt.Errorf("persist alive votes: %w", err)
 			}
 		}

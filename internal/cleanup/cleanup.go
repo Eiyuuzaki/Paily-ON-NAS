@@ -372,12 +372,18 @@ func archiveNeverAliveNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) 
 	// made about it. Without this, an account whose quota is spent stops being
 	// probed, its nodes then look like they have "never succeeded recently",
 	// and retirement would turn a temporary account outage into permanent loss.
-	// The state predicates repeat on the UPDATE's outer WHERE: under READ
-	// COMMITTED the IN subquery is evaluated on the statement snapshot,
-	// so only outer predicates are re-checked against the newest row
-	// version after a lock wait (B10#2). Evidence aggregates join once
-	// instead of correlating against the hot check table.
-	query := "UPDATE nodes SET archived_at = NOW() WHERE alive = false AND archived_at IS NULL AND id IN (" +
+	// State and evidence predicates both live in the UPDATE's outer WHERE
+	// so EPQ can recheck them after a lock wait (B10#2, C-M1).
+	// Keep aggregates set-based; the correlated EXISTS probes use
+	// idx_nic_node_time rather than a per-node aggregate. Cross-table reads
+	// still use the statement snapshot; alive votes close the remaining
+	// persist/archive race by reviving the in-flight success (C-M1).
+	query := "UPDATE nodes SET archived_at = NOW() WHERE alive = false AND archived_at IS NULL" +
+		" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c" +
+		" WHERE c.node_id = nodes.id AND c.latency_ms <> -1)" +
+		" AND EXISTS (SELECT 1 FROM node_initial_checks c" +
+		" WHERE c.node_id = nodes.id AND c.checked_at > ?)" +
+		" AND id IN (" +
 		"SELECT n.id FROM nodes n JOIN (" +
 		"SELECT node_id, MAX(CASE WHEN latency_ms <> -1 THEN 1 ELSE 0 END) AS has_success," +
 		" MAX(checked_at) AS last_probe FROM node_initial_checks GROUP BY node_id" +
@@ -387,7 +393,8 @@ func archiveNeverAliveNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) 
 		" AND c.last_probe > ? LIMIT ?)"
 	var total int64
 	for {
-		res := db.WithContext(ctx).Exec(query, cutoff, probeCutoff(time.Now()), deleteBatchSize)
+		freshCutoff := probeCutoff(time.Now())
+		res := db.WithContext(ctx).Exec(query, freshCutoff, cutoff, freshCutoff, deleteBatchSize)
 		if res.Error != nil {
 			return total, res.Error
 		}
@@ -410,7 +417,16 @@ func archiveNeverAliveNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) 
 // quota is never probed, so it accumulates no fresh evidence; retiring it on
 // that silence would convert a temporary account outage into permanent loss.
 func archiveNeverAliveByChecks(ctx context.Context, db *gorm.DB, minChecks int) (int64, error) {
-	query := "UPDATE nodes SET archived_at = NOW() WHERE alive = false AND archived_at IS NULL AND id IN (" +
+	// C-M1: expose success and probe evidence to outer predicate rechecks.
+	// The count only grows while checker writes; history retention runs in
+	// this cleanup goroutine before archiving, so a correlated COUNT would
+	// add hot-table work without covering another dangerous direction.
+	query := "UPDATE nodes SET archived_at = NOW() WHERE alive = false AND archived_at IS NULL" +
+		" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c" +
+		" WHERE c.node_id = nodes.id AND c.latency_ms <> -1)" +
+		" AND EXISTS (SELECT 1 FROM node_initial_checks c" +
+		" WHERE c.node_id = nodes.id AND c.checked_at > ?)" +
+		" AND id IN (" +
 		"SELECT n.id FROM nodes n JOIN (" +
 		"SELECT node_id, COUNT(*) AS checks," +
 		" MAX(CASE WHEN latency_ms <> -1 THEN 1 ELSE 0 END) AS has_success," +
@@ -421,7 +437,8 @@ func archiveNeverAliveByChecks(ctx context.Context, db *gorm.DB, minChecks int) 
 		" AND c.last_probe > ? LIMIT ?)"
 	var total int64
 	for {
-		res := db.WithContext(ctx).Exec(query, minChecks, probeCutoff(time.Now()), deleteBatchSize)
+		freshCutoff := probeCutoff(time.Now())
+		res := db.WithContext(ctx).Exec(query, freshCutoff, minChecks, freshCutoff, deleteBatchSize)
 		if res.Error != nil {
 			return total, res.Error
 		}
@@ -444,6 +461,10 @@ func archiveExhaustedNodes(ctx context.Context, db *gorm.DB, cutoff time.Time, m
 	// (B10#5). Same probe-evidence rule as the never-alive pass: an
 	// account out of quota is not probed, so its nodes carry no fresh
 	// evidence and must not be retired on the absence of it.
+	// C-M1: the outer success guard covers a concurrent success moving
+	// last_success forward and resetting the failure count. Other concurrent
+	// checks only add failures; retention is serialized in this goroutine,
+	// so no correlated failure aggregate is needed.
 	query := "WITH evidence AS (" +
 		"SELECT node_id, MAX(CASE WHEN latency_ms >= 0 THEN checked_at END) AS last_success," +
 		" MAX(checked_at) AS last_probe FROM node_initial_checks GROUP BY node_id" +
@@ -451,7 +472,12 @@ func archiveExhaustedNodes(ctx context.Context, db *gorm.DB, cutoff time.Time, m
 		"SELECT c.node_id, COUNT(*) AS checks FROM node_initial_checks c" +
 		" JOIN evidence e ON e.node_id = c.node_id" +
 		" WHERE c.latency_ms < 0 AND c.checked_at > e.last_success GROUP BY c.node_id" +
-		") UPDATE nodes SET archived_at = NOW() WHERE alive = false AND archived_at IS NULL AND id IN (" +
+		") UPDATE nodes SET archived_at = NOW() WHERE alive = false AND archived_at IS NULL" +
+		" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c" +
+		" WHERE c.node_id = nodes.id AND c.latency_ms >= 0 AND c.checked_at > ?)" +
+		" AND EXISTS (SELECT 1 FROM node_initial_checks c" +
+		" WHERE c.node_id = nodes.id AND c.checked_at > ?)" +
+		" AND id IN (" +
 		"SELECT n.id FROM nodes n JOIN evidence e ON e.node_id = n.id" +
 		" JOIN failures f ON f.node_id = n.id" +
 		" WHERE n.alive = false AND n.archived_at IS NULL" +
@@ -459,7 +485,8 @@ func archiveExhaustedNodes(ctx context.Context, db *gorm.DB, cutoff time.Time, m
 		" AND e.last_probe > ? LIMIT ?)"
 	var total int64
 	for {
-		res := db.WithContext(ctx).Exec(query, minChecks, cutoff, probeCutoff(time.Now()), deleteBatchSize)
+		freshCutoff := probeCutoff(time.Now())
+		res := db.WithContext(ctx).Exec(query, cutoff, freshCutoff, minChecks, cutoff, freshCutoff, deleteBatchSize)
 		if res.Error != nil {
 			return total, res.Error
 		}
@@ -479,7 +506,14 @@ func archiveStaleDeadNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) (
 	// it, a node whose probing stopped (quota, paused scheduler) was
 	// retired on an old alive=false alone, bypassing the protection the
 	// other passes apply.
-	query := "UPDATE nodes SET archived_at = NOW() WHERE alive = false AND archived_at IS NULL AND id IN (" +
+	// C-M1: success and probe evidence must also be outer predicates;
+	// the candidate aggregate alone cannot provide EPQ predicate rechecks.
+	query := "UPDATE nodes SET archived_at = NOW() WHERE alive = false AND archived_at IS NULL" +
+		" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c" +
+		" WHERE c.node_id = nodes.id AND c.latency_ms <> -1 AND c.checked_at > ?)" +
+		" AND EXISTS (SELECT 1 FROM node_initial_checks c" +
+		" WHERE c.node_id = nodes.id AND c.checked_at > ?)" +
+		" AND id IN (" +
 		"SELECT n.id FROM nodes n JOIN (" +
 		"SELECT node_id, MAX(CASE WHEN latency_ms <> -1 THEN checked_at END) AS last_success," +
 		" MAX(checked_at) AS last_probe FROM node_initial_checks GROUP BY node_id" +
@@ -488,7 +522,8 @@ func archiveStaleDeadNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) (
 		" AND c.last_success <= ? AND c.last_probe > ? LIMIT ?)"
 	var total int64
 	for {
-		res := db.WithContext(ctx).Exec(query, cutoff, probeCutoff(time.Now()), deleteBatchSize)
+		freshCutoff := probeCutoff(time.Now())
+		res := db.WithContext(ctx).Exec(query, cutoff, freshCutoff, cutoff, freshCutoff, deleteBatchSize)
 		if res.Error != nil {
 			return total, res.Error
 		}
