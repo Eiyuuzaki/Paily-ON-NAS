@@ -230,13 +230,7 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) (time.D
 	return interval, nil
 }
 
-// pruneOrphanTagScores removes tag-score evidence whose (node, tag) has no
-// direct deep-check record left, then recomputes the affected node aggregates.
-//
-// The node lock and the lock-after recheck close the C-L14 snapshot race:
-// a direct check committed after the initial orphan scan must not be removed,
-// and score/grade/effective latency must be updated in the same transaction as
-// the deletion.
+// pruneOrphanTagScores removes tag scores that no longer have a direct check.
 func pruneOrphanTagScores(ctx context.Context, db *gorm.DB) (int64, error) {
 	var pruned int64
 	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -256,55 +250,39 @@ func pruneOrphanTagScores(ctx context.Context, db *gorm.DB) (int64, error) {
 			return nil
 		}
 
-		// Scoring locks nodes before writing tag scores. Cleanup uses the same
-		// order so prune and scoring cannot form a lock cycle (C-L14).
-		lock := tx
-		if tx.Dialector.Name() == "postgres" {
-			lock = lock.Clauses(clause.Locking{Strength: "UPDATE"})
-		}
-		var lockedNodes []model.Node
-		if err := lock.Select("id").
-			Where("id IN ?", affectedNodeIDs).
-			Order("id ASC").
-			Find(&lockedNodes).Error; err != nil {
-			return err
-		}
-		if len(lockedNodes) == 0 {
-			return nil
-		}
+		// Batches cap bound parameters below SQLite and PostgreSQL limits.
+		for _, nodeIDBatch := range chunkUUIDs(affectedNodeIDs, deleteBatchSize) {
+			// Scoring locks nodes before writing tag scores. Cleanup uses the
+			// same order so prune and scoring cannot form a lock cycle (C-L14).
+			lock := tx
+			if tx.Dialector.Name() == "postgres" {
+				lock = lock.Clauses(clause.Locking{Strength: "UPDATE"})
+			}
+			var lockedNodes []model.Node
+			if err := lock.Select("id").
+				Where("id IN ?", nodeIDBatch).
+				Order("id ASC").
+				Find(&lockedNodes).Error; err != nil {
+				return err
+			}
+			if len(lockedNodes) == 0 {
+				continue
+			}
 
-		lockedNodeIDs := make([]uuid.UUID, 0, len(lockedNodes))
-		for _, node := range lockedNodes {
-			lockedNodeIDs = append(lockedNodeIDs, node.ID)
-		}
+			lockedNodeIDs := make([]uuid.UUID, 0, len(lockedNodes))
+			for _, node := range lockedNodes {
+				lockedNodeIDs = append(lockedNodeIDs, node.ID)
+			}
 
-		// A direct check does not take the node lock. Re-run the anti-join after
-		// locking so a check committed after the first scan is retained (C-M1).
-		type orphanPair struct {
-			NodeID     uuid.UUID `gorm:"column:node_id"`
-			CheckerTag string    `gorm:"column:checker_tag"`
-		}
-		var orphanPairs []orphanPair
-		if err := tx.Raw(`
-			SELECT DISTINCT s.node_id, s.checker_tag
-			FROM node_tag_scores s
-			LEFT JOIN node_deep_checks d
-				ON d.node_id = s.node_id
-				AND d.checker_tag = s.checker_tag
-				AND d.source = 'direct'
-			WHERE d.node_id IS NULL
-				AND s.node_id IN ?
-			ORDER BY s.node_id, s.checker_tag`, lockedNodeIDs).Scan(&orphanPairs).Error; err != nil {
-			return err
-		}
-		if len(orphanPairs) == 0 {
-			return nil
-		}
-
-		result := tx.Exec(`
-			DELETE FROM node_tag_scores
-			WHERE (node_id, checker_tag) IN (
-				SELECT s.node_id, s.checker_tag
+			// Direct checks do not take the node lock. Re-run the anti-join
+			// after locking so checks committed after the initial scan survive (C-M1).
+			type orphanPair struct {
+				NodeID     uuid.UUID `gorm:"column:node_id"`
+				CheckerTag string    `gorm:"column:checker_tag"`
+			}
+			var orphanPairs []orphanPair
+			if err := tx.Raw(`
+				SELECT DISTINCT s.node_id, s.checker_tag
 				FROM node_tag_scores s
 				LEFT JOIN node_deep_checks d
 					ON d.node_id = s.node_id
@@ -312,32 +290,54 @@ func pruneOrphanTagScores(ctx context.Context, db *gorm.DB) (int64, error) {
 					AND d.source = 'direct'
 				WHERE d.node_id IS NULL
 					AND s.node_id IN ?
-			)`, lockedNodeIDs)
-		if result.Error != nil {
-			return result.Error
-		}
-		pruned = result.RowsAffected
-		if pruned == 0 {
-			return nil
-		}
-
-		// The rechecked pairs identify the nodes whose aggregate may have
-		// changed. Recomputing in this transaction makes the materialized node
-		// score agree with the remaining evidence immediately (C-L14).
-		recomputeIDs := make([]uuid.UUID, 0, len(orphanPairs))
-		seen := make(map[uuid.UUID]struct{}, len(orphanPairs))
-		for _, pair := range orphanPairs {
-			if _, ok := seen[pair.NodeID]; ok {
+				ORDER BY s.node_id, s.checker_tag`, lockedNodeIDs).Scan(&orphanPairs).Error; err != nil {
+				return err
+			}
+			if len(orphanPairs) == 0 {
 				continue
 			}
-			seen[pair.NodeID] = struct{}{}
-			recomputeIDs = append(recomputeIDs, pair.NodeID)
+
+			result := tx.Exec(`
+				DELETE FROM node_tag_scores
+				WHERE (node_id, checker_tag) IN (
+					SELECT s.node_id, s.checker_tag
+					FROM node_tag_scores s
+					LEFT JOIN node_deep_checks d
+						ON d.node_id = s.node_id
+						AND d.checker_tag = s.checker_tag
+						AND d.source = 'direct'
+					WHERE d.node_id IS NULL
+						AND s.node_id IN ?
+				)`, lockedNodeIDs)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected == 0 {
+				continue
+			}
+			pruned += result.RowsAffected
+
+			// Rechecked pairs identify nodes whose aggregates may have changed.
+			// Recompute in this transaction so scores match the remaining evidence (C-L14).
+			recomputeIDs := make([]uuid.UUID, 0, len(orphanPairs))
+			seen := make(map[uuid.UUID]struct{}, len(orphanPairs))
+			for _, pair := range orphanPairs {
+				if _, ok := seen[pair.NodeID]; ok {
+					continue
+				}
+				seen[pair.NodeID] = struct{}{}
+				recomputeIDs = append(recomputeIDs, pair.NodeID)
+			}
+			if err := scoring.RecomputeNodeAggregates(ctx, tx, recomputeIDs); err != nil {
+				return err
+			}
 		}
-		return scoring.RecomputeNodeAggregates(ctx, tx, recomputeIDs)
+
+		return nil
 	})
 	if err != nil {
-		// The delete and the aggregate updates are one transaction. Returning
-		// zero on rollback keeps the caller's row count truthful (C-L14).
+		// The delete and aggregate updates are one transaction. Returning zero
+		// on rollback keeps the caller's row count truthful (C-L14).
 		return 0, err
 	}
 	return pruned, nil
@@ -414,7 +414,15 @@ func deleteOldCheckerRuns(ctx context.Context, db *gorm.DB, cutoff time.Time) (i
 		var ids []string
 		if err := db.WithContext(ctx).
 			Model(&model.CheckerRun{}).
-			Where("completed_at < ? AND id NOT IN (SELECT run_id FROM check_works WHERE finished_at IS NULL)", cutoff).
+			Where(`
+				completed_at < ?
+				AND id NOT IN (SELECT run_id FROM check_works WHERE finished_at IS NULL)
+				AND NOT EXISTS (
+					SELECT 1
+					FROM check_works cw
+					WHERE cw.run_id = checker_runs.id
+						AND cw.dead_lettered_at IS NOT NULL
+				)`, cutoff).
 			Order("completed_at ASC").
 			Limit(deleteBatchSize).
 			Pluck("id", &ids).Error; err != nil {
@@ -423,9 +431,13 @@ func deleteOldCheckerRuns(ctx context.Context, db *gorm.DB, cutoff time.Time) (i
 		if len(ids) == 0 {
 			return total, nil
 		}
+
 		var removed int64
 		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			if err := tx.Where("run_id IN ? AND finished_at IS NOT NULL", ids).Delete(&model.CheckWork{}).Error; err != nil {
+			// Dead-letter rows retain evidence for investigation and manual recovery,
+			// so they are kept indefinitely; the attempts limit keeps their count bounded.
+			if err := tx.Where("run_id IN ? AND finished_at IS NOT NULL AND dead_lettered_at IS NULL", ids).
+				Delete(&model.CheckWork{}).Error; err != nil {
 				return err
 			}
 			res := tx.Where("id IN ?", ids).Delete(&model.CheckerRun{})
@@ -447,6 +459,26 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// chunkUUIDs bounds each query's bind parameters to avoid dialect limits.
+func chunkUUIDs(ids []uuid.UUID, size int) [][]uuid.UUID {
+	if len(ids) == 0 {
+		return nil
+	}
+	if size <= 0 {
+		return [][]uuid.UUID{ids}
+	}
+
+	chunks := make([][]uuid.UUID, 0, (len(ids)+size-1)/size)
+	for start := 0; start < len(ids); start += size {
+		end := start + size
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunks = append(chunks, ids[start:end])
+	}
+	return chunks
 }
 
 // probeEvidenceWindow is how far back a check must exist for a node to count as

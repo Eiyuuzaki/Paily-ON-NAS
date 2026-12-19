@@ -150,3 +150,65 @@ func TestPruneOrphanTagScoresRecomputesEmptyAggregate(t *testing.T) {
 	}
 	assertNodeAggregate(t, *got, 0, "", 0.0)
 }
+
+func TestPruneOrphanTagScoresChunksNodeIDs(t *testing.T) {
+	nodeIDs := make([]uuid.UUID, deleteBatchSize+1)
+	initialRows := make([]dbtest.Row, 0, len(nodeIDs))
+	for i := range nodeIDs {
+		nodeIDs[i] = uuid.New()
+		initialRows = append(initialRows, dbtest.Row{nodeIDs[i].String()})
+	}
+
+	deleteCount := 0
+	steps := []dbtest.Step{
+		{SQL: "BEGIN", Write: true},
+		{
+			SQL:     "LEFT JOIN node_deep_checks",
+			Columns: "node_id",
+			Rows:    initialRows,
+			Check:   checkOrphanAntiJoin(t),
+		},
+	}
+	for _, nodeIDBatch := range [][]uuid.UUID{nodeIDs[:deleteBatchSize], nodeIDs[deleteBatchSize:]} {
+		lockedRows := make([]dbtest.Row, 0, len(nodeIDBatch))
+		for _, nodeID := range nodeIDBatch {
+			lockedRows = append(lockedRows, dbtest.Row{nodeID.String()})
+		}
+		steps = append(steps,
+			dbtest.Step{
+				SQL:     "FOR UPDATE",
+				Columns: "id",
+				Rows:    lockedRows,
+			},
+			dbtest.Step{
+				SQL:     "LEFT JOIN node_deep_checks",
+				Columns: "node_id checker_tag",
+				Rows:    []dbtest.Row{{nodeIDBatch[0].String(), "tag"}},
+			},
+			dbtest.Step{
+				SQL:   "DELETE FROM node_tag_scores",
+				Write: true,
+				Check: func(sql string) {
+					deleteCount++
+				},
+			},
+			dbtest.Step{SQL: "configs", Columns: "key value"},
+			dbtest.Step{SQL: `FROM "node_tag_scores"`, Columns: "coalesce", Rows: []dbtest.Row{{0.9}}},
+			dbtest.Step{SQL: "node_deep_checks", Columns: orphanDeepColumns},
+			dbtest.Step{SQL: `UPDATE "nodes"`, Write: true},
+		)
+	}
+	steps = append(steps, dbtest.Step{SQL: "COMMIT", Write: true})
+
+	db := dbtest.Open(t, steps...)
+	pruned, err := pruneOrphanTagScores(context.Background(), db)
+	if err != nil {
+		t.Fatalf("pruneOrphanTagScores returned an error: %v", err)
+	}
+	if deleteCount != 2 {
+		t.Fatalf("expected 2 batch deletes, got %d", deleteCount)
+	}
+	if pruned != 2 {
+		t.Fatalf("expected pruned=2 (one row per batch), got %d", pruned)
+	}
+}
