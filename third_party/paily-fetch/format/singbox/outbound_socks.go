@@ -2,9 +2,11 @@ package singbox
 
 // toSingboxSOCKS converts a clash socks5 proxy map to a sing-box socks outbound.
 func toSingboxSOCKS(clash map[string]any, tag string) map[string]any {
-	if !outboundUsable(clash) || (clashBool(clash, "tls") && !realityUsable(clash)) {
+	if !outboundUsable(clash) {
 		return nil
 	}
+	// sing-box's socks schema has no tls field; TLS-over-SOCKS is unsupported.
+	// Ignore TLS/Reality input: emitting tls rejects the entire configuration.
 	ob := map[string]any{
 		"type":        "socks",
 		"tag":         tag,
@@ -20,8 +22,5 @@ func toSingboxSOCKS(clash map[string]any, tag string) map[string]any {
 		ob["password"] = pass
 	}
 
-	if clashBool(clash, "tls") {
-		ob["tls"] = sbTLS(clash, "sni")
-	}
 	return ob
 }

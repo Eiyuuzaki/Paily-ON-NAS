@@ -29,6 +29,14 @@ func TestOutboundFields(t *testing.T) {
 			}
 		}, 1},
 		{"ss-smux-udp-conflict", "ss", map[string]any{"smux": map[string]any{"enabled": true}, "udp-over-tcp": true}, nil, 0},
+		{"ss-camellia-128-cfb-reject", "ss", map[string]any{"cipher": "camellia-128-cfb"}, nil, 0},
+		{"ss-camellia-192-cfb-reject", "ss", map[string]any{"cipher": "camellia-192-cfb"}, nil, 0},
+		{"ss-camellia-256-cfb-reject", "ss", map[string]any{"cipher": "camellia-256-cfb"}, nil, 0},
+		{"ss-chacha20-reject", "ss", map[string]any{"cipher": "chacha20"}, nil, 0},
+		{"ss-xchacha20-reject", "ss", map[string]any{"cipher": "xchacha20"}, nil, 0},
+		{"ss-aes-256-cfb", "ss", map[string]any{"cipher": "aes-256-cfb"}, nil, 1},
+		{"ss-chacha20-ietf", "ss", map[string]any{"cipher": "chacha20-ietf"}, nil, 1},
+		{"ss-rc4-md5", "ss", map[string]any{"cipher": "rc4-md5"}, nil, 1},
 		{"vless-encryption-reject", "vless", map[string]any{"encryption": "mlkem"}, nil, 0},
 		{"vless-encryption-none", "vless", map[string]any{"encryption": "none"}, func(t *testing.T, ob map[string]any) {
 			if _, ok := ob["encryption"]; ok {
@@ -121,7 +129,27 @@ func TestOutboundFields(t *testing.T) {
 			}
 		}, 1},
 		{"socks-tls", "socks5", map[string]any{"tls": true}, func(t *testing.T, ob map[string]any) {
-			if clashMap(ob, "tls")["enabled"] != true {
+			if _, exists := ob["tls"]; exists {
+				t.Fatal(ob)
+			}
+		}, 1},
+		{"socks-tls-reality", "socks5", map[string]any{"tls": true, "reality-opts": map[string]any{"public-key": "fixture"}}, func(t *testing.T, ob map[string]any) {
+			if _, exists := ob["tls"]; exists {
+				t.Fatal(ob)
+			}
+		}, 1},
+		{"socks-tls-reality-missing-key", "socks5", map[string]any{"tls": true, "reality-opts": map[string]any{"short-id": "0123"}}, func(t *testing.T, ob map[string]any) {
+			if _, exists := ob["tls"]; exists {
+				t.Fatal(ob)
+			}
+		}, 1},
+		{"http-tls", "http", map[string]any{"tls": true}, func(t *testing.T, ob map[string]any) {
+			if _, exists := ob["tls"]; exists {
+				t.Fatal(ob)
+			}
+		}, 1},
+		{"http-tls-reality-missing-key", "http", map[string]any{"tls": true, "reality-opts": map[string]any{"short-id": "0123"}}, func(t *testing.T, ob map[string]any) {
+			if _, exists := ob["tls"]; exists {
 				t.Fatal(ob)
 			}
 		}, 1},

@@ -141,8 +141,18 @@ func TestRealityValidation(t *testing.T) {
 				raw := outboundFixture(kind)
 				raw["reality-opts"] = tc.opts
 				g := pushOutboundFixture(t, raw)
-				if g.EntryCount() != tc.want {
-					t.Fatalf("EntryCount() = %d; want %d", g.EntryCount(), tc.want)
+				want := tc.want
+				if kind == "http" {
+					want = 1
+				}
+				if g.EntryCount() != want {
+					t.Fatalf("EntryCount() = %d; want %d", g.EntryCount(), want)
+				}
+				if kind == "http" {
+					if _, exists := g.items[0]["tls"]; exists {
+						t.Fatalf("HTTP outbound must not contain TLS: %#v", g.items[0])
+					}
+					return
 				}
 				if tc.name == "valid" {
 					tls := clashMap(g.items[0], "tls")
