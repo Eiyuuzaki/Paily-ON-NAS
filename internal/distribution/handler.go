@@ -339,6 +339,16 @@ func (h *Handler) Distribute(
 	}
 	log.Debug().Int("max", maxDistribute).Int("selected", len(selected)).Msg("distribution: region-quota selection")
 
+	// Publish the served set so checker speed testing covers nodes ranked
+	// below the per-group top-N (B2-S3).
+	if h.cache != nil {
+		served := make(map[uuid.UUID]struct{}, len(selected))
+		for _, e := range selected {
+			served[e.Entry.ID] = struct{}{}
+		}
+		h.cache.RecordDistributionSelection(served)
+	}
+
 	log.Debug().
 		Str("format", string(formatName)).
 		Int("candidates", len(candidates)).

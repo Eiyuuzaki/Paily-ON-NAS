@@ -93,6 +93,29 @@ type AliveCache struct {
 	tags      map[string]*tagSubCache // tag → sub-cache; "" = global view
 	rebuildCh chan struct{}           // capacity 1 debounce channel
 	status    RebuildStatus
+	// distSelected is the node set the distribution handler most recently
+	// served; checker speed relevance unions it (B2-S3).
+	distMu       sync.RWMutex
+	distSelected map[uuid.UUID]struct{}
+}
+
+// RecordDistributionSelection stores the ids a distribution response just
+// served. Called by the distribution handler after selection.
+func (c *AliveCache) RecordDistributionSelection(ids map[uuid.UUID]struct{}) {
+	c.distMu.Lock()
+	defer c.distMu.Unlock()
+	c.distSelected = ids
+}
+
+// DistributionSelection returns a copy of the last served node set.
+func (c *AliveCache) DistributionSelection() map[uuid.UUID]struct{} {
+	c.distMu.RLock()
+	defer c.distMu.RUnlock()
+	out := make(map[uuid.UUID]struct{}, len(c.distSelected))
+	for id := range c.distSelected {
+		out[id] = struct{}{}
+	}
+	return out
 }
 
 const rebuildDebounce = 3 * time.Second

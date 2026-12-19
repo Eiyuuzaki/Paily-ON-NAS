@@ -358,7 +358,11 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 
 			dc := latestDeepByTag[n.ID][tag]
 			streaming := decodeStreaming(dc.StreamingResult)
-			applyAIGate(n.Region, streaming)
+			// Defensive: legacy rows may carry non-canonical regions
+			// ("cn", " HK ") that would split quota blocks and bypass
+			// exact-match exclusions (B3-S6).
+			region := normalizeRegion(n.Region)
+			applyAIGate(region, streaming)
 			score := tagScoreMap[n.ID][tag]
 
 			srcInfos := buildSourceInfos(sourcesByNode[n.ID])
@@ -367,7 +371,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 				Server:         n.Server,
 				Protocol:       n.Protocol,
 				Hash:           n.Hash,
-				Region:         n.Region,
+				Region:         region,
 				Alive:          true,
 				Score:          score,
 				Latency:        latency,
@@ -407,7 +411,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 				Grade:           n.Grade,
 				Confidence:      n.Confidence,
 				EffLatencyMs:    n.EffLatencyMs,
-				Region:          n.Region,
+				Region:          region,
 				RegionSource:    n.RegionSource,
 				Alive:           true,
 				StreamingResult: streaming,
@@ -424,7 +428,6 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 			entry.PathChecked, entry.PathVerified = ParsePathVerdict(dc.Metadata)
 
 			entries[n.ID] = entry
-			region := n.Region
 			if region == "" {
 				region = "unknown"
 			}
@@ -671,4 +674,16 @@ func ParsePathVerdict(metadata string) (checked, ok bool) {
 		return false, false
 	}
 	return true, *m.PathOK
+}
+
+// normalizeRegion canonicalises a stored region value to a two-letter
+// upper-case code, dropping anything else. The checker write path
+// normalises on ingest; this guards legacy rows already in the table
+// (B3-S6).
+func normalizeRegion(s string) string {
+	s = strings.ToUpper(strings.TrimSpace(s))
+	if len(s) != 2 || s[0] < 'A' || s[0] > 'Z' || s[1] < 'A' || s[1] > 'Z' {
+		return ""
+	}
+	return s
 }

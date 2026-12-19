@@ -572,3 +572,15 @@ func (h *Handler) applyRegionUpdates(
 
 	return nil
 }
+
+// normalizeRegionValue accepts only two-letter region codes (including
+// UN), upper-cased and trimmed. Anything else returns "" so the value is
+// dropped instead of reaching exact-match region logic ("cn" bypassing
+// the CN exclusion, " HK " splitting quota blocks — B2-S4/B3-S6).
+func normalizeRegionValue(s string) string {
+	s = strings.ToUpper(strings.TrimSpace(s))
+	if len(s) != 2 || s[0] < 'A' || s[0] > 'Z' || s[1] < 'A' || s[1] > 'Z' {
+		return ""
+	}
+	return s
+}

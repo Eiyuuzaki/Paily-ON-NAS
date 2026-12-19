@@ -58,11 +58,14 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 
 	// Resolve hostnames → IPs. One IP can back several node rows: keep the
 	// full list so every node on a shared IP is backfilled (P1-C).
-	ipToNodes := make(map[string][]uuid.UUID, len(nodes))
+	// A hostname may resolve to several addresses; every address votes
+	// and only a unanimous country fills the region (B1-6: addrs[0] made
+	// the answer depend on resolver ordering).
+	nodeToIPs := make(map[uuid.UUID][]string, len(nodes))
 	var ips []string
 	seenIP := make(map[string]struct{}, len(nodes))
 	recordIP := func(ip string, id uuid.UUID) {
-		ipToNodes[ip] = append(ipToNodes[ip], id)
+		nodeToIPs[id] = append(nodeToIPs[id], ip)
 		if _, ok := seenIP[ip]; !ok {
 			seenIP[ip] = struct{}{}
 			ips = append(ips, ip)
@@ -80,7 +83,9 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 		if err != nil || len(addrs) == 0 {
 			continue
 		}
-		recordIP(addrs[0], n.ID)
+		for _, addr := range addrs {
+			recordIP(addr, n.ID)
+		}
 	}
 	if len(ips) == 0 {
 		return
@@ -89,6 +94,7 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 	// Batch query ip-api.com (100 per request, free tier)
 	client := &http.Client{Timeout: 10 * time.Second}
 	batchSize := 100
+	ipCountries := make(map[string]string, len(ips))
 	for start := 0; start < len(ips); start += batchSize {
 		end := start + batchSize
 		if end > len(ips) {
@@ -130,14 +136,8 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 			return
 		}
 		for _, r := range results {
-			if r.CountryCode == "" {
-				continue
-			}
-			for _, nodeID := range ipToNodes[r.Query] {
-				if _, exists := regionUpdates[nodeID]; !exists {
-					regionUpdates[nodeID] = r.CountryCode
-					regionSources[nodeID] = "inbound_mmdb"
-				}
+			if country := normalizeRegionValue(r.CountryCode); country != "" {
+				ipCountries[r.Query] = country
 			}
 		}
 		// Rate limit: ip-api free = 45 req/min
@@ -147,6 +147,29 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 				return
 			case <-time.After(1500 * time.Millisecond):
 			}
+		}
+	}
+	for nodeID, nodeIPs := range nodeToIPs {
+		if _, exists := regionUpdates[nodeID]; exists {
+			continue
+		}
+		country := ""
+		agrees := true
+		for _, ip := range nodeIPs {
+			vote := ipCountries[ip]
+			if vote == "" {
+				continue
+			}
+			if country == "" {
+				country = vote
+			} else if country != vote {
+				agrees = false
+				break
+			}
+		}
+		if agrees && country != "" {
+			regionUpdates[nodeID] = country
+			regionSources[nodeID] = "inbound_mmdb"
 		}
 	}
 }

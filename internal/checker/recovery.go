@@ -36,8 +36,12 @@ func newWork(id uuid.UUID, at time.Time, results []api.CheckResult) (model.Check
 		CheckedAt: make(map[uuid.UUID]time.Time),
 	}
 	for _, r := range results {
-		if d := r.Deep; d != nil && d.Region != nil && *d.Region != "" {
-			e.Regions[r.NodeId] = *d.Region
+		if d := r.Deep; d != nil && d.Region != nil {
+			if region := normalizeRegionValue(*d.Region); region == "" {
+				continue
+			} else {
+				e.Regions[r.NodeId] = region
+			}
 			e.Sources[r.NodeId] = normalizeRegionSource(d.RegionSource)
 			// Carry the measurement time: without it a late submission of an
 			// older round can overwrite a newer region (audit 2-2). The wire
