@@ -7,6 +7,7 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cfhost"
@@ -512,12 +513,18 @@ func hasDeepEvidence(e *NodeCacheEntry) bool {
 
 // decodeStreaming parses a JSON streaming result string into map[string]bool.
 // Returns nil on empty or invalid input.
+// streamingDecodeFailures counts malformed streaming_result rows so a
+// corrupt row is distinguishable from "no result" in the logs (audit 6-8).
+var streamingDecodeFailures atomic.Int64
+
 func decodeStreaming(raw string) map[string]bool {
 	if raw == "" || raw == "{}" {
 		return nil
 	}
 	var m map[string]bool
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		log.Warn().Err(err).Int64("total", streamingDecodeFailures.Add(1)).
+			Msg("cache rebuild: invalid streaming result JSON")
 		return nil
 	}
 	return m

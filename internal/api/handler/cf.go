@@ -370,9 +370,19 @@ func (h *CFHandler) CheckAccount(c *gin.Context) {
 		return
 	}
 	now := time.Now()
-	if err := db.Model(&row).
-		Updates(map[string]interface{}{"health": health, "last_check_at": now}).Error; err != nil {
+	// Version guard (audit 6-2): if the account configuration changed
+	// while health was being computed, this verdict describes the old
+	// configuration — discard it instead of overwriting newer state.
+	result := db.Model(&row).
+		Where("id = ? AND updated_at = ?", id, row.UpdatedAt).
+		Updates(map[string]interface{}{"health": health, "last_check_at": now})
+	if result.Error != nil {
 		response.InternalError(c, "failed to record health")
+		return
+	}
+	if result.RowsAffected == 0 {
+		log.Debug().Str("account", id.String()).Msg("cf: discarded health result; account changed during check")
+		response.OK(c, gin.H{"id": id, "discarded": true})
 		return
 	}
 	response.OK(c, gin.H{"id": id, "health": health, "node_alive": aliveCnt, "node_total": totalCnt, "checked_at": now})
@@ -981,6 +991,13 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 	// Merge the two datasets per hour: the fleet can mix Workers and Pages, and a
 	// single day's quota is the sum of what both runtimes served.
 	acct := gresp2.Data.Viewer.Accounts[0]
+	// Both datasets absent/null (nil slices) means the query did not
+	// actually answer for this account; empty arrays are a real zero.
+	// Caching the nil case as zero usage would mark a busy account
+	// unexhausted (audit 6-7).
+	if acct.WorkersInvocationsAdaptive == nil && acct.PagesFunctionsInvocationsAdaptiveGroups == nil {
+		return nil, errors.New("CF GraphQL returned no usage datasets")
+	}
 	workers := make([]usageHour, 0, len(acct.WorkersInvocationsAdaptive))
 	for _, u := range acct.WorkersInvocationsAdaptive {
 		workers = append(workers, usageHour{Hour: u.Dimensions.DatetimeHour, Requests: u.Sum.Requests})

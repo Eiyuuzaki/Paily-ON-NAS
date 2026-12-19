@@ -102,10 +102,19 @@ func int64Value(v *int64) int64 {
 // asynchronous. "processed" counts newly accepted inbox rows, not completed
 // ingestions, and excludes duplicate pending payloads. A full inbox returns
 // 503 so the caller retries instead of the batch being silently dropped.
+// maxFetchResults bounds one submission: the body limit alone admits
+// far more rows than a fetch round can legitimately produce, and each
+// becomes an inbox row (verify 9-S05).
+const maxFetchResults = 20000
+
 func (h *Handler) PostResults(c *gin.Context) {
 	var req api.FetchResultsRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "invalid request body")
+		return
+	}
+	if len(req.Results) > maxFetchResults {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "too many results"})
 		return
 	}
 

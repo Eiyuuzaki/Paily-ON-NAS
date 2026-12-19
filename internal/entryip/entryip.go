@@ -59,7 +59,9 @@ var coloRegion = map[string]string{
 func RegionForColo(colo string) string { return coloRegion[strings.ToUpper(colo)] }
 
 // RefreshPassive recomputes per-entry statistics from the most recent deep check
-// of every live node. It costs one query and never probes anything.
+// of every node checked inside the window. It costs one query and never probes
+// anything. Dead nodes stay in the denominator: excluding them made the
+// success rate a survivor-only figure (audit 5-8).
 func RefreshPassive(ctx context.Context, db *gorm.DB, window time.Duration) (int, error) {
 	if window <= 0 {
 		window = 6 * time.Hour
@@ -73,16 +75,20 @@ func RefreshPassive(ctx context.Context, db *gorm.DB, window time.Duration) (int
 	var rows []row
 	err := db.WithContext(ctx).Raw(`
 WITH latest AS (
-    SELECT DISTINCT ON (n.id) n.server AS server, d.avg_latency_ms AS lat
+    SELECT DISTINCT ON (n.id) n.server AS server,
+           d.avg_latency_ms AS lat, d.metadata AS metadata
     FROM nodes n
     JOIN node_deep_checks d ON d.node_id = n.id
-    WHERE n.archived_at IS NULL AND n.alive = true AND d.checked_at > now() - (? * interval '1 second')
+    WHERE n.archived_at IS NULL AND d.checked_at > now() - (? * interval '1 second')
     ORDER BY n.id, d.checked_at DESC, d.id DESC
 )
 SELECT server,
        percentile_disc(0.5) WITHIN GROUP (ORDER BY lat) AS rtt_ms,
        count(*) AS samples,
-       avg(CASE WHEN lat > 0 THEN 1.0 ELSE 0.0 END) AS success
+       avg(CASE
+           WHEN lat > 0
+            AND COALESCE((paily_safe_jsonb(metadata) ->> 'path_ok')::boolean, true)
+           THEN 1.0 ELSE 0.0 END) AS success
 FROM latest
 GROUP BY server`, int(window.Seconds())).Scan(&rows).Error
 	if err != nil {
@@ -92,10 +98,14 @@ GROUP BY server`, int(window.Seconds())).Scan(&rows).Error
 	now := time.Now()
 	n := 0
 	for _, r := range rows {
-		ip := strings.TrimSpace(r.Server)
-		if ip == "" {
+		// entry_ips.ip is varchar(64) and keyed by address: a hostname
+		// server is not an entry IP, and an over-long one would fail
+		// the upsert and abort the whole refresh (audit 5-9).
+		parsed := net.ParseIP(strings.TrimSpace(r.Server))
+		if parsed == nil {
 			continue
 		}
+		ip := parsed.String()
 		if err := db.WithContext(ctx).Exec(`
 INSERT INTO entry_ips (ip, colo, rtt_ms, success_rate, samples, source, measured_at)
 VALUES (?, '', ?, ?, ?, 'passive', ?)

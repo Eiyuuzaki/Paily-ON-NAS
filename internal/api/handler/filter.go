@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync/atomic"
+
+	"github.com/rs/zerolog/log"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
@@ -255,6 +258,10 @@ func previewSources(ctx context.Context, db *gorm.DB, expression string, max int
 	return result, nil
 }
 
+// streamingDecodeFailures counts malformed streaming_result rows so a
+// corrupt row is distinguishable from "no result" in the logs (audit 6-8).
+var streamingDecodeFailures atomic.Int64
+
 // decodeStreamingMap decodes a JSON streaming result string.
 func decodeStreamingMap(raw string) map[string]bool {
 	if raw == "" {
@@ -262,6 +269,8 @@ func decodeStreamingMap(raw string) map[string]bool {
 	}
 	var m map[string]bool
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		log.Warn().Err(err).Int64("total", streamingDecodeFailures.Add(1)).
+			Msg("filter preview: invalid streaming result JSON")
 		return nil
 	}
 	return m

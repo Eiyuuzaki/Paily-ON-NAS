@@ -316,6 +316,10 @@ func main() {
 	// ── HTTP engine ──────────────────────────────────────────────────────────
 	gin.SetMode(gin.ReleaseMode)
 	engine := gin.New()
+	// Handlers pass the gin context to GORM as a context.Context; without
+	// the fallback its Done() is nil and request cancellation never
+	// reaches the database (audit 6-6).
+	engine.ContextWithFallback = true
 	// Do not trust forwarded client IP headers by default: login throttling
 	// keys on ClientIP, and Gin's default trusts every proxy, letting an
 	// attacker rotate a forged X-Forwarded-For past the throttle. Deployments
