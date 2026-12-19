@@ -78,13 +78,60 @@ func clashMap(m map[string]any, key string) map[string]any {
 	return sub
 }
 
+// validServerPort rejects values that would be truncated by clashInt.
+func validServerPort(clash map[string]any) bool {
+	port := clashInt(clash, "port")
+	if strings.TrimSpace(clashStr(clash, "server")) == "" || port < 1 || port > 65535 {
+		return false
+	}
+	switch value := clash["port"].(type) {
+	case float64:
+		return value == float64(port)
+	case int64:
+		return value == int64(port)
+	case int, string:
+		return true
+	default:
+		return false
+	}
+}
+
+func validUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if s[i] != '-' {
+				return false
+			}
+			continue
+		}
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func realityUsable(clash map[string]any) bool {
+	opts := clashMap(clash, "reality-opts")
+	return opts == nil || clashStr(opts, "public-key") != ""
+}
+
+func outboundUsable(clash map[string]any) bool {
+	// A DER certificate pin cannot be expressed as a sing-box SPKI pin.
+	return validServerPort(clash) && clashStr(clash, "fingerprint") == ""
+}
+
 // ─── TLS / transport helpers ──────────────────────────────────────────────────
 
 // sbTLS builds a sing-box tls object from a clash proxy map.
 // sniKey is the clash field name for SNI ("servername" for VMess/VLESS, "sni" for others).
-// Returns nil if TLS is disabled (clash "tls" is not true).
+// Returns nil if TLS is disabled and Reality is absent.
 func sbTLS(clash map[string]any, sniKey string) map[string]any {
-	if !clashBool(clash, "tls") {
+	if !clashBool(clash, "tls") && clashMap(clash, "reality-opts") == nil {
 		return nil
 	}
 	return sbTLSAlways(clash, sniKey)
@@ -106,6 +153,9 @@ func sbTLSAlways(clash map[string]any, sniKey string) map[string]any {
 	}
 	if fp := clashStr(clash, "client-fingerprint"); fp != "" {
 		tls["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
+	} else if clashMap(clash, "reality-opts") != nil {
+		// Reality requires uTLS even when no client fingerprint was supplied.
+		tls["utls"] = map[string]any{"enabled": true, "fingerprint": "chrome"}
 	}
 	if ech, ok := node.ExplicitECH(clash); ok {
 		options := map[string]any{"enabled": ech.Enabled}
@@ -132,12 +182,17 @@ func sbTLSAlways(clash map[string]any, sniKey string) map[string]any {
 }
 
 // sbTransport builds a sing-box transport object from clash network/opts fields.
-// Returns nil if network is empty or "tcp".
-func sbTransport(clash map[string]any) map[string]any {
+// The bool distinguishes unsupported transports from a plain TCP connection.
+func sbTransport(clash map[string]any, tlsEnabled bool) (map[string]any, bool) {
 	network := clashStr(clash, "network")
 	switch network {
-	case "ws":
+	case "", "tcp":
+		return nil, true
+	case "ws", "httpupgrade":
 		t := map[string]any{"type": "ws"}
+		if network == "httpupgrade" {
+			t["type"] = "httpupgrade"
+		}
 		if wsOpts := clashMap(clash, "ws-opts"); wsOpts != nil {
 			if upgrade, _ := wsOpts["v2ray-http-upgrade"].(bool); upgrade {
 				t["type"] = "httpupgrade"
@@ -156,12 +211,15 @@ func sbTransport(clash map[string]any) map[string]any {
 					}
 					copied[k] = v
 				}
-				if len(copied) > 0 {
+				if len(copied) > 0 && t["type"] != "httpupgrade" {
 					t["headers"] = copied
 				}
 			}
 		}
-		return t
+		return t, true
+
+	case "http":
+		return sbHTTPTransport(clashMap(clash, "http-opts"))
 
 	case "h2":
 		t := map[string]any{"type": "http"}
@@ -173,7 +231,7 @@ func sbTransport(clash map[string]any) map[string]any {
 				t["host"] = hosts
 			}
 		}
-		return t
+		return t, true
 
 	case "grpc":
 		t := map[string]any{"type": "grpc"}
@@ -191,14 +249,17 @@ func sbTransport(clash map[string]any) map[string]any {
 			// `transport.mode: json: unknown field "mode"`.
 			_ = clashStr(grpcOpts, "grpc-mode")
 		}
-		return t
+		return t, true
 
 	case "quic":
+		if !tlsEnabled {
+			return nil, false
+		}
 		t := map[string]any{"type": "quic"}
-		return t
+		return t, true
 
 	default:
-		return nil
+		return nil, false
 	}
 }
 

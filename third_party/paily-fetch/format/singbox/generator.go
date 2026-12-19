@@ -32,14 +32,6 @@ var skipTypes = map[string]bool{
 	"trusttunnel": true,
 }
 
-// nonStandardSSPlugins are SS plugins unsupported by sing-box.
-var nonStandardSSPlugins = map[string]bool{
-	"shadow-tls":  true,
-	"restls":      true,
-	"gost-plugin": true,
-	"kcptun":      true,
-}
-
 // Push converts n's ClashMap to a sing-box outbound and appends it to internal state.
 // Unsupported protocols or configurations are skipped with a log message.
 // The name parameter overrides the tag in the output; empty string keeps n.Name().
@@ -65,15 +57,6 @@ func (g *Generator) Push(n *node.ProxyNode, name string) {
 		}
 		if clashStr(clash, "protocol") == "faketcp" {
 			// log.Printf("[SKIP][format/singbox] %q (%s): protocol=faketcp not supported by sing-box", resolvedName, ptype)
-			return
-		}
-	}
-
-	// SS non-standard plugins
-	if ptype == "ss" {
-		if nonStandardSSPlugins[clashStr(clash, "plugin")] {
-			// log.Printf("[SKIP][format/singbox] %q (%s): plugin %q not supported by sing-box",
-			// 	resolvedName, ptype, clashStr(clash, "plugin"))
 			return
 		}
 	}
@@ -219,6 +202,9 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 	}
 
 	doc["outbounds"] = finalObs
+	if err := validateOutboundReferences(doc, finalObs); err != nil {
+		return nil, err
+	}
 
 	data, err := json.Marshal(doc)
 	if err != nil {

@@ -2,6 +2,9 @@ package singbox
 
 // toSingboxSOCKS converts a clash socks5 proxy map to a sing-box socks outbound.
 func toSingboxSOCKS(clash map[string]any, tag string) map[string]any {
+	if !outboundUsable(clash) {
+		return nil
+	}
 	ob := map[string]any{
 		"type":        "socks",
 		"tag":         tag,

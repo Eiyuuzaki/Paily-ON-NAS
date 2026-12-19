@@ -3,6 +3,9 @@ package singbox
 // toSingboxTUIC converts a clash TUIC V5 proxy map to a sing-box tuic outbound.
 // The caller has already filtered out TUIC V4 (token-only) entries.
 func toSingboxTUIC(clash map[string]any, tag string) map[string]any {
+	if !outboundUsable(clash) || !validUUID(clashStr(clash, "uuid")) || clashStr(clash, "password") == "" || !realityUsable(clash) {
+		return nil
+	}
 	ob := map[string]any{
 		"type":        "tuic",
 		"tag":         tag,

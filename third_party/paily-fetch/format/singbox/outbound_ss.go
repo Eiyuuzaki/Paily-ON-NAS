@@ -1,23 +1,52 @@
 package singbox
 
-import (
-	"fmt"
-	"strings"
-)
+import "strings"
 
 // toSingboxSS converts a clash Shadowsocks proxy map to a sing-box shadowsocks outbound.
-// The caller has already filtered out non-standard plugins (shadow-tls, restls, etc.).
+// Unsupported methods and plugins are rejected rather than silently downgraded.
 func toSingboxSS(clash map[string]any, tag string) map[string]any {
+	method := clashStr(clash, "cipher")
+	switch method {
+	case "none", "aes-128-gcm", "aes-192-gcm", "aes-256-gcm",
+		"chacha20-ietf-poly1305", "xchacha20-ietf-poly1305",
+		"2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm",
+		"2022-blake3-chacha20-poly1305",
+		"aes-128-cfb", "aes-192-cfb", "aes-256-cfb",
+		"aes-128-ctr", "aes-192-ctr", "aes-256-ctr",
+		"camellia-128-cfb", "camellia-192-cfb", "camellia-256-cfb",
+		"chacha20", "chacha20-ietf", "xchacha20", "rc4-md5":
+	default:
+		return nil
+	}
+	if !outboundUsable(clash) || (method != "none" && clashStr(clash, "password") == "") {
+		return nil
+	}
+	plugin := clashStr(clash, "plugin")
+	opts := clashMap(clash, "plugin-opts")
+	mode := clashStr(opts, "mode")
+	_, hasMode := opts["mode"]
+	switch plugin {
+	case "":
+	case "obfs", "obfs-local":
+		if hasMode && mode != "http" && mode != "tls" {
+			return nil
+		}
+	case "v2ray-plugin":
+		if hasMode && mode != "websocket" && mode != "quic" {
+			return nil
+		}
+	default:
+		return nil
+	}
 	ob := map[string]any{
 		"type":        "shadowsocks",
 		"tag":         tag,
 		"server":      clashStr(clash, "server"),
 		"server_port": clashInt(clash, "port"),
-		"method":      clashStr(clash, "cipher"),
+		"method":      method,
 		"password":    clashStr(clash, "password"),
 	}
 
-	plugin := clashStr(clash, "plugin")
 	if plugin == "" {
 		return ob
 	}
@@ -30,7 +59,7 @@ func toSingboxSS(clash map[string]any, tag string) map[string]any {
 	ob["plugin"] = sbPlugin
 
 	// Build plugin_opts string from clash plugin-opts map
-	if opts := clashMap(clash, "plugin-opts"); opts != nil {
+	if opts != nil {
 		ob["plugin_opts"] = ssPluginOptsString(plugin, opts)
 	}
 
@@ -70,13 +99,6 @@ func ssPluginOptsString(plugin string, opts map[string]any) string {
 			parts = append(parts, "mux=8")
 		}
 		return strings.Join(parts, ";")
-
-	default:
-		// Fallback: key=value pairs
-		parts := []string{}
-		for k, v := range opts {
-			parts = append(parts, fmt.Sprintf("%s=%v", k, v))
-		}
-		return strings.Join(parts, ";")
 	}
+	return ""
 }

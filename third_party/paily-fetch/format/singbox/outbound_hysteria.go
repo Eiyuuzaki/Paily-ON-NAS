@@ -3,6 +3,12 @@ package singbox
 // toSingboxHysteria converts a clash Hysteria V1 proxy map to a sing-box hysteria outbound.
 // The caller has already filtered out wechat-video obfs and faketcp protocol.
 func toSingboxHysteria(clash map[string]any, tag string) map[string]any {
+	if !outboundUsable(clash) || !realityUsable(clash) {
+		return nil
+	}
+	if parseMbps(clashStr(clash, "up")) <= 0 || parseMbps(clashStr(clash, "down")) <= 0 {
+		return nil
+	}
 	ob := map[string]any{
 		"type":        "hysteria",
 		"tag":         tag,

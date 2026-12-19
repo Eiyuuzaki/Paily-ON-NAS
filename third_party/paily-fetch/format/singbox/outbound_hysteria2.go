@@ -2,6 +2,9 @@ package singbox
 
 // toSingboxHysteria2 converts a clash Hysteria2 proxy map to a sing-box hysteria2 outbound.
 func toSingboxHysteria2(clash map[string]any, tag string) map[string]any {
+	if !outboundUsable(clash) || clashStr(clash, "password") == "" || !realityUsable(clash) {
+		return nil
+	}
 	ob := map[string]any{
 		"type":        "hysteria2",
 		"tag":         tag,
