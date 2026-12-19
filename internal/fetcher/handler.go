@@ -98,10 +98,12 @@ func int64Value(v *int64) int64 {
 
 // PostResults handles POST /api/v1/fetch/results.
 //
-// Results are persisted in the inbox before returning 200; ingestion is
+// Results are persisted in the inbox before responding; ingestion is
 // asynchronous. "processed" counts newly accepted inbox rows, not completed
-// ingestions, and excludes duplicate pending payloads. A full inbox returns
-// 503 so the caller retries instead of the batch being silently dropped.
+// ingestions, and excludes duplicate pending payloads. When capacity is
+// exhausted, admitted rows are committed and 503 reports "processed" and
+// "deferred" counts. Retry the whole batch; admitted rows that are still
+// pending are discarded as duplicates.
 // maxFetchResults bounds one submission: the body limit alone admits
 // far more rows than a fetch round can legitimately produce, and each
 // becomes an inbox row (verify 9-S05).
@@ -144,6 +146,7 @@ func (h *Handler) PostResults(c *gin.Context) {
 	}
 
 	inserted := 0
+	deferred := 0
 	if len(rows) > 0 {
 		inboxAdmissionMu.Lock()
 		defer inboxAdmissionMu.Unlock()
@@ -177,11 +180,12 @@ func (h *Handler) PostResults(c *gin.Context) {
 						Msg("fetcher: duplicate pending payload discarded")
 					continue
 				}
-				if err != gorm.ErrRecordNotFound {
+				if !errors.Is(err, gorm.ErrRecordNotFound) {
 					return err
 				}
 				if pendingCount >= inboxPendingLimit {
-					return errInboxCapacity
+					deferred++
+					continue
 				}
 
 				result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(row)
@@ -198,18 +202,22 @@ func (h *Handler) PostResults(c *gin.Context) {
 			return nil
 		})
 		if err != nil {
-			if errors.Is(err, errInboxCapacity) {
-				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "fetch inbox is full; retry later"})
-				return
-			}
 			response.InternalError(c, "failed to persist fetch results")
 			return
 		}
 	}
-	c.JSON(http.StatusOK, gin.H{"processed": inserted})
 	if inserted > 0 {
 		h.signalInbox()
 	}
+	if deferred > 0 {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error":     "fetch inbox is full; retry later",
+			"processed": inserted,
+			"deferred":  deferred,
+		})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"processed": inserted})
 }
 
 func inboxDedupeKey(payload []byte) string {
@@ -243,6 +251,9 @@ func (h *Handler) processOne(ctx context.Context, inboxID uuid.UUID, r api.Fetch
 	// 2b. Store quota info from subscription-userinfo header.
 	if r.UsageInfo != nil {
 		if err := h.sourceSvc.UpdateUsage(ctx, sourceID, r.UsageInfo.Upload, r.UsageInfo.Download, r.UsageInfo.Total, r.UsageInfo.Expire); err != nil {
+			if !errors.Is(err, source.ErrInvalidUsage) && !errors.Is(err, source.ErrSourceDeleted) {
+				return fmt.Errorf("update usage: %w", err)
+			}
 			log.Warn().Err(err).Str("source_id", sourceID.String()).Msg("failed to update usage info")
 		}
 	}

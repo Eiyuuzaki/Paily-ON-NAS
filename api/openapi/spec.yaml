@@ -726,6 +726,16 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
         "401": { description: Unauthorized }
+        "413":
+          description: Result count exceeds the limit of 20000 results per submission
+        "503":
+          description: >-
+            Inbox at capacity. Results admitted before capacity was reached
+            are committed. The JSON body includes error, processed (newly
+            admitted rows), and deferred (rows not admitted due to capacity).
+            Retry the whole batch; admitted rows that are still pending are
+            discarded as duplicates. Ingestion is asynchronous, and processed
+            does not count completed ingestions.
 
   # ── Check ──────────────────────────────────────────────────────────────────
   /api/v1/check/nodes:

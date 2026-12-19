@@ -15,3 +15,71 @@ func TestFailedDailyUsagePreservesCumulativeBaseline(t *testing.T) {
 		t.Fatalf("ledger failure was lost: %v", err)
 	}
 }
+
+func TestUpdateUsageNegativeValuesReturnInvalidUsage(t *testing.T) {
+	tests := []struct {
+		name     string
+		upload   int64
+		download int64
+		total    int64
+		expire   int64
+	}{
+		{name: "upload", upload: -1},
+		{name: "download", download: -1},
+		{name: "total", total: -1},
+		{name: "expire", expire: -1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db := dbtest.Open(t)
+			err := NewService(db, NoopCleanup{}).UpdateUsage(
+				context.Background(), uuid.New(),
+				tt.upload, tt.download, tt.total, tt.expire,
+			)
+			if !errors.Is(err, ErrInvalidUsage) {
+				t.Fatalf("expected ErrInvalidUsage, got %v", err)
+			}
+		})
+	}
+}
+
+func TestUpdateUsageInvalidBaselineReturnsInvalidUsage(t *testing.T) {
+	db := dbtest.Open(t,
+		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{
+			SQL:     "sources",
+			Columns: "upload download total expire",
+			Rows: []dbtest.Row{{
+				int64(-1), int64(0), int64(0), int64(0),
+			}},
+		},
+		dbtest.Step{SQL: "ROLLBACK", Write: true},
+	)
+
+	err := NewService(db, NoopCleanup{}).UpdateUsage(
+		context.Background(), uuid.New(), 7, 10, 0, 0,
+	)
+	if !errors.Is(err, ErrInvalidUsage) {
+		t.Fatalf("expected ErrInvalidUsage, got %v", err)
+	}
+}
+
+func TestUpdateUsageMissingSourceReturnsSourceDeleted(t *testing.T) {
+	db := dbtest.Open(t,
+		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{
+			SQL:     "sources",
+			Columns: "upload download total expire",
+			Rows:    []dbtest.Row{},
+		},
+		dbtest.Step{SQL: "ROLLBACK", Write: true},
+	)
+
+	err := NewService(db, NoopCleanup{}).UpdateUsage(
+		context.Background(), uuid.New(), 7, 10, 0, 0,
+	)
+	if !errors.Is(err, ErrSourceDeleted) {
+		t.Fatalf("expected ErrSourceDeleted, got %v", err)
+	}
+}

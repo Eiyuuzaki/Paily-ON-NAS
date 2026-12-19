@@ -26,10 +26,7 @@ const (
 	inboxPendingLimit = 5000
 )
 
-var (
-	inboxAdmissionMu sync.Mutex
-	errInboxCapacity = errors.New("fetch inbox capacity exceeded")
-)
+var inboxAdmissionMu sync.Mutex
 
 // signalInbox wakes the inbox worker (non-blocking; the ticker is the fallback).
 func (h *Handler) signalInbox() {

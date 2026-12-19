@@ -33,6 +33,9 @@ var (
 	ErrEmptyContent    = errors.New("source content must not be empty")
 	ErrContentConflict = errors.New("source content duplicates another source")
 	ErrSourceDeleted   = errors.New("source was deleted before fetch history could be written")
+	// ErrInvalidUsage marks usage reports (or stored baselines) that no
+	// retry can fix; the fetcher logs and continues instead of retrying.
+	ErrInvalidUsage = errors.New("invalid usage")
 )
 
 // Create creates a new source, deduplicating by type+content.
@@ -232,7 +235,7 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, identifier, info, co
 // 优先级。这是有意的：误判的代价比漏判高（机场被当公益会稀释订阅质量）。
 func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, download, total, expire int64) error {
 	if upload < 0 || download < 0 || total < 0 || expire < 0 {
-		return errors.New("usage values must be non-negative")
+		return fmt.Errorf("usage values must be non-negative: %w", ErrInvalidUsage)
 	}
 	// One transaction, and on PostgreSQL the source row is locked first. Two
 	// reports for the same source used to read the same previous values and
@@ -245,13 +248,16 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, downloa
 		var prev model.Source
 		if err := lock.Select("upload", "download", "total", "expire").
 			Where("id = ?", id).First(&prev).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrSourceDeleted
+			}
 			// Inside a transaction a failed read cannot be logged and skipped:
 			// on PostgreSQL every later statement would be refused.
 			return err
 		}
 
 		if prev.Upload < 0 || prev.Download < 0 || prev.Expire < 0 {
-			return errors.New("invalid stored usage baseline")
+			return fmt.Errorf("invalid stored usage baseline: %w", ErrInvalidUsage)
 		}
 		// A report without an expiry does not erase a known billing period.
 		if expire == 0 {
