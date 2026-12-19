@@ -2,13 +2,44 @@ package checker
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
+	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtest"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/google/uuid"
 )
+
+func TestNewWorkClampsRegionCheckedAt(t *testing.T) {
+	at := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	future := at.Add(48 * time.Hour)
+	ancient := at.Add(-10000 * time.Hour)
+	region := "HK"
+	results := []api.CheckResult{
+		{NodeId: uuid.New(), CheckedAt: &future, Deep: &api.CheckDeepResult{Region: &region}},
+		{NodeId: uuid.New(), CheckedAt: &ancient, Deep: &api.CheckDeepResult{Region: &region}},
+		{NodeId: uuid.New(), Deep: &api.CheckDeepResult{Region: &region}},
+	}
+
+	work, err := newWork(uuid.New(), at, results)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evidence regionEvidence
+	if err := json.Unmarshal(work.Payload, &evidence); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []time.Time{at, at.Add(-maxCheckAge), at}
+	for i, result := range results {
+		got := evidence.CheckedAt[result.NodeId]
+		if !got.Equal(want[i]) {
+			t.Errorf("result %d checked_at = %v, want %v", i, got, want[i])
+		}
+	}
+}
 
 func recoveryWorkRow(id uuid.UUID, created time.Time, payload []byte, attempts int) dbtest.Row {
 	return dbtest.Row{id.String(), created, payload, false, nil, attempts, "", nil}

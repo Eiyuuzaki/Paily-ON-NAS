@@ -51,12 +51,10 @@ func newWork(id uuid.UUID, at time.Time, results []api.CheckResult) (model.Check
 			e.Sources[r.NodeId] = normalizeRegionSource(d.RegionSource)
 			// Carry the measurement time: without it a late submission of an
 			// older round can overwrite a newer region (audit 2-2). The wire
-			// format carries one checked_at per result, deep included.
-			checkedAt := at
-			if r.CheckedAt != nil {
-				checkedAt = *r.CheckedAt
-			}
-			e.CheckedAt[r.NodeId] = checkedAt
+			// format carries one checked_at per result, deep included. Clamp
+			// client times like observation rows so future or stale values
+			// cannot pin region freshness (audit B2-M1).
+			e.CheckedAt[r.NodeId] = checkTimestamp(r.CheckedAt, at)
 		}
 	}
 	payload, err := json.Marshal(e)
@@ -241,6 +239,15 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 	if err := json.Unmarshal(work.Payload, &evidence); err != nil {
 		return err
 	}
+	if !run.CompletedAt.IsZero() {
+		for id, at := range evidence.CheckedAt {
+			t := at
+			// Older outbox rows may contain an unclamped client time; clamp
+			// against the submission time before comparing region evidence
+			// (audit B2-M1).
+			evidence.CheckedAt[id] = checkTimestamp(&t, run.CompletedAt)
+		}
+	}
 	var ids, deep []uuid.UUID
 	if err := db.Model(&model.NodeInitialCheck{}).Where("check_run_id = ?", run.ID).Pluck("node_id", &ids).Error; err != nil {
 		return err
@@ -296,24 +303,36 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 	if err := h.applyRegionUpdates(ctx, evidence.Regions, evidence.Sources, evidence.CheckedAt, run.CompletedAt); err != nil {
 		return err
 	}
-	for _, id := range deep {
-		if err := h.scoring.ComputeAndUpdateTagScore(ctx, id, run.CheckerTag); err != nil {
-			// One node's scoring failure (malformed measurement, transient DB
-			// hiccup) must not wedge the queue head on itself forever: the round
-			// restarts from the top and would fail on the same node every time
-			// (audit: 恢复队首阻塞). Log it, keep going.
-			log.Warn().Err(err).Str("node_id", id.String()).Msg("checker: tag score update failed; node skipped this round")
-			continue
+	if !work.ScoringDone {
+		for _, id := range deep {
+			if err := h.scoring.ComputeAndUpdateTagScore(ctx, id, run.CheckerTag); err != nil {
+				// One node's scoring failure (malformed measurement, transient DB
+				// hiccup) must not wedge the queue head on itself forever: the round
+				// restarts from the top and would fail on the same node every time
+				// (audit: 恢复队首阻塞). Log it, keep going.
+				log.Warn().Err(err).Str("node_id", id.String()).Msg("checker: tag score update failed; node skipped this round")
+				continue
+			}
 		}
+		// Checkpoint the completed scoring stage so a later retry does not
+		// recompute scores after dead-source handling fails (audit B2-M2).
+		result := db.Model(&model.CheckWork{}).
+			Where("run_id = ? AND scoring_done = ?", run.ID, false).
+			Update("scoring_done", true)
+		if result.Error != nil {
+			return result.Error
+		}
+		// A zero-row update means another attempt already checkpointed scoring.
+		work.ScoringDone = true
 	}
 	if err := h.handleDeadNodes(ctx, dead); err != nil {
 		return err
 	}
 	// CF ownership convergence returns changed rows (audit D-21); assignment
 	// and health refresh are local, final enrichment steps, not quota spends.
-	// Failure must not replay the completed breaker, alive, region, scoring
-	// and dead-handling phases: scoring is not idempotent. Warn and finish;
-	// the next round retries convergence before rebuilding distribution.
+	// Failure must not replay the completed breaker, alive, region, scoring,
+	// or dead-handling phases. Warn and finish; the next round retries
+	// convergence before rebuilding distribution.
 	if _, err := cfhealth.AssignAccounts(ctx, db); err != nil {
 		log.Warn().Err(err).Msg("checker: cf account assignment failed; finishing round without it")
 	} else if _, err := cfhealth.RefreshAll(ctx, db); err != nil {

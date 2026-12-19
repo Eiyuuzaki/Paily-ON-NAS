@@ -30,7 +30,10 @@ type CheckWork struct {
 	RunID       uuid.UUID `gorm:"type:uuid;primaryKey"`
 	CreatedAt   time.Time `gorm:"not null;index"`
 	Payload     []byte
-	BreakerDone bool       `gorm:"not null;default:false"`
+	BreakerDone bool `gorm:"not null;default:false"`
+	// ScoringDone checkpoints scoring so a later-stage failure does not replay
+	// the score updates (audit B2-M2).
+	ScoringDone bool       `gorm:"not null;default:false"`
 	FinishedAt  *time.Time `gorm:"index"`
 	// Attempts counts failed processing attempts. At the cap the row is
 	// dead-lettered with finished_at and dead_lettered_at set so the queue

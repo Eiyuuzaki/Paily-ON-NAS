@@ -2,6 +2,7 @@ package cache
 
 import (
 	"testing"
+	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/google/uuid"
@@ -56,6 +57,52 @@ func TestMergeGlobalTieBreaksByTagName(t *testing.T) {
 		if !got.StreamingResult["a"] || got.StreamingResult["b"] {
 			t.Fatalf("run %d: expected the alphabetically first tag to win", i)
 		}
+	}
+}
+
+func TestMergeGlobalNewerEvidenceWins(t *testing.T) {
+	id := uuid.New()
+	t1 := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+	alphaFailed := deepEntry(id, "HK", 0.1, nil, 0)
+	alphaFailed.PathChecked = true
+	alphaFailed.EvidenceCheckedAt = t1
+	zetaPassed := deepEntry(id, "HK", 0.2, map[string]bool{"netflix": true}, 0)
+	zetaPassed.PathChecked = true
+	zetaPassed.PathVerified = true
+	zetaPassed.EvidenceCheckedAt = t2
+	tags := map[string]struct{}{"alpha": {}, "zeta": {}}
+	merge := func(alpha, zeta *NodeCacheEntry) *NodeCacheEntry {
+		return mergeGlobal(map[string]*tagSubCache{
+			"alpha": {entries: map[uuid.UUID]*NodeCacheEntry{id: alpha}},
+			"zeta":  {entries: map[uuid.UUID]*NodeCacheEntry{id: zeta}},
+		}, tags, nil).entries[id]
+	}
+
+	got := merge(alphaFailed, zetaPassed)
+	if !got.PathVerified || !got.StreamingResult["netflix"] {
+		t.Fatalf("newer recovered evidence did not win: %+v", got)
+	}
+
+	alphaFailed.EvidenceCheckedAt = t2
+	zetaPassed.EvidenceCheckedAt = t1
+	got = merge(alphaFailed, zetaPassed)
+	if got.PathVerified || !got.PathChecked {
+		t.Fatalf("newer path failure did not win: %+v", got)
+	}
+
+	alphaFailed.EvidenceCheckedAt = t1
+	zetaPassed.EvidenceCheckedAt = t1
+	got = merge(alphaFailed, zetaPassed)
+	if got.PathVerified {
+		t.Fatalf("equal timestamps should keep alphabetically first tag: %+v", got)
+	}
+
+	evidenceLess := deepEntry(id, "HK", 0.3, nil, 0)
+	evidenceLess.EvidenceCheckedAt = t2.Add(time.Hour)
+	got = merge(alphaFailed, evidenceLess)
+	if !got.PathChecked {
+		t.Fatalf("newer evidence-less copy replaced deep evidence: %+v", got)
 	}
 }
 

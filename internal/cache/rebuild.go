@@ -177,6 +177,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 		CheckerTag      string    `gorm:"column:checker_tag"`
 		StreamingResult string    `gorm:"column:streaming_result"`
 		SpeedKbps       int       `gorm:"column:speed_kbps"`
+		CheckedAt       time.Time `gorm:"column:checked_at"`
 		// Metadata carries path_ok from the checker's data-path verification.
 		// The JSON is read as text and probed for the one key distribution
 		// needs; the column holds unrelated keys too.
@@ -195,7 +196,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 		if err := db.WithContext(ctx).Raw(`
 			WITH latest AS (
 				SELECT DISTINCT ON (node_id, checker_tag)
-				       node_id, checker_tag, streaming_result, metadata
+				       node_id, checker_tag, streaming_result, metadata, checked_at
 				FROM node_deep_checks
 				WHERE node_id IN ?
 				ORDER BY node_id, checker_tag, checked_at DESC, id DESC
@@ -206,7 +207,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 				WHERE node_id IN ? AND speed_kbps > 0 AND checked_at > ?
 				ORDER BY node_id, checker_tag, checked_at DESC, id DESC
 			)
-			SELECT l.node_id, l.checker_tag, l.streaming_result,
+			SELECT l.node_id, l.checker_tag, l.streaming_result, l.checked_at,
 			       COALESCE(l.metadata, '{}') AS metadata,
 			       COALESCE(s.speed_kbps, 0) AS speed_kbps
 			FROM latest l
@@ -468,25 +469,26 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 			}
 
 			entry := &NodeCacheEntry{
-				ID:              n.ID,
-				Hash:            n.Hash,
-				Server:          n.Server,
-				Protocol:        n.Protocol,
-				Raw:             n.Raw,
-				Score:           score,
-				Grade:           n.Grade,
-				Confidence:      n.Confidence,
-				EffLatencyMs:    n.EffLatencyMs,
-				Region:          region,
-				RegionSource:    n.RegionSource,
-				Alive:           true,
-				StreamingResult: streaming,
-				SpeedKbps:       dc.SpeedKbps,
-				SourceIDs:       sourceIDsByNode[n.ID],
-				SourcePriority:  priorityByNode[n.ID],
-				Origin:          originByNode[n.ID],
-				WorkerEntry:     workerEntryByNode[n.ID],
-				ProxyNode:       sharedProxy[n.ID],
+				ID:                n.ID,
+				Hash:              n.Hash,
+				Server:            n.Server,
+				Protocol:          n.Protocol,
+				Raw:               n.Raw,
+				Score:             score,
+				Grade:             n.Grade,
+				Confidence:        n.Confidence,
+				EffLatencyMs:      n.EffLatencyMs,
+				Region:            region,
+				RegionSource:      n.RegionSource,
+				Alive:             true,
+				StreamingResult:   streaming,
+				SpeedKbps:         dc.SpeedKbps,
+				EvidenceCheckedAt: dc.CheckedAt,
+				SourceIDs:         sourceIDsByNode[n.ID],
+				SourcePriority:    priorityByNode[n.ID],
+				Origin:            originByNode[n.ID],
+				WorkerEntry:       workerEntryByNode[n.ID],
+				ProxyNode:         sharedProxy[n.ID],
 			}
 			entry.SponsorText = sponsorMatcher.Match(nodeEnv)
 			entry.ChainEntryOnly = chainEntryOnly
@@ -522,12 +524,9 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 // mergeGlobal builds the global (tag="") view: the union of every per-tag
 // entry, with the score replaced by the pool-wide average.
 //
-// Which tag's copy represents a node must not depend on map iteration order.
-// tagSet always contains "default", which normally has no deep rows, so when
-// two tags disagreed the unlock flags (StreamingResult) a client saw for one
-// node changed from rebuild to rebuild and it flickered in and out of
-// filter_unlock subscriptions. Tags are therefore walked in sorted order and a
-// copy carrying deep evidence wins over one that has none.
+// A copy with deep evidence wins over one without it; among copies with the
+// same evidence status, the newest measurement wins. Sorted tags provide a
+// stable tie break for equal timestamps (audit A-09).
 func mergeGlobal(newTags map[string]*tagSubCache, tagSet map[string]struct{}, nodeByID map[uuid.UUID]*model.Node) *tagSubCache {
 	globalEntries := make(map[uuid.UUID]*NodeCacheEntry)
 	tags := make([]string, 0, len(tagSet))
@@ -538,7 +537,7 @@ func mergeGlobal(newTags map[string]*tagSubCache, tagSet map[string]struct{}, no
 	for _, tag := range tags {
 		for id, e := range newTags[tag].entries {
 			cur, exists := globalEntries[id]
-			if exists && (hasDeepEvidence(cur) || !hasDeepEvidence(e)) {
+			if exists && !globalEntryWins(cur, e) {
 				continue
 			}
 			cp := *e // copy entry; override score with the global AVG
@@ -566,6 +565,17 @@ func mergeGlobal(newTags map[string]*tagSubCache, tagSet map[string]struct{}, no
 		byRegion[region] = append(byRegion[region], e)
 	}
 	return &tagSubCache{entries: globalEntries, byRegion: byRegion}
+}
+
+// globalEntryWins preserves the deep-evidence priority, then selects the
+// freshest copy so an older tag cannot hide a newer recovery verdict (audit A-09).
+func globalEntryWins(cur, candidate *NodeCacheEntry) bool {
+	curHasEvidence := hasDeepEvidence(cur)
+	candidateHasEvidence := hasDeepEvidence(candidate)
+	if curHasEvidence != candidateHasEvidence {
+		return candidateHasEvidence
+	}
+	return candidate.EvidenceCheckedAt.After(cur.EvidenceCheckedAt)
 }
 
 // hasDeepEvidence reports whether an entry carries anything that only a deep
