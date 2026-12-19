@@ -73,6 +73,7 @@ type pathQualityItem struct {
 	latencies              []int                          `json:"-"`
 	latencyTotal           int64                          `json:"-"`
 	jitterTotal            int64                          `json:"-"`
+	jitterSamples          int                            `json:"-"`
 }
 
 // Coverage reports how much of the alive pool carries a data-path verdict.
@@ -126,7 +127,7 @@ func (h *PathQualityHandler) Coverage(c *gin.Context) {
 	}
 	q := fmt.Sprintf(`
 WITH latest AS (
-    SELECT DISTINCT ON (node_id) node_id, metadata::jsonb->'path_ok' AS verdict, checked_at
+    SELECT DISTINCT ON (node_id) node_id, paily_safe_jsonb(metadata)->'path_ok' AS verdict, checked_at
     FROM node_deep_checks WHERE source = 'direct'
     ORDER BY node_id, checked_at DESC, id DESC
 )
@@ -194,7 +195,7 @@ WHERE n.alive AND n.archived_at IS NULL`, strings.Join(placeholders, ","))
 	resp.RecentRounds = []coverageRound{}
 	if err := h.db.WithContext(c.Request.Context()).Raw(`
 SELECT id::text AS run_id, node_count AS nodes, completed_at::text AS completed_at
-FROM checker_runs ORDER BY completed_at DESC LIMIT 6`).Scan(&resp.RecentRounds).Error; err != nil {
+FROM checker_runs WHERE completed_at IS NOT NULL ORDER BY completed_at DESC LIMIT 6`).Scan(&resp.RecentRounds).Error; err != nil {
 		log.Error().Err(err).Msg("path coverage: recent rounds query failed")
 		response.InternalError(c, "failed to read recent rounds")
 		return
@@ -219,22 +220,22 @@ func (h *PathQualityHandler) Get(c *gin.Context) {
 	cutoff := time.Now().Add(-time.Duration(hours) * time.Hour)
 	const query = `
 WITH run_counts AS (
-    SELECT metadata::jsonb->>'path_key' AS path_key, COUNT(DISTINCT check_run_id) AS observed_runs
-    FROM node_deep_checks WHERE checked_at >= ? AND jsonb_exists(metadata::jsonb, 'path_key')
-    GROUP BY metadata::jsonb->>'path_key'
+    SELECT paily_safe_jsonb(metadata)->>'path_key' AS path_key, COUNT(DISTINCT check_run_id) AS observed_runs
+    FROM node_deep_checks WHERE checked_at >= ? AND jsonb_exists(paily_safe_jsonb(metadata), 'path_key')
+    GROUP BY paily_safe_jsonb(metadata)->>'path_key'
 ), egress_counts AS (
-    SELECT metadata::jsonb->>'path_key' AS path_key, COUNT(DISTINCT check_run_id) AS egress_observed_runs
+    SELECT paily_safe_jsonb(metadata)->>'path_key' AS path_key, COUNT(DISTINCT check_run_id) AS egress_observed_runs
     FROM node_deep_checks
     WHERE checked_at >= ?
-      AND metadata::jsonb->>'region_source' = 'native_egress'
-      AND jsonb_exists(metadata::jsonb, 'egress_ip')
-      AND NULLIF(metadata::jsonb->>'egress_ip', '') IS NOT NULL
-    GROUP BY metadata::jsonb->>'path_key'
+      AND paily_safe_jsonb(metadata)->>'region_source' = 'native_egress'
+      AND jsonb_exists(paily_safe_jsonb(metadata), 'egress_ip')
+      AND NULLIF(paily_safe_jsonb(metadata)->>'egress_ip', '') IS NOT NULL
+    GROUP BY paily_safe_jsonb(metadata)->>'path_key'
 ), latest AS (
     SELECT DISTINCT ON (node_id) node_id, avg_latency_ms, jitter_ms, checked_at,
-           streaming_result, metadata::jsonb AS metadata, metadata::jsonb->>'path_key' AS path_key
+           streaming_result, paily_safe_jsonb(metadata) AS metadata, paily_safe_jsonb(metadata)->>'path_key' AS path_key
     FROM node_deep_checks
-    WHERE checked_at >= ? AND jsonb_exists(metadata::jsonb, 'path_key')
+    WHERE checked_at >= ? AND jsonb_exists(paily_safe_jsonb(metadata), 'path_key')
     ORDER BY node_id, checked_at DESC, id DESC
 ), failure_counts AS (
     SELECT nic.node_id, jsonb_object_agg(nic.reason, nic.reason_count) AS fail_reasons_json
@@ -304,6 +305,7 @@ func aggregatePathQuality(observations []pathQualityObservation) []pathQualityIt
 		}
 		if observation.JitterMs >= 0 {
 			item.jitterTotal += int64(observation.JitterMs)
+			item.jitterSamples++
 		}
 		var failures map[string]int
 		if json.Unmarshal([]byte(observation.FailReasonsJSON), &failures) == nil {
@@ -353,8 +355,11 @@ func aggregatePathQuality(observations []pathQualityObservation) []pathQualityIt
 			p50 := item.latencies[(len(item.latencies)-1)/2]
 			item.AvgLatencyMs, item.P50LatencyMs = &avg, &p50
 		}
-		if item.Nodes > 0 {
-			avg := int(item.jitterTotal / int64(item.Nodes))
+		// Denominator is the valid-sample count: the -1 "no sample"
+		// sentinel must not dilute the average, and an all-sentinel group
+		// reports "unmeasured" (nil), not 0 (verify 7-2).
+		if item.jitterSamples > 0 {
+			avg := int(item.jitterTotal / int64(item.jitterSamples))
 			item.AvgJitterMs = &avg
 		}
 		for _, name := range pathCapabilityNames {

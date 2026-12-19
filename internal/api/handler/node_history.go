@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	openapi_types "github.com/oapi-codegen/runtime/types"
+	"github.com/rs/zerolog/log"
 )
 
 // GetInitialChecks handles GET /api/v1/nodes/{id}/checks/initial.
@@ -66,7 +67,12 @@ func (h *NodeHandler) GetDeepChecks(c *gin.Context, id openapi_types.UUID, param
 func deepCheckToRecord(ch *model.NodeDeepCheck) api.DeepCheckRecord {
 	var streaming map[string]bool
 	if ch.StreamingResult != "" {
-		_ = json.Unmarshal([]byte(ch.StreamingResult), &streaming)
+		if err := json.Unmarshal([]byte(ch.StreamingResult), &streaming); err != nil {
+			// Corrupt stored JSON must not look like "no streaming data"
+			// (audit 7-9).
+			log.Warn().Err(err).Interface("check_id", ch.ID).Str("node_id", ch.NodeID.String()).
+				Msg("deep check streaming_result is not valid JSON; returning empty")
+		}
 	}
 	if streaming == nil {
 		streaming = map[string]bool{}
@@ -75,7 +81,10 @@ func deepCheckToRecord(ch *model.NodeDeepCheck) api.DeepCheckRecord {
 	var metadata *map[string]interface{}
 	if ch.Metadata != "" && ch.Metadata != "{}" {
 		var m map[string]interface{}
-		if err := json.Unmarshal([]byte(ch.Metadata), &m); err == nil && len(m) > 0 {
+		if err := json.Unmarshal([]byte(ch.Metadata), &m); err != nil {
+			log.Warn().Err(err).Interface("check_id", ch.ID).Str("node_id", ch.NodeID.String()).
+				Msg("deep check metadata is not valid JSON; omitting field")
+		} else if len(m) > 0 {
 			metadata = &m
 		}
 	}

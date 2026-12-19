@@ -118,7 +118,7 @@ func previewNodes(ctx context.Context, db *gorm.DB, expression string, max int) 
 
 	// Preload streaming (latest deep check) for each node.
 	//
-	// 用 GROUP BY MAX(id) + JOIN，而不是
+	// 用 GROUP BY 聚合 + JOIN，而不是
 	//   WHERE checked_at = (SELECT MAX(...) ...)
 	// 后者是相关子查询，会对每一行重算一次最大值：node_initial_checks
 	// 有 65 万行时实测要 5.9 秒。改成按 id 聚合后能走主键索引 + 并行扫描，
@@ -133,7 +133,7 @@ func previewNodes(ctx context.Context, db *gorm.DB, expression string, max int) 
 		if err := db.WithContext(ctx).Model(&model.NodeDeepCheck{}).
 			Select("dc.node_id, dc.streaming_result").
 			Joins(`INNER JOIN (
-				SELECT node_id, MAX(id) AS mid
+				SELECT node_id, (ARRAY_AGG(id ORDER BY checked_at DESC, id DESC))[1] AS mid
 				FROM node_deep_checks
 				GROUP BY node_id
 			) t ON dc.id = t.mid`).
@@ -165,7 +165,7 @@ func previewNodes(ctx context.Context, db *gorm.DB, expression string, max int) 
 	}
 
 	// Preload latest initial-check latency per node (for the Latency filter field).
-	// 同上，换成 GROUP BY MAX(id)，这是最大的热点表（65 万行）。
+	// 同上，换成 GROUP BY 聚合，这是最大的热点表（65 万行）。「最新」统一为 checked_at DESC, id DESC，与节点列表/详情口径一致（审计 7-6）。
 	latencyMap := make(map[string]int)
 	if len(nodes) > 0 {
 		type latRow struct {
@@ -176,7 +176,7 @@ func previewNodes(ctx context.Context, db *gorm.DB, expression string, max int) 
 		if err := db.WithContext(ctx).Model(&model.NodeInitialCheck{}).
 			Select("ic.node_id, ic.latency_ms").
 			Joins(`INNER JOIN (
-				SELECT node_id, MAX(id) AS mid
+				SELECT node_id, (ARRAY_AGG(id ORDER BY checked_at DESC, id DESC))[1] AS mid
 				FROM node_initial_checks
 				GROUP BY node_id
 			) t ON ic.id = t.mid`).

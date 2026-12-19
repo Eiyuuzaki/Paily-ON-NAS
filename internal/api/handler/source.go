@@ -51,9 +51,15 @@ func (h *SourceHandler) Create(c *gin.Context) {
 	// 不能永远报 0（P1-G）。
 	alive := 0
 	if existed {
-		if counts, err := h.svc.AliveNodeCounts(c.Request.Context(), []openapi_types.UUID{src.ID}); err == nil {
-			alive = counts[src.ID]
+		// A failed count must not masquerade as "no alive nodes" (reaudit
+		// RA-10): the detail would contradict the list endpoint, which
+		// already fails the request on the same error.
+		counts, err := h.svc.AliveNodeCounts(c.Request.Context(), []openapi_types.UUID{src.ID})
+		if err != nil {
+			response.InternalError(c, "failed to query alive counts")
+			return
 		}
+		alive = counts[src.ID]
 	}
 	detail := sourceToDetail(src, ptr(alive))
 	if existed {

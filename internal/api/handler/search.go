@@ -52,18 +52,9 @@ func (h *SearchHandler) NodeSearch(c *gin.Context) {
 	if err := h.db.WithContext(c.Request.Context()).
 		Select("id, server, protocol, password, hash, region, alive, score").
 		Where("archived_at IS NULL").
+		Order("id ASC"). // stable pagination order (audit 7-3)
 		Find(&nodes).Error; err != nil {
 		response.InternalError(c, "failed to query nodes")
-		return
-	}
-
-	// Build source ID, streaming and latency maps in one pass.
-	streamMap, sourceMap, latencyMap, err := loadNodeMaps(c.Request.Context(), h.db)
-	if err != nil {
-		// Empty maps would make every Latency/Streaming/SourceIDs expression
-		// match nothing, which the caller could not tell from an empty result.
-		log.Warn().Err(err).Msg("search: failed to load node filter maps")
-		response.InternalError(c, "failed to load node filter data")
 		return
 	}
 
@@ -71,6 +62,21 @@ func (h *SearchHandler) NodeSearch(c *gin.Context) {
 	if req.Expr == nil || *req.Expr == "" {
 		matched = nodes
 	} else {
+		// Compile first: an empty pool would otherwise accept a broken
+		// expression, and the auxiliary maps are only needed when an
+		// expression actually reads them (audit 7-5).
+		if err := filter.ValidateBool(*req.Expr, filter.NodeFilterEnv{}); err != nil {
+			response.BadRequest(c, "filter expression error: "+err.Error())
+			return
+		}
+		streamMap, sourceMap, latencyMap, err := loadNodeMaps(c.Request.Context(), h.db)
+		if err != nil {
+			// Empty maps would make every Latency/Streaming/SourceIDs expression
+			// match nothing, which the caller could not tell from an empty result.
+			log.Warn().Err(err).Msg("search: failed to load node filter maps")
+			response.InternalError(c, "failed to load node filter data")
+			return
+		}
 		for _, n := range nodes {
 			// A disconnected client must not keep the whole pool evaluated:
 			// check the request context between rows (audit M32 residual).
@@ -149,7 +155,7 @@ func (h *SearchHandler) SourceSearch(c *gin.Context) {
 	}
 
 	var sources []model.Source
-	if err := h.db.WithContext(c.Request.Context()).Find(&sources).Error; err != nil {
+	if err := h.db.WithContext(c.Request.Context()).Order("id ASC").Find(&sources).Error; err != nil {
 		response.InternalError(c, "failed to query sources")
 		return
 	}
@@ -158,6 +164,10 @@ func (h *SearchHandler) SourceSearch(c *gin.Context) {
 	if req.Expr == nil || *req.Expr == "" {
 		matched = sources
 	} else {
+		if err := filter.ValidateBool(*req.Expr, filter.SourceFilterEnv{}); err != nil {
+			response.BadRequest(c, "filter expression error: "+err.Error())
+			return
+		}
 		for _, s := range sources {
 			if c.Request.Context().Err() != nil {
 				return
@@ -268,11 +278,14 @@ func loadNodeMaps(ctx context.Context, db *gorm.DB) (streamMap map[string]string
 
 	// Latest deep check per node.
 	//
-	// GROUP BY MAX(id) + JOIN, not
+	// GROUP BY aggregate + JOIN, not
 	//   WHERE checked_at = (SELECT MAX(...) WHERE node_id = ...)
 	// The correlated form recomputes the maximum once per row; on the 650k-row
 	// check tables this project measured 5.9s, against ~150ms for the aggregate
-	// form (same note as filter.go, which already uses it).
+	// form (same note as filter.go, which already uses it). "Latest" means
+	// checked_at DESC, id DESC — the same definition the node list/detail
+	// batches use; MAX(id) alone disagreed whenever id order and checked_at
+	// order diverged (audit 7-6).
 	type streamRow struct {
 		NodeID          uuid.UUID `gorm:"column:node_id"`
 		StreamingResult string    `gorm:"column:streaming_result"`
@@ -281,7 +294,7 @@ func loadNodeMaps(ctx context.Context, db *gorm.DB) (streamMap map[string]string
 	if err := db.WithContext(ctx).Model(&model.NodeDeepCheck{}).
 		Select("dc.node_id, dc.streaming_result").
 		Joins(`INNER JOIN (
-			SELECT node_id, MAX(id) AS mid
+			SELECT node_id, (ARRAY_AGG(id ORDER BY checked_at DESC, id DESC))[1] AS mid
 			FROM node_deep_checks
 			GROUP BY node_id
 		) t ON dc.id = t.mid`).
@@ -301,7 +314,7 @@ func loadNodeMaps(ctx context.Context, db *gorm.DB) (streamMap map[string]string
 	if err := db.WithContext(ctx).Model(&model.NodeInitialCheck{}).
 		Select("ic.node_id, ic.latency_ms").
 		Joins(`INNER JOIN (
-			SELECT node_id, MAX(id) AS mid
+			SELECT node_id, (ARRAY_AGG(id ORDER BY checked_at DESC, id DESC))[1] AS mid
 			FROM node_initial_checks
 			GROUP BY node_id
 		) t ON ic.id = t.mid`).
@@ -338,8 +351,16 @@ func pageBounds(page, limit, total int) (int, int) {
 	if limit < 1 {
 		limit = 1
 	}
-	// Compute in int64 so the multiplication cannot wrap, then clamp.
-	start64 := (int64(page) - 1) * int64(limit)
+	if total < 0 {
+		total = 0
+	}
+	// Divide before multiplying: (page-1)*limit in int64 still wraps for a
+	// page near 2^63/limit, and a wrapped small positive start would serve a
+	// real page for an absurd request (audit 7-4).
+	if int64(page-1) > int64(total)/int64(limit) {
+		return total, total
+	}
+	start64 := int64(page-1) * int64(limit)
 	if start64 < 0 || start64 >= int64(total) {
 		return total, total
 	}

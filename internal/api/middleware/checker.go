@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"net/http"
 	"strings"
@@ -20,26 +21,62 @@ const checkerTagKey = "checker_tag"
 //  2. Bearer token matches cfg.Auth.ServiceSecret → tag = "default".
 //  3. Neither matches → 401 Unauthorized.
 func CheckerTagMiddleware(cfg *config.Config) gin.HandlerFunc {
-	// Checker secrets in configuration order. A map keyed by secret let two
-	// checkers that share one overwrite each other without a word, and its
-	// lookup compares strings byte by byte and stops at the first difference,
-	// which tells an attacker how much of a wrong token was right.
-	type checkerSecret struct{ secret, tag string }
+	// Checker secrets in configuration order, stored as SHA-256 digests so
+	// every comparison is over equal-length inputs (verify 7-10).
+	//
+	// A secret configured for two checkers is ambiguous: attributing its
+	// submissions to the first entry silently mislabels the second checker's
+	// results (audit 7-11). Ambiguous secrets are rejected outright until
+	// the operator gives each checker its own secret.
+	type checkerSecret struct {
+		hash [sha256.Size]byte
+		tag  string
+	}
 	var secrets []checkerSecret
-	seen := make(map[string]string, len(cfg.Checkers))
+	seen := make(map[[sha256.Size]byte]string, len(cfg.Checkers))
+	ambiguous := make(map[[sha256.Size]byte]struct{})
 	for _, entry := range cfg.Checkers {
 		if entry.Secret == "" {
 			continue
 		}
-		if other, dup := seen[entry.Secret]; dup {
-			log.Warn().Str("tag", entry.Tag).Str("shares_with", other).
-				Msg("checker auth: two checkers share a secret; the first one keeps it")
+		h := sha256.Sum256([]byte(entry.Secret))
+		if other, dup := seen[h]; dup {
+			log.Error().Str("tag", entry.Tag).Str("shares_with", other).
+				Msg("checker auth: two checkers share a secret; submissions with it are rejected until each checker has its own")
+			ambiguous[h] = struct{}{}
+			kept := secrets[:0]
+			for _, s := range secrets {
+				if s.hash != h {
+					kept = append(kept, s)
+				}
+			}
+			secrets = kept
 			continue
 		}
-		seen[entry.Secret] = entry.Tag
-		secrets = append(secrets, checkerSecret{secret: entry.Secret, tag: entry.Tag})
+		seen[h] = entry.Tag
+		secrets = append(secrets, checkerSecret{hash: h, tag: entry.Tag})
 	}
-	serviceSecret := cfg.Auth.ServiceSecret
+	var serviceHash [sha256.Size]byte
+	serviceEnabled := false
+	if cfg.Auth.ServiceSecret != "" {
+		serviceHash = sha256.Sum256([]byte(cfg.Auth.ServiceSecret))
+		if _, clash := seen[serviceHash]; clash {
+			// The fallback secret must not double as a checker secret:
+			// its submissions would be ambiguous between the checker tag
+			// and "default" (audit 7-11).
+			log.Error().Msg("checker auth: service secret duplicates a checker secret; the ambiguous secret is rejected")
+			ambiguous[serviceHash] = struct{}{}
+			kept := secrets[:0]
+			for _, s := range secrets {
+				if s.hash != serviceHash {
+					kept = append(kept, s)
+				}
+			}
+			secrets = kept
+		} else {
+			serviceEnabled = true
+		}
+	}
 
 	return func(c *gin.Context) {
 		token := extractBearer(c.GetHeader("Authorization"))
@@ -48,17 +85,32 @@ func CheckerTagMiddleware(cfg *config.Config) gin.HandlerFunc {
 			return
 		}
 
-		// 1. Checker-specific secret.
+		tokenHash := sha256.Sum256([]byte(token))
+		if _, bad := ambiguous[tokenHash]; bad {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
+			return
+		}
+
+		// Compare against every secret without stopping at the match, so
+		// the work done does not reveal the matching position (verify 7-10).
+		matchedTag := ""
 		for _, s := range secrets {
-			if subtle.ConstantTimeCompare([]byte(s.secret), []byte(token)) == 1 {
-				c.Set(checkerTagKey, s.tag)
-				c.Next()
-				return
+			if subtle.ConstantTimeCompare(s.hash[:], tokenHash[:]) == 1 {
+				matchedTag = s.tag
 			}
+		}
+		serviceMatched := serviceEnabled &&
+			subtle.ConstantTimeCompare(serviceHash[:], tokenHash[:]) == 1
+
+		// 1. Checker-specific secret.
+		if matchedTag != "" {
+			c.Set(checkerTagKey, matchedTag)
+			c.Next()
+			return
 		}
 
 		// 2. Fallback: service secret, reported as the default tag.
-		if serviceSecret != "" && subtle.ConstantTimeCompare([]byte(serviceSecret), []byte(token)) == 1 {
+		if serviceMatched {
 			c.Set(checkerTagKey, "default")
 			c.Next()
 			return
@@ -79,9 +131,11 @@ func CheckerTagFromCtx(c *gin.Context) string {
 }
 
 func extractBearer(authHeader string) string {
-	const prefix = "Bearer "
-	if strings.HasPrefix(authHeader, prefix) {
-		return strings.TrimPrefix(authHeader, prefix)
+	// The auth scheme is case-insensitive (RFC 9110); only the token is
+	// case-sensitive (audit 7-10).
+	parts := strings.Fields(authHeader)
+	if len(parts) == 2 && strings.EqualFold(parts[0], "Bearer") {
+		return parts[1]
 	}
 	return ""
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	openapi_types "github.com/oapi-codegen/runtime/types"
+	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 )
 
@@ -274,7 +275,11 @@ func nodeToDetail(n *model.Node, sources []model.Source, latestDeep *model.NodeD
 
 	var rawMap map[string]interface{}
 	if n.Raw != "" {
-		_ = json.Unmarshal([]byte(n.Raw), &rawMap)
+		if err := json.Unmarshal([]byte(n.Raw), &rawMap); err != nil {
+			// raw:null must not silently mean both "no raw stored" and
+			// "stored raw is corrupt" (audit 7-9).
+			log.Warn().Err(err).Str("node_id", n.ID.String()).Msg("node raw is not valid JSON; returning null")
+		}
 	}
 
 	detail := api.NodeDetail{

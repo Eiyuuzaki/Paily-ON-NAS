@@ -64,6 +64,9 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 	if err := autoMigrate(db); err != nil {
 		return nil, fmt.Errorf("auto migrate: %w", err)
 	}
+	if err := ensureSafeJSONB(db); err != nil {
+		return nil, fmt.Errorf("ensure safe jsonb helper: %w", err)
+	}
 
 	// Move retired keys before seeding: the seed only inserts missing keys, so a
 	// renamed key would otherwise take its default while the operator's tuned
@@ -131,6 +134,19 @@ func connectionPoolSettings(cfg *config.Config) (maxOpenConns, maxIdleConns int,
 		maxIdleConns = maxOpenConns
 	}
 	return maxOpenConns, maxIdleConns, connMaxLifetime
+}
+
+// ensureSafeJSONB installs paily_safe_jsonb(text): a jsonb cast that yields
+// NULL instead of aborting the whole statement when a legacy row holds
+// malformed JSON. Path-quality queries extract fields from the text
+// metadata column; one bad row used to 500 the entire endpoint (audit 7-8).
+// Idempotent; Postgres only (the queries using it are Postgres SQL already).
+func ensureSafeJSONB(db *gorm.DB) error {
+	if db.Dialector.Name() != "postgres" {
+		return nil
+	}
+	return db.Exec(`CREATE OR REPLACE FUNCTION paily_safe_jsonb(t text) RETURNS jsonb
+		LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN t::jsonb; EXCEPTION WHEN others THEN RETURN NULL; END $$`).Error
 }
 
 // autoMigrate creates or updates all tables.
