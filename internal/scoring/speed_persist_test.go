@@ -13,13 +13,16 @@ import (
 // with SpeedKbps 0. Reading records[0] discarded the measurement on the very
 // next round: on 2026-12-05, 255 of 271 nodes with a sub-400 kbps reading had 0
 // in their latest row, the unusable floor never fired, and they kept shipping.
+//
+// Since audit 4-4 the evidence is selected by loadSpeedEvidence outside the
+// latency window and passed in; speedOf stands in for that selection here.
 func TestSpeedSurvivesLatencyOnlyRounds(t *testing.T) {
 	recs := []model.NodeDeepCheck{
 		{AvgLatencyMs: 400, JitterMs: 30, SpeedKbps: 0},   // newest: latency only
 		{AvgLatencyMs: 400, JitterMs: 30, SpeedKbps: 0},   // latency only
 		{AvgLatencyMs: 400, JitterMs: 30, SpeedKbps: 320}, // the measurement, 40 KB/s
 	}
-	got := computeScore(recs, 0.7, 0.7, 0.3, 0.55, 0.3, 70, 1500, 400, curveLog)
+	got := computeScore(recs, 0.7, 0.7, 0.3, 0.55, 0.3, 70, 1500, 400, curveLog, scoringSnap.Load(), speedOf(recs))
 
 	// 320 kbps is under the 400 kbps unusable floor, so the score must be 0.
 	if got != 0 {
@@ -37,8 +40,8 @@ func TestFastReadingSurvivesLatencyOnlyRounds(t *testing.T) {
 		{AvgLatencyMs: 400, JitterMs: 30, SpeedKbps: 0},
 		{AvgLatencyMs: 400, JitterMs: 30, SpeedKbps: 0},
 	}
-	fast := computeScore(withSpeed, 0.7, 0.7, 0.3, 0.55, 0.3, 70, 1500, 400, curveLog)
-	neutral := computeScore(withoutSpeed, 0.7, 0.7, 0.3, 0.55, 0.3, 70, 1500, 400, curveLog)
+	fast := computeScore(withSpeed, 0.7, 0.7, 0.3, 0.55, 0.3, 70, 1500, 400, curveLog, scoringSnap.Load(), speedOf(withSpeed))
+	neutral := computeScore(withoutSpeed, 0.7, 0.7, 0.3, 0.55, 0.3, 70, 1500, 400, curveLog, scoringSnap.Load(), speedOf(withoutSpeed))
 	if fast <= neutral {
 		t.Fatalf("16 MB/s scored %.3f, not above the unmeasured %.3f; the reading was dropped", fast, neutral)
 	}

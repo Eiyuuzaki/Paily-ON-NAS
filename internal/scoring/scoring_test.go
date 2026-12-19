@@ -7,6 +7,18 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 )
 
+// speedOf replicates the pre-4-4 in-window evidence pick for tests that
+// exercise computeScore directly: the first positive reading, newest first.
+// Production evidence selection lives in loadSpeedEvidence.
+func speedOf(records []model.NodeDeepCheck) int {
+	for _, r := range records {
+		if r.SpeedKbps > 0 {
+			return r.SpeedKbps
+		}
+	}
+	return 0
+}
+
 func recs(lat, jit int, n int) []model.NodeDeepCheck {
 	out := make([]model.NodeDeepCheck, n)
 	for i := range out {
@@ -19,7 +31,7 @@ func recs(lat, jit int, n int) []model.NodeDeepCheck {
 // 330ms, an HKG entry around 490ms, and a degraded one past 1.2s.
 func TestScoreSpreadsAcrossAnchors(t *testing.T) {
 	score := func(lat, jit int) float64 {
-		return computeScore(recs(lat, jit, 5), 0.7, 0.7, 0.3, 0.55, 0.3, 70, 1500, 400, curveLog)
+		return computeScore(recs(lat, jit, 5), 0.7, 0.7, 0.3, 0.55, 0.3, 70, 1500, 400, curveLog, scoringSnap.Load(), speedOf(recs(lat, jit, 5)))
 	}
 	fast := score(330, 2)
 	mid := score(490, 20)
@@ -45,9 +57,9 @@ func TestScoreSpreadsAcrossAnchors(t *testing.T) {
 // A node that answers quickly but fails samples must not outrank a slower node
 // that answers every time.
 func TestTimeoutsArePenalised(t *testing.T) {
-	steady := computeScore(recs(500, 20, 5), 0.7, 0.7, 0.3, 0.55, 0.3, 70, 1500, 400, curveLog)
+	steady := computeScore(recs(500, 20, 5), 0.7, 0.7, 0.3, 0.55, 0.3, 70, 1500, 400, curveLog, scoringSnap.Load(), speedOf(recs(500, 20, 5)))
 	flaky := append(recs(300, 5, 3), recs(-1, -1, 2)...)
-	got := computeScore(flaky, 0.7, 0.7, 0.3, 0.55, 0.3, 70, 1500, 400, curveLog)
+	got := computeScore(flaky, 0.7, 0.7, 0.3, 0.55, 0.3, 70, 1500, 400, curveLog, scoringSnap.Load(), speedOf(flaky))
 	if got >= steady {
 		t.Fatalf("flaky(2 timeouts)=%.3f should score below steady=%.3f", got, steady)
 	}
@@ -55,7 +67,7 @@ func TestTimeoutsArePenalised(t *testing.T) {
 
 func TestAnchorFallback(t *testing.T) {
 	// Zero anchors must not divide by zero; defaults apply.
-	got := computeScore(recs(330, 5, 5), 0.7, 0.7, 0.3, 0.55, 0.3, 70, 0, 0, curveLog)
+	got := computeScore(recs(330, 5, 5), 0.7, 0.7, 0.3, 0.55, 0.3, 70, 0, 0, curveLog, scoringSnap.Load(), speedOf(recs(330, 5, 5)))
 	if math.IsNaN(got) || got <= 0 {
 		t.Fatalf("zero anchors produced %v", got)
 	}
@@ -70,9 +82,9 @@ func TestSpeedAnchorSeparatesUsableFromUnusable(t *testing.T) {
 	base := func(kbps int) float64 {
 		r := recs(330, 2, 5)
 		r[0].SpeedKbps = kbps
-		return computeScore(r, 0.7, 0.7, 0.3, 0.55, 0.3, 70, 1500, 400, curveLog)
+		return computeScore(r, 0.7, 0.7, 0.3, 0.55, 0.3, 70, 1500, 400, curveLog, scoringSnap.Load(), speedOf(r))
 	}
-	unmeasured := computeScore(recs(330, 2, 5), 0.7, 0.7, 0.3, 0.55, 0.3, 70, 1500, 400, curveLog)
+	unmeasured := computeScore(recs(330, 2, 5), 0.7, 0.7, 0.3, 0.55, 0.3, 70, 1500, 400, curveLog, scoringSnap.Load(), speedOf(recs(330, 2, 5)))
 	fast := base(8000)   // 1 MB/s
 	usable := base(4800) // 600 KB/s
 	dead := base(320)    // 40 KB/s

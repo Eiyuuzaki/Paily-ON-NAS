@@ -31,10 +31,10 @@ func TestMedianJitterIgnoresSingleSpike(t *testing.T) {
 	recs := oneSpikeRecords()
 
 	updateScoringSnapshot(func(s *scoringSnapshot) { s.JitterMedian = false }) // mean (old behaviour)
-	meanScore := computeScore(recs, 0.7, 0.7, 0.3, 0.55, 0.3, 200, 775, 60, curveExp)
+	meanScore := computeScore(recs, 0.7, 0.7, 0.3, 0.55, 0.3, 200, 775, 60, curveExp, scoringSnap.Load(), speedOf(recs))
 
 	updateScoringSnapshot(func(s *scoringSnapshot) { s.JitterMedian = true }) // median (robust)
-	medScore := computeScore(recs, 0.7, 0.7, 0.3, 0.55, 0.3, 200, 775, 60, curveExp)
+	medScore := computeScore(recs, 0.7, 0.7, 0.3, 0.55, 0.3, 200, 775, 60, curveExp, scoringSnap.Load(), speedOf(recs))
 
 	if !(medScore > meanScore) {
 		t.Fatalf("median jitter should outscore mean on a single spike: median=%.6f mean=%.6f", medScore, meanScore)
@@ -49,7 +49,7 @@ func TestComputeScoreAndExplainAgreeUnderMedian(t *testing.T) {
 	updateScoringSnapshot(func(s *scoringSnapshot) { s.JitterMedian = true })
 
 	recs := oneSpikeRecords()
-	score := computeScore(recs, 0.7, 0.7, 0.3, 0.55, 0.3, 200, 775, 60, curveExp)
+	score := computeScore(recs, 0.7, 0.7, 0.3, 0.55, 0.3, 200, 775, 60, curveExp, scoringSnap.Load(), speedOf(recs))
 	b := ExplainScore(recs, BreakdownParams{
 		Alpha:                   0.7,
 		WLatency:                0.7,
@@ -59,7 +59,7 @@ func TestComputeScoreAndExplainAgreeUnderMedian(t *testing.T) {
 		LatencyAnchorMs:         775,
 		JitterAnchorMs:          60,
 		Curve:                   curveExp,
-	})
+	}, scoringSnap.Load(), speedOf(recs))
 	if diff := score - b.Score; diff > 1e-6 || diff < -1e-6 {
 		t.Fatalf("computeScore(%v) != ExplainScore(%v) under median", score, b.Score)
 	}

@@ -80,8 +80,10 @@ func TestExplainScoreMatchesComputeScore(t *testing.T) {
 	}
 
 	for _, c := range cases {
+		snap := scoringSnap.Load()
 		want := computeScore(c.records, alpha, wLatency, wStability, wSpeed,
-			latencyCurveK, jitterLinearMs, latencyAnchorMs, jitterAnchorMs, c.curve)
+			latencyCurveK, jitterLinearMs, latencyAnchorMs, jitterAnchorMs, c.curve,
+			snap, speedOf(c.records))
 
 		got := ExplainScore(c.records, BreakdownParams{
 			Alpha:                   alpha,
@@ -92,18 +94,12 @@ func TestExplainScoreMatchesComputeScore(t *testing.T) {
 			LatencyAnchorMs:         latencyAnchorMs,
 			JitterAnchorMs:          jitterAnchorMs,
 			Curve:                   c.curve,
-		})
+		}, snap, speedOf(c.records))
 
-		// computeScore rounds to 6 decimal places before returning, so the two
-		// agree to that precision and no further.
-		if math.Abs(got.Score-want) > 1e-6 {
+		// Both paths round to 6 decimal places and read the same snapshot
+		// and speed evidence, so they must agree exactly (audit 4-7).
+		if got.Score != want {
 			t.Errorf("%s: ExplainScore.Score = %.9f, computeScore = %.9f", c.name, got.Score, want)
-		}
-		// ExplainScore must report the unrounded value the UI displays, so it can
-		// never exceed computeScore's rounded result by more than half a unit in
-		// the last place.
-		if got.Score-want > 5e-7 || want-got.Score > 1e-6 {
-			t.Errorf("%s: rounding drift too large: %.9f vs %.9f", c.name, got.Score, want)
 		}
 		if got.Score > 0 && got.SpeedMultiplier <= 0 {
 			t.Errorf("%s: score %.3f with a zero multiplier is impossible", c.name, got.Score)
@@ -117,6 +113,7 @@ func TestExplainScoreZeroesUnusableThroughput(t *testing.T) {
 	got := ExplainScore(
 		[]model.NodeDeepCheck{{AvgLatencyMs: 30, JitterMs: 1, SpeedKbps: 200}},
 		BreakdownParams{Alpha: 0.7, WLatency: 0.7, WStability: 0.3, Curve: curveExp},
+		scoringSnap.Load(), 200,
 	)
 	if got.SpeedMultiplier != 0 {
 		t.Fatalf("multiplier = %v, want 0 below the unusable floor", got.SpeedMultiplier)
@@ -132,7 +129,7 @@ func TestExplainScoreZeroesUnusableThroughput(t *testing.T) {
 // No records must produce a zero breakdown rather than a NaN from dividing by
 // an empty weight sum.
 func TestExplainScoreEmptyRecords(t *testing.T) {
-	got := ExplainScore(nil, BreakdownParams{Alpha: 0.7, WLatency: 0.7, WStability: 0.3, Curve: curveExp})
+	got := ExplainScore(nil, BreakdownParams{Alpha: 0.7, WLatency: 0.7, WStability: 0.3, Curve: curveExp}, scoringSnap.Load(), 0)
 	if got.Score != 0 || got.Quality != 0 || math.IsNaN(got.Quality) {
 		t.Fatalf("empty records produced %+v", got)
 	}

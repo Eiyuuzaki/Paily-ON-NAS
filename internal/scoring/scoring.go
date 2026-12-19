@@ -145,11 +145,6 @@ func init() {
 	})
 }
 
-// currentJitterAggregateMedian reports whether jitter is aggregated by median
-// instead of the EWMA mean. Median is outlier-robust: one ~2s probe spike among
-// otherwise ~1ms samples no longer drags a healthy node's stability score down.
-func currentJitterAggregateMedian() bool { return scoringSnap.Load().JitterMedian }
-
 // medianFloat returns the median of xs (mean of the two middle values for even
 // length). Empty input yields 0.
 func medianFloat(xs []float64) float64 {
@@ -165,62 +160,74 @@ func medianFloat(xs []float64) float64 {
 	return (s[n/2-1] + s[n/2]) / 2
 }
 
-func currentSpeedAnchorKbps() float64 {
-	if v := scoringSnap.Load().SpeedAnchorKbps; v > 0 {
+// The snapshot accessors apply the same >0 fallback-to-default rule the old
+// package-level getters had, but read one captured generation: a scorer that
+// loads the snapshot once can never mix two config generations mid-computation
+// (audit 4-2).
+func (snap *scoringSnapshot) anchor() float64 {
+	if v := snap.SpeedAnchorKbps; v > 0 {
 		return v
 	}
 	return defaultSpeedAnchorKbps
 }
 
-func currentSpeedNeutralKbps() float64 {
-	if v := scoringSnap.Load().SpeedNeutralKbps; v > 0 {
+func (snap *scoringSnapshot) neutral() float64 {
+	if v := snap.SpeedNeutralKbps; v > 0 {
 		return v
 	}
 	return defaultSpeedNeutralKbps
 }
 
-func currentSpeedMultMin() float64 {
-	if v := scoringSnap.Load().SpeedMultMin; v > 0 {
+func (snap *scoringSnapshot) multMin() float64 {
+	if v := snap.SpeedMultMin; v > 0 {
 		return v
 	}
 	return defaultSpeedMultMin
 }
 
-// currentSpeedUnusableKbps is the reading below which a node scores as unusable
-// regardless of its latency. See speedMultiplier.
-func currentSpeedUnusableKbps() float64 {
-	if v := scoringSnap.Load().SpeedUnusableKbps; v > 0 {
+func (snap *scoringSnapshot) multMax() float64 {
+	if v := snap.SpeedMultMax; v > 0 {
+		return v
+	}
+	return defaultSpeedMultMax
+}
+
+// unusable is the reading below which a node scores as unusable regardless of
+// its latency. See speedMultiplier.
+func (snap *scoringSnapshot) unusable() float64 {
+	if v := snap.SpeedUnusableKbps; v > 0 {
 		return v
 	}
 	return defaultSpeedUnusableKbps
 }
 
-// currentSpeedGateKbps is the throughput below which the gate penalty applies.
-// Zero disables the gate, which is also the rollback switch.
-func currentSpeedGateKbps() float64 {
-	return scoringSnap.Load().SpeedGateKbps
+// gate is the throughput below which the gate penalty applies. Zero disables
+// the gate, which is also the rollback switch.
+func (snap *scoringSnapshot) gate() float64 {
+	return snap.SpeedGateKbps
 }
 
-// currentUnmeasuredScoreCap is the ceiling applied to a node whose speed reading
-// is absent. Zero means the cap is off.
-func currentUnmeasuredScoreCap() float64 {
-	return scoringSnap.Load().UnmeasuredCap
-}
-
-// currentSpeedGatePenalty is the multiplier applied under the gate.
-func currentSpeedGatePenalty() float64 {
-	if v := scoringSnap.Load().SpeedGatePenalty; v > 0 {
+// gatePenalty is the multiplier applied under the gate.
+func (snap *scoringSnapshot) gatePenalty() float64 {
+	if v := snap.SpeedGatePenalty; v > 0 {
 		return v
 	}
 	return defaultSpeedGatePenalty
 }
 
-func currentSpeedMultMax() float64 {
-	if v := scoringSnap.Load().SpeedMultMax; v > 0 {
-		return v
-	}
-	return defaultSpeedMultMax
+// unmeasuredCap is the ceiling applied to a node whose speed reading is
+// absent. Zero means the cap is off.
+func (snap *scoringSnapshot) unmeasuredCap() float64 {
+	return snap.UnmeasuredCap
 }
+
+// speedEvidenceMaxAge bounds how old the newest speed reading may be, relative
+// to the newest latency record, before it stops counting as evidence. Speed is
+// measured once per check_speed_refresh_hours while latency is checked every
+// cycle, so seven days covers normal refresh intervals; beyond that the node
+// returns to the unmeasured path instead of being pinned forever by an
+// ancient reading (audit 4-4).
+const speedEvidenceMaxAge = 7 * 24 * time.Hour
 
 // defaultLatencyAnchorMs / defaultJitterAnchorMs are used when the config table
 // has no override. Chosen from the measured warm-connection distribution
@@ -596,41 +603,22 @@ func (s *Service) computeAndUpdateTagScore(ctx context.Context, nodeID uuid.UUID
 	if err != nil {
 		return err
 	}
+	// One snapshot generation for the whole computation and its fingerprint:
+	// reading the globals again inside computeScore let a concurrent refresh
+	// mix two generations into one stored score (audit 4-2).
+	snap := scoringSnap.Load()
 
-	// Fetch the last 20 deep checks for this node+tag, newest first.
-	var records []model.NodeDeepCheck
-	load := func(since time.Time) error {
-		records = nil
-		// Only DIRECT measurements describe this node. Borrowed/inferred rows are
-		// deliberately excluded from score, grade and EWMA.
-		q := s.db.WithContext(ctx).Where("node_id = ? AND checker_tag = ? AND source = ?", nodeID, checkerTag, "direct")
-		if !since.IsZero() {
-			q = q.Where("checked_at >= ?", since)
-		}
-		if err := q.Order("checked_at DESC, id DESC").Limit(20).Find(&records).Error; err != nil {
-			return err
-		}
-		// Defence in depth: the query already filters on source, and this guard keeps
-		// a future caller from slipping borrowed rows past the scorer.
-		records = filterDirect(records)
-		return nil
-	}
-	if err := load(params.historySince); err != nil {
+	records, err := s.loadDirectRecords(ctx, nodeID, checkerTag, params.historySince)
+	if err != nil {
 		return err
 	}
-
-	// NOTE: an earlier revision borrowed fresh records from a sibling node on the
-	// same entry+SNI when this node had none. That silently manufactured freshness:
-	// ~47% of the pool's grades came from siblings while looking freshly measured.
-	// Inference is no longer allowed to feed score/grade. When this node has no
-	// DIRECT records after the cutoff we fall back to its own older series below,
-	// and its staleness is visible through nodes.last_direct_check_at.
-	if len(records) == 0 && !params.historySince.IsZero() {
-		// Last resort: this node's own older series. Keeps a meaningful score (and
-		// its grade) rather than zeroing a node only because it was not re-checked.
-		if err := load(time.Time{}); err != nil {
-			return err
-		}
+	var newestRecordAt time.Time
+	if len(records) > 0 {
+		newestRecordAt = records[0].CheckedAt
+	}
+	speed, err := s.loadSpeedEvidence(ctx, nodeID, checkerTag, params.historySince, newestRecordAt)
+	if err != nil {
+		return err
 	}
 
 	tagScore := computeScore(
@@ -644,6 +632,8 @@ func (s *Service) computeAndUpdateTagScore(ctx context.Context, nodeID uuid.UUID
 		params.latencyAnchorMs,
 		params.jitterAnchorMs,
 		params.curve,
+		snap,
+		speed,
 	)
 
 	// UPSERT node_tag_scores.
@@ -651,7 +641,7 @@ func (s *Service) computeAndUpdateTagScore(ctx context.Context, nodeID uuid.UUID
 		NodeID:            nodeID,
 		CheckerTag:        checkerTag,
 		Score:             tagScore,
-		ParamsFingerprint: paramsFingerprint(params),
+		ParamsFingerprint: paramsFingerprint(params, snap),
 		UpdatedAt:         time.Now(),
 	}
 	if err := s.db.WithContext(ctx).Clauses(clause.OnConflict{
@@ -687,12 +677,94 @@ func (s *Service) computeAndUpdateTagScore(ctx context.Context, nodeID uuid.UUID
 		Updates(map[string]any{"score": avg, "eff_latency_ms": int(eff), "grade": grade}).Error
 }
 
+// loadDirectRecords fetches the last 20 direct deep checks for one node+tag,
+// newest first. Scoring and explanation share this loader so the explanation
+// always describes the same window, in the same deterministic order, with the
+// same fallback (audit 4-7).
+func (s *Service) loadDirectRecords(ctx context.Context, nodeID uuid.UUID, checkerTag string, since time.Time) ([]model.NodeDeepCheck, error) {
+	var records []model.NodeDeepCheck
+	load := func(cutoff time.Time) error {
+		records = nil
+		// Only DIRECT measurements describe this node. Borrowed/inferred rows are
+		// deliberately excluded from score, grade and EWMA.
+		q := s.db.WithContext(ctx).Where("node_id = ? AND checker_tag = ? AND source = ?", nodeID, checkerTag, "direct")
+		if !cutoff.IsZero() {
+			q = q.Where("checked_at >= ?", cutoff)
+		}
+		if err := q.Order("checked_at DESC, id DESC").Limit(20).Find(&records).Error; err != nil {
+			return err
+		}
+		// Defence in depth: the query already filters on source, and this guard keeps
+		// a future caller from slipping borrowed rows past the scorer.
+		records = filterDirect(records)
+		return nil
+	}
+	if err := load(since); err != nil {
+		return nil, err
+	}
+
+	// NOTE: an earlier revision borrowed fresh records from a sibling node on the
+	// same entry+SNI when this node had none. That silently manufactured freshness:
+	// ~47% of the pool's grades came from siblings while looking freshly measured.
+	// Inference is no longer allowed to feed score/grade. When this node has no
+	// DIRECT records after the cutoff we fall back to its own older series below,
+	// and its staleness is visible through nodes.last_direct_check_at.
+	if len(records) == 0 && !since.IsZero() {
+		// Last resort: this node's own older series. Keeps a meaningful score (and
+		// its grade) rather than zeroing a node only because it was not re-checked.
+		if err := load(time.Time{}); err != nil {
+			return nil, err
+		}
+	}
+	return records, nil
+}
+
+// speedEvidenceFresh reports whether a speed reading still counts as evidence
+// against the newest latency record.
+func speedEvidenceFresh(evidenceAt, newestAt time.Time) bool {
+	return newestAt.Sub(evidenceAt) <= speedEvidenceMaxAge
+}
+
+// loadSpeedEvidence returns the newest direct speed reading for one node+tag,
+// independently of the 20-row latency window (audit 4-4). The reading used to
+// be searched inside that window, so twenty latency-only cycles silently
+// turned a measured-unusable node back into an "unmeasured" one. Evidence
+// older than speedEvidenceMaxAge relative to the newest record expires to the
+// unmeasured path (0). The history cutoff and its fallback mirror
+// loadDirectRecords so scoring and explanation select the same evidence.
+func (s *Service) loadSpeedEvidence(ctx context.Context, nodeID uuid.UUID, checkerTag string, since, newestRecordAt time.Time) (int, error) {
+	var records []model.NodeDeepCheck
+	load := func(cutoff time.Time) error {
+		records = nil
+		q := s.db.WithContext(ctx).
+			Where("node_id = ? AND checker_tag = ? AND source = ? AND speed_kbps > 0", nodeID, checkerTag, "direct")
+		if !cutoff.IsZero() {
+			q = q.Where("checked_at >= ?", cutoff)
+		}
+		return q.Order("checked_at DESC, id DESC").Limit(1).Find(&records).Error
+	}
+	if err := load(since); err != nil {
+		return 0, err
+	}
+	if len(records) == 0 && !since.IsZero() {
+		if err := load(time.Time{}); err != nil {
+			return 0, err
+		}
+	}
+	if len(records) == 0 || !speedEvidenceFresh(records[0].CheckedAt, newestRecordAt) {
+		return 0, nil
+	}
+	return records[0].SpeedKbps, nil
+}
+
 // computeScore is the pure calculation (exported for testing).
 func computeScore(
 	records []model.NodeDeepCheck,
 	alpha, wLatency, wStability, wSpeed, latencyCurveK, jitterLinearThresholdMs,
 	latencyAnchorMs, jitterAnchorMs float64,
 	curve string,
+	snap *scoringSnapshot,
+	speed int,
 ) float64 {
 	if len(records) == 0 {
 		return 0.0
@@ -710,20 +782,13 @@ func computeScore(
 	// Step 1 — EWMA accumulators.
 	var sumW, sumLatency, sumJitter float64
 	jits := make([]float64, 0, len(records))
-	// The throughput reading comes from the newest record that HAS one, not from
-	// records[0]. A measurement happens once per check_speed_refresh_hours while
-	// latency is checked every cycle, so the newest record is almost always a
-	// latency-only row with speed 0. Reading records[0] therefore discarded the
-	// measurement on the very next round: measured 2026-12-05, 255 of 271 nodes
-	// with a sub-400 kbps reading carried 0 in their latest row, so the unusable
-	// floor never applied and they kept shipping.
-	speed := 0
-	for _, r := range records {
-		if r.SpeedKbps > 0 {
-			speed = r.SpeedKbps
-			break
-		}
-	}
+	// The throughput evidence arrives as the speed parameter, selected by
+	// loadSpeedEvidence independently of this latency window: a measurement
+	// happens once per check_speed_refresh_hours while latency is checked every
+	// cycle, so the newest record is almost always a latency-only row with
+	// speed 0 — reading records[0] discarded the measurement on the very next
+	// round (measured 2026-12-05: 255 of 271 nodes with a sub-400 kbps reading
+	// carried 0 in their latest row, so the unusable floor never applied).
 
 	for i, r := range records {
 		latency := r.AvgLatencyMs
@@ -744,7 +809,7 @@ func computeScore(
 
 	weightedLatency := sumLatency / sumW
 	weightedJitter := sumJitter / sumW
-	if currentJitterAggregateMedian() {
+	if snap.JitterMedian {
 		weightedJitter = medianFloat(jits)
 	}
 
@@ -825,9 +890,9 @@ func computeScore(
 	// grade thresholds and every downstream "score >= 0.70" gate in a way that is
 	// invisible until something divides by it. Measured 2026-12-05: nodes scored
 	// 1.062 and 1.070 before this clamp.
-	score := math.Min(1.0, qualityScore*speedMultiplier(float64(speed)))
+	score := math.Min(1.0, qualityScore*speedMultiplier(float64(speed), snap))
 	// No throughput evidence cannot be top grade: see defaultUnmeasuredScoreCap.
-	if cap := currentUnmeasuredScoreCap(); cap > 0 && speed <= 0 {
+	if cap := snap.unmeasuredCap(); cap > 0 && speed <= 0 {
 		score = math.Min(score, cap)
 	}
 
@@ -846,7 +911,7 @@ func computeScore(
 // neutral the neutral point lands at 0.869, so every unmeasured node silently
 // loses 13% of its quality score — measured on 2026-12-05, the subscription
 // dropped from 87 to 64 nodes purely from that shift.
-func speedMultiplier(kbps float64) float64 {
+func speedMultiplier(kbps float64, snap *scoringSnapshot) float64 {
 	// A reading of 0 means "never measured", not "measured as zero". Those nodes
 	// are scored at the pool median so that being unmeasured neither rewards nor
 	// punishes them; the gate below must therefore skip them, or it would silently
@@ -854,10 +919,10 @@ func speedMultiplier(kbps float64) float64 {
 	// neutral point non-neutral on its own moved the subscription from 87 to 64.
 	measured := kbps > 0
 	if !measured {
-		kbps = currentSpeedNeutralKbps()
+		kbps = snap.neutral()
 	}
-	anchor := math.Max(currentSpeedAnchorKbps(), 10)
-	neutral := math.Max(currentSpeedNeutralKbps(), 1)
+	anchor := math.Max(snap.anchor(), 10)
+	neutral := math.Max(snap.neutral(), 1)
 	// Position on the log scale, 0 at 1 kbps and 1 at the anchor.
 	pos := func(v float64) float64 {
 		return clamp01(math.Log10(math.Max(v, 1)) / math.Log10(anchor))
@@ -867,7 +932,7 @@ func speedMultiplier(kbps float64) float64 {
 	// shifts until neutral sits at the identity point. Without that shift an
 	// unmeasured node loses part of its quality score for no reason — measured
 	// 2026-12-05, the subscription fell from 87 to 64 nodes on that alone.
-	spread := math.Max(currentSpeedMultMax()-currentSpeedMultMin(), 0)
+	spread := math.Max(snap.multMax()-snap.multMin(), 0)
 	lo := 1.0 - spread*pos(neutral)
 	mult := lo + spread*pos(kbps)
 
@@ -875,7 +940,7 @@ func speedMultiplier(kbps float64) float64 {
 	// below the 500 kbps neutral on a log scale, so no spread in [0.8, 2.0] pushed
 	// it under the 0.70 gate (best case 0.759, measured 2026-12-05). But 40 KB/s
 	// cannot load a page whatever its latency, so this is a rule, not a curve.
-	if kbps < currentSpeedUnusableKbps() {
+	if kbps < snap.unusable() {
 		return 0
 	}
 
@@ -884,8 +949,8 @@ func speedMultiplier(kbps float64) float64 {
 	// band. A 4.4 Mbps node at 45 ms therefore reached score 1.000 on 2026-12-06
 	// alongside a 512 Mbps node. Below the gate, scale the band down so a slow
 	// node cannot ride low latency into the top band. See defaultSpeedGateKbps.
-	if gate := currentSpeedGateKbps(); gate > 0 && measured && kbps < gate {
-		mult *= currentSpeedGatePenalty()
+	if gate := snap.gate(); gate > 0 && measured && kbps < gate {
+		mult *= snap.gatePenalty()
 	}
 	return math.Max(0, mult)
 }
@@ -902,30 +967,22 @@ func (s *Service) ExplainNode(ctx context.Context, nodeID uuid.UUID, checkerTag 
 	if err != nil {
 		return Breakdown{}, err
 	}
+	snap := scoringSnap.Load()
 
-	// Same window and same direct-only rule as ComputeAndUpdateTagScore. Keeping
-	// the query here rather than sharing a helper is deliberate: the scorer also
-	// falls back to older rows when the cutoff yields nothing, and this
-	// explanation must follow that fallback to stay truthful.
-	var records []model.NodeDeepCheck
-	q := s.db.WithContext(ctx).
-		Where("node_id = ? AND checker_tag = ? AND source = ?", nodeID, checkerTag, "direct")
-	if !params.historySince.IsZero() {
-		q = q.Where("checked_at >= ?", params.historySince)
-	}
-	if err := q.Order("checked_at DESC").Limit(20).Find(&records).Error; err != nil {
+	// The shared loaders keep the explanation on the scorer's exact window,
+	// order, fallback and speed evidence, so it cannot drift from the stored
+	// number (audit 4-7).
+	records, err := s.loadDirectRecords(ctx, nodeID, checkerTag, params.historySince)
+	if err != nil {
 		return Breakdown{}, err
 	}
-	records = filterDirect(records)
-	if len(records) == 0 {
-		// Mirror the scorer's fallback: no direct rows inside the window, so it
-		// uses this node's own older series instead of reporting nothing.
-		if err := s.db.WithContext(ctx).
-			Where("node_id = ? AND checker_tag = ? AND source = ?", nodeID, checkerTag, "direct").
-			Order("checked_at DESC").Limit(20).Find(&records).Error; err != nil {
-			return Breakdown{}, err
-		}
-		records = filterDirect(records)
+	var newestRecordAt time.Time
+	if len(records) > 0 {
+		newestRecordAt = records[0].CheckedAt
+	}
+	speed, err := s.loadSpeedEvidence(ctx, nodeID, checkerTag, params.historySince, newestRecordAt)
+	if err != nil {
+		return Breakdown{}, err
 	}
 	breakdown := ExplainScore(records, BreakdownParams{
 		Alpha:                   params.alpha,
@@ -936,10 +993,10 @@ func (s *Service) ExplainNode(ctx context.Context, nodeID uuid.UUID, checkerTag 
 		LatencyAnchorMs:         params.latencyAnchorMs,
 		JitterAnchorMs:          params.jitterAnchorMs,
 		Curve:                   params.curve,
-	})
+	}, snap, speed)
 	var stored model.NodeTagScore
 	if err := s.db.WithContext(ctx).Where("node_id = ? AND checker_tag = ?", nodeID, checkerTag).First(&stored).Error; err == nil {
-		breakdown.Stale = stored.ParamsFingerprint == "" || stored.ParamsFingerprint != paramsFingerprint(params)
+		breakdown.Stale = stored.ParamsFingerprint == "" || stored.ParamsFingerprint != paramsFingerprint(params, snap)
 	} else if errors.Is(err, gorm.ErrRecordNotFound) {
 		breakdown.Stale = true
 	} else {
@@ -983,7 +1040,7 @@ type Breakdown struct {
 // computeScore returns only the final number, and threading a struct through it
 // would make every caller carry fields it never reads. A test pins the two
 // together so they cannot drift.
-func ExplainScore(records []model.NodeDeepCheck, params BreakdownParams) Breakdown {
+func ExplainScore(records []model.NodeDeepCheck, params BreakdownParams, snap *scoringSnapshot, speed int) Breakdown {
 	if len(records) == 0 {
 		return Breakdown{}
 	}
@@ -998,14 +1055,6 @@ func ExplainScore(records []model.NodeDeepCheck, params BreakdownParams) Breakdo
 	jitterAnchorMs := params.JitterAnchorMs
 	if jitterAnchorMs <= 0 {
 		jitterAnchorMs = defaultJitterAnchorMs
-	}
-
-	speed := 0
-	for _, r := range records {
-		if r.SpeedKbps > 0 {
-			speed = r.SpeedKbps
-			break
-		}
 	}
 
 	var sumW, sumLatency, sumJitter float64
@@ -1030,7 +1079,7 @@ func ExplainScore(records []model.NodeDeepCheck, params BreakdownParams) Breakdo
 	}
 	weightedLatency := sumLatency / sumW
 	weightedJitter := sumJitter / sumW
-	if currentJitterAggregateMedian() {
+	if snap.JitterMedian {
 		weightedJitter = medianFloat(jits)
 	}
 
@@ -1070,16 +1119,16 @@ func ExplainScore(records []model.NodeDeepCheck, params BreakdownParams) Breakdo
 
 	// Raw reading: 0 means never measured. See computeScore for why this is not
 	// pre-substituted with the neutral point.
-	mult := speedMultiplier(float64(speed))
+	mult := speedMultiplier(float64(speed), snap)
 
 	score := math.Min(1.0, quality*mult)
 	// Mirror computeScore exactly: the explanation must not disagree with the
 	// number stored for the same node.
-	if cap := currentUnmeasuredScoreCap(); cap > 0 && speed <= 0 {
+	if cap := snap.unmeasuredCap(); cap > 0 && speed <= 0 {
 		score = math.Min(score, cap)
 	}
 
-	cap := currentUnmeasuredScoreCap()
+	cap := snap.unmeasuredCap()
 	capApplied := cap > 0 && speed <= 0 && score < math.Min(1.0, quality*mult)
 	return Breakdown{
 		Quality:           quality,
@@ -1091,7 +1140,9 @@ func ExplainScore(records []model.NodeDeepCheck, params BreakdownParams) Breakdo
 		SpeedMultiplier:   mult,
 		ScoreCap:          cap,
 		CapApplied:        capApplied,
-		Score:             score,
+		// Same 6-decimal rounding as the stored score, so the explanation
+		// never disagrees with the number beside it (audit 4-7).
+		Score: math.Round(score*1e6) / 1e6,
 	}
 }
 
@@ -1117,12 +1168,12 @@ func clamp01(v float64) float64 {
 	return v
 }
 
-func paramsFingerprint(p scoreParams) string {
+func paramsFingerprint(p scoreParams, snap *scoringSnapshot) string {
 	// jitterMode and historySince both change the number computeScore produces,
 	// so they belong in the fingerprint; omitting them let a row keep claiming
 	// to describe settings it was never computed under.
 	jitterMode := "mean"
-	if currentJitterAggregateMedian() {
+	if snap.JitterMedian {
 		jitterMode = "median"
 	}
 	historySince := "none"
