@@ -34,6 +34,11 @@ func NewService(db *gorm.DB, cleanup NodeCleanupPort) *Service {
 // fast path, and a lost insert race re-reads the winner instead of
 // surfacing a unique-violation error (verify V-sources).
 func (s *Service) Create(ctx context.Context, typ, identifier, info, content string) (*model.Source, bool, error) {
+	// Defensive copy of the handler's validation (S6/S7): an unknown type
+	// would create a source that is silently never fetched or judged dead.
+	if (typ != "subscribe" && typ != "node") || content == "" {
+		return nil, false, errors.New("invalid source type or empty content")
+	}
 	hash := model.ContentHashFor(content)
 	find := func() (*model.Source, bool, error) {
 		var existing model.Source
@@ -164,6 +169,7 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, identifier, info, co
 	}
 	if content != nil {
 		updates["content"] = *content
+		updates["content_hash"] = model.ContentHashFor(*content)
 	}
 	if priority != nil {
 		p := *priority
@@ -190,6 +196,9 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, identifier, info, co
 // 这个判定很保守 —— 不带额度头的机场不会被识别，需要导入后在前端手动切换
 // 优先级。这是有意的：误判的代价比漏判高（机场被当公益会稀释订阅质量）。
 func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, download, total, expire int64) error {
+	if upload < 0 || download < 0 || total < 0 || expire < 0 {
+		return errors.New("usage values must be non-negative")
+	}
 	// One transaction, and on PostgreSQL the source row is locked first. Two
 	// reports for the same source used to read the same previous values and
 	// each add the same delta to today's traffic.
@@ -199,11 +208,35 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, downloa
 			lock = tx.Clauses(clause.Locking{Strength: "UPDATE"})
 		}
 		var prev model.Source
-		if err := lock.Select("upload", "download", "total").
+		if err := lock.Select("upload", "download", "total", "expire").
 			Where("id = ?", id).First(&prev).Error; err != nil {
 			// Inside a transaction a failed read cannot be logged and skipped:
 			// on PostgreSQL every later statement would be refused.
 			return err
+		}
+
+		if prev.Upload < 0 || prev.Download < 0 || prev.Expire < 0 {
+			return errors.New("invalid stored usage baseline")
+		}
+		// A report without an expiry does not erase a known billing period.
+		if expire == 0 {
+			expire = prev.Expire
+		}
+		// Reset rule (audit 9-6): a larger expire means a new billing
+		// period whose counters restarted at zero, so the full cumulative
+		// value is this period's usage. Within one period, a report whose
+		// cumulative values went backwards is stale (out-of-order or
+		// retransmitted): ignore it entirely — overwriting the baseline
+		// with the lower value would bill the difference a second time
+		// when the current report arrives again. A smaller expire is an
+		// older period's report and is likewise ignored. prev.Expire == 0
+		// (no period ever recorded) never counts as a reset.
+		if expire < prev.Expire {
+			return nil
+		}
+		reset := prev.Expire > 0 && expire > prev.Expire
+		if !reset && (upload < prev.Upload || download < prev.Download) {
+			return nil
 		}
 
 		updates := map[string]any{
@@ -226,15 +259,14 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, downloa
 		// ── 额度差值 → source_traffic_daily ────────────────────────────────────────
 		// subscription-userinfo 是累计值；两次 fetch 的差值 = 该时段的真实流量。
 		// 首次观测（旧值为全零）无法归因历史用量，跳过不记。
-		// 计数器回退（机场重置）差值为负，按 0 截断。
+		// 同期回退报告已在上方整体忽略；新计费期（reset）按新累计值入账。
 		if prev.Total > 0 || prev.Upload > 0 || prev.Download > 0 {
-			dUpload := upload - prev.Upload
-			dDownload := download - prev.Download
-			if dUpload < 0 {
-				dUpload = 0
-			}
-			if dDownload < 0 {
-				dDownload = 0
+			// Both operands are non-negative and new >= previous here,
+			// so the subtraction cannot overflow (verify 9-S07).
+			dUpload, dDownload := upload, download
+			if !reset {
+				dUpload -= prev.Upload
+				dDownload -= prev.Download
 			}
 			if dUpload > 0 || dDownload > 0 {
 				now := time.Now()
@@ -260,20 +292,26 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, downloa
 	})
 }
 
-// Delete deletes a source, its fetch histories, and calls the cleanup port.
+// Delete deletes a source, its fetch histories, and its node mappings in
+// one transaction: a failure part-way must not leave a source whose
+// mappings or history were already destroyed (audit 9-4).
 func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
-	if _, err := s.Get(ctx, id); err != nil {
-		return err
-	}
-	if err := s.cleanup.RemoveSourceMappings(ctx, id); err != nil {
-		// Node cleanup failure is non-fatal for the source deletion itself,
-		// but log it prominently so it can be investigated.
-		log.Error().Err(err).Str("source_id", id.String()).Msg("node cleanup failed during source delete")
-	}
-	if err := s.db.WithContext(ctx).Where("source_id = ?", id).Delete(&model.SourceFetchHistory{}).Error; err != nil {
-		log.Error().Err(err).Str("source_id", id.String()).Msg("fetch history cleanup failed during source delete")
-	}
-	return s.db.WithContext(ctx).Delete(&model.Source{}, "id = ?", id).Error
+	unlock := sourcelock.Lock(id)
+	defer unlock()
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var src model.Source
+		if err := tx.First(&src, "id = ?", id).Error; err != nil {
+			return err
+		}
+		if err := s.cleanup.RemoveSourceMappingsTx(ctx, tx, id); err != nil {
+			log.Error().Err(err).Str("source_id", id.String()).Msg("node cleanup failed during source delete")
+			return fmt.Errorf("remove source mappings: %w", err)
+		}
+		if err := tx.Where("source_id = ?", id).Delete(&model.SourceFetchHistory{}).Error; err != nil {
+			return fmt.Errorf("delete fetch history: %w", err)
+		}
+		return tx.Delete(&model.Source{}, "id = ?", id).Error
+	})
 }
 
 // SetIgnoreDead sets the ignore_dead flag of a source.
@@ -300,37 +338,43 @@ func (s *Service) MarkDead(ctx context.Context, id uuid.UUID) error {
 // The status flip is guarded by a conditional UPDATE so that if two callers
 // race (e.g. fetcher and checker both evaluate the same source as dead), only
 // the one whose UPDATE actually changes a row proceeds to run cleanup.
-func (s *Service) MarkDeadAndClean(ctx context.Context, id uuid.UUID) error {
+func (s *Service) MarkDeadAndClean(ctx context.Context, id uuid.UUID) (bool, error) {
 	// The per-source lock is shared with node.UpsertFromFetchResult: an
 	// in-flight upsert that read status=active before this flip must finish
 	// before cleanup runs, or it would write new mappings for a condemned
 	// source (round 4 P0-2 / 1-2).
 	unlock := sourcelock.Lock(id)
 	defer unlock()
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	changed := false
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		result := tx.Model(&model.Source{}).
 			Where("id = ? AND status = ? AND ignore_dead = ?", id, "active", false).
 			Updates(map[string]any{"status": "dead", "updated_at": time.Now()})
 		if result.Error != nil {
 			return result.Error
 		}
-		if result.RowsAffected == 0 {
+		changed = result.RowsAffected > 0
+		if !changed {
 			// Another caller marked it dead or the operator enabled ignore_dead.
 			return nil
 		}
 		return s.cleanup.RemoveSourceMappingsTx(ctx, tx, id)
 	})
+	return changed && err == nil, err
 }
 
 // MarkFetchDeadAndClean is the fetch-dead path's version of MarkDeadAndClean.
-// It re-evaluates the fetch-dead verdict INSIDE the transaction: the caller's
-// EvaluateFetchDead is a read from before the transaction, so a success
-// recorded in between (a concurrently processed fetch result) must veto the
-// death instead of the stale verdict flipping the source (9-F05 TOCTOU).
-func (s *Service) MarkFetchDeadAndClean(ctx context.Context, id uuid.UUID) error {
+// It re-evaluates the verdict under the same per-source lock AddFetchHistory
+// takes, so the evidence read and the conditional death update cannot
+// straddle a history write: a success recorded in between vetoes the death
+// instead of the stale verdict flipping the source (9-F05 TOCTOU). The
+// returned bool reports whether this call actually flipped the source
+// (audit 9-11).
+func (s *Service) MarkFetchDeadAndClean(ctx context.Context, id uuid.UUID) (bool, error) {
 	unlock := sourcelock.Lock(id)
 	defer unlock()
-	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	changed := false
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		dead, err := CheckFetchDead(ctx, tx, id)
 		if err != nil {
 			return err
@@ -344,11 +388,13 @@ func (s *Service) MarkFetchDeadAndClean(ctx context.Context, id uuid.UUID) error
 		if result.Error != nil {
 			return result.Error
 		}
-		if result.RowsAffected == 0 {
+		changed = result.RowsAffected > 0
+		if !changed {
 			return nil
 		}
 		return s.cleanup.RemoveSourceMappingsTx(ctx, tx, id)
 	})
+	return changed && err == nil, err
 }
 
 // EvaluateFetchDead delegates to CheckFetchDead with the service's db.
@@ -360,6 +406,10 @@ func (s *Service) EvaluateFetchDead(ctx context.Context, sourceID uuid.UUID) (bo
 // AddFetchHistory inserts a fetch history record. When inboxID is provided,
 // the unique InboxID index makes retries of that inbox item a no-op.
 func (s *Service) AddFetchHistory(ctx context.Context, sourceID uuid.UUID, success bool, nodeCount int, inboxIDs ...uuid.UUID) error {
+	// Same per-source lock as the death paths: a success must not land
+	// between a death verdict's evidence read and its status flip (9-5).
+	unlock := sourcelock.Lock(sourceID)
+	defer unlock()
 	h := &model.SourceFetchHistory{
 		SourceID:  sourceID,
 		Success:   success,

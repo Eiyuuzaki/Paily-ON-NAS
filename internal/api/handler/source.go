@@ -32,6 +32,10 @@ func (h *SourceHandler) Create(c *gin.Context) {
 		response.BadRequest(c, "invalid request body")
 		return
 	}
+	if !req.Type.Valid() || req.Content == "" {
+		response.BadRequest(c, "invalid source type or empty content")
+		return
+	}
 	identifier := ""
 	if req.Identifier != nil {
 		identifier = *req.Identifier
@@ -233,12 +237,20 @@ func (h *SourceHandler) Delete(c *gin.Context, id openapi_types.UUID) {
 
 // IgnoreDead handles POST /api/v1/sources/{id}/ignore-dead.
 func (h *SourceHandler) IgnoreDead(c *gin.Context, id openapi_types.UUID) {
-	var req api.SourceIgnoreDeadRequest
+	// Bind through a map: the generated request type's non-pointer bool
+	// cannot distinguish "field absent" from false, and an empty body
+	// used to silently clear the ignore flag (S7).
+	var req map[string]any
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "invalid request body")
 		return
 	}
-	src, err := h.svc.SetIgnoreDead(c.Request.Context(), id, req.IgnoreDead)
+	ignoreDead, ok := req["ignore_dead"].(bool)
+	if !ok {
+		response.BadRequest(c, "ignore_dead must be present and boolean")
+		return
+	}
+	src, err := h.svc.SetIgnoreDead(c.Request.Context(), id, ignoreDead)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			response.NotFound(c, "source not found")

@@ -621,9 +621,11 @@ func (h *Handler) handleDeadNodes(ctx context.Context, deadIDs []uuid.UUID) erro
 			return fmt.Errorf("check dead source: %w", err)
 		}
 		if dead {
-			if err := h.sourceSvc.MarkDeadAndClean(ctx, sourceID); err != nil {
+			changed, err := h.sourceSvc.MarkDeadAndClean(ctx, sourceID)
+			if err != nil {
 				return fmt.Errorf("clean dead source: %w", err)
-			} else {
+			}
+			if changed {
 				log.Info().Str("source_id", sourceID.String()).Msg("checker: source marked dead")
 			}
 		}
