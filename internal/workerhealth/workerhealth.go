@@ -256,7 +256,12 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 		next, nextBad, nextGood, nextIncon := Next(state, kind, cur.ConsBad, cur.ConsGood, cur.InconclusiveStreak, dwellExpired)
 		// A counter or the dwell clock moving is itself a verdict: only skip the
 		// write when nothing about the decision changed and StateSince is known.
-		if found && cur.StateSince != nil && next == state && nextBad == cur.ConsBad && nextGood == cur.ConsGood && nextIncon == cur.InconclusiveStreak {
+		// A decisive RoundBad never takes this shortcut: it must reach the
+		// StateSince refresh below, or an old Open row (dwell TTL already
+		// expired) keeps its stale clock and the next thin inconclusive round
+		// rides the TTL into half_open (round 4 P0-1).
+		if skipStateWrite(found, cur.StateSince, state, next, kind,
+			cur.ConsBad, cur.ConsGood, cur.InconclusiveStreak, nextBad, nextGood, nextIncon) {
 			if err := db.WithContext(ctx).Model(&model.WorkerHealth{}).Where("worker_id = ?", row.SNI).Update("updated_at", now).Error; err != nil {
 				return fmt.Errorf("workerhealth: refresh timestamp: %w", err)
 			}
@@ -268,12 +273,8 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 		cur.ConsGood = nextGood
 		cur.InconclusiveStreak = nextIncon
 		// A decisive RoundBad refreshes the dwell clock too: the 12h TTL must
-		// not expire on stale evidence while fresh bad rounds keep arriving
-		// (round 3 finding: Open > 12h + one thin round rode the TTL back to
-		// half_open even though the latest round measured RoundBad).
-		if next != state || kind == RoundBad || cur.StateSince == nil {
-			cur.StateSince = &now
-		}
+		// not expire on stale evidence while fresh bad rounds keep arriving.
+		cur.StateSince = stateSinceAfter(state, next, kind, cur.StateSince, now)
 		switch {
 		case next == Open && state != Open:
 			cur.OpenedAt = &now
@@ -281,13 +282,40 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 			cur.OpenedAt = nil
 		}
 		cur.UpdatedAt = now
-		if err := db.WithContext(ctx).Save(&cur).Error; err != nil {
-			return fmt.Errorf("workerhealth: upsert %s: %w", row.SNI, err)
-		}
 		reason := fmt.Sprintf("cf_med=%dms air_med=%dms cf_n=%d cf_valid=%d air_n=%d air_valid=%d kind=%s streak=%d ttl=%v", cfMed, airMed, row.N, row.Valid, airN, airValid, kind, nextIncon, dwellExpired)
-		if err := db.WithContext(ctx).Create(&model.WorkerHealthHistory{WorkerID: row.SNI, FromState: prevState, ToState: string(next), Reason: reason, CfN: row.N, CfMedEff: cfMed, AirN: airN, CreatedAt: now}).Error; err != nil {
-			return fmt.Errorf("workerhealth: record transition: %w", err)
+		// The state row and its history are one decision: write them in the
+		// same transaction so a failed history insert cannot leave a state
+		// change with no audit trail (round 4 4-10).
+		if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Save(&cur).Error; err != nil {
+				return fmt.Errorf("workerhealth: upsert %s: %w", row.SNI, err)
+			}
+			if err := tx.Create(&model.WorkerHealthHistory{WorkerID: row.SNI, FromState: prevState, ToState: string(next), Reason: reason, CfN: row.N, CfMedEff: cfMed, AirN: airN, CreatedAt: now}).Error; err != nil {
+				return fmt.Errorf("workerhealth: record transition: %w", err)
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// skipStateWrite reports whether a round left the decision completely
+// unchanged, allowing the cheap timestamp-only path.
+func skipStateWrite(found bool, stateSince *time.Time, state, next State, kind RoundKind, curBad, curGood, curIncon, nextBad, nextGood, nextIncon int) bool {
+	if !found || stateSince == nil || kind == RoundBad {
+		return false
+	}
+	return next == state && nextBad == curBad && nextGood == curGood && nextIncon == curIncon
+}
+
+// stateSinceAfter returns the dwell clock for the new state: it restarts when
+// the state changes, when a decisive RoundBad arrives (fresh bad evidence must
+// reset the clock), or when there was no clock at all.
+func stateSinceAfter(state, next State, kind RoundKind, stateSince *time.Time, now time.Time) *time.Time {
+	if next != state || kind == RoundBad || stateSince == nil {
+		return &now
+	}
+	return stateSince
 }

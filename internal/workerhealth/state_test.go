@@ -1,6 +1,9 @@
 package workerhealth
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // GPT-reviewed state machine (2026-11-18) plus the 2026-12-11 inconclusive-decay
 // rule: a decisive round runs the reviewed transitions and resets the streak; an
@@ -73,5 +76,44 @@ func TestClassify(t *testing.T) {
 			t.Errorf("Classify(cf=%v,valid=%d,total=%d,air=%d,airN=%d)=%s want %s",
 				c.cfMed, c.cfValid, c.cfTotal, c.air, c.airN, got, c.want)
 		}
+	}
+}
+
+// Round 4 P0-1: an Open breaker whose 12h dwell TTL has already expired must
+// not be released by a thin inconclusive round that follows a decisive
+// RoundBad. The bad round leaves the state Open with all counters zero —
+// exactly the shape the no-change shortcut used to swallow — but it must
+// still reach the StateSince refresh so the dwell clock restarts.
+func TestOldOpenStaysOpenAfterBadThenInconclusive(t *testing.T) {
+	now := time.Now()
+	since := now.Add(-13 * time.Hour) // dwell TTL already expired
+
+	state := Open
+	consBad, consGood, consIncon := 0, 0, 0
+
+	// Round 1: decisive RoundBad on the old Open row.
+	dwell := now.Sub(since) >= InconclusiveDecayTTL
+	next, nb, ng, ni := Next(state, RoundBad, consBad, consGood, consIncon, dwell)
+	if next != Open {
+		t.Fatalf("Open+RoundBad must stay Open, got %s", next)
+	}
+	if skipStateWrite(true, &since, state, next, RoundBad, consBad, consGood, consIncon, nb, ng, ni) {
+		t.Fatal("a decisive RoundBad must not take the no-change shortcut")
+	}
+	since = *stateSinceAfter(state, next, RoundBad, &since, now)
+	if !since.Equal(now) {
+		t.Fatal("a decisive RoundBad must refresh StateSince")
+	}
+	state, consBad, consGood, consIncon = next, nb, ng, ni
+
+	// Round 2: thin evidence. The refreshed clock means dwellExpired is false,
+	// so the inconclusive streak (1 of 2) must leave the state Open.
+	dwell2 := now.Sub(since) >= InconclusiveDecayTTL
+	if dwell2 {
+		t.Fatal("dwell must not be expired after the bad round refreshed it")
+	}
+	next2, _, _, incon2 := Next(state, RoundInconclusive, consBad, consGood, consIncon, dwell2)
+	if next2 == HalfOpen || next2 == Healthy {
+		t.Fatalf("old Open + RoundBad + Inconclusive must stay Open, got %s (streak %d)", next2, incon2)
 	}
 }
