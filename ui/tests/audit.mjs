@@ -112,7 +112,7 @@ test('18 disabled accounts and explicit zero quota',async()=>{
       getAccountUsage:async id=>{assert.equal(id,'a');return {data:{total_today:50}}}
     })
   const panel = setup(block(src('pages/CFPanel.vue'),'const quotaDaily','const probeOnBarPct'),
-    'quotaTotal,poolUsagePct,probeSharePct',{summary,accounts,usageMap:ref({a:50,b:60})})
+    'quotaTotal,poolUsagePct,probeSharePct',{summary,accounts,usageMap:ref({a:50,b:60}),accountsLoaded:ref(true),summaryLoaded:ref(true)})
   await card.fetchData()
   assert.deepEqual([card.rows.value.length,card.rows.value[0].pct,panel.poolUsagePct.value],[1,50,50])
   summary.value.quota_total=0
@@ -154,4 +154,73 @@ test('20/21 subscription usage preserves unknown sources separately',()=>{
   const card=src('components/DashboardTraffic.vue')
   assert.match(card,/订阅用量增量/)
   assert.doesNotMatch(card,/trafficConfigured|实际流量统计/)
+})
+
+test('F3 CFPanel zero quota waits for both loads',async()=>{
+  const source = src('pages/CFPanel.vue')
+  const deferred = () => {
+    let resolve, reject
+    const promise = new Promise((res,rej)=>{resolve=res;reject=rej})
+    return {promise,resolve,reject}
+  }
+  const accountRequests = []
+  const summaryRequests = []
+  const notices = []
+  const panel = setup([
+    block(source,'const accounts = ref','// 账号的完整字段'),
+    block(source,'const summary = ref','// 表格用完整账号记录'),
+    block(source,'const quotaDaily','const probeOnBarPct')
+  ].join('\n'),
+  'accounts,accountsLoaded,accountsError,summaryLoaded,loadAccounts,loadSummary,quotaTotal,zeroQuota',{
+    usageMap:ref({}),
+    getCFAccounts:()=>{
+      const request = deferred()
+      accountRequests.push(request)
+      return request.promise
+    },
+    getCFSummary:()=>{
+      const request = deferred()
+      summaryRequests.push(request)
+      return request.promise
+    },
+    notify:(...args)=>notices.push(args),
+    errMsg:e=>e instanceof Error ? e.message : String(e)
+  })
+
+  const firstAccounts = panel.loadAccounts()
+  const firstSummary = panel.loadSummary()
+  summaryRequests[0].resolve({data:{quota_daily:100000,probes_today:0}})
+  await firstSummary
+  assert.deepEqual([panel.accountsLoaded.value,panel.summaryLoaded.value,panel.zeroQuota.value],[false,true,false])
+  accountRequests[0].resolve({data:{data:[{id:'a',enabled:true}]}})
+  await firstAccounts
+  assert.deepEqual([panel.quotaTotal.value,panel.zeroQuota.value],[100000,false])
+
+  const previousAccounts = panel.accounts.value
+  const failedAccounts = panel.loadAccounts()
+  accountRequests[1].reject(new Error('accounts offline'))
+  await failedAccounts
+  assert.equal(panel.accounts.value,previousAccounts)
+  assert.deepEqual([panel.accountsLoaded.value,panel.zeroQuota.value],[false,false])
+  assert.equal(panel.accountsError.value,'accounts offline')
+  assert.deepEqual(notices,[['加载账号失败：accounts offline','error']])
+
+  const emptyAccounts = panel.loadAccounts()
+  const nextSummary = panel.loadSummary()
+  accountRequests[2].resolve({data:{data:[]}})
+  await emptyAccounts
+  assert.equal(panel.zeroQuota.value,false)
+  summaryRequests[1].resolve({data:{quota_daily:100000,probes_today:0}})
+  await nextSummary
+  assert.deepEqual([panel.accountsLoaded.value,panel.summaryLoaded.value,panel.quotaTotal.value,panel.zeroQuota.value],[true,true,0,true])
+  assert.equal(panel.accountsError.value,'')
+
+  const explicitAccounts = panel.loadAccounts()
+  const explicitSummary = panel.loadSummary()
+  summaryRequests[2].resolve({data:{quota_daily:100000,quota_total:0,probes_today:0}})
+  await explicitSummary
+  assert.equal(panel.zeroQuota.value,false)
+  accountRequests[3].resolve({data:{data:[{id:'a',enabled:true}]}})
+  await explicitAccounts
+  assert.deepEqual([panel.quotaTotal.value,panel.zeroQuota.value],[0,true])
 })

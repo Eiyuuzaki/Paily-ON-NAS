@@ -45,6 +45,8 @@ async function deactivate() {
 
 // ── accounts ─────────────────────────────────────────────────────────
 const accounts = ref<CFAccount[]>([])
+const accountsLoaded = ref(false)
+const accountsError = ref("")
 const loading = ref(false)
 const dialogVisible = ref(false)
 const isEditing = ref(false)
@@ -61,11 +63,19 @@ let accountsSeq = 0
 
 async function loadAccounts() {
   const seq = ++accountsSeq
+  accountsLoaded.value = false
   loading.value = true
   try {
     const res = await getCFAccounts()
     if (seq !== accountsSeq) return
     accounts.value = res.data.data
+    accountsLoaded.value = true
+    accountsError.value = ""
+  } catch (e) {
+    if (seq !== accountsSeq) return
+    accountsLoaded.value = false
+    accountsError.value = errMsg(e)
+    notify('加载账号失败：' + errMsg(e), 'error')
   } finally {
     if (seq === accountsSeq) loading.value = false
   }
@@ -134,19 +144,24 @@ async function check(a: CFAccount) {
 
 // ── summary ──────────────────────────────────────────────────────────
 const summary = ref<CFSummary | null>(null)
+const summaryLoaded = ref(false)
 
 let summarySeq = 0
 
 async function loadSummary() {
   const seq = ++summarySeq
+  summaryLoaded.value = false
   try {
     const res = await getCFSummary()
     if (seq !== summarySeq) return
     summary.value = res.data
+    summaryLoaded.value = true
   } catch (e) {
     if (seq !== summarySeq) return
+    summaryLoaded.value = false
     // The previous numbers stay on screen; say that they are no longer fresh.
     console.warn('[CFPanel] summary failed', e)
+    notify('加载 CF 统计失败：' + errMsg(e), 'error')
   }
 }
 
@@ -170,9 +185,9 @@ const quotaTotal = computed(() => {
   const total = summary.value?.quota_total
   return typeof total === 'number' ? total : enabledAccounts.value.length * quotaDaily.value
 })
-// 零额度态只在汇总已加载时成立：加载途中 accounts 为空会算出 0，
-// 那不是「无启用账号」，闪一下无可用额度只会误导。
-const zeroQuota = computed(() => summary.value !== null && quotaTotal.value === 0)
+// 零额度态必须等账号与汇总都成功落定：老后端缺少 quota_total 时依赖账号数，
+// 任一输入还未就绪时算出的 0 不是「无启用账号」，不能误导用户。
+const zeroQuota = computed(() => accountsLoaded.value && summaryLoaded.value && summary.value !== null && quotaTotal.value === 0)
 const quotaTotalK = computed(() => quotaTotal.value === 0 ? 0 : quotaTotal.value / 1000)
 
 // 全池真实用量 = Σ 每号 analytics 用量（只计启用且读到的号）。
@@ -325,6 +340,7 @@ async function saveToken() {
   }
 }
 const remainingQuota = computed(() => {
+  if (!(accountsLoaded.value && summaryLoaded.value)) return null
   if (zeroQuota.value) return 0
   if (!summary.value) return null
   // 有 analytics 就用真实用量算剩余；没有时退回探针数，并已在条上标明口径。
@@ -352,6 +368,9 @@ async function bootstrap() {
     await loadStatus()
     if (activated.value) {
       await loadAccounts()
+      if (!accountsLoaded.value) {
+        loadError.value = accountsError.value || '账号列表加载失败'
+      }
       await loadSummary()
       loadUsages()
     }
