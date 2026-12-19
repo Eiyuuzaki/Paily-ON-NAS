@@ -18,6 +18,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/filter"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/naming"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/scoring"
 	"github.com/gin-gonic/gin"
@@ -331,6 +332,19 @@ func validateDistributeFilter(incoming map[string]string) error {
 	return nil
 }
 
+// validateNodeNameTemplate keeps invalid names from reaching clients that reject
+// the whole subscription on an empty or malformed proxy name (C-L4 / D-03).
+func validateNodeNameTemplate(incoming map[string]string) error {
+	tpl, ok := incoming["node_name_template"]
+	if !ok || strings.TrimSpace(tpl) == "" {
+		return nil
+	}
+	if err := naming.ValidateTemplate(tpl); err != nil {
+		return fmt.Errorf("node_name_template: %w", err)
+	}
+	return nil
+}
+
 func changedConfigKeys(previous, incoming map[string]string) map[string]struct{} {
 	changed := make(map[string]struct{})
 	for key, value := range incoming {
@@ -528,6 +542,10 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 			return err
 		}
 		if err := validateDistributeFilter(req); err != nil {
+			validationErr = err
+			return err
+		}
+		if err := validateNodeNameTemplate(req); err != nil {
 			validationErr = err
 			return err
 		}

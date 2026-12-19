@@ -399,6 +399,9 @@ func entryRegionOf(raw, server string) string {
 // (~2.7%), B≥0.60 (~32%), C≥0.35 (~56%), else D.
 func gradeFromScore(score float64, gradeS, gradeA, gradeB, gradeC float64) string {
 	switch {
+	case score <= 0:
+		// Missing evidence is not a measured worst-grade result (Astra-13).
+		return ""
 	case score >= gradeS:
 		return "S"
 	case score >= gradeA:
@@ -471,8 +474,14 @@ func LoadNameConfig(ctx context.Context, db *gorm.DB) *NameConfig {
 			}
 			continue
 		}
-		if r.Key == "node_name_template" && r.Value != "" {
+		if r.Key == "node_name_template" && strings.TrimSpace(r.Value) != "" {
 			cfg.Template = r.Value
+		}
+	}
+	if cfg.Template != defaultTemplate {
+		if err := ValidateTemplate(cfg.Template); err != nil {
+			log.Warn().Err(err).Msg("naming: stored template invalid; using default")
+			cfg.Template = defaultTemplate
 		}
 	}
 	return cfg
@@ -527,8 +536,14 @@ func Render(ctx context.Context, entry *cache.NodeCacheEntry, seqNo int, unlockF
 	}
 
 	name, err := filter.EvalString(cfg.Template, env)
-	if err != nil {
-		// Fallback: use a minimal safe name to avoid returning empty string.
+	if err != nil || strings.TrimSpace(name) == "" {
+		reason := "empty result"
+		if err != nil {
+			reason = err.Error()
+		}
+		log.Warn().Str("reason", reason).Str("region", region).
+			Str("seq", env.Node.Seq).Msg("naming: template failed; using fallback")
+		// Empty names can invalidate the client's whole subscription (D-03).
 		return fmt.Sprintf("%s %s", region, seqID(region, seqNo))
 	}
 	return name

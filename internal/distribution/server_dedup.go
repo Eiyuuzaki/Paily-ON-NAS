@@ -48,32 +48,19 @@ func dedupeSameServer(sel *selectionConfig, xs []*cache.NodeCacheEntry) []*cache
 
 // dedupeKey returns the dedupe group for a node, or "" when it has no identity
 // (then it is never collapsed). The key includes the BACKEND service identity
-// (SNI, ws path, protocol) besides server+region: two entries on the same
-// host can dial different backends (a vless ws path vs a trojan SNI …) and
-// merging them would drop a genuine service (P1-C).
+// (SNI, transport route, protocol) besides server+region: two entries on the
+// same host can dial different backends (a vless ws path vs a trojan SNI …)
+// and merging them would drop a genuine service (P1-C). An entry whose port
+// cannot be read has no verifiable identity and never collapses (C-L34).
 func dedupeKey(e *cache.NodeCacheEntry) string {
 	if e == nil || e.Server == "" {
 		return ""
 	}
-	return net.JoinHostPort(e.Server, e.Region) + "|" +
-		strings.ToLower(entrySNI(e)) + "|" + entryBackendPath(e) + "|" + e.Protocol
-}
-
-// entryBackendPath reads the ws path an entry dials ("" when none).
-func entryBackendPath(e *cache.NodeCacheEntry) string {
-	if e == nil || e.ProxyNode == nil {
+	if _, ok := entryPort(e); !ok {
 		return ""
 	}
-	m := e.ProxyNode.ClashMap()
-	if ws, ok := m["ws-opts"].(map[string]any); ok {
-		if p, _ := ws["path"].(string); p != "" {
-			return p
-		}
-	}
-	if p, _ := m["path"].(string); p != "" {
-		return p
-	}
-	return ""
+	return net.JoinHostPort(strings.ToLower(e.Server), e.Region) + "|" +
+		strings.ToLower(entrySNI(e)) + "|" + entryBackendIdentity(e) + "|" + e.Protocol
 }
 
 // preferEntry reports whether candidate should replace current as the survivor

@@ -376,16 +376,6 @@ func (h *Handler) Distribute(
 	}
 	log.Debug().Int("max", maxDistribute).Int("selected", len(selected)).Msg("distribution: region-quota selection")
 
-	// Publish the served set so checker speed testing covers nodes ranked
-	// below the per-group top-N (B2-S3).
-	if h.cache != nil {
-		served := make(map[uuid.UUID]struct{}, len(selected))
-		for _, e := range selected {
-			served[e.Entry.ID] = struct{}{}
-		}
-		h.cache.RecordDistributionSelection(served)
-	}
-
 	log.Debug().
 		Str("format", string(formatName)).
 		Int("candidates", len(candidates)).
@@ -433,6 +423,9 @@ func (h *Handler) Distribute(
 	smartBest := make(map[string]smartPick)
 	// Entries are emitted first so every "dialer-proxy" target exists in the
 	// output before the exits that reference it (mihomo resolves by name).
+	// Entry names have distinct seq values and chain planning is disabled.
+	// Leave them unchanged so chainPlan references stay valid; exits and port
+	// variants are uniquified against them below.
 	for i, name := range entryNames {
 		if i < len(usedEntries) && usedEntries[i].ProxyNode != nil {
 			gen.Push(usedEntries[i].ProxyNode, name)
@@ -466,6 +459,7 @@ func (h *Handler) Distribute(
 	// config queries per node (thousands of round trips on a big subscription).
 	nameCfg := naming.LoadNameConfig(c.Request.Context(), h.db)
 	rendered := 0
+	renderedIDs := make(map[uuid.UUID]struct{}, len(selected))
 	takenNames := make(map[string]struct{}, len(selected)+len(entryNames))
 	for _, name := range entryNames {
 		takenNames[name] = struct{}{}
@@ -485,10 +479,11 @@ func (h *Handler) Distribute(
 			log.Warn().Err(err).Str("node_id", sn.Entry.ID.String()).Msg("distribution: ECH policy render failed; node skipped")
 			continue
 		}
-		rendered++
 		unlockFlags := assembleUnlockFlags(sn.Entry, requestedUnlocks, filterMode)
+		// Render supplies region+seq on empty results, so prefixing cannot
+		// leave a blank final name.
 		name := withV6Tag(originPrefix(sn.Entry), sn.Entry) + " " + naming.Render(c.Request.Context(), sn.Entry, sn.SeqNo, unlockFlags, filterMode, preset, nameCfg)
-		takenNames[name] = struct{}{}
+		name = uniqueName(name, takenNames)
 
 		// Smart balance: keep the best node per (region, account-SNI).
 		if len(smartRegions) > 0 && smartRegions[sn.Entry.Region] {
@@ -509,6 +504,8 @@ func (h *Handler) Distribute(
 		} else {
 			gen.Push(proxy, name)
 		}
+		rendered++
+		recordRenderedEntry(renderedIDs, sn.Entry, err)
 		if logicalFallback {
 			continue
 		}
@@ -529,8 +526,7 @@ func (h *Handler) Distribute(
 			if variant == nil {
 				continue
 			}
-			variantName := name + " (" + strconv.Itoa(altPort) + ")"
-			takenNames[variantName] = struct{}{}
+			variantName := uniqueName(name+" ("+strconv.Itoa(altPort)+")", takenNames)
 			if hasRegion {
 				rg.PushWithRegion(variant, variantName, sn.Entry.Region)
 			} else {
@@ -591,8 +587,13 @@ func (h *Handler) Distribute(
 		c.Header("Profile-Update-Interval",
 			strconv.Itoa(cfgInt(values, "dist_profile_update_interval", 24)))
 	}
-	if counter, ok := gen.(interface{ EntryCount() int }); ok {
-		h.cache.RecordGeneration(string(formatName), counter.EntryCount())
+	if h.cache != nil {
+		// This set drives checker speed coverage (B2-S3). Publishing failed
+		// output spends probes on undelivered nodes and starves the last good set.
+		publishRenderedSelection(h.cache, renderedIDs, err)
+		if counter, ok := gen.(interface{ EntryCount() int }); ok {
+			h.cache.RecordGeneration(string(formatName), counter.EntryCount())
+		}
 	}
 	c.Data(http.StatusOK, contentType, output)
 }

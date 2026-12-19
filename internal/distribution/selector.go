@@ -318,6 +318,7 @@ func capByEgress(entries []*cache.NodeCacheEntry, sel *selectionConfig) []*cache
 // nodes (SourcePriority >= 1). 0.6 means 60% high-priority, 40% low-priority.
 // If either tier is empty, no mixing is done and the normal algorithm runs.
 func SelectWithPreset(entries []*cache.NodeCacheEntry, maxDistribute int, preset string, priorityRatio float64) []SelectedNode {
+	entries = renderableEntries(entries)
 	if len(entries) == 0 || maxDistribute <= 0 {
 		return nil
 	}
@@ -366,6 +367,19 @@ func SelectWithPreset(entries []*cache.NodeCacheEntry, maxDistribute int, preset
 	// Combine and sort by priority first, then region, then score.
 	combined := append(tier1Selected, tier0Selected...)
 	return assembleOutputPriority(combined)
+}
+
+// renderableEntries filters before ranking and quota math: the handler cannot
+// backfill a slot after discovering that its cached node failed to parse (C-L20).
+func renderableEntries(entries []*cache.NodeCacheEntry) []*cache.NodeCacheEntry {
+	out := make([]*cache.NodeCacheEntry, 0, len(entries))
+	for _, e := range entries {
+		if e == nil || e.ProxyNode == nil {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 // selectByPreset dispatches to the correct collection mode.
