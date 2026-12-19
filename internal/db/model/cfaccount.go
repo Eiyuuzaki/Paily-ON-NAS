@@ -27,9 +27,12 @@ type CFAccount struct {
 	// Analytics token may see several CF accounts; without a binding the
 	// usage query silently billed the first one to this account (audit 6-1).
 	// Empty means unbound: the first single-account resolution binds it.
-	AccountTag  string     `gorm:"" json:"account_tag"`
-	RepoURL     string     `gorm:"" json:"repo_url"` // GitHub repo (activation)
-	Enabled     bool       `gorm:"not null;default:true" json:"enabled"`
+	AccountTag string `gorm:"" json:"account_tag"`
+	RepoURL    string `gorm:"" json:"repo_url"` // GitHub repo (activation)
+	// No DB default: GORM treats a zero bool on a default-tagged field as
+	// "use the default", which silently turned an explicit Enabled:false
+	// into true (audit 8-1). The create handler supplies the default.
+	Enabled     bool       `gorm:"not null" json:"enabled"`
 	Health      string     `gorm:"not null;default:unknown" json:"health"` // ok | degraded | down | exhausted | unknown
 	LastCheckAt *time.Time `gorm:"" json:"last_check_at"`
 	Note        string     `gorm:"" json:"note"`

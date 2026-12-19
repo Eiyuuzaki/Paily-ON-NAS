@@ -29,31 +29,54 @@ func NewService(db *gorm.DB, cleanup NodeCleanupPort) *Service {
 
 // Create creates a new source, deduplicating by type+content.
 // Returns (source, alreadyExisted, error).
+//
+// Dedup rides on the (type, content_hash) unique index: the lookup is a
+// fast path, and a lost insert race re-reads the winner instead of
+// surfacing a unique-violation error (verify V-sources).
 func (s *Service) Create(ctx context.Context, typ, identifier, info, content string) (*model.Source, bool, error) {
-	var existing model.Source
-	if err := s.db.WithContext(ctx).
-		Where("type = ? AND content = ?", typ, content).
-		First(&existing).Error; err == nil {
-		return &existing, true, nil
-	} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+	hash := model.ContentHashFor(content)
+	find := func() (*model.Source, bool, error) {
+		var existing model.Source
+		err := s.db.WithContext(ctx).
+			Where("type = ? AND content_hash = ?", typ, hash).
+			First(&existing).Error
+		if err == nil {
+			if existing.Content == content {
+				return &existing, true, nil
+			}
+			// Hash collision (practically impossible): not the same source.
+			return nil, false, nil
+		}
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, false, nil
+		}
 		// Any other error used to be read as "not there yet" and went on to
 		// insert a second source with the same content.
 		return nil, false, fmt.Errorf("source lookup: %w", err)
 	}
+	if existing, found, err := find(); err != nil {
+		return nil, false, err
+	} else if found {
+		return existing, true, nil
+	}
 
 	now := time.Now()
 	src := &model.Source{
-		ID:         uuid.New(),
-		Type:       typ,
-		Identifier: identifier,
-		Info:       info,
-		Content:    content,
-		Status:     "active",
-		IgnoreDead: false,
-		CreatedAt:  now,
-		UpdatedAt:  now,
+		ID:          uuid.New(),
+		Type:        typ,
+		Identifier:  identifier,
+		Info:        info,
+		Content:     content,
+		ContentHash: hash,
+		Status:      "active",
+		IgnoreDead:  false,
+		CreatedAt:   now,
+		UpdatedAt:   now,
 	}
 	if err := s.db.WithContext(ctx).Create(src).Error; err != nil {
+		if existing, found, ferr := find(); ferr == nil && found {
+			return existing, true, nil
+		}
 		return nil, false, err
 	}
 	return src, false, nil

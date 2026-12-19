@@ -177,6 +177,7 @@ func (h *CFHandler) CreateAccount(c *gin.Context) {
 		UUID:       body.UUID,
 		RepoURL:    body.RepoURL,
 		Note:       body.Note,
+		Enabled:    true, // default lives here, not in a DB default (audit 8-1)
 	}
 	if body.Enabled != nil {
 		req.Enabled = *body.Enabled
@@ -193,23 +194,9 @@ func (h *CFHandler) CreateAccount(c *gin.Context) {
 	if req.Health == "" {
 		req.Health = "unknown"
 	}
-	// Create and the enabled=false force-write are one outcome: reporting
-	// failure after the row landed left a half-created account the client
-	// believed did not exist (reaudit RA-12).
-	if err := h.db.WithContext(c).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Create(&req).Error; err != nil {
-			return err
-		}
-		if body.Enabled != nil && !*body.Enabled {
-			// GORM's `default:true` tag wins over the false zero value in Create;
-			// force the explicit false back so the round-trip preserves it (P1-F).
-			if err := tx.Model(&model.CFAccount{}).Where("id = ?", req.ID).Update("enabled", false).Error; err != nil {
-				return err
-			}
-			req.Enabled = false
-		}
-		return nil
-	}); err != nil {
+	// One INSERT: with the default supplied above there is no second
+	// force-write to keep atomic (audit 8-1 supersedes the RA-12 tx).
+	if err := h.db.WithContext(c).Create(&req).Error; err != nil {
 		response.InternalError(c, "failed to create account")
 		return
 	}
