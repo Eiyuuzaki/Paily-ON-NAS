@@ -144,6 +144,7 @@ func autoMigrate(db *gorm.DB) error {
 		&model.CheckerRun{},
 		&model.UrgentCheck{},
 		&model.CheckWork{},
+		&model.FetchInbox{},
 		&model.NodeTagScore{},
 		&model.NodeTimeHealth{},
 		&model.CFAccount{},

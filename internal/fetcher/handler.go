@@ -3,16 +3,20 @@ package fetcher
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"time"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/source"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 	"github.com/rs/zerolog/log"
+	"gorm.io/gorm"
 )
 
 // RebuildTrigger asks the distribution snapshot to reload. Nodes upserted by
@@ -30,11 +34,16 @@ type Handler struct {
 	// tasks tracks detached ingestion so shutdown can wait for it and a panic
 	// in it cannot take the process down.
 	tasks *safe.Group
+	// db backs the fetch-result inbox (P0-4 / F02).
+	db *gorm.DB
+	// inboxWake wakes the inbox worker (buffered 1, non-blocking signal).
+	inboxWake chan struct{}
 }
 
-// NewHandler creates a new fetcher handler. tasks may be nil.
-func NewHandler(svc *source.Service, upsert NodeUpsertPort, rebuild RebuildTrigger, tasks *safe.Group) *Handler {
-	return &Handler{sourceSvc: svc, upsertPort: upsert, rebuild: rebuild, tasks: tasks}
+// NewHandler creates a new fetcher handler. tasks may be nil; db may be nil in
+// tests that do not exercise the inbox.
+func NewHandler(svc *source.Service, upsert NodeUpsertPort, rebuild RebuildTrigger, tasks *safe.Group, db *gorm.DB) *Handler {
+	return &Handler{sourceSvc: svc, upsertPort: upsert, rebuild: rebuild, tasks: tasks, db: db, inboxWake: make(chan struct{}, 1)}
 }
 
 // runDetached starts fn off the request goroutine with panic protection and,
@@ -103,71 +112,87 @@ func (h *Handler) PostResults(c *gin.Context) {
 			return
 		}
 	}
-	processed := len(req.Results)
-	c.JSON(http.StatusOK, gin.H{"processed": processed})
-
-	results := req.Results
-	h.runDetached("fetcher-post-results", func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
-		defer cancel()
-
-		start := time.Now()
-		log.Info().Int("count", len(results)).Msg("fetcher: processing results started")
-
-		for _, r := range results {
-			sourceID := r.SourceId
-
-			nodeCount := 0
-			if r.NodeCount != nil {
-				nodeCount = *r.NodeCount
-			}
-
-			// 1. Record fetch history.
-			historyErr := h.sourceSvc.AddFetchHistory(ctx, sourceID, r.Success, nodeCount)
-			if historyErr != nil {
-				log.Error().Err(historyErr).Str("source_id", sourceID.String()).Msg("failed to save fetch history")
-			}
-
-			// 2. Upsert nodes.
-			rawNodes := marshalNodes(r.Nodes)
-			if err := h.upsertPort.UpsertFromFetchResult(ctx, sourceID, r.Success, rawNodes); err != nil {
-				log.Error().Err(err).Str("source_id", sourceID.String()).Msg("node upsert failed")
-			}
-
-			// 2b. Store quota info from subscription-userinfo header.
-			if r.UsageInfo != nil {
-				if err := h.sourceSvc.UpdateUsage(ctx, sourceID, r.UsageInfo.Upload, r.UsageInfo.Download, r.UsageInfo.Total, r.UsageInfo.Expire); err != nil {
-					log.Warn().Err(err).Str("source_id", sourceID.String()).Msg("failed to update usage info")
-				}
-			}
-
-			// A missing success in the history can turn a healthy source into a
-			// dead one. Only evaluate against a successfully recorded round.
-			if historyErr != nil {
-				continue
-			}
-			// 3. Evaluate dead logic.
-			isDead, err := h.sourceSvc.EvaluateFetchDead(ctx, sourceID)
-			if err != nil {
-				log.Error().Err(err).Str("source_id", sourceID.String()).Msg("dead check failed")
-			} else if isDead {
-				if err := h.sourceSvc.MarkDeadAndClean(ctx, sourceID); err != nil {
-					log.Error().Err(err).Str("source_id", sourceID.String()).Msg("mark dead failed")
-				} else {
-					log.Info().Str("source_id", sourceID.String()).
-						Time("marked_at", time.Now()).
-						Msg("source marked dead by fetch dead logic")
-				}
-			}
+	// The batch is stored durably in the fetch inbox BEFORE the 200: the old
+	// path answered 200 and processed in a detached goroutine, so a crash
+	// between the two lost the batch for good (round 4 P0-4 / F02).
+	// "processed" now means persisted — the inbox worker consumes the rows.
+	rows := make([]model.FetchInbox, 0, len(req.Results))
+	now := time.Now()
+	for _, r := range req.Results {
+		payload, err := json.Marshal(r)
+		if err != nil {
+			response.InternalError(c, "failed to encode fetch result")
+			return
 		}
-		// Every upsert above changed what should be distributed. Rebuild once
-		// for the whole batch (the trigger debounces internally) so new nodes
-		// reach subscriptions now, not at the next 2-hour checker cycle.
-		if h.rebuild != nil {
-			h.rebuild.TriggerRebuild(ctx)
+		rows = append(rows, model.FetchInbox{ID: uuid.New(), CreatedAt: now, Payload: payload, NextAttemptAt: now})
+	}
+	if len(rows) > 0 {
+		if err := h.db.WithContext(c.Request.Context()).Create(&rows).Error; err != nil {
+			response.InternalError(c, "failed to persist fetch results")
+			return
 		}
-		log.Info().Int("count", len(results)).Dur("elapsed", time.Since(start)).Msg("fetcher: processing results finished")
-	})
+	}
+	c.JSON(http.StatusOK, gin.H{"processed": len(rows)})
+	h.signalInbox()
+}
+
+// processOne applies one fetch result: record its history, upsert nodes,
+// store usage info, then evaluate the fetch-dead verdict. A non-nil error
+// leaves the inbox row pending for the worker to retry.
+func (h *Handler) processOne(ctx context.Context, r api.FetchResult) error {
+	sourceID := r.SourceId
+
+	// F03: an omitted NodeCount is derived from the node list — a successful
+	// fetch must never be recorded as zero nodes just because the count was
+	// missing.
+	nodeCount := nodeCountOf(r)
+
+	// 1. Record fetch history.
+	if err := h.sourceSvc.AddFetchHistory(ctx, sourceID, r.Success, nodeCount); err != nil {
+		return fmt.Errorf("save fetch history: %w", err)
+	}
+
+	// 2. Upsert nodes.
+	rawNodes := marshalNodes(r.Nodes)
+	if err := h.upsertPort.UpsertFromFetchResult(ctx, sourceID, r.Success, rawNodes); err != nil {
+		return fmt.Errorf("node upsert: %w", err)
+	}
+
+	// 2b. Store quota info from subscription-userinfo header.
+	if r.UsageInfo != nil {
+		if err := h.sourceSvc.UpdateUsage(ctx, sourceID, r.UsageInfo.Upload, r.UsageInfo.Download, r.UsageInfo.Total, r.UsageInfo.Expire); err != nil {
+			log.Warn().Err(err).Str("source_id", sourceID.String()).Msg("failed to update usage info")
+		}
+	}
+
+	// 3. Evaluate dead logic. MarkFetchDeadAndClean re-checks the verdict
+	// inside its transaction: a success recorded in between must veto the
+	// death (9-F05 TOCTOU).
+	isDead, err := h.sourceSvc.EvaluateFetchDead(ctx, sourceID)
+	if err != nil {
+		return fmt.Errorf("dead check: %w", err)
+	}
+	if isDead {
+		if err := h.sourceSvc.MarkFetchDeadAndClean(ctx, sourceID); err != nil {
+			return fmt.Errorf("mark dead: %w", err)
+		}
+		log.Info().Str("source_id", sourceID.String()).
+			Time("marked_at", time.Now()).
+			Msg("source marked dead by fetch dead logic")
+	}
+	return nil
+}
+
+// nodeCountOf is the authoritative node count of a fetch result: the supplied
+// count when present, else the length of the node list.
+func nodeCountOf(r api.FetchResult) int {
+	if r.NodeCount != nil {
+		return *r.NodeCount
+	}
+	if r.Nodes != nil {
+		return len(*r.Nodes)
+	}
+	return 0
 }
 
 func validSnapshot(r api.FetchResult) bool {

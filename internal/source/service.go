@@ -299,6 +299,35 @@ func (s *Service) MarkDeadAndClean(ctx context.Context, id uuid.UUID) error {
 	})
 }
 
+// MarkFetchDeadAndClean is the fetch-dead path's version of MarkDeadAndClean.
+// It re-evaluates the fetch-dead verdict INSIDE the transaction: the caller's
+// EvaluateFetchDead is a read from before the transaction, so a success
+// recorded in between (a concurrently processed fetch result) must veto the
+// death instead of the stale verdict flipping the source (9-F05 TOCTOU).
+func (s *Service) MarkFetchDeadAndClean(ctx context.Context, id uuid.UUID) error {
+	unlock := sourcelock.Lock(id)
+	defer unlock()
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		dead, err := CheckFetchDead(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if !dead {
+			return nil
+		}
+		result := tx.Model(&model.Source{}).
+			Where("id = ? AND status = ? AND ignore_dead = ?", id, "active", false).
+			Updates(map[string]any{"status": "dead", "updated_at": time.Now()})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return nil
+		}
+		return s.cleanup.RemoveSourceMappingsTx(ctx, tx, id)
+	})
+}
+
 // EvaluateFetchDead delegates to CheckFetchDead with the service's db.
 // It is a pure read — no DB writes.
 func (s *Service) EvaluateFetchDead(ctx context.Context, sourceID uuid.UUID) (bool, error) {
