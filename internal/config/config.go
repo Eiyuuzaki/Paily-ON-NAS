@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 
 	"github.com/spf13/viper"
@@ -26,9 +27,10 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Port        int      `mapstructure:"port"`
-	CORSOrigins []string `mapstructure:"cors_origins"`
-	Verbose     bool     `mapstructure:"verbose"` // log all requests when true; default false (errors/warnings only)
+	Port           int      `mapstructure:"port"`
+	CORSOrigins    []string `mapstructure:"cors_origins"`
+	TrustedProxies []string `mapstructure:"trusted_proxies"` // 默认空：不信任任何代理，ClientIP 使用 RemoteAddr；经反代部署时填写反代网段 CIDR 或具体 IP。
+	Verbose        bool     `mapstructure:"verbose"`         // log all requests when true; default false (errors/warnings only)
 }
 
 type DatabaseConfig struct {
@@ -88,6 +90,7 @@ func Load(cfgFile string) (*Config, error) {
 	// config values should not silently fall back to a local SQLite file and a
 	// different port than the shipped examples use.
 	v.SetDefault("server.port", 21380)
+	v.SetDefault("server.trusted_proxies", []string{})
 	v.SetDefault("database.type", "postgres")
 	v.SetDefault("database.dsn", "")
 	v.SetDefault("database.max_open_conns", 0)
@@ -195,6 +198,9 @@ func isWeakSecret(v string) bool {
 // depend on that: config files, misspelled env vars and direct runs all reach
 // here.
 func (c *Config) validate() error {
+	if err := validateTrustedProxies(c.Server.TrustedProxies); err != nil {
+		return err
+	}
 	// 9-F08: the checks below measure the trimmed form while the runtime
 	// compares the raw config string (bearerToken trims the presented token).
 	// A secret with surrounding whitespace passes validation and then matches
@@ -238,6 +244,20 @@ func (c *Config) validate() error {
 	if isBcryptHashString(admin) {
 		if _, err := bcrypt.Cost([]byte(admin)); err != nil {
 			return fmt.Errorf("auth.admin_password is a malformed bcrypt hash: %w", err)
+		}
+	}
+	return nil
+}
+
+// validateTrustedProxies fails closed on any entry that is neither a valid
+// IP nor a valid CIDR, so a typo cannot silently widen proxy trust.
+func validateTrustedProxies(proxies []string) error {
+	for i, proxy := range proxies {
+		if net.ParseIP(proxy) != nil {
+			continue
+		}
+		if _, _, err := net.ParseCIDR(proxy); err != nil {
+			return fmt.Errorf("config: server.trusted_proxies[%d] %q: must be a valid IP address or CIDR", i, proxy)
 		}
 	}
 	return nil

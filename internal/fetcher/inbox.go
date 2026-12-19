@@ -12,7 +12,10 @@ import (
 	"gorm.io/gorm"
 )
 
-const inboxBackoffCap = time.Minute
+const (
+	inboxBackoffCap        = time.Minute
+	inboxProcessedRetention = 7 * 24 * time.Hour
+)
 
 // signalInbox wakes the inbox worker (non-blocking; the ticker is the fallback).
 func (h *Handler) signalInbox() {
@@ -36,6 +39,7 @@ func (h *Handler) StartInbox(ctx context.Context) {
 		tick := time.NewTicker(10 * time.Second)
 		defer tick.Stop()
 		for ctx.Err() == nil {
+			h.cleanupProcessedInbox(ctx)
 			for ctx.Err() == nil {
 				more, err := h.processInboxNext(ctx)
 				if err != nil && ctx.Err() == nil {
@@ -53,6 +57,23 @@ func (h *Handler) StartInbox(ctx context.Context) {
 			}
 		}
 	})
+}
+
+func (h *Handler) cleanupProcessedInbox(ctx context.Context) {
+	cutoff := time.Now().Add(-inboxProcessedRetention)
+	if err := h.db.WithContext(ctx).
+		Where("processed_at IS NOT NULL AND processed_at < ?", cutoff).
+		Delete(&model.FetchInbox{}).Error; err != nil && ctx.Err() == nil {
+		log.Error().Err(err).Msg("fetcher: failed to clean processed inbox items")
+	}
+}
+
+func inboxProcessedUpdates(finished time.Time) map[string]any {
+	return map[string]any{
+		"processed_at": &finished,
+		"payload":      []byte{},
+		"dedupe_key":   nil,
+	}
 }
 
 // processInboxNext processes at most one pending inbox row. Returns true when
@@ -75,29 +96,64 @@ func (h *Handler) processInboxNext(ctx context.Context) (bool, error) {
 		// A payload that cannot decode will never succeed: mark the row done
 		// with the error recorded instead of retrying forever.
 		finished := time.Now()
-		h.db.WithContext(ctx).Model(&model.FetchInbox{}).Where("id = ?", row.ID).
-			Updates(map[string]any{"processed_at": &finished, "last_error": err.Error(), "payload": nil})
+		result := h.db.WithContext(ctx).Model(&model.FetchInbox{}).
+			Where("id = ? AND processed_at IS NULL", row.ID).
+			Updates(map[string]any{
+				"processed_at": &finished,
+				"last_error":   err.Error(),
+				"payload":      []byte{},
+				"dedupe_key":   nil,
+			})
+		if result.Error != nil {
+			log.Error().
+				Err(result.Error).
+				Str("fetch_inbox_id", row.ID.String()).
+				Msg("fetcher: failed to mark invalid inbox item processed")
+			return true, result.Error
+		}
+		if result.RowsAffected == 0 {
+			log.Info().Str("fetch_inbox_id", row.ID.String()).
+				Msg("fetcher: invalid inbox item was already processed")
+			return true, nil
+		}
 		return true, err
 	}
 
-	if err := h.processOne(ctx, r); err != nil {
+	if err := h.processOne(ctx, row.ID, r); err != nil {
 		attempts := row.Attempts + 1
 		backoff := time.Duration(attempts) * 15 * time.Second
 		if backoff > inboxBackoffCap {
 			backoff = inboxBackoffCap
 		}
-		h.db.WithContext(ctx).Model(&model.FetchInbox{}).Where("id = ?", row.ID).
-			Updates(map[string]any{"attempts": attempts, "last_error": err.Error(), "next_attempt_at": now.Add(backoff)})
+		updateErr := h.db.WithContext(ctx).Model(&model.FetchInbox{}).Where("id = ?", row.ID).
+			Updates(map[string]any{"attempts": attempts, "last_error": err.Error(), "next_attempt_at": now.Add(backoff)}).Error
+		if updateErr != nil {
+			log.Error().
+				Err(updateErr).
+				Str("fetch_inbox_id", row.ID.String()).
+				Msg("fetcher: failed to update inbox retry state")
+		}
 		return true, err
 	}
 
 	finished := time.Now()
-	if err := h.db.WithContext(ctx).Model(&model.FetchInbox{}).Where("id = ?", row.ID).
-		Updates(map[string]any{"processed_at": &finished, "payload": nil}).Error; err != nil {
-		return true, err
+	result := h.db.WithContext(ctx).Model(&model.FetchInbox{}).
+		Where("id = ? AND processed_at IS NULL", row.ID).
+		Updates(inboxProcessedUpdates(finished))
+	if result.Error != nil {
+		log.Error().
+			Err(result.Error).
+			Str("fetch_inbox_id", row.ID.String()).
+			Msg("fetcher: failed to mark inbox item processed")
+		return true, result.Error
 	}
-	// The processed result changed what should be distributed: rebuild the
-	// snapshot (the trigger debounces internally).
+	if result.RowsAffected == 0 {
+		log.Info().Str("fetch_inbox_id", row.ID.String()).
+			Msg("fetcher: inbox item was already processed")
+		return true, nil
+	}
+
+	// Trigger the rebuild only when this worker performed the state transition.
 	if h.rebuild != nil {
 		h.rebuild.TriggerRebuild(ctx)
 	}

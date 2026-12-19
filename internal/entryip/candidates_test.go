@@ -67,3 +67,36 @@ func TestRepresentativeIPKeepsDotZero(t *testing.T) {
 		t.Errorf("plain IP passthrough broken, got %q", got)
 	}
 }
+
+func TestFilterWorkerColoTargets(t *testing.T) {
+	hosts := map[string]struct{}{
+		"worker.example.com": {},
+	}
+	eps := []coloEndpoint{
+		{IP: "203.0.113.10", Port: 17001, SNI: "relay.example.com"},
+		{IP: "203.0.113.11", Port: 17001, SNI: "worker.example.com"},
+		{IP: "203.0.113.12", Port: 17001, SNI: "new-name.workers.dev"},
+	}
+
+	got := filterWorkerColoTargets(eps, hosts)
+	if len(got) != 2 {
+		t.Fatalf("want only the registered Worker endpoints, got %+v", got)
+	}
+	if got[0].SNI != "worker.example.com" || got[1].SNI != "new-name.workers.dev" {
+		t.Fatalf("unexpected colo targets: %+v", got)
+	}
+}
+
+func TestFilterWorkerColoTargetsRequiresWorkerShape(t *testing.T) {
+	hosts := map[string]struct{}{
+		"worker.example.com": {},
+	}
+	eps := []coloEndpoint{
+		{IP: "relay.example.com", Port: 17001, SNI: "worker.example.com"},
+		{IP: "203.0.113.10", Port: 17001, SNI: ""},
+	}
+
+	if got := filterWorkerColoTargets(eps, hosts); len(got) != 0 {
+		t.Fatalf("non-IP server or empty SNI must not be a colo target, got %+v", got)
+	}
+}

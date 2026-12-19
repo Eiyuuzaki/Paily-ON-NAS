@@ -334,13 +334,23 @@ func (s *Service) EvaluateFetchDead(ctx context.Context, sourceID uuid.UUID) (bo
 	return CheckFetchDead(ctx, s.db, sourceID)
 }
 
-// AddFetchHistory inserts a fetch history record.
-func (s *Service) AddFetchHistory(ctx context.Context, sourceID uuid.UUID, success bool, nodeCount int) error {
+// AddFetchHistory inserts a fetch history record. When inboxID is provided,
+// the unique InboxID index makes retries of that inbox item a no-op.
+func (s *Service) AddFetchHistory(ctx context.Context, sourceID uuid.UUID, success bool, nodeCount int, inboxIDs ...uuid.UUID) error {
 	h := &model.SourceFetchHistory{
 		SourceID:  sourceID,
 		Success:   success,
 		NodeCount: nodeCount,
 		FetchedAt: time.Now(),
+	}
+	if len(inboxIDs) > 0 {
+		h.InboxID = &inboxIDs[0]
+		return s.db.WithContext(ctx).
+			Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "inbox_id"}},
+				DoNothing: true,
+			}).
+			Create(h).Error
 	}
 	return s.db.WithContext(ctx).Create(h).Error
 }

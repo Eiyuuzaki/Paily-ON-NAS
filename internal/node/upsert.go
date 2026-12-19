@@ -139,23 +139,23 @@ func (u *UpsertService) UpsertFromFetchResult(
 
 	// Build incoming nodes from the same parsed fields.
 	incoming := make([]parsedNode, 0, len(parsed))
-	skippedReserved, skippedFailed := 0, 0
+	skippedReserved, skippedFailed, skippedIncomplete := 0, 0, 0
 	for _, p := range parsed {
 		fields := p.fields
 		proto := strings.ToLower(strField(fields, "type"))
-		// The guard resolved the trimmed name, so the ingest must store and
-		// hash the same trimmed value: a whitespace-wrapped variant would read
-		// as a different node and slip the reserved-space gate (round 3
-		// finding N1).
+		// The guard resolved the trimmed name, so the ingest must store
+		// and hash the same trimmed value: a whitespace-wrapped variant
+		// would read as a different node and slip the reserved-space gate
+		// (round 3 finding N1).
 		srv := strings.TrimSpace(strField(fields, "server"))
 		if _, has := fields["server"]; has {
 			fields["server"] = srv
 		}
-		// A server in a reserved range cannot be dialled by anyone, ever. Such
-		// entries are junk in the source feed, not candidate nodes: keeping them
-		// spends probe budget forever, pollutes the alive ratio, and cannot be
-		// rescued by any amount of retesting. Domains and ordinary addresses pass
-		// through untouched.
+		// A server in a reserved range cannot be dialled by anyone, ever.
+		// Such entries are junk in the source feed, not candidate nodes:
+		// keeping them spends probe budget forever, pollutes the alive ratio,
+		// and cannot be rescued by any amount of retesting. Domains and
+		// ordinary addresses pass through untouched.
 		if IsUnroutableServer(srv) {
 			log.Warn().Str("server", srv).Msg("node upsert: skipping server in reserved range")
 			skippedReserved++
@@ -173,6 +173,7 @@ func (u *UpsertService) UpsertFromFetchResult(
 		hash := nodeHash(fields)
 		if hash == "" {
 			log.Warn().Msg("node upsert: skipping node with incomplete identity")
+			skippedIncomplete++
 			continue
 		}
 		auth := normalizeCredential(nodeAuth(proto, fields))
@@ -192,12 +193,15 @@ func (u *UpsertService) UpsertFromFetchResult(
 	// gate the pool grows without bound and the checker spends most of its
 	// budget re-probing nodes that have never once succeeded.
 	if len(incoming) == 0 {
-		if skippedReserved > 0 && skippedFailed == 0 {
+		if skippedReserved > 0 && skippedFailed == 0 && skippedIncomplete == 0 {
 			// Every entry was refused because its address is reserved space —
 			// the feed now publishes junk only. Treat it like an empty snapshot
 			// and prune this source's old mappings instead of erroring, which
 			// left them in place forever (round 4 P0-2 F2).
-			log.Warn().Int("skipped_reserved", skippedReserved).Msg("node upsert: every entry refused as reserved; pruning old mappings")
+			log.Warn().
+				Int("skipped_reserved", skippedReserved).
+				Int("skipped_incomplete", skippedIncomplete).
+				Msg("node upsert: every entry refused as reserved; pruning old mappings")
 			return removeSourceMappings(ctx, u.db, sourceID)
 		}
 		return errors.New("node upsert: no usable entries in non-empty snapshot")

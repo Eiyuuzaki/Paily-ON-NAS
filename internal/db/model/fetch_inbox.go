@@ -14,9 +14,12 @@ type FetchInbox struct {
 	ID        uuid.UUID `gorm:"type:uuid;primaryKey"`
 	CreatedAt time.Time `gorm:"not null;index"`
 	Payload   []byte    `gorm:"not null"`
-	Attempts  int       `gorm:"not null;default:0"`
-	LastError string    `gorm:"not null;default:''"`
-	// NextAttemptAt gates retries with a growing backoff.
+	// DedupeKey is unique while an item is pending. It is cleared when the
+	// item is processed, so retries of the same request are skipped while a
+	// later independent fetch with identical content can be accepted.
+	DedupeKey     *string    `gorm:"uniqueIndex"`
+	Attempts      int        `gorm:"not null;default:0"`
+	LastError     string     `gorm:"not null;default:''"`
 	NextAttemptAt time.Time  `gorm:"not null;index"`
 	ProcessedAt   *time.Time `gorm:"index"`
 }

@@ -10,6 +10,7 @@ import (
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 )
 
@@ -18,9 +19,12 @@ type geoipEntry struct {
 	CountryCode string `json:"countryCode"`
 }
 
+// ip-api.com 免费档仅支持 HTTP，HTTPS 会返回 403；HTTPS 仅由付费档支持。
+var geoIPBatchURL = "http://ip-api.com/batch?fields=query,countryCode"
+
 // enrichRegionGeoIP fills region for alive nodes that mihomo didn't provide a
 // region for, by resolving the server address and querying ip-api.com batch.
-// Mutates regionUpdates in place. Silently skips on any error (best-effort).
+// Mutates regionUpdates in place. Best-effort; batch errors are skipped.
 func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, regionUpdates map[uuid.UUID]string, regionSources map[uuid.UUID]string) {
 	if len(nodeIDs) == 0 {
 		return
@@ -84,7 +88,7 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 		batch := ips[start:end]
 		body, _ := json.Marshal(batch)
 		req, err := http.NewRequestWithContext(ctx, "POST",
-			"https://ip-api.com/batch?fields=query,countryCode",
+			geoIPBatchURL,
 			bytes.NewReader(body))
 		if err != nil {
 			return
@@ -95,8 +99,9 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 			return
 		}
 		if resp.StatusCode != http.StatusOK {
+			log.Warn().Msgf("geoip: ip-api batch returned %s; skipping batch", resp.Status)
 			resp.Body.Close()
-			return
+			continue
 		}
 		var results []geoipEntry
 		err = json.NewDecoder(resp.Body).Decode(&results)

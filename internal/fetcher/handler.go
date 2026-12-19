@@ -2,6 +2,8 @@ package fetcher
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -17,6 +19,7 @@ import (
 	openapi_types "github.com/oapi-codegen/runtime/types"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // RebuildTrigger asks the distribution snapshot to reload. Nodes upserted by
@@ -93,10 +96,6 @@ func int64Value(v *int64) int64 {
 }
 
 // PostResults handles POST /api/v1/fetch/results.
-// For each result:
-//  1. Record fetch history.
-//  2. Upsert nodes.
-//  3. Evaluate fetch dead logic; mark dead and clean up if triggered.
 func (h *Handler) PostResults(c *gin.Context) {
 	var req api.FetchResultsRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -104,18 +103,13 @@ func (h *Handler) PostResults(c *gin.Context) {
 		return
 	}
 
-	// An explicitly empty snapshot clears mappings. Missing data is not a
-	// snapshot: don't let a malformed success remove an entire source.
 	for _, result := range req.Results {
 		if !validSnapshot(result) {
 			response.BadRequest(c, "invalid fetch result")
 			return
 		}
 	}
-	// The batch is stored durably in the fetch inbox BEFORE the 200: the old
-	// path answered 200 and processed in a detached goroutine, so a crash
-	// between the two lost the batch for good (round 4 P0-4 / F02).
-	// "processed" now means persisted — the inbox worker consumes the rows.
+
 	rows := make([]model.FetchInbox, 0, len(req.Results))
 	now := time.Now()
 	for _, r := range req.Results {
@@ -124,31 +118,71 @@ func (h *Handler) PostResults(c *gin.Context) {
 			response.InternalError(c, "failed to encode fetch result")
 			return
 		}
-		rows = append(rows, model.FetchInbox{ID: uuid.New(), CreatedAt: now, Payload: payload, NextAttemptAt: now})
+		dedupeKey := inboxDedupeKey(payload)
+		rows = append(rows, model.FetchInbox{
+			ID:            uuid.New(),
+			CreatedAt:     now,
+			Payload:       payload,
+			DedupeKey:     &dedupeKey,
+			NextAttemptAt: now,
+		})
 	}
+
+	inserted := 0
 	if len(rows) > 0 {
-		if err := h.db.WithContext(c.Request.Context()).Create(&rows).Error; err != nil {
+		err := h.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+			for i := range rows {
+				row := &rows[i]
+
+				// Dedupe only against pending rows. Processed rows have their
+				// key cleared, allowing a later independent fetch with the
+				// same payload to be accepted. The unique index resolves races
+				// between concurrent requests; DoNothing treats that conflict
+				// as the duplicate pending request.
+				var pending model.FetchInbox
+				err := tx.Select("id").
+					Where("dedupe_key = ? AND processed_at IS NULL", *row.DedupeKey).
+					Take(&pending).Error
+				if err == nil {
+					continue
+				}
+				if err != gorm.ErrRecordNotFound {
+					return err
+				}
+
+				result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(row)
+				if result.Error != nil {
+					return result.Error
+				}
+				inserted += int(result.RowsAffected)
+			}
+			return nil
+		})
+		if err != nil {
 			response.InternalError(c, "failed to persist fetch results")
 			return
 		}
 	}
-	c.JSON(http.StatusOK, gin.H{"processed": len(rows)})
-	h.signalInbox()
+	c.JSON(http.StatusOK, gin.H{"processed": inserted})
+	if inserted > 0 {
+		h.signalInbox()
+	}
+}
+
+func inboxDedupeKey(payload []byte) string {
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:])
 }
 
 // processOne applies one fetch result: record its history, upsert nodes,
 // store usage info, then evaluate the fetch-dead verdict. A non-nil error
 // leaves the inbox row pending for the worker to retry.
-func (h *Handler) processOne(ctx context.Context, r api.FetchResult) error {
+func (h *Handler) processOne(ctx context.Context, inboxID uuid.UUID, r api.FetchResult) error {
 	sourceID := r.SourceId
-
-	// F03: an omitted NodeCount is derived from the node list — a successful
-	// fetch must never be recorded as zero nodes just because the count was
-	// missing.
 	nodeCount := nodeCountOf(r)
 
-	// 1. Record fetch history.
-	if err := h.sourceSvc.AddFetchHistory(ctx, sourceID, r.Success, nodeCount); err != nil {
+	// 1. Record fetch history. InboxID makes this write safe to replay.
+	if err := h.sourceSvc.AddFetchHistory(ctx, sourceID, r.Success, nodeCount, inboxID); err != nil {
 		return fmt.Errorf("save fetch history: %w", err)
 	}
 

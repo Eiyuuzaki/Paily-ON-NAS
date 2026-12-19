@@ -16,23 +16,110 @@ import (
 
 func TestPostResultsPersistsToInbox(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	db := dbtest.Open(t, dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true})
+
+	db := dbtest.Open(t,
+		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
+		dbtest.Step{SQL: "COMMIT", Write: true},
+	)
 	h := NewHandler(nil, nil, nil, nil, db)
 	r := gin.New()
 	r.POST("/results", h.PostResults)
 
-	src := uuid.New()
-	body := `{"results":[{"source_id":"` + src.String() + `","success":true,"node_count":1,"nodes":[{"type":"http","server":"example.com","port":443}]}]}`
-	req := httptest.NewRequest(http.MethodPost, "/results", strings.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
+	body := fetchResultsBody(uuid.New())
+	w := postFetchResults(t, r, body)
 	if w.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
 	}
 	if !strings.Contains(w.Body.String(), `"processed":1`) {
 		t.Fatalf("body should report the persisted count: %s", w.Body.String())
 	}
+}
+
+// A pending row with the same dedupe key causes the second request to skip
+// insertion and report zero newly processed results.
+func TestPostResultsDoesNotInsertDuplicatePendingPayload(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	pendingID := uuid.New()
+
+	db := dbtest.Open(t,
+		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
+		dbtest.Step{SQL: "COMMIT", Write: true},
+
+		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{{pendingID.String()}}},
+		dbtest.Step{SQL: "COMMIT", Write: true},
+	)
+	h := NewHandler(nil, nil, nil, nil, db)
+	r := gin.New()
+	r.POST("/results", h.PostResults)
+
+	body := fetchResultsBody(uuid.New())
+	first := postFetchResults(t, r, body)
+	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"processed":1`) {
+		t.Fatalf("first POST: status=%d body=%s; want processed=1", first.Code, first.Body.String())
+	}
+
+	second := postFetchResults(t, r, body)
+	if second.Code != http.StatusOK || !strings.Contains(second.Body.String(), `"processed":0`) {
+		t.Fatalf("duplicate POST: status=%d body=%s; want processed=0", second.Code, second.Body.String())
+	}
+}
+
+// The scripted dbtest driver does not retain row state between statements.
+// The explicit UPDATE models processing the first row and clearing its key;
+// the subsequent empty SELECT represents the dedupe lookup finding no pending
+// match, so the second POST must insert a new row.
+func TestPostResultsAllowsDuplicateAfterDedupeKeyIsCleared(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	db := dbtest.Open(t,
+		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
+		dbtest.Step{SQL: "COMMIT", Write: true},
+
+		dbtest.Step{SQL: "UPDATE fetch_inbox SET dedupe_key = NULL", Write: true},
+
+		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
+		dbtest.Step{SQL: "COMMIT", Write: true},
+	)
+	h := NewHandler(nil, nil, nil, nil, db)
+	r := gin.New()
+	r.POST("/results", h.PostResults)
+
+	body := fetchResultsBody(uuid.New())
+	first := postFetchResults(t, r, body)
+	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"processed":1`) {
+		t.Fatalf("first POST: status=%d body=%s; want processed=1", first.Code, first.Body.String())
+	}
+
+	if err := db.Exec("UPDATE fetch_inbox SET dedupe_key = NULL").Error; err != nil {
+		t.Fatalf("clear processed row dedupe key: %v", err)
+	}
+
+	second := postFetchResults(t, r, body)
+	if second.Code != http.StatusOK || !strings.Contains(second.Body.String(), `"processed":1`) {
+		t.Fatalf("POST after processing: status=%d body=%s; want processed=1", second.Code, second.Body.String())
+	}
+}
+
+func fetchResultsBody(sourceID uuid.UUID) string {
+	return `{"results":[{"source_id":"` + sourceID.String() + `","success":true,"node_count":1,"nodes":[{"type":"http","server":"node.invalid","port":443}]}]}`
+}
+
+func postFetchResults(t *testing.T, r *gin.Engine, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/results", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w
 }
 
 // F03: an omitted NodeCount is derived from the node list, never recorded as
@@ -65,11 +152,93 @@ func TestProcessInboxNextBadPayloadMarksProcessed(t *testing.T) {
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "fetch_inbox", Columns: "id created_at payload attempts last_error next_attempt_at processed_at",
 			Rows: []dbtest.Row{{rowID.String(), now, []byte("not-json"), 0, "", now, nil}}},
-		dbtest.Step{SQL: `UPDATE "fetch_inbox"`, Write: true},
+		dbtest.Step{SQL: `UPDATE "fetch_inbox" SET "dedupe_key"=$1,"last_error"=$2,"payload"=$3,"processed_at"=$4 WHERE id = $5`, Write: true},
 	)
 	h := NewHandler(nil, nil, nil, nil, db)
 	more, err := h.processInboxNext(context.Background())
 	if !more || err == nil {
 		t.Fatalf("bad payload should be consumed with its decode error: more=%v err=%v", more, err)
+	}
+}
+
+func TestProcessedInboxUpdateUsesNonNilEmptyPayload(t *testing.T) {
+	updates := inboxProcessedUpdates(time.Now())
+	payload, ok := updates["payload"].([]byte)
+	if !ok {
+		t.Fatalf("processed inbox payload has type %T, want []byte", updates["payload"])
+	}
+	if payload == nil {
+		t.Fatal("processed inbox payload must not be nil")
+	}
+	if len(payload) != 0 {
+		t.Fatalf("processed inbox payload length=%d, want 0", len(payload))
+	}
+}
+
+func TestProcessInboxNextBadPayloadUpdateFailureIsReturned(t *testing.T) {
+	rowID := uuid.New()
+	now := time.Now()
+	db := dbtest.Open(t,
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id created_at payload attempts last_error next_attempt_at processed_at",
+			Rows: []dbtest.Row{{rowID.String(), now, []byte("not-json"), 0, "", now, nil}}},
+		dbtest.Step{SQL: `UPDATE "fetch_inbox" SET "dedupe_key"=$1,"last_error"=$2,"payload"=$3,"processed_at"=$4 WHERE id = $5`, Write: true, Err: dbtest.ErrRead},
+	)
+	h := NewHandler(nil, nil, nil, nil, db)
+	more, err := h.processInboxNext(context.Background())
+	if !more || err == nil {
+		t.Fatalf("failed processed update should be returned: more=%v err=%v", more, err)
+	}
+}
+
+type inboxTestRebuildTrigger struct {
+	calls int
+}
+
+func (r *inboxTestRebuildTrigger) TriggerRebuild(context.Context) {
+	r.calls++
+}
+
+// dbtest scripts SQL responses but does not preserve database state or model
+// AddFetchHistory's service dependencies. This exercises the closest
+// observable replay behavior: a stale consumer's compare-and-swap update
+// affects zero rows, returns success, and does not trigger a rebuild; the next
+// lookup sees an empty inbox. AddFetchHistory's OnConflict behavior requires
+// an integration fixture with stateful history storage.
+func TestProcessInboxNextAlreadyProcessedRaceDoesNotRebuild(t *testing.T) {
+	rowID := uuid.New()
+	now := time.Now()
+	rebuild := &inboxTestRebuildTrigger{}
+	db := dbtest.Open(t,
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id created_at payload attempts last_error next_attempt_at processed_at",
+			Rows: []dbtest.Row{{rowID.String(), now, []byte("not-json"), 0, "", now, nil}}},
+		dbtest.Step{SQL: `UPDATE "fetch_inbox" SET "dedupe_key"=$1,"last_error"=$2,"payload"=$3,"processed_at"=$4 WHERE id = $5`, Write: true, NoMatch: true},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id created_at payload attempts last_error next_attempt_at processed_at", Rows: []dbtest.Row{}},
+	)
+	h := NewHandler(nil, nil, rebuild, nil, db)
+
+	more, err := h.processInboxNext(context.Background())
+	if !more || err != nil {
+		t.Fatalf("stale consumer should return success after zero-row update: more=%v err=%v", more, err)
+	}
+	if rebuild.calls != 0 {
+		t.Fatalf("stale consumer triggered rebuild %d times, want 0", rebuild.calls)
+	}
+
+	more, err = h.processInboxNext(context.Background())
+	if more || err != nil {
+		t.Fatalf("processed inbox lookup: more=%v err=%v, want empty success", more, err)
+	}
+	if rebuild.calls != 0 {
+		t.Fatalf("empty inbox lookup triggered rebuild %d times, want 0", rebuild.calls)
+	}
+}
+
+func TestInboxDedupeKeyIsStableForSamePayload(t *testing.T) {
+	payload := []byte(`{"source_id":"example","nodes":[]}`)
+	if got, want := inboxDedupeKey(payload), inboxDedupeKey(payload); got != want {
+		t.Fatalf("dedupe key changed for identical payload: got %q, want %q", got, want)
+	}
+	if got := inboxDedupeKey([]byte(`{"source_id":"example","nodes":[1]}`)); got == inboxDedupeKey(payload) {
+		t.Fatal("different payloads produced the same dedupe key")
 	}
 }
