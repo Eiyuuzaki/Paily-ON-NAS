@@ -3,6 +3,7 @@ package distribution
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cache"
@@ -159,13 +160,12 @@ func TestOtherScoreFloorLeavesCFAlone(t *testing.T) {
 		if err != nil {
 			t.Fatalf("node.New: %v", err)
 		}
-		// Raw must carry the clash JSON: isCFNode reads the name out of it, not
-		// out of ProxyNode, so leaving it empty silently reclassifies these as
-		// third-party exits and the floor eats them.
+		// The cache rebuild's WorkerEntry flag is the identity criterion (a CF-
+		// name prefix is display text and no longer classifies a node).
 		b, _ := json.Marshal(n.ClashMap())
 		cands = append(cands, &cache.NodeCacheEntry{
 			ProxyNode: n, Raw: string(b), Region: "HK", Server: "192.0.2.6",
-			Protocol: "vmess", Score: 0.20,
+			Protocol: "vmess", Score: 0.20, WorkerEntry: true,
 		})
 	}
 	SetOtherMinScore(0.70)
@@ -284,7 +284,8 @@ func bucketEntry(t *testing.T, name, server string, skipCert bool, score float64
 		t.Fatalf("node.New: %v", err)
 	}
 	b, _ := json.Marshal(n.ClashMap())
-	return &cache.NodeCacheEntry{ProxyNode: n, Raw: string(b), Region: "HK", Server: server, Protocol: "vmess", Score: score}
+	return &cache.NodeCacheEntry{ProxyNode: n, Raw: string(b), Region: "HK", Server: server, Protocol: "vmess", Score: score,
+		WorkerEntry: strings.HasPrefix(name, "CF-")}
 }
 
 // A region whose only survivor is CF must not be padded with sub-floor

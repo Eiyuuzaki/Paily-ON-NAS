@@ -60,9 +60,12 @@ type coloEndpoint struct {
 // the whole pool takes minutes, and an earlier inline version inside the
 // checker's PostResults stretched one cycle to 41 minutes (2026-11-26).
 func ProbeColos(ctx context.Context, db *gorm.DB, opt ProbeOptions) (updated int, err error) {
-	// Whitelist on the CF- name prefix: only Worker entries have
-	// entry-colo == exit-region. Stamping a colo onto a plain relay would
-	// relabel it as a Cloudflare edge it is not.
+	// Identity criterion for a Worker entry (same premise as cache.isWorkerEntry,
+	// minus its host-list arm): a self-built source, a non-empty SNI, and an IP
+	// server. The old CF- name-prefix whitelist was display text a third party
+	// could choose (P1-C). Only Worker entries have entry-colo == exit-region;
+	// stamping a colo onto a plain relay would relabel it as a cloud edge it is
+	// not.
 	//
 	// Every alive CF endpoint, every run — deliberately not filtered by
 	// entry_ips.measured_at. RefreshPassive rewrites that column for every entry
@@ -78,7 +81,10 @@ SELECT DISTINCT n.server AS ip,
 FROM nodes n
 WHERE n.archived_at IS NULL
   AND n.alive
-  AND coalesce(n.raw::jsonb->>'name','') LIKE 'CF-%'
+  AND coalesce(nullif(n.raw::jsonb->>'servername',''), nullif(n.raw::jsonb->>'sni',''), '') <> ''
+  AND (n.server ~ '^[0-9]{1,3}([.][0-9]{1,3}){3}$' OR n.server LIKE '%:%')
+  AND EXISTS (SELECT 1 FROM node_sources ns JOIN sources s ON s.id = ns.source_id
+              WHERE ns.node_id = n.id AND (s.origin = 'self-built' OR s.identifier = 'cf-apex-sub'))
 ORDER BY 1`
 	var args []any
 	if opt.Limit > 0 {

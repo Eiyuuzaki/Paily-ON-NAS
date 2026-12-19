@@ -34,24 +34,18 @@ func parseRaw(raw string) (rawProxy, bool) {
 	return p, true
 }
 
-func isCFNode(raw string) bool {
-	p, _ := parseRaw(raw)
-	return strings.HasPrefix(p.Name, "CF-")
-}
-
 // isCFEntry reports whether a node dials one of our own Workers, which puts it
 // under the per-Worker cap (cf_per_worker_max) instead of the per-path one.
 //
-// WorkerEntry is computed by the cache rebuild from cf_accounts.node_hosts plus
-// the source origin; the CF- name prefix stays as a fallback for entries whose
-// source rows are missing. Sources that name entries by scan position (HKG-055)
-// are real Workers and must not be counted as third-party (2026-12-12: they let
-// HK ship six entries instead of four).
+// Only the cache rebuild's WorkerEntry flag is an identity criterion: it is
+// derived from cf_accounts.node_hosts plus the source origin. The CF- name
+// prefix is display text and has been dropped from the gate — a third-party
+// node could choose that name and inherit the CF bucket's exemptions (P1-C).
 func isCFEntry(e *cache.NodeCacheEntry) bool {
 	if e == nil {
 		return false
 	}
-	return e.WorkerEntry || isCFNode(e.Raw)
+	return e.WorkerEntry
 }
 
 // isPlaintext reports whether the node's wire protocol carries no encryption

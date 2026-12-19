@@ -17,11 +17,12 @@ func TestIsCFEntryUsesRebuildFlag(t *testing.T) {
 		t.Fatalf("isCFEntry=false for a WorkerEntry node")
 	}
 
-	// Legacy fallback: the CF- name prefix still classifies rows whose source
-	// rows are missing.
+	// A CF- name prefix is display text only: a node without the WorkerEntry
+	// flag must NOT be treated as one of our Workers (P1-C — a third-party
+	// node could pick that name and inherit the CF bucket's exemptions).
 	prefixed := &cache.NodeCacheEntry{Raw: `{"name":"CF-HK-01","server":"104.16.0.1"}`}
-	if !isCFEntry(prefixed) {
-		t.Fatalf("isCFEntry=false for a CF- name without the flag")
+	if isCFEntry(prefixed) {
+		t.Fatalf("isCFEntry=true for a CF- name without the WorkerEntry flag")
 	}
 
 	// A third-party node stays out of the CF bucket.
