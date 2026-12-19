@@ -44,6 +44,7 @@ func TestEffectiveSettingsRespectPartialUpdates(t *testing.T) {
 func TestConfigUpdateKeepsSystemQueueAndDescription(t *testing.T) {
 	const body = `{"check_urgent_ids":"stale","dist_max_nodes":"40"}`
 	db := dbtest.Open(t, dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{SQL: "pg_advisory_xact_lock", Write: true},
 		dbtest.Step{SQL: "FOR UPDATE", Columns: "key value", Rows: []dbtest.Row{{"check_urgent_ids", "new"}, {"dist_max_nodes", "10"}}},
 		dbtest.Step{SQL: "ON CONFLICT", Write: true, Check: func(query string) {
 			_, update, ok := strings.Cut(query, "DO UPDATE SET")
@@ -59,6 +60,21 @@ func TestConfigUpdateKeepsSystemQueueAndDescription(t *testing.T) {
 	var values map[string]string
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &values) != nil || values["check_urgent_ids"] != "new" || values["dist_max_nodes"] != "40" || w.Header().Get("ETag") == "" {
 		t.Fatalf("save: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// P1-A: the ETag describes the operator-editable settings only — machine
+// state changing (cf_usage_*, queues) must not move it and cause a false
+// conflict on the next save.
+func TestConfigETagIgnoresMachineKeys(t *testing.T) {
+	a := []model.Config{{Key: "dist_max_nodes", Value: "40"}, {Key: "cf_usage_abc", Value: `{"total_today":1}`}}
+	b := []model.Config{{Key: "dist_max_nodes", Value: "40"}, {Key: "cf_usage_abc", Value: `{"total_today":2}`}}
+	if configETag(a) != configETag(b) {
+		t.Fatal("machine-state change moved the ETag")
+	}
+	c := []model.Config{{Key: "dist_max_nodes", Value: "41"}, {Key: "cf_usage_abc", Value: `{"total_today":1}`}}
+	if configETag(a) == configETag(c) {
+		t.Fatal("an operator-editable change did not move the ETag")
 	}
 }
 

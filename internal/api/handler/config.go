@@ -343,8 +343,24 @@ type ConfigHandler struct {
 
 var errConfigConflict = errors.New("config changed since the client read it")
 
+// isMachineConfigKey reports whether a configs row is machine-owned state
+// (queues, quota snapshots) rather than an operator-editable setting. The
+// config page must not restore these from a stale form, and the ETag must not
+// move when they change (P1-A: 人工字段 only; machine state is exposed via
+// the normal GET map).
+func isMachineConfigKey(k string) bool {
+	return k == "check_urgent_ids" || k == "cf_exhausted_ids" || k == "cf_retest_ids" ||
+		k == "cf_module" || strings.HasPrefix(k, "cf_usage_")
+}
+
 func configETag(rows []model.Config) string {
-	copyRows := append([]model.Config(nil), rows...)
+	copyRows := make([]model.Config, 0, len(rows))
+	for _, row := range rows {
+		if isMachineConfigKey(row.Key) {
+			continue
+		}
+		copyRows = append(copyRows, row)
+	}
 	sort.Slice(copyRows, func(i, j int) bool { return copyRows[i].Key < copyRows[j].Key })
 	h := sha256.New()
 	for _, row := range copyRows {
@@ -408,7 +424,7 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 	// Older dashboards send back all keys they read. Ignore machine-owned
 	// rows rather than restoring a stale queue or quota snapshot.
 	for k := range req {
-		if k == "check_urgent_ids" || k == "cf_exhausted_ids" || k == "cf_retest_ids" || k == "cf_module" || strings.HasPrefix(k, "cf_usage_") {
+		if isMachineConfigKey(k) {
 			delete(req, k)
 		}
 	}
@@ -421,6 +437,15 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 	var validationErr error
 	now := time.Now()
 	txErr := h.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		// FOR UPDATE cannot lock a row that does not exist yet (a brand-new
+		// key), so two concurrent first-writes both saw an empty beforeRows and
+		// the If-Match check passed both. Serialize config writers first
+		// (P1-A; same advisory-lock pattern as checkqueue.lock).
+		if tx.Dialector.Name() == "postgres" {
+			if err := tx.Exec("SELECT pg_advisory_xact_lock(733922, 2)").Error; err != nil {
+				return err
+			}
+		}
 		var beforeRows []model.Config
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Find(&beforeRows).Error; err != nil {
 			return err
