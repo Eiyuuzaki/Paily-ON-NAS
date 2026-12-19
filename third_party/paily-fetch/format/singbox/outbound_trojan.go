@@ -3,7 +3,7 @@ package singbox
 // toSingboxTrojan converts a clash Trojan proxy map to a sing-box trojan outbound.
 // Trojan always enables TLS; the caller has already filtered out ss-opts entries.
 func toSingboxTrojan(clash map[string]any, tag string) map[string]any {
-	if !outboundUsable(clash) || clashStr(clash, "password") == "" || !realityUsable(clash) {
+	if !tlsOutboundUsable(clash) || clashStr(clash, "password") == "" || !realityUsable(clash) {
 		return nil
 	}
 	trans, ok := sbTransport(clash, true)

@@ -31,7 +31,8 @@ func toSingboxSS(clash map[string]any, tag string) map[string]any {
 	plugin := clashStr(clash, "plugin")
 	opts := clashMap(clash, "plugin-opts")
 	mode := clashStr(opts, "mode")
-	_, hasMode := opts["mode"]
+	rawMode, hasMode := opts["mode"]
+	hasMode = hasMode && rawMode != nil
 	switch plugin {
 	case "":
 	case "obfs", "obfs-local":
@@ -63,14 +64,13 @@ func toSingboxSS(clash map[string]any, tag string) map[string]any {
 		return nil
 	}
 	if udpOverTCP {
-		version := 1
-		if _, exists := clash["udp-over-tcp-version"]; exists {
-			version = clashInt(clash, "udp-over-tcp-version")
+		version, valid := 1, true
+		if raw, exists := clash["udp-over-tcp-version"]; exists && raw != nil {
+			version, valid = integerValue(raw)
 		}
-		if version != 1 && version != 2 {
-			return nil
+		if valid && (version == 1 || version == 2) {
+			ob["udp_over_tcp"] = map[string]any{"enabled": true, "version": version}
 		}
-		ob["udp_over_tcp"] = map[string]any{"enabled": true, "version": version}
 	}
 	if clashExplicitFalse(clash, "udp") {
 		ob["network"] = "tcp"

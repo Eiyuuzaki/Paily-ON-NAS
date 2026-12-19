@@ -3,16 +3,13 @@ package singbox
 // toSingboxVLESS converts a clash VLESS proxy map to a sing-box vless outbound.
 // Only fields that have a sing-box equivalent are emitted.
 func toSingboxVLESS(clash map[string]any, tag string) map[string]any {
-	if !outboundUsable(clash) || !validUUID(clashStr(clash, "uuid")) || !realityUsable(clash) {
+	if !tlsOutboundUsable(clash) || !validUUID(clashStr(clash, "uuid")) || !realityUsable(clash) {
 		return nil
 	}
 	if encryption := clashStr(clash, "encryption"); encryption != "" && encryption != "none" {
 		return nil
 	}
 	packetEncoding := clashStr(clash, "packet-encoding")
-	if packetEncoding != "" && packetEncoding != "none" && packetEncoding != "xudp" && packetEncoding != "packetaddr" {
-		return nil
-	}
 	tls := sbTLS(clash, "servername")
 	trans, ok := sbTransport(clash, tls != nil)
 	flow := clashStr(clash, "flow")
@@ -30,7 +27,7 @@ func toSingboxVLESS(clash map[string]any, tag string) map[string]any {
 	if flow != "" {
 		ob["flow"] = flow
 	}
-	if packetEncoding != "" && packetEncoding != "none" {
+	if packetEncoding == "xudp" || packetEncoding == "packetaddr" {
 		ob["packet_encoding"] = packetEncoding
 	}
 	if clashExplicitFalse(clash, "udp") {

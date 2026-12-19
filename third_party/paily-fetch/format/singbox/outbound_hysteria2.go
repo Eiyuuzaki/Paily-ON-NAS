@@ -2,7 +2,7 @@ package singbox
 
 // toSingboxHysteria2 converts a clash Hysteria2 proxy map to a sing-box hysteria2 outbound.
 func toSingboxHysteria2(clash map[string]any, tag string) map[string]any {
-	if !outboundUsable(clash) || clashStr(clash, "password") == "" || !realityUsable(clash) {
+	if !tlsOutboundUsable(clash) || clashStr(clash, "password") == "" || !realityUsable(clash) {
 		return nil
 	}
 	ob := map[string]any{
@@ -13,17 +13,12 @@ func toSingboxHysteria2(clash map[string]any, tag string) map[string]any {
 		"password":    clashStr(clash, "password"),
 	}
 
-	if raw, exists := clash["hop-interval"]; exists {
-		interval, ok := durationValue(raw)
-		if !ok {
-			return nil
+	if raw, exists := clash["hop-interval"]; exists && raw != nil {
+		if interval, ok := durationValue(raw); ok {
+			ob["hop_interval"] = interval
 		}
-		ob["hop_interval"] = interval
 	}
-	if network := clashStr(clash, "network"); network != "" {
-		if network != "tcp" && network != "udp" {
-			return nil
-		}
+	if network := clashStr(clash, "network"); network == "tcp" || network == "udp" {
 		ob["network"] = network
 	}
 
@@ -54,14 +49,13 @@ func toSingboxHysteria2(clash map[string]any, tag string) map[string]any {
 		ob["down_mbps"] = roundedMbps(down)
 	}
 
-	// Port hopping
+	// Port hopping is optional; keep the validated server_port if parsing fails.
+	// Replace it only after the complete ports expression has been validated.
 	if ports := clashStr(clash, "ports"); ports != "" {
-		parsed, ok := sbServerPorts(ports)
-		if !ok {
-			return nil
+		if parsed, ok := sbServerPorts(ports); ok {
+			ob["server_ports"] = parsed
+			delete(ob, "server_port")
 		}
-		ob["server_ports"] = parsed
-		delete(ob, "server_port")
 	}
 
 	// TLS (Hysteria2 always uses TLS)

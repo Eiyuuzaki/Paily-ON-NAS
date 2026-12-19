@@ -3,7 +3,7 @@ package singbox
 // toSingboxHysteria converts a clash Hysteria V1 proxy map to a sing-box hysteria outbound.
 // The caller has already filtered out wechat-video obfs and faketcp protocol.
 func toSingboxHysteria(clash map[string]any, tag string) map[string]any {
-	if !outboundUsable(clash) || !realityUsable(clash) {
+	if !tlsOutboundUsable(clash) || !realityUsable(clash) {
 		return nil
 	}
 	up, upOK := clashMbps(clash, "up")
@@ -26,26 +26,23 @@ func toSingboxHysteria(clash map[string]any, tag string) map[string]any {
 	// sub-1 Mbps value from rounding away to a missing field.
 	ob["up_mbps"] = roundedMbps(up)
 	ob["down_mbps"] = roundedMbps(down)
-	if raw, exists := clash["hop-interval"]; exists {
-		interval, ok := durationValue(raw)
-		if !ok {
-			return nil
+	if raw, exists := clash["hop-interval"]; exists && raw != nil {
+		if interval, ok := durationValue(raw); ok {
+			ob["hop_interval"] = interval
 		}
-		ob["hop_interval"] = interval
 	}
 
 	if obfs := clashStr(clash, "obfs"); obfs != "" {
 		ob["obfs"] = obfs
 	}
 
-	// Port hopping
+	// Port hopping is optional; keep the validated server_port if parsing fails.
+	// Replace it only after the complete ports expression has been validated.
 	if ports := clashStr(clash, "ports"); ports != "" {
-		parsed, ok := sbServerPorts(ports)
-		if !ok {
-			return nil
+		if parsed, ok := sbServerPorts(ports); ok {
+			ob["server_ports"] = parsed
+			delete(ob, "server_port")
 		}
-		ob["server_ports"] = parsed
-		delete(ob, "server_port")
 	}
 
 	// TLS (Hysteria always uses TLS)

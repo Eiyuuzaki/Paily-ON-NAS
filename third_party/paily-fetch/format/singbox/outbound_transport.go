@@ -69,7 +69,7 @@ func sbHTTPTransport(opts map[string]any) (map[string]any, bool) {
 		if strings.EqualFold(key, "Host") {
 			hosts, ok := transportStrings(value)
 			if !ok {
-				return nil, false
+				continue
 			}
 			if len(hosts) > 0 {
 				t["host"] = hosts
@@ -83,11 +83,13 @@ func sbHTTPTransport(opts map[string]any) (map[string]any, bool) {
 		for key, value := range headers {
 			normalized, ok := normalizedHeaders(value)
 			if !ok {
-				return nil, false
+				continue
 			}
 			normalizedHeadersMap[key] = normalized
 		}
-		t["headers"] = normalizedHeadersMap
+		if len(normalizedHeadersMap) > 0 {
+			t["headers"] = normalizedHeadersMap
+		}
 	}
 	return t, true
 }
@@ -120,16 +122,15 @@ func wsPathAndEarlyData(path string) (string, int, bool) {
 
 // applyWSEarlyData emits max_early_data / early_data_header_name for a ws
 // transport. edDefault is the ?ed= hint parsed from the path; it fills in
-// only when max-early-data is absent, and a hinted node without an explicit
+// when max-early-data is absent or invalid, and a hinted node without an explicit
 // header name gets mihomo's Sec-WebSocket-Protocol default.
 func applyWSEarlyData(t map[string]any, opts map[string]any, edDefault int) bool {
 	max := edDefault
-	if raw, exists := opts["max-early-data"]; exists {
-		value := clashInt(map[string]any{"value": raw}, "value")
-		if value < 0 {
-			return false
+	if raw, exists := opts["max-early-data"]; exists && raw != nil {
+		// Invalid optional overrides must not erase a valid path hint.
+		if value, ok := integerValue(raw); ok && value >= 0 {
+			max = value
 		}
-		max = value
 	}
 	if max > 0 {
 		t["max_early_data"] = max

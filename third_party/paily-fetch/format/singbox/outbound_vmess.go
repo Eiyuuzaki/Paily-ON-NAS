@@ -2,7 +2,7 @@ package singbox
 
 // toSingboxVMess converts a clash VMess proxy map to a sing-box vmess outbound.
 func toSingboxVMess(clash map[string]any, tag string) map[string]any {
-	if !outboundUsable(clash) || !validUUID(clashStr(clash, "uuid")) || !realityUsable(clash) {
+	if !tlsOutboundUsable(clash) || !validUUID(clashStr(clash, "uuid")) || !realityUsable(clash) {
 		return nil
 	}
 	cipher := clashStr(clash, "cipher")
@@ -13,9 +13,6 @@ func toSingboxVMess(clash map[string]any, tag string) map[string]any {
 		return nil
 	}
 	packetEncoding := clashStr(clash, "packet-encoding")
-	if packetEncoding != "" && packetEncoding != "none" && packetEncoding != "xudp" && packetEncoding != "packetaddr" {
-		return nil
-	}
 	tls := sbTLS(clash, "servername")
 	trans, ok := sbTransport(clash, tls != nil)
 	if !ok {
@@ -36,7 +33,7 @@ func toSingboxVMess(clash map[string]any, tag string) map[string]any {
 
 	// cipher → security
 	ob["security"] = cipher
-	if packetEncoding != "" && packetEncoding != "none" {
+	if packetEncoding == "xudp" || packetEncoding == "packetaddr" {
 		ob["packet_encoding"] = packetEncoding
 	}
 	if clashExplicitFalse(clash, "udp") {

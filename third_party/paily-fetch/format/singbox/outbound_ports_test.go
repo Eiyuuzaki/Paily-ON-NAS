@@ -52,12 +52,12 @@ func TestOutboundPortHopping(t *testing.T) {
 			{"single", "10000", []string{"10000"}, 1},
 			{"colon", "8443:9000", []string{"8443:9000"}, 1},
 			{"normalized", " 08443-09000,8443:9000,010000,10000 ", []string{"8443:9000", "10000"}, 1},
-			{"non-numeric", "abc", nil, 0},
-			{"reversed", "9000-8443", nil, 0},
-			{"zero", "0", nil, 0},
-			{"too-large", "70000", nil, 0},
-			{"empty-entry", "8443,,9000", nil, 0},
-			{"whitespace", " \t ", nil, 0},
+			{"non-numeric", "abc", nil, 1},
+			{"reversed", "9000-8443", nil, 1},
+			{"zero", "0", nil, 1},
+			{"too-large", "70000", nil, 1},
+			{"empty-entry", "8443,,9000", nil, 1},
+			{"whitespace", " \t ", nil, 1},
 			{"absent", "", nil, 1},
 		} {
 			t.Run(kind+"/"+tc.name, func(t *testing.T) {

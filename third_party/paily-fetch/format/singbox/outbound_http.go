@@ -23,21 +23,18 @@ func toSingboxHTTP(clash map[string]any, tag string) map[string]any {
 		ob["password"] = pass
 	}
 
-	if value, exists := clash["headers"]; exists {
-		headers, ok := value.(map[string]any)
-		if !ok {
-			return nil
-		}
-		normalized := map[string]any{}
-		for key, value := range headers {
-			header, ok := normalizedHeaders(value)
-			if !ok {
-				return nil
+	// Headers are optional; malformed entries must not discard valid siblings.
+	if value, exists := clash["headers"]; exists && value != nil {
+		if headers, ok := value.(map[string]any); ok {
+			normalized := map[string]any{}
+			for key, value := range headers {
+				if header, ok := normalizedHeaders(value); ok {
+					normalized[key] = header
+				}
 			}
-			normalized[key] = header
-		}
-		if len(normalized) > 0 {
-			ob["headers"] = normalized
+			if len(normalized) > 0 {
+				ob["headers"] = normalized
+			}
 		}
 	}
 

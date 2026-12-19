@@ -169,8 +169,13 @@ func realityUsable(clash map[string]any) bool {
 }
 
 func outboundUsable(clash map[string]any) bool {
+	return validServerPort(clash)
+}
+
+func tlsOutboundUsable(clash map[string]any) bool {
 	// A DER certificate pin cannot be expressed as a sing-box SPKI pin.
-	return validServerPort(clash) && clashStr(clash, "fingerprint") == ""
+	// Only TLS-capable builders apply this gate; non-TLS outbounds ignore pins.
+	return outboundUsable(clash) && clashStr(clash, "fingerprint") == ""
 }
 
 // ─── TLS / transport helpers ──────────────────────────────────────────────────
@@ -284,7 +289,8 @@ func sbTransport(clash map[string]any, tlsEnabled bool) (map[string]any, bool) {
 				for k, v := range hdrs {
 					header, ok := normalizedHeaders(v)
 					if !ok {
-						return nil, false
+						// Drop only this optional header, not the transport.
+						continue
 					}
 					if finalType == "httpupgrade" && strings.EqualFold(k, "Host") {
 						switch host := header.(type) {
@@ -384,12 +390,12 @@ func sbMultiplex(clash map[string]any) (map[string]any, bool) {
 		mux["padding"] = true
 	}
 	if brutalOpts := clashMap(smux, "brutal-opts"); brutalOpts != nil && clashBool(brutalOpts, "enabled") {
-		up := clashInt(brutalOpts, "up")
-		down := clashInt(brutalOpts, "down")
-		if up <= 0 || down <= 0 {
+		up, upOK := clashMbps(brutalOpts, "up")
+		down, downOK := clashMbps(brutalOpts, "down")
+		if !upOK || !downOK {
 			return nil, false
 		}
-		mux["brutal"] = map[string]any{"enabled": true, "up_mbps": up, "down_mbps": down}
+		mux["brutal"] = map[string]any{"enabled": true, "up_mbps": roundedMbps(up), "down_mbps": roundedMbps(down)}
 	}
 	return mux, true
 }
@@ -467,6 +473,26 @@ func roundedMbps(value float64) int {
 	return n
 }
 
+// integerValue accepts integer scalars without truncating fractional values.
+// Optional integer settings must not turn malformed input into a valid value.
+func integerValue(value any) (int, bool) {
+	switch value := value.(type) {
+	case int:
+		return value, true
+	case int64:
+		n := int(value)
+		return n, int64(n) == value
+	case float64:
+		n := int(value)
+		return n, !math.IsNaN(value) && !math.IsInf(value, 0) && float64(n) == value
+	case string:
+		n, err := strconv.Atoi(value)
+		return n, err == nil
+	default:
+		return 0, false
+	}
+}
+
 // durationValue converts integer seconds or a valid duration string to sing-box form.
 func durationValue(value any) (string, bool) {
 	switch value := value.(type) {
@@ -490,7 +516,8 @@ func durationValue(value any) (string, bool) {
 			}
 			return strconv.FormatInt(n, 10) + "s", true
 		}
-		if _, err := time.ParseDuration(value); err != nil {
+		// ParseDuration accepts signed durations; match the numeric branches.
+		if d, err := time.ParseDuration(value); err != nil || d < 0 {
 			return "", false
 		}
 		return value, true

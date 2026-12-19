@@ -3,7 +3,7 @@ package singbox
 // toSingboxAnyTLS converts a clash anytls proxy map to a sing-box anytls outbound.
 // AnyTLS is supported in sing-box 1.12+.
 func toSingboxAnyTLS(clash map[string]any, tag string) map[string]any {
-	if !outboundUsable(clash) || clashStr(clash, "password") == "" || !realityUsable(clash) {
+	if !tlsOutboundUsable(clash) || clashStr(clash, "password") == "" || !realityUsable(clash) {
 		return nil
 	}
 	ob := map[string]any{
@@ -20,20 +20,17 @@ func toSingboxAnyTLS(clash map[string]any, tag string) map[string]any {
 		"idle-session-check-interval": "idle_session_check_interval",
 		"idle-session-timeout":        "idle_session_timeout",
 	} {
-		if raw, exists := clash[source]; exists {
-			duration, ok := durationValue(raw)
-			if !ok {
-				return nil
+		// Invalid optional tuning leaves sing-box's default in effect.
+		if raw, exists := clash[source]; exists && raw != nil {
+			if duration, ok := durationValue(raw); ok {
+				ob[target] = duration
 			}
-			ob[target] = duration
 		}
 	}
-	if _, exists := clash["min-idle-session"]; exists {
-		value := clashInt(clash, "min-idle-session")
-		if value <= 0 {
-			return nil
+	if raw, exists := clash["min-idle-session"]; exists && raw != nil {
+		if value, ok := integerValue(raw); ok && value > 0 {
+			ob["min_idle_session"] = value
 		}
-		ob["min_idle_session"] = value
 	}
 
 	return ob

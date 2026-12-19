@@ -74,7 +74,6 @@ func TestOutboundRequiredFields(t *testing.T) {
 			}
 			for _, extra := range []map[string]any{
 				{"port": -1}, {"port": 65536}, {"port": 443.5}, {"port": "bad"},
-				{"fingerprint": "deadbeef"},
 			} {
 				bad := outboundFixture(tc.kind)
 				for key, value := range extra {
@@ -83,6 +82,16 @@ func TestOutboundRequiredFields(t *testing.T) {
 				if got := pushOutboundFixture(t, bad).EntryCount(); got != 0 {
 					t.Fatalf("invalid fields %#v: EntryCount() = %d", extra, got)
 				}
+			}
+			wantFingerprint := 1
+			switch tc.kind {
+			case "vmess", "vless", "trojan", "hysteria", "hysteria2", "tuic", "anytls":
+				wantFingerprint = 0
+			}
+			bad := outboundFixture(tc.kind)
+			bad["fingerprint"] = "deadbeef"
+			if got := pushOutboundFixture(t, bad).EntryCount(); got != wantFingerprint {
+				t.Fatalf("invalid fingerprint: EntryCount() = %d; want %d", got, wantFingerprint)
 			}
 		})
 	}
