@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/spf13/viper"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // CheckerEntry defines a named checker with its authentication secret.
@@ -194,6 +195,19 @@ func isWeakSecret(v string) bool {
 // depend on that: config files, misspelled env vars and direct runs all reach
 // here.
 func (c *Config) validate() error {
+	// 9-F08: the checks below measure the trimmed form while the runtime
+	// compares the raw config string (bearerToken trims the presented token).
+	// A secret with surrounding whitespace passes validation and then matches
+	// nothing; refuse it at startup instead of silently trimming.
+	for name, v := range map[string]string{
+		"auth.jwt_secret":     c.Auth.JWTSecret,
+		"auth.service_secret": c.Auth.ServiceSecret,
+		"auth.admin_password": c.Auth.AdminPassword,
+	} {
+		if v != strings.TrimSpace(v) {
+			return fmt.Errorf("%s must not have leading or trailing whitespace", name)
+		}
+	}
 	jwt := strings.TrimSpace(c.Auth.JWTSecret)
 	if jwt == "" {
 		return fmt.Errorf("auth.jwt_secret is required: an empty secret allows forged admin tokens")
@@ -218,5 +232,19 @@ func (c *Config) validate() error {
 	if isWeakSecret(admin) {
 		return fmt.Errorf("auth.admin_password must not be a placeholder value")
 	}
+	// 9-F09: a bcrypt-prefixed admin password that is not a valid hash makes
+	// every login fail at CompareHashAndPassword; fail at startup with a clear
+	// message instead of an admin locked out forever.
+	if isBcryptHashString(admin) {
+		if _, err := bcrypt.Cost([]byte(admin)); err != nil {
+			return fmt.Errorf("auth.admin_password is a malformed bcrypt hash: %w", err)
+		}
+	}
 	return nil
+}
+
+// isBcryptHashString reports whether s claims to be a bcrypt hash. Mirrors
+// auth.isBcryptHash (the package that consumes the hash).
+func isBcryptHashString(s string) bool {
+	return strings.HasPrefix(s, "$2a$") || strings.HasPrefix(s, "$2b$") || strings.HasPrefix(s, "$2y$")
 }

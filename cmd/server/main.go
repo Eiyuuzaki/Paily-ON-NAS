@@ -204,9 +204,10 @@ func main() {
 	// aliveCache must exist before the fetcher handler: the ingest path asks it
 	// to reload so freshly upserted nodes reach subscriptions immediately.
 	aliveCache := cache.New(ctx, database, cfg)
-	fetchHandler := fetcher.NewHandler(sourceSvc, upsertSvc, aliveCache, tasks)
+	fetchHandler := fetcher.NewHandler(sourceSvc, upsertSvc, aliveCache, tasks, database)
 	checkerHandler := checker.NewHandler(database, sourceSvc, nodeSvc, scoringSvc, aliveCache, tasks)
 	checkerHandler.StartRecovery(ctx)
+	fetchHandler.StartInbox(ctx)
 
 	// Start periodic history cleanup goroutine.
 	cleanup.Start(ctx, database, aliveCache)
@@ -314,6 +315,9 @@ func main() {
 	engine.Use(middleware.Logger(cfg.Server.Verbose))
 	engine.Use(middleware.Recovery())
 	engine.Use(corsMiddleware(cfg.Server.CORSOrigins))
+	// Every request body is bounded at the router edge (8 MiB, well above a
+	// full check round); auth login/refresh layer a tighter 4 KiB reader.
+	engine.Use(middleware.BodyLimit(8 << 20))
 
 	// Service credentials are restricted to the machine-to-machine endpoints.
 	// All other API routes require an administrator JWT.
@@ -325,7 +329,7 @@ func main() {
 	if tok, err := tokenMgr.Get(); err != nil {
 		log.Error().Err(err).Msg("subscription settings unavailable; refusing subscriptions until recovery")
 	} else if tok == "" && !cfg.Auth.SubscribeRequireToken {
-		fmt.Fprintln(os.Stderr, "warning: auth.subscribe_token is empty — /clash, /singbox and /base64 are unauthenticated and expose working node credentials; set it to require a token, and auth.subscribe_require_token=true to refuse requests while it is unset")
+		fmt.Fprintln(os.Stderr, "warning: auth.subscribe_token is empty — /clash, /singbox and /base64 are unauthenticated and expose working node credentials; set it to require a token, and set auth.subscribe_require_token to true to refuse requests while it is unset")
 	}
 
 	engine.Use(func(c *gin.Context) {

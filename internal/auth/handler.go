@@ -2,24 +2,127 @@ package auth
 
 import (
 	"crypto/subtle"
+	"errors"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
 	"github.com/gin-gonic/gin"
 	"golang.org/x/crypto/bcrypt"
 )
 
+// loginMaxBody bounds the login request body: the form is one password field,
+// so 4 KiB is generous, and anything larger is refused with 413 before parsing.
+const loginMaxBody = 4 << 10
+
+const (
+	loginThrottleAfter = 5
+	loginThrottleStep  = 30 * time.Second
+	loginThrottleMax   = 5 * time.Minute
+)
+
 // Handler handles auth-related HTTP endpoints.
 type Handler struct {
 	adminPassword string // plaintext; compared via bcrypt.CompareHashAndPassword
 	jwtSecret     string
+	throttle      *loginThrottle
 }
 
 // NewHandler creates an auth handler.
 // adminPassword is the plaintext password from config; it is never stored in DB.
 func NewHandler(adminPassword, jwtSecret string) *Handler {
-	return &Handler{adminPassword: adminPassword, jwtSecret: jwtSecret}
+	return &Handler{adminPassword: adminPassword, jwtSecret: jwtSecret, throttle: newLoginThrottle()}
+}
+
+// loginThrottle is the in-process, single-instance brake on password guessing:
+// after loginThrottleAfter consecutive failures from one client IP the login
+// endpoint answers 429 with a growing Retry-After window. It is memory-only
+// and clears on restart — acceptable for this single-node deployment, where
+// the goal is to slow an online guessing loop, not to persist state; a
+// multi-instance deployment would need a shared store. The map is bounded by
+// evicting expired entries when it grows past 4096.
+type loginThrottle struct {
+	mu   sync.Mutex
+	seen map[string]*loginThrottleEntry
+}
+
+type loginThrottleEntry struct {
+	fails int
+	until time.Time
+}
+
+func newLoginThrottle() *loginThrottle {
+	return &loginThrottle{seen: make(map[string]*loginThrottleEntry)}
+}
+
+// blocked returns how long the client is still locked out (0 = allowed).
+func (t *loginThrottle) blocked(key string, now time.Time) time.Duration {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	e := t.seen[key]
+	if e == nil {
+		return 0
+	}
+	if e.until.IsZero() {
+		return 0 // counting failures, not locked yet
+	}
+	if !now.Before(e.until) {
+		// The window is over: a fresh attempt starts from zero failures.
+		delete(t.seen, key)
+		return 0
+	}
+	return e.until.Sub(now)
+}
+
+func (t *loginThrottle) fail(key string, now time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.seen) > 4096 {
+		for k, v := range t.seen {
+			if !now.Before(v.until) {
+				delete(t.seen, k)
+			}
+		}
+	}
+	e := t.seen[key]
+	if e == nil {
+		e = &loginThrottleEntry{}
+		t.seen[key] = e
+	}
+	e.fails++
+	if e.fails >= loginThrottleAfter {
+		backoff := time.Duration(e.fails-loginThrottleAfter+1) * loginThrottleStep
+		if backoff > loginThrottleMax {
+			backoff = loginThrottleMax
+		}
+		e.until = now.Add(backoff)
+	}
+}
+
+func (t *loginThrottle) reset(key string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.seen, key)
+}
+
+// bindLimitedJSON reads a JSON body under a byte ceiling and answers 413 when
+// the ceiling is crossed; other errors take the normal 400 path. It returns
+// true when a response has already been written.
+func bindLimitedJSON(c *gin.Context, dst any, max int64) bool {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, max)
+	if err := c.ShouldBindJSON(dst); err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+			return true
+		}
+		response.BadRequest(c, "invalid request body")
+		return true
+	}
+	return false
 }
 
 // isBcryptHash reports whether s is a bcrypt hash rather than a plaintext
@@ -41,9 +144,15 @@ type loginResponse struct {
 
 // Login handles POST /api/v1/auth/login.
 func (h *Handler) Login(c *gin.Context) {
+	key := c.ClientIP()
+	if wait := h.throttle.blocked(key, time.Now()); wait > 0 {
+		c.Header("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "too many failed login attempts, try again later"})
+		return
+	}
+
 	var req loginRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, "invalid request body")
+	if bindLimitedJSON(c, &req, loginMaxBody) {
 		return
 	}
 
@@ -52,14 +161,17 @@ func (h *Handler) Login(c *gin.Context) {
 	// which defeats the point of storing a hash.
 	if isBcryptHash(h.adminPassword) {
 		if err := bcrypt.CompareHashAndPassword([]byte(h.adminPassword), []byte(req.Password)); err != nil {
+			h.throttle.fail(key, time.Now())
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid password"})
 			return
 		}
 	} else if subtle.ConstantTimeCompare([]byte(req.Password), []byte(h.adminPassword)) != 1 {
 		// Plaintext config remains a development convenience only.
+		h.throttle.fail(key, time.Now())
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid password"})
 		return
 	}
+	h.throttle.reset(key)
 
 	accessToken, err := IssueAccessToken(h.jwtSecret)
 	if err != nil {
@@ -82,8 +194,7 @@ type refreshRequest struct {
 // Refresh handles POST /api/v1/auth/refresh.
 func (h *Handler) Refresh(c *gin.Context) {
 	var req refreshRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		response.BadRequest(c, "invalid request body")
+	if bindLimitedJSON(c, &req, loginMaxBody) {
 		return
 	}
 
