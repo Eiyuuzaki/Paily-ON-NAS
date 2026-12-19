@@ -391,6 +391,11 @@ func main() {
 	// global auth middleware sees these paths and applies adminMW by default.
 	cfHandler := handler.NewCFHandler(database)
 	cfHandler.SetRebuildTrigger(aliveCache.TriggerRebuild)
+	// Recover interrupted token deletions before starting refresh work.
+	// Recovery failure must not prevent server startup (audit A-33).
+	if err := handler.CleanupTokenStaging(ctx, database); err != nil {
+		log.Warn().Err(err).Msg("cf: token staging cleanup failed")
+	}
 	// Keep each account's quota reading warm. Distribution uses it to drop an
 	// account whose Workers quota is spent, and that filter is only as good as
 	// the reading behind it; a reading refreshed on demand went stale whenever

@@ -27,6 +27,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const cfModuleConfigKey = "cf_module"
@@ -263,7 +264,7 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 	// are eligible then acted on that stale verdict, with nothing in the log to
 	// show it had been rolled back. No transaction and no version column, so the
 	// later write simply won.
-	prevEnabled, prevNodeHosts := row.Enabled, row.NodeHosts
+	enabledChanged, hostsChanged := false, false
 	updates := map[string]any{}
 	if req.Name != nil {
 		row.Name = *req.Name
@@ -310,12 +311,44 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 		updates["account_tag"] = row.AccountTag
 	}
 	if len(updates) > 0 {
-		if err := h.db.WithContext(c).Model(&model.CFAccount{}).Where("id = ?", id).Updates(updates).Error; err != nil {
-			response.InternalError(c, "failed to save account")
+		// Re-read under the write lock: the initial response snapshot may be
+		// stale after another editor changes node_hosts (audit D-21).
+		err := h.db.WithContext(c).Transaction(func(tx *gorm.DB) error {
+			lock := tx
+			if tx.Dialector.Name() == "postgres" {
+				lock = lock.Clauses(clause.Locking{Strength: "UPDATE"})
+			}
+			var current model.CFAccount
+			if err := lock.Select("id, enabled, node_hosts").
+				First(&current, "id = ?", id).Error; err != nil {
+				return err
+			}
+			enabledChanged = req.Enabled != nil && row.Enabled != current.Enabled
+			hostsChanged = req.NodeHosts != nil && row.NodeHosts != current.NodeHosts
+			// Existence is already proven by the locked First above; a
+			// same-value UPDATE reports RowsAffected differently across
+			// dialects, so it cannot double as the not-found signal.
+			if err := tx.Model(&model.CFAccount{}).Where("id = ?", id).
+				Updates(updates).Error; err != nil {
+				return err
+			}
+			if hostsChanged {
+				// A failed convergence must also undo the host edit (audit D-21).
+				_, err := cfhealth.ConvergeAssignmentsTx(tx)
+				return err
+			}
+			return nil
+		})
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				response.NotFound(c, "account not found")
+			} else {
+				response.InternalError(c, "failed to save account")
+			}
 			return
 		}
 	}
-	if row.Enabled != prevEnabled || row.NodeHosts != prevNodeHosts {
+	if enabledChanged || hostsChanged {
 		// Enabled and node_hosts decide which nodes may serve and which
 		// are Worker entries; the cache must not keep serving the old
 		// answer until the next checker round (audit 5-11).
@@ -340,18 +373,50 @@ func (h *CFHandler) DeleteAccount(c *gin.Context) {
 	}
 	tokenFileMu.Lock()
 	defer tokenFileMu.Unlock()
-	// Remove the credential FIRST: an orphan token file would keep a deleted
-	// account's Cloudflare access usable on disk. A removal failure keeps
-	// the account row so the operator can retry, instead of reporting a
-	// deletion that left the credential behind (audit 6-3).
-	if err := os.Remove(cfTokenPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Error().Err(err).Str("account", id.String()).Msg("cf: remove token file failed")
+	// Stage the credential before deleting the row: unlinking it first loses
+	// the only local copy if the transaction fails. Keep the lifecycle lock
+	// through restoration or disposal so SetToken cannot race (audit A-33).
+	staged, err := stageTokenForDelete(id)
+	if err != nil {
+		log.Error().Err(err).Str("account", id.String()).Msg("cf: stage token file failed")
 		response.InternalError(c, "failed to remove account token")
 		return
 	}
-	if err := h.db.WithContext(c).Delete(&model.CFAccount{}, "id = ?", id).Error; err != nil {
-		response.InternalError(c, "failed to delete account")
+	// Delete the account before touching nodes, matching convergence's lock
+	// order; rollback must not leave dangling owners or cached usage (audit D-02).
+	err = h.db.WithContext(c).Transaction(func(tx *gorm.DB) error {
+		res := tx.Delete(&model.CFAccount{}, "id = ?", id)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		if err := tx.Model(&model.Node{}).
+			Where("cf_account_id = ?", id).Update("cf_account_id", nil).Error; err != nil {
+			return err
+		}
+		return tx.Where("key = ?", cfquota.CacheKey(id)).Delete(&model.Config{}).Error
+	})
+	if err != nil {
+		if staged {
+			if restoreErr := restoreStagedToken(id); restoreErr != nil {
+				log.Error().Err(restoreErr).Str("account", id.String()).Msg("cf: restore staged token failed")
+			}
+		}
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.NotFound(c, "account not found")
+		} else {
+			response.InternalError(c, "failed to delete account")
+		}
 		return
+	}
+	// The deletion is committed; a disposal failure must not report rollback.
+	// Startup recovery removes the remaining staged credential (audit A-33).
+	if staged {
+		if discardErr := discardStagedToken(id); discardErr != nil {
+			log.Error().Err(discardErr).Str("account", id.String()).Msg("cf: discard staged token failed")
+		}
 	}
 	h.triggerRebuild(c.Request.Context())
 	response.OK(c, gin.H{"deleted": true})
@@ -897,32 +962,13 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 		return nil, fmt.Errorf("decode CF accounts: %w", err)
 	}
 	resp.Body.Close()
-	if len(accts.Result) == 0 {
-		return nil, errors.New("token has no account access")
+	visibleIDs := make([]string, 0, len(accts.Result))
+	for _, a := range accts.Result {
+		visibleIDs = append(visibleIDs, a.ID)
 	}
-	// Bind the reading to THIS local account's CF account (audit 6-1): a
-	// token that can see several CF accounts must not silently bill the
-	// first one. A bound tag must be visible; an unbound account binds
-	// itself only when the token sees exactly one CF account.
-	atag := ""
-	if acc.AccountTag != "" {
-		for _, a := range accts.Result {
-			if a.ID == acc.AccountTag {
-				atag = a.ID
-				break
-			}
-		}
-		if atag == "" {
-			return nil, fmt.Errorf("bound CF account %s is not visible to this token", acc.AccountTag)
-		}
-	} else if len(accts.Result) == 1 {
-		atag = accts.Result[0].ID
-		if err := h.db.WithContext(ctx).Model(&model.CFAccount{}).Where("id = ?", id).
-			Update("account_tag", atag).Error; err != nil {
-			log.Warn().Err(err).Str("account", id.String()).Msg("cf: bind account tag failed")
-		}
-	} else {
-		return nil, fmt.Errorf("token sees %d CF accounts; set account_tag to bind this account", len(accts.Result))
+	atag, err := h.resolveAccountTag(ctx, id, acc.AccountTag, visibleIDs)
+	if err != nil {
+		return nil, err
 	}
 	// 2) GraphQL: today totals + hourly. One time base for the query window
 	// and the cache stamp, so a request straddling UTC midnight cannot label

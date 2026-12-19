@@ -206,11 +206,11 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 	if err := h.handleDeadNodes(ctx, dead); err != nil {
 		return err
 	}
-	// CF account assignment and health refresh spend Worker quota and are the
-	// last enrichment steps. A persistent failure here (quota exhausted) must
-	// not wedge the queue head: the essential phases — breaker, alive decision,
-	// region, scoring, dead handling — have already run, and re-running the
-	// round would re-apply non-idempotent scoring. Log loudly and finish.
+	// CF ownership convergence returns changed rows (audit D-21); assignment
+	// and health refresh are local, final enrichment steps, not quota spends.
+	// Failure must not replay the completed breaker, alive, region, scoring
+	// and dead-handling phases: scoring is not idempotent. Warn and finish;
+	// the next round retries convergence before rebuilding distribution.
 	if _, err := cfhealth.AssignAccounts(ctx, db); err != nil {
 		log.Warn().Err(err).Msg("checker: cf account assignment failed; finishing round without it")
 	} else if _, err := cfhealth.RefreshAll(ctx, db); err != nil {
