@@ -9,6 +9,8 @@ package traffic
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -41,14 +43,35 @@ var individualProxyTypes = map[string]bool{
 	"ssr":       true,
 }
 
-// mihomoProxy is the subset of mihomo's proxy object we care about.
+// mihomoProxy is the subset of mihomo's proxy object we care about. The
+// credential fields feed the traffic key (reaudit V7): server:port:type alone
+// collides for distinct nodes sharing an endpoint with different credentials.
 type mihomoProxy struct {
-	Server   string `json:"server"`
-	Port     int    `json:"port"`
-	Type     string `json:"type"`
-	Upload   int64  `json:"upload"`
-	Download int64  `json:"download"`
+	Server     string `json:"server"`
+	Port       int    `json:"port"`
+	Type       string `json:"type"`
+	Upload     int64  `json:"upload"`
+	Download   int64  `json:"download"`
+	UUID       string `json:"uuid"`
+	Password   string `json:"password"`
+	PrivateKey string `json:"private-key"`
+	PSK        string `json:"psk"`
 }
+
+// counterBaseline is one proxy's previous-poll counters plus how many
+// consecutive polls it has been absent from.
+type counterBaseline struct {
+	counters [2]int64
+	absent   int
+}
+
+// baselineMaxAbsentPolls bounds how long a vanished proxy's baseline survives:
+// one missing sample is tolerated (its pending bytes still count when it
+// returns), but at this many consecutive absences the baseline is dropped —
+// the old code kept every baseline forever, so a proxy reappearing after a
+// mihomo restart could diff against a stale counter and fabricate a period
+// (reaudit R1).
+const baselineMaxAbsentPolls = 2
 
 // mihomoProxiesResponse is the response from GET /proxies.
 type mihomoProxiesResponse struct {
@@ -65,10 +88,9 @@ type Reporter struct {
 
 	// lastCounters holds the previous poll's upload/download per proxy key.
 	// mihomo counts bytes since its own start, so a stored period is the
-	// difference between two polls, never the counter itself. The map is
-	// rebuilt on every poll and holds only the proxies seen in the latest one,
-	// so a churning proxy set cannot grow it without bound.
-	lastCounters map[string][2]int64
+	// difference between two polls, never the counter itself. Baselines for
+	// proxies absent from a poll age out after baselineMaxAbsentPolls.
+	lastCounters map[string]counterBaseline
 }
 
 // New creates a traffic Reporter.
@@ -79,7 +101,7 @@ func New(mihomoURL, secret string, db *gorm.DB) *Reporter {
 		db:           db,
 		interval:     10 * time.Minute,
 		httpClient:   &http.Client{Timeout: 30 * time.Second},
-		lastCounters: make(map[string][2]int64),
+		lastCounters: make(map[string]counterBaseline),
 	}
 }
 
@@ -117,7 +139,7 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 		return
 	}
 
-	// Build a map of server:port:protocol → node ID for alive nodes.
+	// Build a map of server:port:protocol:fingerprint → node ID for alive nodes.
 	nodeMap, err := r.buildNodeMap(ctx)
 	if err != nil {
 		log.Warn().Err(err).Msg("traffic reporter: failed to build node map")
@@ -140,12 +162,13 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 			continue // skip proxy groups
 		}
 
-		key := fmt.Sprintf("%s:%d:%s", proxy.Server, proxy.Port, proxy.Type)
+		key := proxyKey(proxy.Server, proxy.Port, proxy.Type,
+			credentialFingerprint(proxy.UUID, proxy.Password, proxy.PrivateKey, proxy.PSK))
 		// Baseline for the next poll, recorded before any filtering so a proxy
 		// whose node row is missing, or that moved nothing, still has one.
 		last, seen := r.lastCounters[key]
 		next[key] = [2]int64{proxy.Upload, proxy.Download}
-		up, down, ok := periodBytes(seen, last, proxy)
+		up, down, ok := periodBytes(seen, last.counters, proxy)
 		if !ok {
 			continue
 		}
@@ -216,7 +239,7 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 		if err := r.db.WithContext(ctx).Where("1 = 1").Delete(&model.SourceTrafficStat{}).Error; err != nil {
 			log.Warn().Err(err).Msg("traffic reporter: failed to clear stale stats")
 		}
-		r.lastCounters = next
+		r.advanceBaselines(next)
 		return
 	}
 
@@ -246,18 +269,11 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 		return
 	}
 
-	// Advance the baselines for every sampled proxy; a proxy that vanished from
-	// this poll keeps its baseline for one generation, so its pending bytes
-	// survive a single missing sample and are counted when it returns (audit
-	// R1's companion fix).
-	newLast := make(map[string][2]int64, len(r.lastCounters)+len(next))
-	for key, old := range r.lastCounters {
-		newLast[key] = old
-	}
-	for key, candidate := range next {
-		newLast[key] = candidate
-	}
-	r.lastCounters = newLast
+	// Advance the baselines for every sampled proxy; a proxy that vanished
+	// from this poll keeps its baseline for one more generation, so its
+	// pending bytes survive a single missing sample — then the baseline
+	// expires instead of lingering as a ghost (reaudit R1).
+	r.advanceBaselines(next)
 
 	log.Info().
 		Int("sources", len(trafficBySource)).
@@ -328,8 +344,56 @@ func (r *Reporter) fetchProxies(ctx context.Context) (map[string]mihomoProxy, er
 	return result.Proxies, nil
 }
 
+// advanceBaselines folds this poll's counters into the baseline map: seen
+// proxies refresh with absent=0; unseen ones age by one poll and drop out at
+// baselineMaxAbsentPolls.
+func (r *Reporter) advanceBaselines(next map[string][2]int64) {
+	advanced := make(map[string]counterBaseline, len(r.lastCounters)+len(next))
+	for key, counters := range next {
+		advanced[key] = counterBaseline{counters: counters}
+	}
+	for key, baseline := range r.lastCounters {
+		if _, seen := next[key]; seen {
+			continue
+		}
+		baseline.absent++
+		if baseline.absent >= baselineMaxAbsentPolls {
+			continue
+		}
+		advanced[key] = baseline
+	}
+	r.lastCounters = advanced
+}
+
+// proxyKey identifies one proxy endpoint including its credential fingerprint.
+func proxyKey(server string, port int, protocol, fingerprint string) string {
+	return fmt.Sprintf("%s:%d:%s:%s", server, port, protocol, fingerprint)
+}
+
+// credentialFingerprint hashes the credential fields that distinguish nodes
+// sharing a server:port:type endpoint. The same field set is read from the
+// mihomo proxy object and from the stored node raw, so both sides agree.
+func credentialFingerprint(uuid, password, privateKey, psk string) string {
+	sum := sha256.Sum256([]byte(strings.Join([]string{uuid, password, privateKey, psk}, "\x00")))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+// rawString reads a credential field from a decoded node raw; non-string
+// values (rare) fall back to their default formatting so the fingerprint
+// still differs between distinct credentials.
+func rawString(raw map[string]any, key string) string {
+	value, ok := raw[key]
+	if !ok || value == nil {
+		return ""
+	}
+	if text, ok := value.(string); ok {
+		return text
+	}
+	return fmt.Sprint(value)
+}
+
 // buildNodeMap queries alive nodes and returns a map of
-// "server:port:protocol" → node ID.
+// "server:port:protocol:fingerprint" → node ID.
 func (r *Reporter) buildNodeMap(ctx context.Context) (map[string]uuid.UUID, error) {
 	var nodes []model.Node
 	if err := r.db.WithContext(ctx).
@@ -340,7 +404,16 @@ func (r *Reporter) buildNodeMap(ctx context.Context) (map[string]uuid.UUID, erro
 
 	nodeMap := make(map[string]uuid.UUID, len(nodes))
 	for _, n := range nodes {
-		key := fmt.Sprintf("%s:%d:%s", n.Server, n.Port, n.Protocol)
+		var raw map[string]any
+		// A raw that fails to decode fingerprints as credential-less, matching
+		// a mihomo proxy without credential fields.
+		_ = json.Unmarshal([]byte(n.Raw), &raw)
+		key := proxyKey(n.Server, n.Port, n.Protocol, credentialFingerprint(
+			rawString(raw, "uuid"),
+			rawString(raw, "password"),
+			rawString(raw, "private-key"),
+			rawString(raw, "psk"),
+		))
 		nodeMap[key] = n.ID
 	}
 	return nodeMap, nil

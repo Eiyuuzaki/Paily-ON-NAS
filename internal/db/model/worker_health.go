@@ -32,7 +32,11 @@ type WorkerHealth struct {
 	StateSince  *time.Time
 	BaselineEff int `gorm:"not null;default:0"` // last healthy median eff — monitoring only, not a trigger
 	OpenedAt    *time.Time
-	UpdatedAt   time.Time `gorm:"not null"`
+	// LastEvaluatedRunID is the last checker run whose verdict was applied to
+	// this row. EvaluateRun checks it under the row lock so a replayed run
+	// cannot advance the breaker twice (reaudit V-WH).
+	LastEvaluatedRunID string    `gorm:"size:64"`
+	UpdatedAt          time.Time `gorm:"not null"`
 }
 
 func (WorkerHealth) TableName() string { return "worker_health" }
