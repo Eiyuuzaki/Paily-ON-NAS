@@ -187,6 +187,43 @@ test('20/21 subscription usage preserves unknown sources separately',()=>{
   assert.doesNotMatch(card,/trafficConfigured|实际流量统计/)
 })
 
+test('traffic split uses largest remainder with airport winning a tied remainder',()=>{
+  const traffic=ref({sources:[
+    {priority:1,upload:334,download:0},
+    {priority:0,upload:332,download:0},
+    {priority:null,upload:334,download:0},
+  ]})
+  const {trafficSplit}=setup(block(src('pages/Dashboard.vue'),'const trafficSplit','async function copyUrl'),'trafficSplit',{traffic})
+  const v=trafficSplit.value
+  // Shares are 33.4, 33.2, 33.4; airport and unknown tie at 0.4, so airport gets the one remaining point.
+  assert.deepEqual([v.airportPct,v.freePct,v.unknownPct],[34,33,33])
+  assert.equal(v.airportPct+v.freePct+v.unknownPct,100)
+})
+
+test('negative priority is unknown rather than free',()=>{
+  const traffic=ref({sources:[{priority:-1,upload:7,download:0}]})
+  const {trafficSplit}=setup(block(src('pages/Dashboard.vue'),'const trafficSplit','async function copyUrl'),'trafficSplit',{traffic})
+  assert.equal(trafficSplit.value.free,0)
+  assert.equal(trafficSplit.value.unknown,7)
+})
+
+test('traffic share formatter preserves small shares and allocated integer percentages',()=>{
+  const traffic=ref({sources:[
+    {priority:0,upload:999,download:0},
+    {priority:null,upload:1,download:0},
+  ]})
+  const {trafficSplit}=setup(block(src('pages/Dashboard.vue'),'const trafficSplit','async function copyUrl'),'trafficSplit',{traffic})
+  const v=trafficSplit.value
+  assert.ok(v.unknownShare>0 && v.unknownShare<1)
+  assert.equal(v.freePct,100)
+  assert.equal(v.unknownPct,0)
+  const card=src('components/DashboardTraffic.vue')
+  const {formatTrafficShare}=setup(block(card,'function formatTrafficShare','\n'),'formatTrafficShare')
+  assert.equal(formatTrafficShare(v.unknownShare,0),'<1%')
+  assert.equal(formatTrafficShare(0,0),'0%')
+  assert.equal(formatTrafficShare(33.4,34),'34%')
+})
+
 test('F3 CFPanel zero quota waits for both loads',async()=>{
   const source = src('pages/CFPanel.vue')
   const deferred = () => {
