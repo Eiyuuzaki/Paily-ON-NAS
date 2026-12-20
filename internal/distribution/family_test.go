@@ -29,7 +29,7 @@ func TestReservedDNSClassification(t *testing.T) {
 	lookupIP = func(_ context.Context, _, host string) ([]net.IP, error) {
 		switch host {
 		case "mixed-reserved.example":
-			return []net.IP{net.ParseIP("8.8.8.8"), net.ParseIP("10.0.0.1")}, nil
+			return []net.IP{net.ParseIP("8.8.8.8"), net.ParseIP("100.64.0.1")}, nil
 		case "reserved-only.example":
 			return []net.IP{net.ParseIP("127.0.0.1")}, nil
 		case "dns-error.example":
@@ -58,7 +58,7 @@ func TestReservedDNSClassification(t *testing.T) {
 		lookupCalls++
 		return nil, errors.New("literal must not be looked up")
 	}
-	if !resolvesToReserved(ctx, "10.0.0.1") || lookupCalls != 0 {
+	if !resolvesToReserved(ctx, "100.64.0.1") || lookupCalls != 0 {
 		t.Fatal("reserved IP literal should be rejected without DNS lookup")
 	}
 

@@ -122,7 +122,7 @@ func TestDistributePublishesVariantOnlySelection(t *testing.T) {
 		"port":       float64(443.5),
 		"uuid":       "00000000-0000-0000-0000-000000000001",
 		"tls":        true,
-		"servername": "relay.example.workers.dev",
+		"servername": "dcf1.example.workers.dev",
 	})
 	if err != nil {
 		t.Fatal(err)

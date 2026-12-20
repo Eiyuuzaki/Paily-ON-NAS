@@ -25,8 +25,8 @@ func TestResolveProbeAddrs(t *testing.T) {
 		{"lookup failure", nil, errors.New("lookup failed"), "resolution failed"},
 		{"empty", nil, nil, "no addresses"},
 		{"loopback", []string{"127.0.0.1"}, nil, "reserved address"},
-		{"private", []string{"10.0.0.1"}, nil, "reserved address"},
-		{"mixed", []string{"8.8.8.8", "10.0.0.1"}, nil, "reserved address"},
+		{"private", []string{"100.64.0.1"}, nil, "reserved address"},
+		{"mixed", []string{"8.8.8.8", "100.64.0.1"}, nil, "reserved address"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
