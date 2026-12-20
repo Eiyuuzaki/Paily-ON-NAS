@@ -48,7 +48,7 @@ var (
 
 // Handler implements the GET /{format} distribution endpoint.
 type Handler struct {
-	cache *cache.AliveCache
+	cache distributionCache
 	db    *gorm.DB
 	cfg   *config.Config
 
@@ -69,6 +69,14 @@ const configCacheTTL = 30 * time.Second
 // configFailBackoff is how long a failed refresh waits before retrying — a
 // DB outage would otherwise be retried on every request.
 const configFailBackoff = 5 * time.Second
+
+// distributionCache is the cache surface Distribute needs: entry reads for
+// selection and served-set publication after generation.
+type distributionCache interface {
+	ForTag(tag string) []*cache.NodeCacheEntry
+	RecordDistributionSelection(ids map[uuid.UUID]struct{})
+	RecordGeneration(format string, entries int)
+}
 
 // NewHandler creates a distribution Handler.
 func NewHandler(c *cache.AliveCache, db *gorm.DB, cfg *config.Config) *Handler {
@@ -565,6 +573,11 @@ func (h *Handler) Distribute(
 			if deferredEncoding {
 				emittedCandidates[variantName] = sn.Entry.ID
 			}
+		}
+		if !deferredEncoding {
+			// Variant-only acceptance still counts the node as served;
+			// accounting follows actual emission.
+			recordRenderedEntry(renderedIDs, sn.Entry, counter == nil || counter.EntryCount() > before)
 		}
 	}
 	if rendered == 0 && len(selected) > 0 {
