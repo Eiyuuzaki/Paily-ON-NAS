@@ -224,6 +224,69 @@ test('traffic share formatter preserves small shares and allocated integer perce
   assert.equal(formatTrafficShare(33.4,34),'34%')
 })
 
+test('traffic split integer allocation handles a two point deficit and zero total',()=>{
+  const traffic=ref({sources:[
+    {priority:1,upload:339,download:0},
+    {priority:0,upload:339,download:0},
+    {priority:null,upload:322,download:0},
+  ]})
+  const {trafficSplit}=setup(block(src('pages/Dashboard.vue'),'const trafficSplit','async function copyUrl'),'trafficSplit',{traffic})
+  const v=trafficSplit.value
+
+  // shares are 33.9%, 33.9%, and 32.2%; floors sum to 98, so the two 0.9 remainders give one point each to airport and free.
+  assert.deepEqual([v.airportPct,v.freePct,v.unknownPct],[34,34,32])
+
+  traffic.value.sources=[]
+  const empty=trafficSplit.value
+  assert.deepEqual([empty.airportPct,empty.freePct,empty.unknownPct],[0,0,0])
+  assert.equal(empty.hasData,false)
+  assert.deepEqual([empty.airportShare,empty.freeShare,empty.unknownShare],[0,0,0])
+})
+
+test('F4 Config save reports machine keys and drops the affected local edit',async()=>{
+  const s=src('pages/Config.vue')
+  const code = block(s,'const HIDE_KEYS','const FALLBACK_OPTS') +
+    block(s,'const DEFAULTS','function replaceConfig') +
+    block(s,'function replaceConfig','async function loadConfig') +
+    block(s,'const editableKeys','\n\n') + '\n' + block(s,'async function saveConfig','const configDocs')
+  const localConfig=reactive({a:'1',b:'2'})
+  const notifications=[]
+  const {saveConfig}=setup(code,'saveConfig',{
+    serverKeys:ref(['a','b','cf_exhausted_day','subscribe_token','extaccess_public_host']),
+    loading:ref(false),saving:ref(false),validate:()=>true,configEtag:ref('v'),localConfig,
+    notify:(message,color)=>{notifications.push({message,color})},
+    updateConfig:async()=>{
+      localConfig.b='editing'
+      return {headers:{'x-paily-machine-keys':'b'},data:{a:'0',b:'2'}}
+    }})
+  await saveConfig()
+  assert.equal(notifications.length,1)
+  assert.match(notifications[0].message,/本地修改未保留/)
+  assert.match(notifications[0].message,/b/)
+  assert.equal(notifications[0].color,'warning')
+  assert.equal(localConfig.b,'2')
+  assert.equal(localConfig.a,'0')
+})
+
+test('getTrafficStats accepts only the subscription usage delta metric',async()=>{
+  const code=block(src('api/traffic.ts'),'async function getTrafficStats','\n}') + '\n}'
+  const response={data:{metric:'subscription_usage_delta'}}
+  const {getTrafficStats}=setup(code,'getTrafficStats',{
+    request:{get:async()=>response},
+  })
+
+  assert.equal(await getTrafficStats(),response)
+
+  const legacyResponse={data:{metric:'legacy_total'}}
+  const {getTrafficStats:getLegacyTrafficStats}=setup(code,'getTrafficStats',{
+    request:{get:async()=>legacyResponse},
+  })
+  await assert.rejects(
+    ()=>getLegacyTrafficStats(),
+    /口径不匹配/,
+  )
+})
+
 test('F3 CFPanel zero quota waits for both loads',async()=>{
   const source = src('pages/CFPanel.vue')
   const deferred = () => {
