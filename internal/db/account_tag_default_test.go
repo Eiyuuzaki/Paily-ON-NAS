@@ -25,8 +25,8 @@ func openAccountTagTestDB(t *testing.T) *gorm.DB {
 	return db
 }
 
-// ensureAccountTagDefault: legacy NULL rows become '' so the auto-bind CAS
-// (`account_tag = ''`) matches them again; an explicit binding is preserved;
+// ensureAccountTagDefault: legacy NULL rows become ” so the auto-bind CAS
+// (`account_tag = ”`) matches them again; an explicit binding is preserved;
 // a second run is a no-op.
 func TestEnsureAccountTagDefaultBackfillsLegacyNulls(t *testing.T) {
 	db := openAccountTagTestDB(t)
@@ -66,7 +66,7 @@ func TestEnsureAccountTagDefaultBackfillsLegacyNulls(t *testing.T) {
 	}
 }
 
-// A fresh schema created from the model must carry NOT NULL DEFAULT '' so an
+// A fresh schema created from the model must carry NOT NULL DEFAULT ” so an
 // INSERT that omits account_tag cannot reintroduce the NULL trap.
 func TestAccountTagDefaultFromModel(t *testing.T) {
 	db := openAccountTagTestDB(t)

@@ -127,8 +127,8 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 }
 
 // ensureAccountTagDefault repairs cf_accounts.account_tag rows left NULL by the
-// original nullable column and gives the column DEFAULT ''. The automatic
-// binding in resolveAccountTag compares account_tag = '' and never matched
+// original nullable column and gives the column DEFAULT ”. The automatic
+// binding in resolveAccountTag compares account_tag = ” and never matched
 // NULL, so a legacy account (observed: D, 2026-12-20) failed every usage
 // refresh with "account binding is still empty after automatic bind".
 // Idempotent. Runs before AutoMigrate: on a fresh database the table/column
