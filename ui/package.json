@@ -4,6 +4,9 @@
   "version": "0.0.0",
   "license": "AGPL-3.0-only",
   "type": "module",
+  "engines": {
+    "node": ">=22.5"
+  },
   "scripts": {
     "dev": "vite",
     "test": "node --test tests/audit.mjs",

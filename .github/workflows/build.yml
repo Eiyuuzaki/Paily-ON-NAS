@@ -53,6 +53,17 @@ jobs:
         run: go test ./...
         continue-on-error: false
 
+      # UI 回归套件此前未纳入 CI：CI 绿不代表 UI 测试绿。
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: UI tests
+        working-directory: ui
+        run: |
+          npm ci
+          npm test
+
   # ── 2. 交叉编译 paily-core 多架构二进制 ─────────────────────────────────────
   build:
     needs: verify
