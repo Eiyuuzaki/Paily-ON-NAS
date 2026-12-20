@@ -42,6 +42,10 @@ func newWork(id uuid.UUID, at time.Time, results []api.CheckResult) (model.Check
 		CheckedAt: make(map[uuid.UUID]time.Time),
 	}
 	for _, r := range results {
+		// All evidence derived from this result (deep, egress GeoIP, inbound
+		// GeoIP, and entry_colo) inherits the node's measurement timestamp.
+		// applyRegionUpdates uses the submission time only when it is absent.
+		e.CheckedAt[r.NodeId] = checkTimestamp(r.CheckedAt, at)
 		if d := r.Deep; d != nil && d.Region != nil {
 			if region := normalizeRegionValue(*d.Region); region == "" {
 				continue
@@ -49,12 +53,6 @@ func newWork(id uuid.UUID, at time.Time, results []api.CheckResult) (model.Check
 				e.Regions[r.NodeId] = region
 			}
 			e.Sources[r.NodeId] = normalizeRegionSource(d.RegionSource)
-			// Carry the measurement time: without it a late submission of an
-			// older round can overwrite a newer region (audit 2-2). The wire
-			// format carries one checked_at per result, deep included. Clamp
-			// client times like observation rows so future or stale values
-			// cannot pin region freshness (audit B2-M1).
-			e.CheckedAt[r.NodeId] = checkTimestamp(r.CheckedAt, at)
 		}
 	}
 	payload, err := json.Marshal(e)
