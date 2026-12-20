@@ -64,6 +64,13 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 	sqlDB.SetMaxIdleConns(maxIdleConns)
 	sqlDB.SetConnMaxLifetime(connMaxLifetime)
 
+	// account_tag was added nullable by the PR3 AutoMigrate, so pre-existing
+	// rows held NULL while the automatic binding's CAS only matched ''. Repair
+	// and give the column its default BEFORE AutoMigrate applies the model's
+	// NOT NULL (which would fail on legacy NULL rows otherwise).
+	if err := ensureAccountTagDefault(db); err != nil {
+		return nil, fmt.Errorf("ensure cf account_tag default: %w", err)
+	}
 	if err := autoMigrate(db); err != nil {
 		return nil, fmt.Errorf("auto migrate: %w", err)
 	}
@@ -117,6 +124,26 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 		Msg("database initialised")
 	ok = true
 	return db, nil
+}
+
+// ensureAccountTagDefault repairs cf_accounts.account_tag rows left NULL by the
+// original nullable column and gives the column DEFAULT ''. The automatic
+// binding in resolveAccountTag compares account_tag = '' and never matched
+// NULL, so a legacy account (observed: D, 2026-12-20) failed every usage
+// refresh with "account binding is still empty after automatic bind".
+// Idempotent. Runs before AutoMigrate: on a fresh database the table/column
+// does not exist yet and is created from the model tag instead.
+func ensureAccountTagDefault(db *gorm.DB) error {
+	if !db.Migrator().HasTable("cf_accounts") || !db.Migrator().HasColumn(&model.CFAccount{}, "account_tag") {
+		return nil
+	}
+	if err := db.Exec(`UPDATE cf_accounts SET account_tag = '' WHERE account_tag IS NULL`).Error; err != nil {
+		return err
+	}
+	if db.Dialector.Name() != "postgres" {
+		return nil // SQLite does not support ALTER COLUMN SET DEFAULT; tests use fresh schemas.
+	}
+	return db.Exec(`ALTER TABLE cf_accounts ALTER COLUMN account_tag SET DEFAULT ''`).Error
 }
 
 // ensureNodeSourceCreatedAt gives legacy associations a fresh window (9-S10).

@@ -16,7 +16,7 @@ func TestResolveAccountTagA32(t *testing.T) {
 			SQL: `UPDATE "cf_accounts"`, Write: true, NoMatch: noMatch,
 			Check: func(query string) {
 				if !strings.Contains(query, "WHERE id = ") ||
-					!strings.Contains(query, "AND account_tag = ''") {
+					!strings.Contains(query, "AND COALESCE(account_tag, '') = ''") {
 					t.Fatalf("automatic binding lacks its CAS predicate: %s", query)
 				}
 			},

@@ -27,7 +27,11 @@ type CFAccount struct {
 	// Analytics token may see several CF accounts; without a binding the
 	// usage query silently billed the first one to this account (audit 6-1).
 	// Empty means unbound: the first single-account resolution binds it.
-	AccountTag string `gorm:"" json:"account_tag"`
+	// NOT NULL DEFAULT '' — the column was first added nullable, so legacy
+	// rows held NULL and the automatic binding's `account_tag = ''` CAS
+	// matched none of them (observed 2026-12-20). db.Init backfills before
+	// AutoMigrate applies this constraint.
+	AccountTag string `gorm:"not null;default:''" json:"account_tag"`
 	RepoURL    string `gorm:"" json:"repo_url"` // GitHub repo (activation)
 	// No DB default: GORM treats a zero bool on a default-tagged field as
 	// "use the default", which silently turned an explicit Enabled:false

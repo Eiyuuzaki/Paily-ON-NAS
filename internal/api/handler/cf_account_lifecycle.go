@@ -35,8 +35,10 @@ func (h *CFHandler) resolveAccountTag(ctx context.Context, id uuid.UUID, current
 		return "", fmt.Errorf("token sees %d CF accounts; set account_tag to bind this account", len(visibleIDs))
 	}
 	tag := visibleIDs[0]
+	// NULL-safe emptiness test: the column was once nullable, and `= ''`
+	// alone silently matched nothing on NULL rows.
 	res := h.db.WithContext(ctx).Model(&model.CFAccount{}).
-		Where("id = ? AND account_tag = ''", id).
+		Where("id = ? AND COALESCE(account_tag, '') = ''", id).
 		Update("account_tag", tag)
 	if res.Error != nil {
 		// Preserve the existing best-effort write policy, not CAS-loss handling.
