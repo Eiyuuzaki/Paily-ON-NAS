@@ -96,8 +96,8 @@ func TestNewNodeEnvRegionAndAIGate(t *testing.T) {
 		{region: "SY", want: "SY"},
 		{region: " jp ", want: "JP", access: true},
 		{region: "hkg", want: "HK", access: false}, // F1-21: alpha-3 maps to alpha-2, HK is AI-gated
-		{region: "", access: false}, // fail-closed: unknown region cannot support an access claim
-		{region: "1A", access: false}, // fail-closed: unknown region cannot support an access claim
+		{region: "", access: false},                // fail-closed: unknown region cannot support an access claim
+		{region: "1A", access: false},              // fail-closed: unknown region cannot support an access claim
 		{region: "UN", want: "UN", access: false},
 	}
 	for _, tt := range tests {
