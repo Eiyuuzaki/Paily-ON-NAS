@@ -117,3 +117,127 @@ func TestBackfillNodeIdentityHashes(t *testing.T) {
 		t.Fatal("broken raw fixture unexpectedly decoded")
 	}
 }
+
+func TestBackfillPrefersUnarchivedWinner(t *testing.T) {
+	db := openNodeHashBackfillTestDB(t)
+
+	const raw = `{"type":"ss","server":"Case.example","port":443,"cipher":"aes-128-gcm","password":"backfill-test"}`
+	hash := pailyfetchnode.Hash(map[string]any{
+		"type":     "ss",
+		"server":   "Case.example",
+		"port":     float64(443),
+		"cipher":   "aes-128-gcm",
+		"password": "backfill-test",
+	})
+	if hash == "" {
+		t.Fatal("expected a non-empty identity hash")
+	}
+
+	older := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	newer := older.Add(2 * time.Hour)
+	archivedAt := older.Add(time.Hour)
+
+	const activeID = "active-node"
+	const archivedID = "archived-node"
+	insertBackfillNode(t, db, activeID, "legacy-active", raw, older, nil)
+	insertBackfillNode(t, db, archivedID, hash, raw, newer, archivedAt)
+
+	if err := backfillNodeIdentityHashes(db); err != nil {
+		t.Fatalf("backfill failed: %v", err)
+	}
+
+	var active struct {
+		Hash     string
+		Archived *time.Time `gorm:"column:archived_at"`
+	}
+	if err := db.Raw(
+		"SELECT hash, archived_at FROM nodes WHERE id = ?", activeID,
+	).Scan(&active).Error; err != nil {
+		t.Fatalf("read active node: %v", err)
+	}
+	if active.Hash != hash {
+		t.Fatalf("active node hash = %q, want %q", active.Hash, hash)
+	}
+	if active.Archived != nil {
+		t.Fatalf("active node was archived at %v", active.Archived)
+	}
+
+	var archived struct {
+		Hash     string
+		Archived *time.Time `gorm:"column:archived_at"`
+	}
+	if err := db.Raw(
+		"SELECT hash, archived_at FROM nodes WHERE id = ?", archivedID,
+	).Scan(&archived).Error; err != nil {
+		t.Fatalf("read archived node: %v", err)
+	}
+	wantTombstone := hash + "#m" + archivedID[:8]
+	if archived.Hash != wantTombstone {
+		t.Fatalf("archived node hash = %q, want %q", archived.Hash, wantTombstone)
+	}
+	if archived.Archived == nil {
+		t.Fatal("archived node lost its archive timestamp")
+	}
+	if !archived.Archived.Equal(archivedAt) {
+		t.Fatalf("archive timestamp = %v, want %v", *archived.Archived, archivedAt)
+	}
+}
+
+func TestBackfillShortIDTombstone(t *testing.T) {
+	db := openNodeHashBackfillTestDB(t)
+
+	const raw = `{"type":"ss","server":"Case.example","port":443,"cipher":"aes-128-gcm","password":"backfill-test"}`
+	hash := pailyfetchnode.Hash(map[string]any{
+		"type":     "ss",
+		"server":   "Case.example",
+		"port":     float64(443),
+		"cipher":   "aes-128-gcm",
+		"password": "backfill-test",
+	})
+	if hash == "" {
+		t.Fatal("expected a non-empty identity hash")
+	}
+
+	older := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	const loserID = "abc"
+	const winnerID = "winner-node"
+	insertBackfillNode(t, db, loserID, "legacy-short", raw, older, nil)
+	insertBackfillNode(t, db, winnerID, hash, raw, older.Add(time.Hour), nil)
+
+	if err := backfillNodeIdentityHashes(db); err != nil {
+		t.Fatalf("backfill failed: %v", err)
+	}
+
+	var loser struct {
+		Hash     string
+		Archived *time.Time `gorm:"column:archived_at"`
+	}
+	if err := db.Raw(
+		"SELECT hash, archived_at FROM nodes WHERE id = ?", loserID,
+	).Scan(&loser).Error; err != nil {
+		t.Fatalf("read short-ID node: %v", err)
+	}
+	wantTombstone := hash + "#m" + loserID
+	if loser.Hash != wantTombstone {
+		t.Fatalf("short-ID tombstone = %q, want %q", loser.Hash, wantTombstone)
+	}
+	if loser.Archived == nil {
+		t.Fatal("short-ID loser was not archived")
+	}
+
+	var winner struct {
+		Hash     string
+		Archived *time.Time `gorm:"column:archived_at"`
+	}
+	if err := db.Raw(
+		"SELECT hash, archived_at FROM nodes WHERE id = ?", winnerID,
+	).Scan(&winner).Error; err != nil {
+		t.Fatalf("read winner: %v", err)
+	}
+	if winner.Hash != hash {
+		t.Fatalf("winner hash = %q, want %q", winner.Hash, hash)
+	}
+	if winner.Archived != nil {
+		t.Fatalf("winner was archived at %v", winner.Archived)
+	}
+}
