@@ -35,7 +35,7 @@ type pathQualityObservation struct {
 	RegionSource       string    `gorm:"column:region_source"`
 	EgressIP           string    `gorm:"column:egress_ip"`
 	EgressProvider     string    `gorm:"column:egress_provider"`
-	EgressASN          int       `gorm:"column:egress_asn"`
+	EgressASN          int64     `gorm:"column:egress_asn"`
 	EgressASNOrg       string    `gorm:"column:egress_asn_org"`
 	EgressObservedRuns int       `gorm:"column:egress_observed_runs"`
 	FailReasonsJSON    string    `gorm:"column:fail_reasons_json"`
@@ -60,7 +60,7 @@ type pathQualityItem struct {
 	RegionSources          []string                       `json:"region_sources"`
 	EgressIPs              []string                       `json:"egress_ips"`
 	EgressProviders        []string                       `json:"egress_providers"`
-	EgressASNs             []int                          `json:"egress_asns"`
+	EgressASNs             []int64                        `json:"egress_asns"`
 	EgressASNOrgs          []string                       `json:"egress_asn_orgs"`
 	EgressObservedRuns     int                            `json:"egress_observed_runs"`
 	EgressObservationNodes int                            `json:"egress_observation_nodes"`
@@ -88,8 +88,12 @@ type pathQualityItem struct {
 // allowed through (check_unverified_min_score_pct), so the page can say why a
 // particular node is or is not being forced into the next round.
 type coverageResponse struct {
-	Alive           int64 `json:"alive"`
+	Alive int64 `json:"alive"`
+	// Verified is retained for compatibility and means has-verdict coverage,
+	// not success. New consumers should use has_verdict/passed.
 	Verified        int64 `json:"verified"`
+	Passed          int64 `json:"passed"`
+	HasVerdict      int64 `json:"has_verdict"`
 	Failed          int64 `json:"failed"`
 	Unverified      int64 `json:"unverified"`
 	UnverifiedHigh  int64 `json:"unverified_high"`
@@ -108,50 +112,31 @@ type coverageRound struct {
 }
 
 // Coverage handles GET /api/v1/observability/path-coverage.
+//
+// One pass over the alive pool, joining each node to its newest deep check.
+// Distributable mirrors the selector's region, score and path-verdict gates:
+// nodes in the preferred regions are not subject to a score floor, everything
+// else must clear dist_other_min_score, and a node whose latest verdict is
+// path_ok=false is excluded while dist_require_path_ok is on — the same rule
+// distribution applies (A-03). Two rules remain unmodelled rather than
+// guessed: self-built sources may use a lower floor
+// (dist_selfbuilt_min_score), and the checker has its own unverified-
+// admission rule, exposed in the neighbouring columns.
 func (h *PathQualityHandler) Coverage(c *gin.Context) {
 	var resp coverageResponse
 
-	// One pass over the alive pool, joining each node to its newest deep check.
-	//
-	// "Distributable" mirrors the selector's score rule: nodes in the preferred
-	// regions are not subject to a score floor, everything else must clear
-	// dist_other_min_score. Two things this page does not model are stated
-	// instead of guessed: self-built sources may use a lower floor
-	// (dist_selfbuilt_min_score), and a node without a path verdict may be
-	// admitted by the checker's own rule — both are visible in the neighbouring
-	// columns.
 	common := distribution.CommonRegions()
-	placeholders := make([]string, len(common))
-	for i := range common {
-		placeholders[i] = "?"
-	}
-	q := fmt.Sprintf(`
-WITH latest AS (
-    SELECT DISTINCT ON (node_id) node_id, paily_safe_jsonb(metadata)->'path_ok' AS verdict, checked_at
-    FROM node_deep_checks WHERE source = 'direct'
-    ORDER BY node_id, checked_at DESC, id DESC
-)
-SELECT
-    count(*) AS alive,
-    count(*) FILTER (WHERE jsonb_typeof(l.verdict) = 'boolean') AS verified,
-    count(*) FILTER (WHERE l.verdict = 'false'::jsonb) AS failed,
-    count(*) FILTER (WHERE jsonb_typeof(l.verdict) IS DISTINCT FROM 'boolean') AS unverified,
-    count(*) FILTER (WHERE jsonb_typeof(l.verdict) IS DISTINCT FROM 'boolean'
-        AND ? AND n.score * 100 >= ?) AS unverified_high,
-    count(*) FILTER (WHERE l.checked_at > now() - interval '24 hours') AS checked_last_24h,
-    count(*) FILTER (WHERE coalesce(n.region, '') <> ''
-        AND (upper(n.region) IN (%s) OR n.score * 100 >= ?)) AS distributable
-FROM nodes n
-LEFT JOIN latest l ON l.node_id = n.id
-WHERE n.alive AND n.archived_at IS NULL`, strings.Join(placeholders, ","))
+	q := pathCoverageQuery(common)
 
-	values, err := settings.Load(c.Request.Context(), h.db, "check_unverified_min_score_pct", "dist_other_min_score")
+	values, err := settings.Load(c.Request.Context(), h.db,
+		"check_unverified_min_score_pct", "dist_other_min_score", "dist_require_path_ok")
 	if err != nil {
 		log.Error().Err(err).Msg("path coverage: settings query failed")
 		response.InternalError(c, "failed to read coverage settings")
 		return
 	}
 	minScore := values.Int("check_unverified_min_score_pct", 70)
+	requirePathOK := values.Int("dist_require_path_ok", 1) != 0
 	// The same knob the distributor applies to non-preferred regions (0.70 by
 	// default). This page used to hardcode 35%, so moving the floor left the
 	// number describing a rule nothing enforced.
@@ -166,25 +151,23 @@ WHERE n.alive AND n.archived_at IS NULL`, strings.Join(placeholders, ","))
 	// key" before the query even runs.
 	var row struct {
 		Alive          int64 `gorm:"column:alive"`
-		Verified       int64 `gorm:"column:verified"`
+		Passed         int64 `gorm:"column:passed"`
+		HasVerdict     int64 `gorm:"column:has_verdict"`
 		Failed         int64 `gorm:"column:failed"`
 		Unverified     int64 `gorm:"column:unverified"`
 		UnverifiedHigh int64 `gorm:"column:unverified_high"`
 		CheckedLast24h int64 `gorm:"column:checked_last_24h"`
 		Distributable  int64 `gorm:"column:distributable"`
 	}
-	args := make([]any, 0, 3+len(common))
-	args = append(args, minScore > 0, minScore)
-	for _, r := range common {
-		args = append(args, r)
-	}
-	args = append(args, otherFloorPct)
+	args := pathCoverageArgs(common, minScore, otherFloorPct, requirePathOK)
 	if err := h.db.WithContext(c.Request.Context()).Raw(q, args...).Scan(&row).Error; err != nil {
 		response.InternalError(c, "failed to compute path coverage")
 		return
 	}
 	resp.Alive = row.Alive
-	resp.Verified = row.Verified
+	resp.Verified = row.HasVerdict
+	resp.Passed = row.Passed
+	resp.HasVerdict = row.HasVerdict
 	resp.Failed = row.Failed
 	resp.Unverified = row.Unverified
 	resp.UnverifiedHigh = row.UnverifiedHigh
@@ -202,6 +185,46 @@ FROM checker_runs WHERE completed_at IS NOT NULL ORDER BY completed_at DESC LIMI
 	}
 
 	c.JSON(http.StatusOK, resp)
+}
+
+// pathCoverageQuery keeps verdict absence distinct from measured failure:
+// has_verdict counts every boolean verdict, passed only path_ok=true, and
+// distributable drops path_ok=false while the path gate is on.
+func pathCoverageQuery(common []string) string {
+	placeholders := make([]string, len(common))
+	for i := range common {
+		placeholders[i] = "?"
+	}
+	return fmt.Sprintf(`
+WITH latest AS (
+    SELECT DISTINCT ON (node_id) node_id, paily_safe_jsonb(metadata)->'path_ok' AS verdict, checked_at
+    FROM node_deep_checks WHERE source = 'direct'
+    ORDER BY node_id, checked_at DESC, id DESC
+)
+SELECT
+    count(*) AS alive,
+    count(*) FILTER (WHERE l.verdict = 'true'::jsonb) AS passed,
+    count(*) FILTER (WHERE jsonb_typeof(l.verdict) = 'boolean') AS has_verdict,
+    count(*) FILTER (WHERE l.verdict = 'false'::jsonb) AS failed,
+    count(*) FILTER (WHERE jsonb_typeof(l.verdict) IS DISTINCT FROM 'boolean') AS unverified,
+    count(*) FILTER (WHERE jsonb_typeof(l.verdict) IS DISTINCT FROM 'boolean'
+        AND ? AND n.score * 100 >= ?) AS unverified_high,
+    count(*) FILTER (WHERE l.checked_at > now() - interval '24 hours') AS checked_last_24h,
+    count(*) FILTER (WHERE coalesce(n.region, '') <> ''
+        AND (upper(n.region) IN (%s) OR n.score * 100 >= ?)
+        AND (NOT ? OR l.verdict IS DISTINCT FROM 'false'::jsonb)) AS distributable
+FROM nodes n
+LEFT JOIN latest l ON l.node_id = n.id
+WHERE n.alive AND n.archived_at IS NULL`, strings.Join(placeholders, ","))
+}
+
+func pathCoverageArgs(common []string, minScore int, otherFloorPct float64, requirePathOK bool) []any {
+	args := make([]any, 0, 4+len(common))
+	args = append(args, minScore > 0, minScore)
+	for _, r := range common {
+		args = append(args, r)
+	}
+	return append(args, otherFloorPct, requirePathOK)
 }
 
 // PathQuality returns latest-per-node path observations from the selected window.
@@ -251,7 +274,7 @@ SELECT latest.path_key, COALESCE(run_counts.observed_runs, 0) AS observed_runs, 
        COALESCE(NULLIF(latest.metadata->>'region_source', ''), 'unknown') AS region_source,
        COALESCE(latest.metadata->>'egress_ip', '') AS egress_ip,
        COALESCE(latest.metadata->>'egress_probe_provider', '') AS egress_provider,
-       CASE WHEN latest.metadata->>'egress_asn' ~ '^[0-9]+$' THEN (latest.metadata->>'egress_asn')::integer ELSE 0 END AS egress_asn,
+       CASE WHEN latest.metadata->>'egress_asn' ~ '^[0-9]{1,10}$' THEN (latest.metadata->>'egress_asn')::bigint ELSE 0 END AS egress_asn,
        COALESCE(latest.metadata->>'egress_asn_org', '') AS egress_asn_org, n.alive
 FROM latest JOIN nodes n ON n.id = latest.node_id
 LEFT JOIN run_counts ON run_counts.path_key = latest.path_key
@@ -327,7 +350,7 @@ func aggregatePathQuality(observations []pathQualityObservation) []pathQualityIt
 			item.EgressIPs = appendUnique(item.EgressIPs, observation.EgressIP)
 			item.EgressProviders = appendUnique(item.EgressProviders, observation.EgressProvider)
 			if observation.EgressASN > 0 {
-				item.EgressASNs = appendUniqueInt(item.EgressASNs, observation.EgressASN)
+				item.EgressASNs = appendUniqueInt64(item.EgressASNs, observation.EgressASN)
 			}
 			item.EgressASNOrgs = appendUnique(item.EgressASNOrgs, observation.EgressASNOrg)
 		}
@@ -470,7 +493,7 @@ func classifyShadow(item *pathQualityItem) (string, []string) {
 	return "observation_only", reasons
 }
 
-func appendUniqueInt(values []int, value int) []int {
+func appendUniqueInt64(values []int64, value int64) []int64 {
 	if value == 0 {
 		return values
 	}

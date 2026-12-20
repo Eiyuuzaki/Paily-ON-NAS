@@ -98,10 +98,13 @@ func int64Value(v *int64) int64 {
 
 // PostResults handles POST /api/v1/fetch/results.
 //
-// Results are persisted in the inbox before returning 200; ingestion is
+// Results are persisted in the inbox before responding; ingestion is
 // asynchronous. "processed" counts newly accepted inbox rows, not completed
-// ingestions, and excludes duplicate pending payloads. A full inbox returns
-// 503 so the caller retries instead of the batch being silently dropped.
+// ingestions, and excludes duplicate pending or recently processed
+// payloads. When capacity is exhausted, admitted rows are committed and
+// 503 reports "processed" and "deferred" counts. Retry the whole batch;
+// admitted rows that are still pending or were recently processed are
+// discarded as duplicates.
 // maxFetchResults bounds one submission: the body limit alone admits
 // far more rows than a fetch round can legitimately produce, and each
 // becomes an inbox row (verify 9-S05).
@@ -134,9 +137,11 @@ func (h *Handler) PostResults(c *gin.Context) {
 			return
 		}
 		dedupeKey := inboxDedupeKey(payload)
+		sourceID := uuid.UUID(r.SourceId)
 		rows = append(rows, model.FetchInbox{
 			ID:            uuid.New(),
 			CreatedAt:     now,
+			SourceID:      &sourceID,
 			Payload:       payload,
 			DedupeKey:     &dedupeKey,
 			NextAttemptAt: now,
@@ -144,6 +149,7 @@ func (h *Handler) PostResults(c *gin.Context) {
 	}
 
 	inserted := 0
+	deferred := 0
 	if len(rows) > 0 {
 		inboxAdmissionMu.Lock()
 		defer inboxAdmissionMu.Unlock()
@@ -155,35 +161,65 @@ func (h *Handler) PostResults(c *gin.Context) {
 					return err
 				}
 			}
-			var pendingCount int64
+			var pending struct {
+				Count        int64
+				LastPosition int64
+			}
 			if err := tx.Model(&model.FetchInbox{}).
-				Where("processed_at IS NULL").Count(&pendingCount).Error; err != nil {
+				Where("processed_at IS NULL").
+				Select("count(*) AS count, coalesce(max(queue_position), 0) AS last_position").
+				Take(&pending).Error; err != nil {
 				return err
 			}
+			pendingCount := pending.Count
+			nextPosition := pending.LastPosition + 1
 			for i := range rows {
 				row := &rows[i]
 
-				// Dedupe only against pending rows. Processed rows have their
-				// key cleared, allowing a later independent fetch with the
-				// same payload to be accepted. The unique index resolves races
-				// between concurrent requests; DoNothing treats that conflict
-				// as the duplicate pending request.
-				var pending model.FetchInbox
-				err := tx.Select("id").
-					Where("dedupe_key = ? AND processed_at IS NULL", *row.DedupeKey).
-					Take(&pending).Error
+				// F1-10: dedupe against keys in every state. Pending rows
+				// are duplicates, and successful rows keep their key as a
+				// time-bounded tombstone so a whole-batch retry after a
+				// 503 or a lost response cannot ingest the same payload
+				// twice. FetchResult carries no timestamp, so once the
+				// tombstone outlives the retry window it is retired here
+				// and a later legitimate fetch with the same payload is
+				// admitted again. The unique index resolves races between
+				// concurrent requests; DoNothing treats that conflict as
+				// the duplicate pending request.
+				var existing model.FetchInbox
+				err := tx.Select("id", "processed_at").
+					Where("dedupe_key = ?", *row.DedupeKey).
+					Take(&existing).Error
 				if err == nil {
-					log.Info().Str("fetch_inbox_id", pending.ID.String()).
-						Msg("fetcher: duplicate pending payload discarded")
-					continue
-				}
-				if err != gorm.ErrRecordNotFound {
+					if existing.ProcessedAt == nil {
+						log.Info().Str("fetch_inbox_id", existing.ID.String()).
+							Msg("fetcher: duplicate pending payload discarded")
+						continue
+					}
+					if existing.ProcessedAt.After(now.Add(-inboxTombstoneWindow)) {
+						log.Info().Str("fetch_inbox_id", existing.ID.String()).
+							Msg("fetcher: duplicate recently processed payload discarded")
+						continue
+					}
+					if err := tx.Model(&model.FetchInbox{}).
+						Where("id = ?", existing.ID).
+						Update("dedupe_key", nil).Error; err != nil {
+						return err
+					}
+				} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 					return err
 				}
 				if pendingCount >= inboxPendingLimit {
-					return errInboxCapacity
+					deferred++
+					continue
 				}
 
+				// Assign positions only at the admission point, under the
+				// admission lock, so deferred and duplicate rows do not
+				// consume queue slots. Gaps after an insert conflict are
+				// harmless; relative order is what matters.
+				row.QueuePosition = nextPosition
+				nextPosition++
 				result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(row)
 				if result.Error != nil {
 					return result.Error
@@ -198,18 +234,22 @@ func (h *Handler) PostResults(c *gin.Context) {
 			return nil
 		})
 		if err != nil {
-			if errors.Is(err, errInboxCapacity) {
-				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "fetch inbox is full; retry later"})
-				return
-			}
 			response.InternalError(c, "failed to persist fetch results")
 			return
 		}
 	}
-	c.JSON(http.StatusOK, gin.H{"processed": inserted})
 	if inserted > 0 {
 		h.signalInbox()
 	}
+	if deferred > 0 {
+		c.JSON(http.StatusServiceUnavailable, gin.H{
+			"error":     "fetch inbox is full; retry later",
+			"processed": inserted,
+			"deferred":  deferred,
+		})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"processed": inserted})
 }
 
 func inboxDedupeKey(payload []byte) string {
@@ -226,18 +266,31 @@ func (h *Handler) processOne(ctx context.Context, inboxID uuid.UUID, r api.Fetch
 
 	// 1. Record fetch history. InboxID makes this write safe to replay.
 	if err := h.sourceSvc.AddFetchHistory(ctx, sourceID, r.Success, nodeCount, inboxID); err != nil {
+		if errors.Is(err, source.ErrSourceDeleted) {
+			log.Info().Str("source_id", sourceID.String()).
+				Msg("fetch result discarded: source was deleted")
+			return nil
+		}
 		return fmt.Errorf("save fetch history: %w", err)
 	}
 
 	// 2. Upsert nodes.
 	rawNodes := marshalNodes(r.Nodes)
 	if err := h.upsertPort.UpsertFromFetchResult(ctx, sourceID, r.Success, rawNodes); err != nil {
+		if errors.Is(err, source.ErrSourceDeleted) || errors.Is(err, gorm.ErrRecordNotFound) {
+			log.Info().Str("source_id", sourceID.String()).
+				Msg("fetch result discarded: source was deleted before node upsert")
+			return nil
+		}
 		return fmt.Errorf("node upsert: %w", err)
 	}
 
 	// 2b. Store quota info from subscription-userinfo header.
 	if r.UsageInfo != nil {
 		if err := h.sourceSvc.UpdateUsage(ctx, sourceID, r.UsageInfo.Upload, r.UsageInfo.Download, r.UsageInfo.Total, r.UsageInfo.Expire); err != nil {
+			if !errors.Is(err, source.ErrInvalidUsage) && !errors.Is(err, source.ErrSourceDeleted) {
+				return fmt.Errorf("update usage: %w", err)
+			}
 			log.Warn().Err(err).Str("source_id", sourceID.String()).Msg("failed to update usage info")
 		}
 	}

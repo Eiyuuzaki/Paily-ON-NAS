@@ -162,30 +162,33 @@ func rankDisplay(xs []*cache.NodeCacheEntry) {
 // entire bucket of sub-floor entries is not a survivor, so a region left with
 // only those still deserves the secure fallback.
 //
-// Under selfSignedFallback "none" the bucket never ships, so it cannot be the
-// region's survivor; treating it as one there stripped the secure bucket of its
-// keep-one fallback and emptied regions that had a perfectly usable secure exit.
+// Under selfSignedFallback "none" or otherMax <= 0 the bucket never ships, so
+// it cannot be the region's survivor; treating it as one there stripped the
+// secure bucket of its keep-one fallback and emptied regions that had a
+// perfectly usable secure exit.
 // regionAlreadyServed reports whether the region's third-party pool already
 // holds an entry that the score FLOOR would keep. Only floor-level entries
 // count as served (round 3 finding 分发 N4): a region whose best merely clears
 // the fallback bar is NOT served — the keep-one floor pass must run for it, or
 // the floor cuts its sub-floor entries with no keep-one and the region ships
 // nothing although a usable exit exists.
-func regionAlreadyServed(sel *selectionConfig, skipOther []*cache.NodeCacheEntry, selfSignedFallback string) bool {
-	if len(skipOther) == 0 || selfSignedFallback == "none" {
+func regionAlreadyServed(sel *selectionConfig, skipOther []*cache.NodeCacheEntry, selfSignedFallback string, otherMax int) bool {
+	if len(skipOther) == 0 || selfSignedFallback == "none" || otherMax <= 0 {
 		return false
 	}
-	floor := sel.OtherMinScore
-	if floor <= 0 {
+	if sel.OtherMinScore <= 0 && sel.SelfBuiltMinScore <= 0 {
 		return true
 	}
-	best := 0.0
 	for _, e := range skipOther {
-		if e.Score > best {
-			best = e.Score
+		floor := sel.OtherMinScore
+		if e.Origin == "self-built" && sel.SelfBuiltMinScore < floor {
+			floor = sel.SelfBuiltMinScore
+		}
+		if e.Score >= floor {
+			return true
 		}
 	}
-	return best >= floor
+	return false
 }
 
 func capPerEgressLimit(entries []*cache.NodeCacheEntry, limit int) []*cache.NodeCacheEntry {
@@ -253,7 +256,7 @@ type regionBlock struct {
 func SelectRegionQuota(candidates []*cache.NodeCacheEntry, sel *selectionConfig, preset string, cfPerWorker, otherMax, pathMax int, allowPaidSelfSigned, allowPlaintext bool, selfSignedFallback string) []SelectedNode {
 	common := commonRegionSet()
 	byRegion := make(map[string][]*cache.NodeCacheEntry, 32)
-	for _, e := range candidates {
+	for _, e := range renderableEntries(candidates) {
 		if isPlaintext(e) && !allowPlaintext {
 			continue
 		}
@@ -291,7 +294,7 @@ func SelectRegionQuota(candidates []*cache.NodeCacheEntry, sel *selectionConfig,
 		// top. Bucket-scoped gating shipped exactly that on 2026-12-01: DE held 13
 		// entries (0.72-0.81) yet still got a 0.617 secure node, because its
 		// secure bucket happened to hold only that one entry and looked empty.
-		regionHasSurvivor := len(cf) > 0 || regionAlreadyServed(sel, skipOther, selfSignedFallback)
+		regionHasSurvivor := len(cf) > 0 || regionAlreadyServed(sel, skipOther, selfSignedFallback, otherMax)
 		secureOther = applyOtherScoreFloor(sel, secureOther, !regionHasSurvivor)
 		// Same machine, second port: an airport publishing 443 + a spare 8443 is
 		// one exit, not two. Collapsing here keeps the subscriber from seeing
@@ -309,6 +312,9 @@ func SelectRegionQuota(candidates []*cache.NodeCacheEntry, sel *selectionConfig,
 		if otherMax > 0 && len(secureOther) > otherMax {
 			secureOther = secureOther[:otherMax]
 		}
+		// A secure survivor, including keep-one, spends the region's fallback;
+		// self-signed topup must not claim a second one (Astra-10).
+		regionHasSurvivor = regionHasSurvivor || len(secureOther) > 0
 		picked := append(append([]*cache.NodeCacheEntry{}, cf...), secureOther...)
 
 		topup := 0

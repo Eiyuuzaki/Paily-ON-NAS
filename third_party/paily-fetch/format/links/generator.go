@@ -2,6 +2,7 @@ package links
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -14,6 +15,10 @@ const (
 	prefV2rayN       = "v2rayn"
 	prefSubconverter = "subconverter"
 )
+
+// ErrNoLinksEmitted means at least one non-skipped node was pushed,
+// but none could be encoded.
+var ErrNoLinksEmitted = errors.New("no links emitted")
 
 // skipTypes are types that have no standard link format.
 var skipTypes = map[string]bool{
@@ -33,8 +38,10 @@ type linksEntry struct {
 // Links are generated lazily in Generate() so that FormatConfig preference
 // changes are free (no re-Push needed).
 type Generator struct {
-	entries []linksEntry
-	emitted int
+	entries      []linksEntry
+	pushed       int
+	emitted      int
+	emittedNames []string
 }
 
 var _ format.FormatGenerator = (*Generator)(nil)
@@ -50,6 +57,9 @@ func (g *Generator) Push(n *node.ProxyNode, name string) {
 		// log.Printf("[SKIP][format/links] %q (%s): no standard link format", resolvedName, n.Type())
 		return
 	}
+	// Only link-capable pushes participate in the all-failed error and its
+	// pushed count; skipped-only selections generate an empty subscription.
+	g.pushed++
 	g.entries = append(g.entries, linksEntry{raw: n.ClashMap(), name: resolvedName})
 }
 
@@ -73,6 +83,7 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 	}
 
 	out := make([]string, 0, len(g.entries))
+	g.emittedNames = g.emittedNames[:0]
 	for _, e := range g.entries {
 		link, ok := emitLink(e.raw, e.name, pref)
 		if !ok {
@@ -81,13 +92,24 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 			continue
 		}
 		out = append(out, link)
+		g.emittedNames = append(g.emittedNames, e.name)
 	}
 	g.emitted = len(out)
+	if g.pushed > 0 && g.emitted == 0 {
+		return nil, fmt.Errorf("links generator: %w (pushed=%d, emitted=%d)", ErrNoLinksEmitted, g.pushed, g.emitted)
+	}
 	return []byte(strings.Join(out, "\n")), nil
 }
 
 // EntryCount counts successfully encoded links after Generate.
 func (g *Generator) EntryCount() int { return g.emitted }
+
+// EmittedNames returns the output names of entries that actually encoded
+// during the last Generate, so callers can account served entries by real
+// emission rather than by Push (friend item 09 tail).
+func (g *Generator) EmittedNames() []string {
+	return append([]string(nil), g.emittedNames...)
+}
 
 // emitLink dispatches to the per-protocol emit function.
 // Returns (link, true) on success or ("", false) when the protocol has no link format.

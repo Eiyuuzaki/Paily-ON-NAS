@@ -71,7 +71,7 @@ export interface CFSummary {
   quota_daily: number
   // quota_total = quota_daily × enabled accounts. probes_today is pool-wide, so
   // its denominator must be this, never quota_daily.
-  quota_total: number
+  quota_total?: number
   quota_reset_hours: number
   ech_enabled: boolean
   egress_regions: { region: string; cnt: number }[]

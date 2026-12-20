@@ -5,17 +5,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
-	"strings"
 )
 
 // emitVMess generates a vmess:// link.
 // v2rayn preference → base64(JSON v=2 format)
 // subconverter preference → same (subconverter also parses base64 JSON)
 func emitVMess(clash map[string]any, name, _ string) (string, bool) {
-	server := lStr(clash, "server")
+	server, ok := validateServer(lStr(clash, "server"))
 	port := lInt(clash, "port")
 	uuid := lStr(clash, "uuid")
-	if server == "" || port == 0 || uuid == "" {
+	if !ok || port == 0 || uuid == "" {
 		return "", false
 	}
 
@@ -42,29 +41,44 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 	} else {
 		obj["tls"] = ""
 	}
-	if sni := lStr(clash, "servername"); sni != "" {
+	if sni := lSNI(clash, "servername"); sni != "" {
 		obj["sni"] = sni
 	}
-	if fp := lStr(clash, "client-fingerprint"); fp != "" {
-		obj["fp"] = fp
+	clientParams := url.Values{}
+	setTLSClientParams(clientParams, clash)
+	for key, values := range clientParams {
+		obj[key] = values[0]
 	}
 	if lBool(clash, "skip-cert-verify") {
 		obj["insecure"] = 1
 	}
-	if alpn := lStringSlice(clash, "alpn"); len(alpn) > 0 {
-		obj["alpn"] = strings.Join(alpn, ",")
+	for field, param := range map[string]string{
+		"spider-x":       "spx",
+		"mldsa65-verify": "pqv",
+		"cert-sha":       "pcs",
+		"finalmask":      "fm",
+	} {
+		if value := lStr(clash, field); value != "" {
+			obj[param] = value
+		}
 	}
 
 	// Transport params
 	network := lStr(clash, "network")
+	if network == "" {
+		network = "tcp"
+	}
 	switch network {
 	case "ws":
 		if wsOpts := lMap(clash, "ws-opts"); wsOpts != nil {
+			if upgrade, _ := wsOpts["v2ray-http-upgrade"].(bool); upgrade {
+				obj["net"] = "httpupgrade"
+			}
 			if path := lStr(wsOpts, "path"); path != "" {
 				obj["path"] = path
 			}
 			if hdrs := lMap(wsOpts, "headers"); hdrs != nil {
-				if host, _ := hdrs["Host"].(string); host != "" {
+				if host := lHeaderHost(hdrs); host != "" {
 					obj["host"] = host
 				}
 			}
@@ -82,16 +96,60 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 				obj["host"] = hosts[0]
 			}
 		}
+	case "xhttp":
+		if xhttpOpts := lMap(clash, "xhttp-opts"); xhttpOpts != nil {
+			if path := lStr(xhttpOpts, "path"); path != "" {
+				obj["path"] = path
+			}
+			if host := lAnyString(xhttpOpts, "host"); host != "" {
+				obj["host"] = host
+			}
+			if mode := lStr(xhttpOpts, "mode"); mode != "" {
+				obj["mode"] = mode
+			}
+			if extra := lExtraString(xhttpOpts, "extra"); extra != "" {
+				obj["extra"] = extra
+			}
+		}
+	case "tcp":
+		headerType, host, path := lTCPParams(clash)
+		if headerType != "" {
+			obj["type"] = headerType
+		}
+		if host != "" {
+			obj["host"] = host
+		}
+		if path != "" {
+			obj["path"] = path
+		}
+	case "kcp":
+		if headerType := lStr(clash, "header-type"); headerType != "" {
+			obj["type"] = headerType
+		}
+		if seed := lStr(clash, "seed"); seed != "" {
+			obj["path"] = seed
+		}
+	case "quic":
+		if headerType := lStr(clash, "header-type"); headerType != "" {
+			obj["type"] = headerType
+		}
+		if security := lStr(clash, "quic-security"); security != "" {
+			obj["host"] = security
+		}
+		if key := lStr(clash, "key"); key != "" {
+			obj["path"] = key
+		}
 	}
 
 	// Reality opts
-	if ro := lMap(clash, "reality-opts"); ro != nil {
-		obj["tls"] = "reality"
+	// Empty options are treated as absent; Reality without a public key cannot be expressed in a link.
+	if ro := lMap(clash, "reality-opts"); len(ro) > 0 {
 		if pbk := lStr(ro, "public-key"); pbk != "" {
+			obj["tls"] = "reality"
 			obj["pbk"] = pbk
-		}
-		if sid := lStr(ro, "short-id"); sid != "" {
-			obj["sid"] = sid
+			if sid := lStr(ro, "short-id"); sid != "" {
+				obj["sid"] = sid
+			}
 		}
 	}
 
@@ -112,6 +170,10 @@ func emitVLESS(clash map[string]any, name string) (string, bool) {
 	if server == "" || port == 0 || uuid == "" {
 		return "", false
 	}
+	authority, ok := hostPort(server, port)
+	if !ok {
+		return "", false
+	}
 
 	q := url.Values{}
 	setTLSParams(q, clash, "servername")
@@ -129,8 +191,8 @@ func emitVLESS(clash map[string]any, name string) (string, bool) {
 	}
 
 	link := fmt.Sprintf("vless://%s@%s?%s#%s",
-		url.QueryEscape(uuid),
-		hostPort(server, port),
+		url.User(uuid).String(),
+		authority,
 		q.Encode(),
 		fragment(name),
 	)
@@ -145,6 +207,10 @@ func emitTrojan(clash map[string]any, name string) (string, bool) {
 	if server == "" || port == 0 || password == "" {
 		return "", false
 	}
+	authority, ok := hostPort(server, port)
+	if !ok {
+		return "", false
+	}
 
 	q := url.Values{}
 	setTLSParams(q, clash, "sni")
@@ -154,8 +220,8 @@ func emitTrojan(clash map[string]any, name string) (string, bool) {
 	}
 
 	link := fmt.Sprintf("trojan://%s@%s?%s#%s",
-		url.QueryEscape(password),
-		hostPort(server, port),
+		url.User(password).String(),
+		authority,
 		q.Encode(),
 		fragment(name),
 	)

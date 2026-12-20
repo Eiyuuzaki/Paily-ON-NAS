@@ -1,0 +1,139 @@
+package distribution
+
+import (
+	"sort"
+	"strings"
+
+	"github.com/Eiyuuzaki/paily-on-nas/internal/cache"
+)
+
+// entryBackendIdentity keeps transport routes separate on a shared dial host.
+// Credentials are deliberately absent: another login is not another backend.
+func entryBackendIdentity(e *cache.NodeCacheEntry) string {
+	if e == nil || e.ProxyNode == nil {
+		return ""
+	}
+	m := e.ProxyNode.ClashMap()
+	network, _ := m["network"].(string)
+	ws, _ := m["ws-opts"].(map[string]any)
+	wsPath, _ := ws["path"].(string)
+	grpc, _ := m["grpc-opts"].(map[string]any)
+	service, _ := grpc["grpc-service-name"].(string)
+	xhttp, _ := m["xhttp-opts"].(map[string]any)
+	xPath, _ := xhttp["path"].(string)
+	xHost, _ := xhttp["host"].(string)
+	path, _ := m["path"].(string)
+
+	// F1-3: h2 and HTTP routes also distinguish backends on a shared host.
+	h2, _ := m["h2-opts"].(map[string]any)
+	h2Path, _ := h2["path"].(string)
+	http, _ := m["http-opts"].(map[string]any)
+	httpMethod, _ := http["method"].(string)
+
+	// Labels and separators keep adjacent transport fields from aliasing.
+	return strings.Join([]string{
+		"network:" + network,
+		"ws:" + wsPath,
+		"wshost:" + strings.ToLower(backendHost(ws["headers"])),
+		"grpc:" + service,
+		"xhttp:" + xPath,
+		"xhost:" + strings.ToLower(xHost),
+		"path:" + path,
+		"h2path:" + h2Path,
+		"h2host:" + backendHostList(h2["host"]),
+		"httpmethod:" + strings.ToUpper(httpMethod),
+		"httppath:" + strings.Join(backendStringList(http["path"]), ","),
+		"httphost:" + backendHTTPHost(http["headers"]),
+	}, "\x00")
+}
+
+// backendHost accepts both header map shapes without depending on whether the
+// parser has normalized the source's header values.
+func backendHost(headers any) string {
+	switch h := headers.(type) {
+	case map[string]any:
+		for _, key := range []string{"Host", "host"} {
+			if value, _ := h[key].(string); value != "" {
+				return value
+			}
+		}
+		for key, value := range h {
+			if strings.EqualFold(key, "host") {
+				if value, _ := value.(string); value != "" {
+					return value
+				}
+			}
+		}
+	case map[string]string:
+		for _, key := range []string{"Host", "host"} {
+			if value := h[key]; value != "" {
+				return value
+			}
+		}
+		for key, value := range h {
+			if strings.EqualFold(key, "host") && value != "" {
+				return value
+			}
+		}
+	}
+	return ""
+}
+
+// backendStringList accepts the string-or-list shapes clash configs use
+// for host/path fields without depending on parser normalization.
+func backendStringList(v any) []string {
+	switch list := v.(type) {
+	case string:
+		if strings.TrimSpace(list) == "" {
+			return nil
+		}
+		return []string{list}
+	case []string:
+		return list
+	case []any:
+		out := make([]string, 0, len(list))
+		for _, item := range list {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func backendHostList(v any) string {
+	// F1-3: normalization must not sort or rewrite a config-owned slice.
+	hosts := append([]string(nil), backendStringList(v)...)
+	for i := range hosts {
+		hosts[i] = strings.ToLower(strings.TrimSpace(hosts[i]))
+	}
+	sort.Strings(hosts)
+	return strings.Join(hosts, ",")
+}
+
+// backendHTTPHost extracts the Host header values from http-opts headers,
+// tolerating both map shapes and string-or-list values.
+func backendHTTPHost(headers any) string {
+	switch h := headers.(type) {
+	case map[string]any:
+		for key, value := range h {
+			if strings.EqualFold(key, "host") {
+				return backendHostList(value)
+			}
+		}
+	case map[string]string:
+		for key, value := range h {
+			if strings.EqualFold(key, "host") {
+				return backendHostList(value)
+			}
+		}
+	case map[string][]string:
+		for key, value := range h {
+			if strings.EqualFold(key, "host") {
+				return backendHostList(value)
+			}
+		}
+	}
+	return ""
+}

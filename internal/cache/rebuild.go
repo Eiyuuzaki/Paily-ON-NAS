@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -177,6 +176,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 		CheckerTag      string    `gorm:"column:checker_tag"`
 		StreamingResult string    `gorm:"column:streaming_result"`
 		SpeedKbps       int       `gorm:"column:speed_kbps"`
+		CheckedAt       time.Time `gorm:"column:checked_at"`
 		// Metadata carries path_ok from the checker's data-path verification.
 		// The JSON is read as text and probed for the one key distribution
 		// needs; the column holds unrelated keys too.
@@ -195,7 +195,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 		if err := db.WithContext(ctx).Raw(`
 			WITH latest AS (
 				SELECT DISTINCT ON (node_id, checker_tag)
-				       node_id, checker_tag, streaming_result, metadata
+				       node_id, checker_tag, streaming_result, metadata, checked_at
 				FROM node_deep_checks
 				WHERE node_id IN ?
 				ORDER BY node_id, checker_tag, checked_at DESC, id DESC
@@ -206,7 +206,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 				WHERE node_id IN ? AND speed_kbps > 0 AND checked_at > ?
 				ORDER BY node_id, checker_tag, checked_at DESC, id DESC
 			)
-			SELECT l.node_id, l.checker_tag, l.streaming_result,
+			SELECT l.node_id, l.checker_tag, l.streaming_result, l.checked_at,
 			       COALESCE(l.metadata, '{}') AS metadata,
 			       COALESCE(s.speed_kbps, 0) AS speed_kbps
 			FROM latest l
@@ -290,16 +290,10 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 		n := &nodes[i]
 		var rc map[string]any
 		if err := json.Unmarshal([]byte(n.Raw), &rc); err == nil {
-			// Emit the IPv4 entry when raw server is IPv6 but the node carries an
-			// IPv4 server: probes already dial IPv4, and clients cannot reach the
-			// v6 entry, so distributing it would time out in the client.
-			if rs, ok := rc["server"].(string); ok {
-				if ip := net.ParseIP(strings.TrimSpace(rs)); ip != nil && ip.To4() == nil {
-					if sip := net.ParseIP(strings.TrimSpace(n.Server)); sip != nil && sip.To4() != nil {
-						rc["server"] = n.Server
-					}
-				}
-			}
+			// Emit IPv4 when probes already dial it and clients cannot reach
+			// the raw v6 entry; RewriteIPv6RawServer shares this rule across
+			// rebuild, preview and search (F1-2).
+			rc = filter.RewriteIPv6RawServer(rc, n.Server)
 			sharedRawConfig[n.ID] = rc
 			if pn, err := node.New(rc); err == nil {
 				sharedProxy[n.ID] = pn
@@ -419,21 +413,23 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 			score := tagScoreMap[n.ID][tag]
 
 			srcInfos := srcInfosByNode[n.ID]
-			latency := latestLatencyByTag[n.ID][tag]
-			nodeEnv := filter.NodeFilterEnv{
+			latency, hasLatency := latestLatencyByTag[n.ID][tag]
+			nodeEnv := filter.NewNodeEnv(filter.NodeEnvInputs{
 				Server:         n.Server,
 				Protocol:       n.Protocol,
+				Password:       n.Password,
 				Hash:           n.Hash,
 				Region:         region,
-				Alive:          true,
+				Alive:          n.Alive,
 				Score:          score,
 				Latency:        latency,
+				HasLatency:     hasLatency,
 				SourceIDs:      sourceIDsByNode[n.ID],
 				Sources:        srcInfos,
 				RawConfig:      sharedRawConfig[n.ID],
 				Streaming:      streaming,
 				SourcePriority: priorityByNode[n.ID],
-			}
+			})
 
 			chainEntryOnly := false
 			if distributeFilterExpr != "" {
@@ -466,25 +462,26 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 			}
 
 			entry := &NodeCacheEntry{
-				ID:              n.ID,
-				Hash:            n.Hash,
-				Server:          n.Server,
-				Protocol:        n.Protocol,
-				Raw:             n.Raw,
-				Score:           score,
-				Grade:           n.Grade,
-				Confidence:      n.Confidence,
-				EffLatencyMs:    n.EffLatencyMs,
-				Region:          region,
-				RegionSource:    n.RegionSource,
-				Alive:           true,
-				StreamingResult: streaming,
-				SpeedKbps:       dc.SpeedKbps,
-				SourceIDs:       sourceIDsByNode[n.ID],
-				SourcePriority:  priorityByNode[n.ID],
-				Origin:          originByNode[n.ID],
-				WorkerEntry:     workerEntryByNode[n.ID],
-				ProxyNode:       sharedProxy[n.ID],
+				ID:                n.ID,
+				Hash:              n.Hash,
+				Server:            n.Server,
+				Protocol:          n.Protocol,
+				Raw:               n.Raw,
+				Score:             score,
+				Grade:             n.Grade,
+				Confidence:        n.Confidence,
+				EffLatencyMs:      n.EffLatencyMs,
+				Region:            region,
+				RegionSource:      n.RegionSource,
+				Alive:             true,
+				StreamingResult:   streaming,
+				SpeedKbps:         dc.SpeedKbps,
+				EvidenceCheckedAt: dc.CheckedAt,
+				SourceIDs:         sourceIDsByNode[n.ID],
+				SourcePriority:    priorityByNode[n.ID],
+				Origin:            originByNode[n.ID],
+				WorkerEntry:       workerEntryByNode[n.ID],
+				ProxyNode:         sharedProxy[n.ID],
 			}
 			entry.SponsorText = sponsorMatcher.Match(nodeEnv)
 			entry.ChainEntryOnly = chainEntryOnly
@@ -520,12 +517,14 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 // mergeGlobal builds the global (tag="") view: the union of every per-tag
 // entry, with the score replaced by the pool-wide average.
 //
-// Which tag's copy represents a node must not depend on map iteration order.
-// tagSet always contains "default", which normally has no deep rows, so when
-// two tags disagreed the unlock flags (StreamingResult) a client saw for one
-// node changed from rebuild to rebuild and it flickered in and out of
-// filter_unlock subscriptions. Tags are therefore walked in sorted order and a
-// copy carrying deep evidence wins over one that has none.
+// A copy with deep evidence wins over one without it; among copies with the
+// same evidence status, the newest measurement wins. Sorted tags provide a
+// stable tie break for equal timestamps (audit A-09).
+//
+// Evidence fields merge per-field (F1-13): streaming, speed and path
+// evidence are produced by different probe cadences, so whole-entry
+// replacement silently dropped whichever fields the winning copy lacked.
+// The winner's fields take priority; the loser fills only the gaps.
 func mergeGlobal(newTags map[string]*tagSubCache, tagSet map[string]struct{}, nodeByID map[uuid.UUID]*model.Node) *tagSubCache {
 	globalEntries := make(map[uuid.UUID]*NodeCacheEntry)
 	tags := make([]string, 0, len(tagSet))
@@ -536,23 +535,17 @@ func mergeGlobal(newTags map[string]*tagSubCache, tagSet map[string]struct{}, no
 	for _, tag := range tags {
 		for id, e := range newTags[tag].entries {
 			cur, exists := globalEntries[id]
-			if exists && (hasDeepEvidence(cur) || !hasDeepEvidence(e)) {
+			if !exists {
+				globalEntries[id] = copyGlobalEntry(e, nodeByID[id])
 				continue
 			}
-			cp := *e // copy entry; override score with the global AVG
-			// The global copy must not alias the per-tag entry's mutable
-			// map: published entries are read-only, and an aliased map is
-			// the one place a future mutation would leak across views.
-			if e.StreamingResult != nil {
-				cp.StreamingResult = make(map[string]bool, len(e.StreamingResult))
-				for k, v := range e.StreamingResult {
-					cp.StreamingResult[k] = v
-				}
+			winner, loser := cur, e
+			if globalEntryWins(cur, e) {
+				winner, loser = e, cur
 			}
-			if n, ok := nodeByID[id]; ok {
-				cp.Score = n.Score
-			}
-			globalEntries[id] = &cp
+			merged := copyGlobalEntry(winner, nodeByID[id])
+			fillEvidenceGaps(merged, loser)
+			globalEntries[id] = merged
 		}
 	}
 	byRegion := make(map[string][]*NodeCacheEntry)
@@ -564,6 +557,53 @@ func mergeGlobal(newTags map[string]*tagSubCache, tagSet map[string]struct{}, no
 		byRegion[region] = append(byRegion[region], e)
 	}
 	return &tagSubCache{entries: globalEntries, byRegion: byRegion}
+}
+
+func copyGlobalEntry(e *NodeCacheEntry, n *model.Node) *NodeCacheEntry {
+	cp := *e // copy entry; override score with the global AVG
+	// The global copy must not alias the per-tag entry's mutable
+	// map: published entries are read-only, and an aliased map is
+	// the one place a future mutation would leak across views.
+	if e.StreamingResult != nil {
+		cp.StreamingResult = make(map[string]bool, len(e.StreamingResult))
+		for k, v := range e.StreamingResult {
+			cp.StreamingResult[k] = v
+		}
+	}
+	if n != nil {
+		cp.Score = n.Score
+	}
+	return &cp
+}
+
+// fillEvidenceGaps copies evidence fields dst lacks from src (F1-13).
+// The streaming map is deep-copied so the global entry never aliases a
+// per-tag map.
+func fillEvidenceGaps(dst, src *NodeCacheEntry) {
+	if len(dst.StreamingResult) == 0 && len(src.StreamingResult) > 0 {
+		dst.StreamingResult = make(map[string]bool, len(src.StreamingResult))
+		for k, v := range src.StreamingResult {
+			dst.StreamingResult[k] = v
+		}
+	}
+	if dst.SpeedKbps == 0 && src.SpeedKbps > 0 {
+		dst.SpeedKbps = src.SpeedKbps
+	}
+	if !dst.PathChecked && src.PathChecked {
+		dst.PathChecked = src.PathChecked
+		dst.PathVerified = src.PathVerified
+	}
+}
+
+// globalEntryWins preserves the deep-evidence priority, then selects the
+// freshest copy so an older tag cannot hide a newer recovery verdict (audit A-09).
+func globalEntryWins(cur, candidate *NodeCacheEntry) bool {
+	curHasEvidence := hasDeepEvidence(cur)
+	candidateHasEvidence := hasDeepEvidence(candidate)
+	if curHasEvidence != candidateHasEvidence {
+		return candidateHasEvidence
+	}
+	return candidate.EvidenceCheckedAt.After(cur.EvidenceCheckedAt)
 }
 
 // hasDeepEvidence reports whether an entry carries anything that only a deep
@@ -598,23 +638,14 @@ func decodeStreaming(raw string) map[string]bool {
 	return m
 }
 
-// unsupportedAIRegions are countries OpenAI does not serve. Reaching
-// chatgpt.com from one of them is not "access".
-var unsupportedAIRegions = map[string]struct{}{
-	"CN": {}, "HK": {}, "MO": {}, "RU": {}, "IR": {}, "KP": {}, "CU": {}, "SY": {},
-}
-
 // applyAIGate clears access-chatgpt at READ time for a node whose measured
 // exit region is not served by OpenAI. The old checker gate UPDATED the
 // historical measurement rows (node_deep_checks.streaming_result) — rewriting
-// evidence; a verdict now filters how the evidence is read (P1-C).
+// evidence; a verdict now filters how the evidence is read (P1-C). The gate
+// itself lives in filter.ApplyAIGate so preview/search read the same gated
+// evidence distribution does (A-02).
 func applyAIGate(region string, streaming map[string]bool) {
-	if streaming == nil || !streaming["access-chatgpt"] {
-		return
-	}
-	if _, bad := unsupportedAIRegions[strings.ToUpper(region)]; bad {
-		streaming["access-chatgpt"] = false
-	}
+	filter.ApplyAIGate(region, streaming)
 }
 
 // buildSourceInfos converts a slice of model.Source into filter.SourceInfo values.
@@ -622,9 +653,9 @@ func buildSourceInfos(srcs []model.Source) []filter.SourceInfo {
 	if len(srcs) == 0 {
 		return nil
 	}
-	out := make([]filter.SourceInfo, len(srcs))
+	out := make([]filter.SourceData, len(srcs))
 	for i, s := range srcs {
-		out[i] = filter.SourceInfo{
+		out[i] = filter.SourceData{
 			ID:         s.ID.String(),
 			Type:       s.Type,
 			Identifier: s.Identifier,
@@ -634,7 +665,7 @@ func buildSourceInfos(srcs []model.Source) []filter.SourceInfo {
 			Priority:   s.Priority,
 		}
 	}
-	return out
+	return filter.BuildSourceInfos(out)
 }
 
 func chunkUUIDs(ids []uuid.UUID, batchSize int) [][]uuid.UUID {
@@ -753,10 +784,7 @@ func ParsePathVerdict(metadata string) (checked, ok bool) {
 // upper-case code, dropping anything else. The checker write path
 // normalises on ingest; this guards legacy rows already in the table
 // (B3-S6).
+// F1-21: use the shared alpha-3 mapping so legacy values retain their region.
 func normalizeRegion(s string) string {
-	s = strings.ToUpper(strings.TrimSpace(s))
-	if len(s) != 2 || s[0] < 'A' || s[0] > 'Z' || s[1] < 'A' || s[1] > 'Z' {
-		return ""
-	}
-	return s
+	return filter.NormalizeRegion(s)
 }

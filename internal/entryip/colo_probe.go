@@ -162,8 +162,8 @@ ORDER BY 1`
 			defer ucancel()
 			if err := db.WithContext(uctx).Exec(`
 INSERT INTO entry_ips (ip, colo, rtt_ms, success_rate, samples, source, measured_at)
-VALUES (?, ?, 0, 0, 0, 'colo_probe', now())
-ON CONFLICT (ip) DO UPDATE SET colo = EXCLUDED.colo`, ep.IP, colo).Error; err != nil {
+VALUES (?, ?, 0, 0, 0, 'colo_probe', ?)
+ON CONFLICT (ip) DO UPDATE SET colo = EXCLUDED.colo`, ep.IP, colo, time.Now()).Error; err != nil {
 				mu.Lock()
 				reasons["upsert"]++
 				mu.Unlock()

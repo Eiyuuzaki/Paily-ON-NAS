@@ -108,7 +108,8 @@ func TestSuccessfulEmptyRankingPreservesFirstRound(t *testing.T) {
 		dbtest.Step{SQL: "configs", Columns: "key value"},
 		dbtest.Step{SQL: "WITH eg AS", Columns: "id", Rows: []dbtest.Row{{sampleID}}},
 		dbtest.Step{SQL: "node_deep_checks", Columns: "node_id"},
-		dbtest.Step{SQL: "ranked AS", Columns: "id"})
+		dbtest.Step{SQL: "ranked AS", Columns: "id"},
+		dbtest.Step{SQL: "INSERT INTO configs", Write: true})
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"needs_speed":true`) {
 		t.Fatalf("first round: %d %s", w.Code, w.Body.String())
 	}
@@ -116,8 +117,18 @@ func TestSuccessfulEmptyRankingPreservesFirstRound(t *testing.T) {
 
 func TestUnpersistedDeadVerdictCannotTriggerSourceCleanup(t *testing.T) {
 	db := dbtest.Open(t,
-		dbtest.Step{SQL: "FROM node_initial_checks", Columns: "node_id ok_count bad_count", Rows: []dbtest.Row{{sampleID, int64(0), int64(2)}}},
-		dbtest.Step{SQL: "UPDATE", Write: true, Err: dbtest.ErrRead})
+		dbtest.Step{
+			SQL:     "FROM node_initial_checks",
+			Columns: "node_id ok_count bad_count",
+			Rows:    []dbtest.Row{{sampleID, int64(0), int64(2)}},
+		},
+		dbtest.Step{
+			SQL:     "FOR UPDATE",
+			Columns: "id",
+			Rows:    []dbtest.Row{{sampleID}},
+		},
+		dbtest.Step{SQL: "UPDATE", Write: true, Err: dbtest.ErrRead},
+	)
 	h := &Handler{db: db}
 	if ids, err := h.batchAliveDecision(context.Background(), []uuid.UUID{uuid.MustParse(sampleID)}, uuid.New(), 60, 24); err == nil || len(ids) != 0 {
 		t.Fatal("failed verdict write returned a dead source candidate")

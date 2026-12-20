@@ -2,22 +2,91 @@ package singbox
 
 import (
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 )
 
 // toSingboxSS converts a clash Shadowsocks proxy map to a sing-box shadowsocks outbound.
-// The caller has already filtered out non-standard plugins (shadow-tls, restls, etc.).
+// Unsupported methods and plugins are rejected rather than silently downgraded.
 func toSingboxSS(clash map[string]any, tag string) map[string]any {
+	method := clashStr(clash, "cipher")
+	// sing-box consumes this output and registers methods from
+	// sagernet/sing-shadowsocks2, not the metacubex fork in go.mod. The list
+	// was verified against v0.2.2 and the pseudo-version pinned by sing-box
+	// v1.14.10. An unsupported method rejects the entire configuration, so
+	// synchronize this allowlist when the upstream registry changes.
+	switch method {
+	case "none",
+		// shadowaead.MethodList (sagernet/sing-shadowsocks2 v0.2.2).
+		"aes-128-gcm", "aes-192-gcm", "aes-256-gcm",
+		"chacha20-ietf-poly1305", "xchacha20-ietf-poly1305",
+
+		// shadowaead_2022.MethodList (sagernet/sing-shadowsocks2 v0.2.2).
+		"2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm",
+		"2022-blake3-chacha20-poly1305",
+
+		// shadowstream.MethodList (sagernet/sing-shadowsocks2 v0.2.2).
+		"aes-128-ctr", "aes-192-ctr", "aes-256-ctr",
+		"aes-128-cfb", "aes-192-cfb", "aes-256-cfb",
+		"rc4-md5", "chacha20-ietf", "xchacha20":
+	default:
+		return nil
+	}
+	if !outboundUsable(clash) || (method != "none" && clashStr(clash, "password") == "") {
+		return nil
+	}
+	plugin := clashStr(clash, "plugin")
+	opts := clashMap(clash, "plugin-opts")
+	mode := clashStr(opts, "mode")
+	rawMode, hasMode := opts["mode"]
+	hasMode = hasMode && rawMode != nil
+	switch plugin {
+	case "":
+	case "obfs", "obfs-local":
+		if hasMode && mode != "http" && mode != "tls" {
+			return nil
+		}
+	case "v2ray-plugin":
+		if hasMode && mode != "websocket" && mode != "quic" {
+			return nil
+		}
+	default:
+		return nil
+	}
 	ob := map[string]any{
 		"type":        "shadowsocks",
 		"tag":         tag,
 		"server":      clashStr(clash, "server"),
 		"server_port": clashInt(clash, "port"),
-		"method":      clashStr(clash, "cipher"),
+		"method":      method,
 		"password":    clashStr(clash, "password"),
 	}
 
-	plugin := clashStr(clash, "plugin")
+	udpOverTCP := clashBool(clash, "udp-over-tcp")
+	mux, muxOK := sbMultiplex(clash)
+	if !muxOK {
+		return nil
+	}
+	if udpOverTCP && mux != nil {
+		return nil
+	}
+	if udpOverTCP {
+		version, valid := 1, true
+		if raw, exists := clash["udp-over-tcp-version"]; exists && raw != nil {
+			version, valid = integerValue(raw)
+		}
+		if valid && (version == 1 || version == 2) {
+			ob["udp_over_tcp"] = map[string]any{"enabled": true, "version": version}
+		}
+	}
+	if clashExplicitFalse(clash, "udp") {
+		ob["network"] = "tcp"
+	}
+	if mux != nil {
+		ob["multiplex"] = mux
+	}
+
 	if plugin == "" {
 		return ob
 	}
@@ -30,7 +99,7 @@ func toSingboxSS(clash map[string]any, tag string) map[string]any {
 	ob["plugin"] = sbPlugin
 
 	// Build plugin_opts string from clash plugin-opts map
-	if opts := clashMap(clash, "plugin-opts"); opts != nil {
+	if opts != nil {
 		ob["plugin_opts"] = ssPluginOptsString(plugin, opts)
 	}
 
@@ -70,13 +139,29 @@ func ssPluginOptsString(plugin string, opts map[string]any) string {
 			parts = append(parts, "mux=8")
 		}
 		return strings.Join(parts, ";")
-
-	default:
-		// Fallback: key=value pairs
-		parts := []string{}
-		for k, v := range opts {
-			parts = append(parts, fmt.Sprintf("%s=%v", k, v))
-		}
-		return strings.Join(parts, ";")
 	}
+	keys := make([]string, 0, len(opts))
+	for key := range opts {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		value := opts[key]
+		switch value := value.(type) {
+		case bool:
+			parts = append(parts, key+"="+strconv.FormatBool(value))
+		case float64:
+			if value == float64(int64(value)) {
+				parts = append(parts, key+"="+strconv.FormatInt(int64(value), 10))
+			} else {
+				parts = append(parts, key+"="+fmt.Sprint(value))
+			}
+		case string:
+			parts = append(parts, key+"="+value)
+		default:
+			parts = append(parts, key+"="+fmt.Sprint(value))
+		}
+	}
+	return strings.Join(parts, ";")
 }

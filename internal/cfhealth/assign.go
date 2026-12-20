@@ -2,77 +2,83 @@ package cfhealth
 
 import (
 	"context"
-	"strings"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
-const assignBatch = 500
-
-// AssignAccounts attributes ownerless nodes to an account using the hosts each
-// account declares in NodeHosts.
-//
-// It runs where the other derived node facts are refreshed (checker PostResults)
-// rather than in the ingest path: ingest is the hot path that must never fail on
-// a bookkeeping concern, and a node that stays unattributed is exactly today's
-// state. It only ever writes NULL owners — a stored assignment is never
-// overwritten — so repeated calls converge and a wrong host list cannot corrupt
-// nodes that were already attributed. Returns how many rows were attributed.
-//
-// An account that declares no hosts makes this a no-op: the feature stays inert
-// until an operator fills NodeHosts in.
+// AssignAccounts converges ownership of all unarchived nodes (audit D-21).
+// Configuration corrections must repair existing owners, including stale or
+// deleted ones. The transaction leaves no unfiltered intermediate state;
+// distribution only reads these assignments when rebuilding its cache.
+// It returns committed changes, not just previously ownerless assignments.
 func AssignAccounts(ctx context.Context, db *gorm.DB) (int, error) {
-	var accounts []model.CFAccount
-	if err := db.WithContext(ctx).Where("enabled = true").Find(&accounts).Error; err != nil {
+	changed := 0
+	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var err error
+		changed, err = ConvergeAssignmentsTx(tx)
+		return err
+	})
+	if err != nil {
 		return 0, err
 	}
-	declared := false
-	for _, a := range accounts {
-		if strings.TrimSpace(a.NodeHosts) != "" {
-			declared = true
-			break
-		}
-	}
-	if !declared {
-		return 0, nil
-	}
+	return changed, nil
+}
 
-	var rows []struct {
-		ID     uuid.UUID
-		Raw    string
-		Server string
+// ConvergeAssignmentsTx requires a caller-owned transaction (audit D-21).
+// Lock accounts before nodes, as account updates and deletion do. Include
+// disabled accounts: ownership must survive so distribution can exclude them.
+func ConvergeAssignmentsTx(tx *gorm.DB) (int, error) {
+	lock := tx
+	if tx.Dialector.Name() == "postgres" {
+		lock = lock.Clauses(clause.Locking{Strength: "SHARE"})
 	}
-	if err := db.WithContext(ctx).Model(&model.Node{}).
-		Select("id, raw, server").
-		Where("archived_at IS NULL AND cf_account_id IS NULL").
+	var accounts []model.CFAccount
+	if err := lock.Model(&model.CFAccount{}).
+		Select("id, node_hosts").Order("id").Find(&accounts).Error; err != nil {
+		return 0, err
+	}
+	var rows []struct {
+		ID          uuid.UUID
+		Raw         string
+		Server      string
+		CFAccountID *uuid.UUID
+	}
+	if err := tx.Model(&model.Node{}).
+		Select("id, raw, server, cf_account_id").
+		Where("archived_at IS NULL").
+		Order("id").
 		Scan(&rows).Error; err != nil {
 		return 0, err
 	}
-
-	byAccount := make(map[uuid.UUID][]uuid.UUID, len(accounts))
+	changed := 0
 	for _, r := range rows {
+		var want *uuid.UUID
 		if id, ok := MatchHost(NodeHost(r.Raw, r.Server), accounts); ok {
-			byAccount[id] = append(byAccount[id], r.ID)
+			want = &id
 		}
-	}
-
-	assigned := 0
-	for acct, ids := range byAccount {
-		for start := 0; start < len(ids); start += assignBatch {
-			end := start + assignBatch
-			if end > len(ids) {
-				end = len(ids)
-			}
-			res := db.WithContext(ctx).Model(&model.Node{}).
-				Where("id IN ? AND cf_account_id IS NULL", ids[start:end]).
-				Update("cf_account_id", acct)
-			if res.Error != nil {
-				return assigned, res.Error
-			}
-			assigned += int(res.RowsAffected)
+		if (want == nil && r.CFAccountID == nil) ||
+			(want != nil && r.CFAccountID != nil && *want == *r.CFAccountID) {
+			continue
 		}
+		q := tx.Model(&model.Node{}).Where("id = ? AND archived_at IS NULL", r.ID)
+		// Do not overwrite ownership changed since the scan (audit D-21).
+		// PostgreSQL uses a NULL-safe comparison; the SQLite test path uses
+		// the equivalent explicit NULL/equality predicates.
+		if tx.Dialector.Name() == "postgres" {
+			q = q.Where("cf_account_id IS NOT DISTINCT FROM ?", r.CFAccountID)
+		} else if r.CFAccountID == nil {
+			q = q.Where("cf_account_id IS NULL")
+		} else {
+			q = q.Where("cf_account_id = ?", *r.CFAccountID)
+		}
+		res := q.Update("cf_account_id", want)
+		if res.Error != nil {
+			return 0, res.Error
+		}
+		changed += int(res.RowsAffected)
 	}
-	return assigned, nil
+	return changed, nil
 }

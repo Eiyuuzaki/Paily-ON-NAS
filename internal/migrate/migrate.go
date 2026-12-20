@@ -1,5 +1,6 @@
 // Package migrate provides one-shot SQLite → PostgreSQL migration for the
-// configuration tables (sources, configs, sponsors, format_configs).
+// five configuration tables (sources, configs, sponsors, format_configs,
+// cf_accounts). Older sources may omit cf_accounts.
 // Node and check/fetch-history tables are intentionally excluded.
 package migrate
 
@@ -17,16 +18,18 @@ import (
 	"gorm.io/gorm/logger"
 )
 
+var migrateTables = []string{"sources", "configs", "sponsors", "format_configs", "cf_accounts"}
+
 // Run reads and validates all source tables in one read-only SQLite
 // snapshot, then migrates the target schema and rows in one transaction.
 //
 // The source is opened read-only (a mistyped path must fail, not create an
 // empty database) and fully read before the target is touched (audit 8-5);
-// the reads share one transaction so the four tables come from a single
-// snapshot (verify 8-3). The target writes share one transaction so a
-// failure cannot leave a half-migrated target (audit 8-4), and config rows
-// that would be silently skipped against an already-initialised target
-// abort the run instead (verify 8-2).
+// the reads share one transaction so the five configuration tables come
+// from a single snapshot (verify 8-3; cf_accounts is optional for older
+// sources, audit 8-1). The target writes share one transaction so a failure
+// cannot leave a half-migrated target (audit 8-4), and changed configuration
+// rows abort rather than being silently skipped (verify 8-2, audit A-21).
 func Run(srcPath, dstDSN string) error {
 	info, err := os.Stat(srcPath)
 	if err != nil {
@@ -57,8 +60,12 @@ func Run(srcPath, dstDSN string) error {
 	var configs []model.Config
 	var sponsors []model.Sponsor
 	var formats []model.FormatConfig
+	var accounts []model.CFAccount
 	if err := srcDB.Transaction(func(tx *gorm.DB) error {
-		for _, name := range []string{"sources", "configs", "sponsors", "format_configs"} {
+		for _, name := range migrateTables {
+			if name == "cf_accounts" {
+				continue
+			}
 			if !tx.Migrator().HasTable(name) {
 				return fmt.Errorf("required source table %q is missing", name)
 			}
@@ -71,6 +78,7 @@ func Run(srcPath, dstDSN string) error {
 			{"configs", func() error { return readRows(tx, "configs", &configs) }},
 			{"sponsors", func() error { return readRows(tx, "sponsors", &sponsors) }},
 			{"format_configs", func() error { return readRows(tx, "format_configs", &formats) }},
+			{"cf_accounts", func() error { return readOptionalRows(tx, "cf_accounts", &accounts) }},
 		} {
 			if err := step.read(); err != nil {
 				return fmt.Errorf("read %s: %w", step.name, err)
@@ -107,21 +115,25 @@ func Run(srcPath, dstDSN string) error {
 		{"configs", len(configs), 0, func(tx *gorm.DB) (int64, error) { return insertRows(tx, configs) }},
 		{"sponsors", len(sponsors), 0, func(tx *gorm.DB) (int64, error) { return insertRows(tx, sponsors) }},
 		{"format_configs", len(formats), 0, func(tx *gorm.DB) (int64, error) { return insertRows(tx, formats) }},
+		{"cf_accounts", len(accounts), 0, func(tx *gorm.DB) (int64, error) { return insertRows(tx, accounts) }},
 	}
+	var skipped map[string][]string
 	if err := dstDB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.AutoMigrate(
 			&model.Source{},
 			&model.Config{},
 			&model.Sponsor{},
 			&model.FormatConfig{},
+			&model.CFAccount{},
 		); err != nil {
 			return fmt.Errorf("target auto migrate: %w", err)
 		}
 		// Serialize conflict checks with target writers until commit.
-		if err := tx.Exec("LOCK TABLE configs, format_configs IN SHARE ROW EXCLUSIVE MODE").Error; err != nil {
+		if err := tx.Exec("LOCK TABLE sources, configs, sponsors, format_configs, cf_accounts IN SHARE ROW EXCLUSIVE MODE").Error; err != nil {
 			return fmt.Errorf("lock target configuration tables: %w", err)
 		}
-		if err := checkConflicts(tx, configs, formats); err != nil {
+		skipped, err = checkConflicts(tx, sources, configs, sponsors, formats, accounts)
+		if err != nil {
 			return err
 		}
 		for i := range steps {
@@ -141,6 +153,17 @@ func Run(srcPath, dstDSN string) error {
 			Int("read", step.read).
 			Int64("inserted", step.inserted).
 			Msg("migrate: table done")
+		if ids := skipped[step.name]; len(ids) > 0 {
+			log.Info().
+				Str("table", step.name).
+				Int("total", len(ids)).
+				Strs("ids", ids[:min(len(ids), conflictDisplayLimit)]).
+				Msg("migrate: skipped identical rows")
+		}
+	}
+	if len(accounts) > 0 {
+		log.Warn().Int("accounts", len(accounts)).
+			Msg("migrate: CF token files are not in the database; copy them manually from the source host's token directory (CF_TOKEN_DIR, default /app/tokens; one <uuid>.token file per account)")
 	}
 	log.Info().Msg("migration completed successfully")
 	return nil
@@ -178,6 +201,17 @@ func readRows[T any](src *gorm.DB, tableName string, rows *[]T) error {
 	return nil
 }
 
+// readOptionalRows permits older source schemas without CF accounts (audit
+// 8-1); missing required tables are still rejected before reading.
+func readOptionalRows[T any](src *gorm.DB, tableName string, rows *[]T) error {
+	if !src.Migrator().HasTable(tableName) {
+		*rows = nil
+		log.Info().Str("table", tableName).Msg("migrate: optional source table absent; skipping")
+		return nil
+	}
+	return readRows(src, tableName, rows)
+}
+
 func insertRows[T any](dst *gorm.DB, rows []T) (int64, error) {
 	if len(rows) == 0 {
 		return 0, nil
@@ -205,17 +239,37 @@ func dedupeSources(sources []model.Source) []model.Source {
 	return kept
 }
 
-func checkConflicts(dst *gorm.DB, configs []model.Config, formats []model.FormatConfig) error {
+func checkConflicts(dst *gorm.DB, sources []model.Source, configs []model.Config, sponsors []model.Sponsor,
+	formats []model.FormatConfig, accounts []model.CFAccount) (map[string][]string, error) {
+	var existingSources []model.Source
 	var existingConfigs []model.Config
-	if err := dst.Find(&existingConfigs).Error; err != nil {
-		return fmt.Errorf("read target configs: %w", err)
-	}
+	var existingSponsors []model.Sponsor
 	var existingFormats []model.FormatConfig
-	if err := dst.Find(&existingFormats).Error; err != nil {
-		return fmt.Errorf("read target format_configs: %w", err)
+	var existingAccounts []model.CFAccount
+	for _, step := range []struct {
+		name string
+		rows any
+	}{
+		{"sources", &existingSources},
+		{"configs", &existingConfigs},
+		{"sponsors", &existingSponsors},
+		{"format_configs", &existingFormats},
+		{"cf_accounts", &existingAccounts},
+	} {
+		if err := dst.Find(step.rows).Error; err != nil {
+			return nil, fmt.Errorf("read target %s: %w", step.name, err)
+		}
 	}
-	return errors.Join(
+	skipped := make(map[string][]string, 3)
+	var sourceIDs, sponsorIDs, accountIDs []string
+	sourceIDs, skipped["sources"] = compareSources(sources, existingSources)
+	sponsorIDs, skipped["sponsors"] = compareSponsors(sponsors, existingSponsors)
+	accountIDs, skipped["cf_accounts"] = compareCFAccounts(accounts, existingAccounts)
+	return skipped, errors.Join(
+		conflictError("sources", sourceIDs),
 		conflictError("configs", configConflicts(configs, existingConfigs)),
+		conflictError("sponsors", sponsorIDs),
 		conflictError("format_configs", formatConflicts(formats, existingFormats)),
+		conflictError("cf_accounts", accountIDs),
 	)
 }

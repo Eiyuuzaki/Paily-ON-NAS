@@ -2,12 +2,28 @@ package singbox
 
 // toSingboxVMess converts a clash VMess proxy map to a sing-box vmess outbound.
 func toSingboxVMess(clash map[string]any, tag string) map[string]any {
+	if !tlsOutboundUsable(clash) || !validUUID(clashStr(clash, "uuid")) || !realityUsable(clash) {
+		return nil
+	}
+	cipher := clashStr(clash, "cipher")
+	if cipher == "" {
+		cipher = "auto"
+	}
+	if cipher != "auto" && cipher != "aes-128-gcm" && cipher != "chacha20-poly1305" && cipher != "none" && cipher != "zero" {
+		return nil
+	}
+	packetEncoding := clashStr(clash, "packet-encoding")
+	tls := sbTLS(clash, "servername")
+	trans, ok := sbTransport(clash, tls != nil)
+	if !ok {
+		return nil
+	}
 	ob := map[string]any{
-		"type":       "vmess",
-		"tag":        tag,
-		"server":     clashStr(clash, "server"),
+		"type":        "vmess",
+		"tag":         tag,
+		"server":      clashStr(clash, "server"),
 		"server_port": clashInt(clash, "port"),
-		"uuid":       clashStr(clash, "uuid"),
+		"uuid":        clashStr(clash, "uuid"),
 	}
 
 	// alterId
@@ -16,19 +32,28 @@ func toSingboxVMess(clash map[string]any, tag string) map[string]any {
 	}
 
 	// cipher → security
-	if cipher := clashStr(clash, "cipher"); cipher != "" && cipher != "auto" {
-		ob["security"] = cipher
-	} else {
-		ob["security"] = "auto"
+	ob["security"] = cipher
+	if packetEncoding == "xudp" || packetEncoding == "packetaddr" {
+		ob["packet_encoding"] = packetEncoding
+	}
+	if clashExplicitFalse(clash, "udp") {
+		ob["network"] = "tcp"
+	}
+	mux, muxOK := sbMultiplex(clash)
+	if !muxOK {
+		return nil
+	}
+	if mux != nil {
+		ob["multiplex"] = mux
 	}
 
 	// TLS (VMess uses "servername" for SNI in clash)
-	if tls := sbTLS(clash, "servername"); tls != nil {
+	if tls != nil {
 		ob["tls"] = tls
 	}
 
 	// Transport
-	if trans := sbTransport(clash); trans != nil {
+	if trans != nil {
 		ob["transport"] = trans
 	}
 

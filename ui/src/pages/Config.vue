@@ -79,18 +79,47 @@ const search = ref('')
 
 const EXPR_KEYS = ['node_name_template', 'node_distribute_filter']
 const DIST_KEYS = ['cf_per_worker_max', 'dist_region_other_max', 'dist_allow_paid_selfsigned', 'dist_allow_plaintext', 'dist_selfsigned_fallback', 'dist_require_ipv4']
-// Internal/technical keys that should not appear as editable fields.
+// Inert keys stay separate from backend-owned machine state.
 // grade_*_ms / priority_ratio / *_check_history_days are inert: the grade band is
 // cut from the score (scoring/grade.go) so nothing reads the millisecond edges,
 // priority_ratio is no longer read, and the two history keys were
 // superseded by check_run_history_days. grade_*_min is the opposite case: it is
 // what actually decides the band, so it must stay visible.
 const HIDE_KEYS = [
-  'cf_module', 'cf_exhausted_ids', 'cf_retest_ids', 'check_urgent_ids',
   'dead_latency_ms', 'score_weight_speed', 'grade_s_ms', 'grade_a_ms', 'grade_b_ms', 'grade_c_ms',
   'priority_ratio', 'initial_check_history_days', 'deep_check_history_days',
 ]
-const HIDE_PREFIX = ['cf_usage_']
+// Astra-19：旧后端没有所有权响应头时，仍须隐藏全部当前系统维护键。
+const FALLBACK_MACHINE_KEYS = [
+  'check_urgent_ids', 'cf_exhausted_ids', 'cf_exhausted_day', 'cf_retest_ids',
+  'cf_module', 'subscribe_token', 'extaccess_public_host',
+  'cf_usage_*', 'cf_retest_claim_*',
+]
+const machinePatterns = ref<string[]>([...FALLBACK_MACHINE_KEYS])
+
+function headerKeys(value: unknown): string[] {
+  return typeof value === 'string' ? value.split(',').map((key) => key.trim()).filter(Boolean) : []
+}
+
+function refreshMachineKeys(value: unknown, fallbackOnMissing = false) {
+  if (typeof value === 'string') {
+    // 空清单只可能是后端异常：宁可退回内置清单，也不能把系统维护键全放出来。
+    const keys = headerKeys(value)
+    machinePatterns.value = keys.length ? keys : [...FALLBACK_MACHINE_KEYS]
+  } else if (fallbackOnMissing) {
+    machinePatterns.value = [...FALLBACK_MACHINE_KEYS]
+  }
+}
+
+function isMachineKey(key: string): boolean {
+  return machinePatterns.value.some((pattern) =>
+    pattern.endsWith('*') ? key.startsWith(pattern.slice(0, -1)) : key === pattern,
+  )
+}
+
+function isEditableKey(key: string): boolean {
+  return !HIDE_KEYS.includes(key) && !isMachineKey(key)
+}
 const FALLBACK_OPTS = [
   { title: '不足即补（推荐）', value: 'short' },
   { title: '仅空白地区补', value: 'empty' },
@@ -136,6 +165,19 @@ const DEFAULTS: Record<string, string> = {
   dist_require_ipv4: '0',
 }
 
+function replaceConfig(data: ConfigMap) {
+  // Astra-19 / A-15：只保留服务端实际返回的值，不能把未保存的草稿留在表单中。
+  for (const key of Object.keys(localConfig)) delete localConfig[key]
+  serverKeys.value = Object.keys(data)
+  Object.assign(localConfig, data)
+  for (const [key, value] of Object.entries(DEFAULTS)) {
+    if (!serverKeys.value.includes(key)) {
+      serverKeys.value.push(key)
+      localConfig[key] = value
+    }
+  }
+}
+
 async function loadConfig() {
   if (loading.value || saving.value) return
   loading.value = true
@@ -150,16 +192,9 @@ async function loadConfig() {
       }),
     ])
     configDocs.value = docs.data ?? {}
-    const data = res.data
     configEtag.value = res.headers.etag ?? ''
-    serverKeys.value = Object.keys(data)
-    Object.assign(localConfig, data)
-    for (const [k, v] of Object.entries(DEFAULTS)) {
-      if (!serverKeys.value.includes(k)) {
-        serverKeys.value.push(k)
-        localConfig[k] = v
-      }
-    }
+    refreshMachineKeys(res.headers['x-paily-machine-keys'], true)
+    replaceConfig(res.data)
   } catch (err) {
     console.warn('加载配置失败', err)
     notify('加载配置失败', 'error')
@@ -195,7 +230,28 @@ async function saveConfig() {
     for (const k of editableKeys.value) payload[k] = String(localConfig[k] ?? '')
     const response = await updateConfig(payload, configEtag.value)
     configEtag.value = response.headers.etag ?? configEtag.value
-    notify('配置已保存')
+    refreshMachineKeys(response.headers['x-paily-machine-keys'])
+    // Edits made while the request was in flight are newer than the
+    // submitted snapshot: keep them instead of letting the refill
+    // overwrite them (friend item 19 tail).
+    const inFlightEdits: ConfigMap = {}
+    for (const [key, sent] of Object.entries(payload)) {
+      const current = String(localConfig[key] ?? '')
+      if (current !== sent) inFlightEdits[key] = current
+    }
+    replaceConfig(response.data)
+    const retained = Object.keys(inFlightEdits).filter((key) => isEditableKey(key))
+    for (const key of retained) localConfig[key] = inFlightEdits[key]
+    const ignored = headerKeys(response.headers['x-paily-ignored-keys'])
+    const unrecognized = headerKeys(response.headers['x-paily-unrecognized-keys'])
+    const warnings: string[] = []
+    if (ignored.length) warnings.push(`系统维护键：${ignored.join('、')}`)
+    if (unrecognized.length) warnings.push(`未识别键：${unrecognized.join('、')}`)
+    const messages: string[] = []
+    if (warnings.length) messages.push(`以下键未保存（其余配置已保存）：${warnings.join('；')}`)
+    if (retained.length) messages.push('已提交的配置已保存，仍有新的未保存修改')
+    // 单一 snackbar 会覆盖前一条通知，因此合并消息而不是连续通知。
+    notify(messages.length ? messages.join('；') : '配置已保存', warnings.length ? 'warning' : 'success')
   } catch (err) {
     console.warn('保存配置失败', err)
     notify('保存失败，请检查配置值', 'error')
@@ -211,10 +267,10 @@ function docOf(key: string): string {
   return configDocs.value[key] ?? ''
 }
 
-const editableKeys = computed(() => serverKeys.value.filter((k) => !HIDE_KEYS.includes(k) && !HIDE_PREFIX.some((p) => k.startsWith(p))))
+const editableKeys = computed(() => serverKeys.value.filter(isEditableKey))
 
 const normalKeys = computed(() =>
-  serverKeys.value.filter((k) => !EXPR_KEYS.includes(k) && !DIST_KEYS.includes(k) && !HIDE_KEYS.includes(k) && !HIDE_PREFIX.some((p) => k.startsWith(p)) && (!search.value || k.includes(search.value) ||
+  editableKeys.value.filter((k) => !EXPR_KEYS.includes(k) && !DIST_KEYS.includes(k) && (!search.value || k.includes(search.value) ||
     (KEY_LABELS[k] ?? '').includes(search.value))),
 )
 

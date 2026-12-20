@@ -2,10 +2,15 @@ package links
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
+	"reflect"
+	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
 )
@@ -19,6 +24,17 @@ func lStr(m map[string]any, key string) string {
 	}
 	s, _ := v.(string)
 	return s
+}
+
+// lSNI prefers primaryKey and falls back to its SNI alias.
+func lSNI(clash map[string]any, primaryKey string) string {
+	if sni := lStr(clash, primaryKey); sni != "" {
+		return sni
+	}
+	if primaryKey == "servername" {
+		return lStr(clash, "sni")
+	}
+	return lStr(clash, "servername")
 }
 
 func lInt(m map[string]any, key string) int {
@@ -98,26 +114,104 @@ func lAnyString(m map[string]any, key string) string {
 	return ""
 }
 
-// ─── URL construction helpers ─────────────────────────────────────────────────
-
-// hostPort formats server:port, quoting IPv6 hosts.
-func hostPort(server string, port int) string {
-	if strings.ContainsRune(server, ':') {
-		// IPv6
-		return fmt.Sprintf("[%s]:%d", server, port)
+// lHeaderHost accepts string and list values and checks header names in a stable order.
+func lHeaderHost(headers map[string]any) string {
+	if host := lAnyString(headers, "Host"); host != "" {
+		return host
 	}
-	return fmt.Sprintf("%s:%d", server, port)
+
+	keys := make([]string, 0, len(headers))
+	for key := range headers {
+		if key != "Host" && strings.EqualFold(key, "Host") {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+
+	for _, key := range keys {
+		if host := lAnyString(headers, key); host != "" {
+			return host
+		}
+	}
+	return ""
 }
 
-// setTLSParams appends TLS-related query params to q.
-// sniKey is the clash field for SNI ("servername" for vmess/vless, "sni" otherwise).
-func setTLSParams(q url.Values, clash map[string]any, sniKey string) {
-	if lBool(clash, "tls") {
-		q.Set("security", "tls")
+// lTCPParams shares TCP header precedence between URL queries and VMess JSON.
+func lTCPParams(clash map[string]any) (headerType, host, path string) {
+	httpOpts := lMap(clash, "http-opts")
+	headerType = lStr(clash, "header-type")
+	// Options imply HTTP only when no explicit header type was supplied.
+	if headerType == "" && httpOpts != nil {
+		headerType = "http"
 	}
-	if sni := lStr(clash, sniKey); sni != "" {
-		q.Set("sni", sni)
+	host = lStr(clash, "host")
+	if headerType != "http" {
+		return
 	}
+	// HTTP headers win over legacy option fields; empty values fall back.
+	if h := lHeaderHost(lMap(httpOpts, "headers")); h != "" {
+		host = h
+	} else if h := lAnyString(httpOpts, "host"); h != "" {
+		host = h
+	}
+	path = lAnyString(httpOpts, "path")
+	if path == "" {
+		path = lStr(clash, "path")
+	}
+	return
+}
+
+func lExtraString(m map[string]any, key string) string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	switch reflect.TypeOf(v).Kind() {
+	case reflect.Map, reflect.Slice:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
+// ─── URL construction helpers ─────────────────────────────────────────────────
+
+// validateServer rejects authority delimiters and returns a bare host.
+func validateServer(server string) (string, bool) {
+	if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") {
+		server = server[1 : len(server)-1]
+		if !strings.ContainsRune(server, ':') {
+			return "", false
+		}
+	}
+	if server == "" || strings.ContainsAny(server, `@/?#\[]%`) ||
+		strings.IndexFunc(server, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return "", false
+	}
+	if strings.ContainsRune(server, ':') && net.ParseIP(server) == nil {
+		return "", false
+	}
+	return server, true
+}
+
+// hostPort formats server:port, quoting IPv6 hosts.
+func hostPort(server string, port int) (string, bool) {
+	server, ok := validateServer(server)
+	if !ok {
+		return "", false
+	}
+	return net.JoinHostPort(server, strconv.Itoa(port)), true
+}
+
+// setTLSClientParams appends fields shared by TLS-based protocols.
+func setTLSClientParams(q url.Values, clash map[string]any) {
 	if fp := lStr(clash, "client-fingerprint"); fp != "" {
 		q.Set("fp", fp)
 	}
@@ -126,6 +220,21 @@ func setTLSParams(q url.Values, clash map[string]any, sniKey string) {
 		// shipped h2%252Chttp%252F1.1, which a reader decodes once into a list
 		// no server offers.
 		q.Set("alpn", strings.Join(alpn, ","))
+	}
+	if ech, ok := node.ExplicitECH(clash); ok && ech.Enabled && len(ech.Config) > 0 {
+		q.Set("ech", base64.StdEncoding.EncodeToString(ech.Config))
+	}
+}
+
+// setTLSParams appends TLS-related query params to q.
+// sniKey is the clash field for SNI ("servername" for vmess/vless, "sni" otherwise).
+func setTLSParams(q url.Values, clash map[string]any, sniKey string) {
+	setTLSClientParams(q, clash)
+	if lBool(clash, "tls") {
+		q.Set("security", "tls")
+	}
+	if sni := lSNI(clash, sniKey); sni != "" {
+		q.Set("sni", sni)
 	}
 	if lBool(clash, "skip-cert-verify") {
 		q.Set("allowInsecure", "1")
@@ -136,20 +245,17 @@ func setTLSParams(q url.Values, clash map[string]any, sniKey string) {
 	if pqv := lStr(clash, "mldsa65-verify"); pqv != "" {
 		q.Set("pqv", pqv)
 	}
-	if ech, ok := node.ExplicitECH(clash); ok && ech.Enabled && len(ech.Config) > 0 {
-		q.Set("ech", base64.StdEncoding.EncodeToString(ech.Config))
-	}
 	if pcs := lStr(clash, "cert-sha"); pcs != "" {
 		q.Set("pcs", pcs)
 	}
 	if fm := lStr(clash, "finalmask"); fm != "" {
 		q.Set("fm", fm)
 	}
-	if ro := lMap(clash, "reality-opts"); ro != nil {
+	// Empty options are absent; non-empty Reality without a public key cannot
+	// be expressed in a link, so leave the ordinary TLS parameters intact.
+	if ro := lMap(clash, "reality-opts"); len(ro) > 0 && lStr(ro, "public-key") != "" {
 		q.Set("security", "reality")
-		if pbk := lStr(ro, "public-key"); pbk != "" {
-			q.Set("pbk", pbk)
-		}
+		q.Set("pbk", lStr(ro, "public-key"))
 		if sid := lStr(ro, "short-id"); sid != "" {
 			q.Set("sid", sid)
 		}
@@ -174,7 +280,7 @@ func setTransportParams(q url.Values, clash map[string]any) {
 				q.Set("path", path)
 			}
 			if hdrs := lMap(wsOpts, "headers"); hdrs != nil {
-				if host, _ := hdrs["Host"].(string); host != "" {
+				if host := lHeaderHost(hdrs); host != "" {
 					q.Set("host", host)
 				}
 			}
@@ -211,7 +317,7 @@ func setTransportParams(q url.Values, clash map[string]any) {
 			if mode := lStr(xhttpOpts, "mode"); mode != "" {
 				q.Set("mode", mode)
 			}
-			if extra := lStr(xhttpOpts, "extra"); extra != "" {
+			if extra := lExtraString(xhttpOpts, "extra"); extra != "" {
 				q.Set("extra", extra)
 			}
 		}
@@ -233,11 +339,15 @@ func setTransportParams(q url.Values, clash map[string]any) {
 			q.Set("key", key)
 		}
 	case "tcp":
-		if headerType := lStr(clash, "header-type"); headerType != "" {
+		headerType, host, path := lTCPParams(clash)
+		if headerType != "" {
 			q.Set("headerType", headerType)
 		}
-		if host := lStr(clash, "host"); host != "" {
+		if host != "" {
 			q.Set("host", host)
+		}
+		if path != "" {
+			q.Set("path", path)
 		}
 	}
 }

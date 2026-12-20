@@ -1,11 +1,12 @@
 import request from './request'
 import type { AxiosResponse } from 'axios'
 
-/** 单个来源的实际流量统计（来自 mihomo external-controller） */
+/** 单个来源的订阅用量增量（按抓取日入账） */
 export interface TrafficItem {
   source_id: string
   identifier: string
-  priority: number
+  priority: number | null
+  source_deleted: boolean
   upload: number
   download: number
   recorded_at: string
@@ -15,6 +16,7 @@ export interface TrafficItem {
 export type TrafficRange = 'day' | 'week' | 'month' | 'all'
 
 export interface TrafficStatsResponse {
+  metric: 'subscription_usage_delta'
   sources: TrafficItem[]
   total_upload: number
   total_download: number

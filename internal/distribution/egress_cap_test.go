@@ -76,7 +76,7 @@ func TestCapByEgressKeepsBestPerEgress(t *testing.T) {
 		mk("203.0.113.1", 0.5),
 		mk("203.0.113.2", 0.7),
 	}
-	got := capByEgress(entries)
+	got := capByEgress(entries, currentSelection())
 	if len(got) != 3 {
 		t.Fatalf("capByEgress kept %d nodes, want 3 (2 from .1 + 1 from .2)", len(got))
 	}
@@ -102,7 +102,7 @@ func TestCapByEgressZeroDisablesLimit(t *testing.T) {
 		mkEntry(t, "203.0.113.1", "HK", nil),
 		mkEntry(t, "203.0.113.1", "HK", nil),
 	}
-	if got := capByEgress(entries); len(got) != 3 {
+	if got := capByEgress(entries, currentSelection()); len(got) != 3 {
 		t.Fatalf("cap 0 must not drop anything, kept %d of 3", len(got))
 	}
 }

@@ -24,10 +24,10 @@ import (
 //   httpmask.multiplex → hx
 //   httpmask.path-root → hy
 func emitSudoku(clash map[string]any, name string) (string, bool) {
-	server := lStr(clash, "server")
+	server, ok := validateServer(lStr(clash, "server"))
 	port := lInt(clash, "port")
 	key := lStr(clash, "key")
-	if server == "" || port == 0 || key == "" {
+	if !ok || port == 0 || key == "" {
 		return "", false
 	}
 

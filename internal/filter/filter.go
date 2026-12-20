@@ -71,6 +71,33 @@ func EvalBool(expression string, env any) (bool, error) {
 
 // EvalString evaluates expression against env, expecting a string result.
 func EvalString(expression string, env any) (string, error) {
+	result, err := evalString(expression, env)
+	if err != nil {
+		return "", err
+	}
+	if s, ok := result.(string); ok {
+		return s, nil
+	}
+	return fmt.Sprintf("%v", result), nil
+}
+
+// EvalStringStrict rejects non-string results instead of formatting them, so
+// config validation cannot mistake a score or bool for a usable name.
+func EvalStringStrict(expression string, env any) (string, error) {
+	result, err := evalString(expression, env)
+	if err != nil {
+		return "", err
+	}
+	s, ok := result.(string)
+	if !ok {
+		return "", fmt.Errorf("filter: expression %q returned %T, expected string", expression, result)
+	}
+	return s, nil
+}
+
+// evalString shares compilation with the runtime path so validation checks the
+// same expression, including results whose type requires the AsAny fallback.
+func evalString(expression string, env any) (any, error) {
 	// Try compiling with AsKind(reflect.String) first; fall back to AsAny for
 	// complex expressions (e.g. ternary chains) the type-checker can't infer.
 	cacheKey := expression + "\x00" + envKey(env) + "\x00string"
@@ -79,23 +106,17 @@ func EvalString(expression string, env any) (string, error) {
 		cacheKey2 := expression + "\x00" + envKey(env) + "\x00any"
 		prog2, err2 := compiled(expression, cacheKey2, expr.Env(env), expr.AsAny())
 		if err2 != nil {
-			return "", fmt.Errorf("filter: compile %q: %w", expression, err)
+			return nil, fmt.Errorf("filter: compile %q: %w", expression, err)
 		}
 		result, err2 := vm.Run(prog2, env)
 		if err2 != nil {
-			return "", fmt.Errorf("filter: eval %q: %w", expression, err2)
+			return nil, fmt.Errorf("filter: eval %q: %w", expression, err2)
 		}
-		if s, ok := result.(string); ok {
-			return s, nil
-		}
-		return fmt.Sprintf("%v", result), nil
+		return result, nil
 	}
 	result, err := vm.Run(prog, env)
 	if err != nil {
-		return "", fmt.Errorf("filter: eval %q: %w", expression, err)
+		return nil, fmt.Errorf("filter: eval %q: %w", expression, err)
 	}
-	if s, ok := result.(string); ok {
-		return s, nil
-	}
-	return fmt.Sprintf("%v", result), nil
+	return result, nil
 }

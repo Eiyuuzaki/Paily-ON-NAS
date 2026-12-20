@@ -199,7 +199,9 @@ func (h *Handler) loadECHProofs(ctx context.Context, selected []SelectedNode, ta
 	now := time.Now().UTC()
 	cutoff := now.Add(-echEvidenceMaxAge)
 	var rows []echProofRow
-	err := h.db.WithContext(ctx).Raw(`
+	for _, chunk := range chunkUUIDs(ids, 5000) {
+		var batch []echProofRow
+		err := h.db.WithContext(ctx).Raw(`
 WITH latest AS (
  SELECT node_id, check_run_id, latency_ms, checked_at,
         ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY checked_at DESC, id DESC) AS seq
@@ -212,10 +214,13 @@ WITH latest AS (
   ON d.node_id=i.node_id AND d.check_run_id=i.check_run_id AND d.checker_tag=?
  WHERE i.seq=1 AND i.latency_ms >= 0 AND d.source='direct' AND d.checked_at >= ?
 )
-SELECT node_id, metadata, checked_at FROM paired WHERE seq=1 AND avg_latency_ms >= 0`, ids, tag, cutoff, tag, cutoff).Scan(&rows).Error
-	if err != nil {
-		return nil, fmt.Errorf("load ECH necessity evidence: %w", err)
+SELECT node_id, metadata, checked_at FROM paired WHERE seq=1 AND avg_latency_ms >= 0`, chunk, tag, cutoff, tag, cutoff).Scan(&batch).Error
+		if err != nil {
+			return nil, fmt.Errorf("load ECH necessity evidence: %w", err)
+		}
+		rows = append(rows, batch...)
 	}
+
 	for _, row := range rows {
 		if p, ok := parseECHProof(row, now); ok {
 			proofs[row.NodeID] = p

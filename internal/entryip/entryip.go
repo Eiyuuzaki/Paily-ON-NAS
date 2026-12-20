@@ -86,8 +86,13 @@ SELECT server,
        percentile_disc(0.5) WITHIN GROUP (ORDER BY lat) AS rtt_ms,
        count(*) AS samples,
        avg(CASE
+           -- Only JSON booleans are verdicts; other metadata stays unchecked
+           -- rather than aborting the refresh (audit2 Astra-06).
            WHEN lat > 0
-            AND COALESCE((paily_safe_jsonb(metadata) ->> 'path_ok')::boolean, true)
+            AND COALESCE(CASE
+                WHEN jsonb_typeof(paily_safe_jsonb(metadata) -> 'path_ok') = 'boolean'
+                THEN (paily_safe_jsonb(metadata) ->> 'path_ok')::boolean
+                END, true)
            THEN 1.0 ELSE 0.0 END) AS success
 FROM latest
 GROUP BY server`, int(window.Seconds())).Scan(&rows).Error
@@ -327,8 +332,8 @@ func verifyStable(ctx context.Context, db *gorm.DB, cands []string, opt ScanOpti
 		// stamped with the share of rounds it held, so nothing downstream can mistake
 		// it for a solid entry.
 		if err := db.WithContext(ctx).Exec(
-			"UPDATE entry_ips SET scan_rtt_ms = ?, success_rate = ?, samples = ?, measured_at = now() WHERE ip = ?",
-			int(rtt), float64(hits)/float64(rounds), rounds, ip).Error; err != nil {
+			"UPDATE entry_ips SET scan_rtt_ms = ?, success_rate = ?, samples = ?, measured_at = ? WHERE ip = ?",
+			int(rtt), float64(hits)/float64(rounds), rounds, time.Now(), ip).Error; err != nil {
 			return fmt.Errorf("entryip: verify update %s: %w", ip, err)
 		}
 	}

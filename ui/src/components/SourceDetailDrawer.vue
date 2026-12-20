@@ -16,6 +16,7 @@ const emit = defineEmits<{
   (e: 'update:modelValue', v: boolean): void
   (e: 'open-node', id: string): void
   (e: 'deleted', id: string): void
+  (e: 'updated', id: string): void
 }>()
 
 const activeTab = ref('info')
@@ -137,6 +138,8 @@ async function submitEdit() {
     if (detail.value?.type === 'subscribe') payload.content = editForm.value.content
     await updateSource(props.sourceId, payload)
     notify('已保存')
+    // 保存已落库，父列表必须刷新，不受抽屉会话状态影响。
+    emit('updated', props.sourceId)
     editDialogVisible.value = false
     await loadDetail()
   } finally {
@@ -163,6 +166,8 @@ async function handleIgnoreDead(val: boolean) {
   if (!detail.value) return
   try {
     await ignoreDeadSource(props.sourceId, val)
+    // 保存已落库，父列表必须刷新，不受抽屉会话状态影响。
+    emit('updated', props.sourceId)
     detail.value.ignore_dead = val
   } catch (e: unknown) {
     notify('保存失败：' + errMsg(e), 'error')
@@ -176,6 +181,8 @@ async function changePriority(val: number) {
   try {
     await updateSource(props.sourceId, { priority: val })
     notify(`优先级改为 ${val}`)
+    // 保存已落库，父列表必须刷新，不受抽屉会话状态影响。
+    emit('updated', props.sourceId)
   } catch (e: unknown) {
     detail.value.priority = prev
     notify('保存失败：' + errMsg(e), 'error')

@@ -24,11 +24,22 @@ type UrgentCheck struct {
 }
 
 // CheckWork is the transactional outbox. Old checker_runs predate the outbox
-// and must not all be replayed on upgrade. Payload is cleared after completion.
+// and must not all be replayed on upgrade. Payload is cleared after successful
+// completion. Dead-lettered payloads are retained for forensic inspection.
 type CheckWork struct {
 	RunID       uuid.UUID `gorm:"type:uuid;primaryKey"`
 	CreatedAt   time.Time `gorm:"not null;index"`
 	Payload     []byte
-	BreakerDone bool       `gorm:"not null;default:false"`
+	BreakerDone bool `gorm:"not null;default:false"`
+	// ScoringDone checkpoints scoring so a later-stage failure does not replay
+	// the score updates (audit B2-M2).
+	ScoringDone bool       `gorm:"not null;default:false"`
 	FinishedAt  *time.Time `gorm:"index"`
+	// Attempts counts failed processing attempts. At the cap the row is
+	// dead-lettered with finished_at and dead_lettered_at set so the queue
+	// proceeds. Payload, attempts, and last_error stay available for forensics
+	// and manual revival by clearing finished_at, dead_lettered_at, and attempts.
+	Attempts       int        `gorm:"not null;default:0"`
+	LastError      string     `gorm:"not null;default:''"`
+	DeadLetteredAt *time.Time `gorm:"index"`
 }

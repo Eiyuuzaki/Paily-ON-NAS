@@ -1,12 +1,12 @@
 package checker
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
@@ -15,17 +15,116 @@ import (
 	"gorm.io/gorm"
 )
 
-type geoipEntry struct {
-	Query       string `json:"query"`
-	CountryCode string `json:"countryCode"`
+// geoIPLookupBaseURL is the HTTPS GeoIP endpoint; one GET per IP:
+// GET {base}/{ip} -> {"ip": "...", "location": {"country_code": "US"}}.
+// The previous channel was ip-api's free batch API, which is HTTP-only
+// without a paid key: a plaintext channel let a network MITM forge the
+// egress country behind native_egress (audit B-M3). ipquery provides HTTPS
+// without a key; its bulk endpoint is disabled, so requests are per-IP.
+// The var stays swappable for tests.
+var geoIPLookupBaseURL = "https://api.ipquery.io"
+
+type geoIPLookupResponse struct {
+	IP       string `json:"ip"`
+	Location struct {
+		CountryCode string `json:"country_code"`
+	} `json:"location"`
 }
 
-// ip-api.com 免费档仅支持 HTTP，HTTPS 会返回 403；HTTPS 仅由付费档支持。
-var geoIPBatchURL = "http://ip-api.com/batch?fields=query,countryCode"
+// lookupGeoIPCountries keeps GeoIP best-effort while bounding load on the
+// keyless endpoint (audit B-M3).
+func lookupGeoIPCountries(ctx context.Context, ips []string) map[string]string {
+	countries := make(map[string]string, len(ips))
+	uniqueIPs := make([]string, 0, len(ips))
+	seen := make(map[string]struct{}, len(ips))
+	for _, ip := range ips {
+		if net.ParseIP(ip) == nil {
+			continue
+		}
+		if _, ok := seen[ip]; ok {
+			continue
+		}
+		seen[ip] = struct{}{}
+		uniqueIPs = append(uniqueIPs, ip)
+	}
+
+	client := &http.Client{
+		Timeout: 8 * time.Second,
+		// Redirects must not move trusted evidence back onto plaintext (audit B-M3).
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	var mu sync.Mutex
+	const waveSize = 8
+	for start := 0; start < len(uniqueIPs); start += waveSize {
+		if ctx.Err() != nil {
+			return countries
+		}
+		end := start + waveSize
+		if end > len(uniqueIPs) {
+			end = len(uniqueIPs)
+		}
+		var wg sync.WaitGroup
+		rateLimited := false
+		for _, ip := range uniqueIPs[start:end] {
+			wg.Add(1)
+			go func(ip string) {
+				defer wg.Done()
+				req, err := http.NewRequestWithContext(ctx, "GET", geoIPLookupBaseURL+"/"+ip, nil)
+				if err != nil {
+					return
+				}
+				resp, err := client.Do(req)
+				if err != nil {
+					return
+				}
+				defer resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+					if resp.StatusCode == http.StatusTooManyRequests {
+						mu.Lock()
+						rateLimited = true
+						mu.Unlock()
+					}
+					return
+				}
+				var result geoIPLookupResponse
+				if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+					return
+				}
+				if !geoIPResponseMatchesIP(result.IP, ip) {
+					return
+				}
+				if country := normalizeRegionValue(result.Location.CountryCode); country != "" {
+					mu.Lock()
+					countries[ip] = country
+					mu.Unlock()
+				}
+			}(ip)
+		}
+		wg.Wait()
+		if rateLimited {
+			log.Warn().Msg("geoip: ipquery rate limited; skipping remaining lookups")
+			return countries
+		}
+		if end < len(uniqueIPs) {
+			select {
+			case <-ctx.Done():
+				return countries
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+	}
+	if len(uniqueIPs) > 0 && len(countries) == 0 && ctx.Err() == nil {
+		log.Warn().Msg("geoip: ipquery lookups returned no countries")
+	}
+	return countries
+}
 
 // enrichRegionGeoIP fills region for alive nodes that mihomo didn't provide a
-// region for, by resolving the server address and querying ip-api.com batch.
-// Mutates regionUpdates in place. Best-effort; batch errors are skipped.
+// region for, by resolving the server address and making HTTPS GeoIP lookups.
+// Mutates regionUpdates in place. Best-effort; failed lookups are skipped.
 func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, regionUpdates map[uuid.UUID]string, regionSources map[uuid.UUID]string) {
 	if len(nodeIDs) == 0 {
 		return
@@ -91,64 +190,7 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 		return
 	}
 
-	// Batch query ip-api.com (100 per request, free tier)
-	client := &http.Client{Timeout: 10 * time.Second}
-	batchSize := 100
-	ipCountries := make(map[string]string, len(ips))
-	for start := 0; start < len(ips); start += batchSize {
-		end := start + batchSize
-		if end > len(ips) {
-			end = len(ips)
-		}
-		batch := ips[start:end]
-		body, _ := json.Marshal(batch)
-		req, err := http.NewRequestWithContext(ctx, "POST",
-			geoIPBatchURL,
-			bytes.NewReader(body))
-		if err != nil {
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
-		if err != nil {
-			return
-		}
-		if resp.StatusCode != http.StatusOK {
-			log.Warn().Msgf("geoip: ip-api batch returned %s; skipping batch", resp.Status)
-			// Drain before close so the connection can be reused, and pace
-			// like the success path: a sustained 429 must not turn the batch
-			// loop into a back-to-back hammer (cross-audit residual).
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			resp.Body.Close()
-			if start+batchSize < len(ips) {
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(1500 * time.Millisecond):
-				}
-			}
-			continue
-		}
-		var results []geoipEntry
-		err = json.NewDecoder(resp.Body).Decode(&results)
-		resp.Body.Close()
-		if err != nil {
-			return
-		}
-		for _, r := range results {
-			if country := normalizeRegionValue(r.CountryCode); country != "" {
-				ipCountries[r.Query] = country
-			}
-		}
-		// Rate limit: ip-api free = 45 req/min
-		if start+batchSize < len(ips) {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(1500 * time.Millisecond):
-			}
-		}
-	}
+	ipCountries := lookupGeoIPCountries(ctx, ips)
 	for nodeID, nodeIPs := range nodeToIPs {
 		if _, exists := regionUpdates[nodeID]; exists {
 			continue
@@ -172,4 +214,20 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 			regionSources[nodeID] = "inbound_mmdb"
 		}
 	}
+}
+
+// geoIPResponseMatchesIP reports whether the provider's echoed address is
+// the queried one. Comparison is on parsed addresses (F1-11): equivalent
+// textual forms of one address must not reject a valid answer. An empty
+// echo is accepted (the endpoint answered the per-IP path); a non-empty
+// echo that does not parse is treated as a mismatch and dropped.
+func geoIPResponseMatchesIP(echoed, queried string) bool {
+	if echoed == "" {
+		return true
+	}
+	a, b := net.ParseIP(echoed), net.ParseIP(queried)
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Equal(b)
 }

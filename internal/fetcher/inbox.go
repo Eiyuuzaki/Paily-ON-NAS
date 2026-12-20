@@ -24,12 +24,16 @@ const (
 	// answers 503 so backlog growth is the caller's retry problem, not
 	// unbounded memory/DB growth here (verify 9-S05).
 	inboxPendingLimit = 5000
+	// inboxTombstoneWindow bounds how long a processed row's dedupe key
+	// keeps rejecting identical payloads (F1-10): long enough to cover a
+	// caller's whole-batch retry after a 503 or a lost response, short
+	// enough that a later legitimate fetch — FetchResult carries no
+	// timestamp, so a stable source repeats byte-identical payloads —
+	// is admitted again.
+	inboxTombstoneWindow = 15 * time.Minute
 )
 
-var (
-	inboxAdmissionMu sync.Mutex
-	errInboxCapacity = errors.New("fetch inbox capacity exceeded")
-)
+var inboxAdmissionMu sync.Mutex
 
 // signalInbox wakes the inbox worker (non-blocking; the ticker is the fallback).
 func (h *Handler) signalInbox() {
@@ -116,7 +120,9 @@ func inboxProcessedUpdates(finished time.Time) map[string]any {
 	return map[string]any{
 		"processed_at": &finished,
 		"payload":      []byte{},
-		"dedupe_key":   nil,
+		// F1-10: dedupe_key is deliberately retained as a time-bounded
+		// tombstone so a whole-batch retry cannot ingest the same
+		// payload twice; admission retires it after the window.
 		// A row that eventually succeeds must not keep reporting its old
 		// failure (cross-audit X-inbox).
 		"last_error": "",
@@ -130,7 +136,30 @@ func (h *Handler) processInboxNext(ctx context.Context) (bool, error) {
 	now := time.Now()
 	err := h.db.WithContext(ctx).
 		Where("processed_at IS NULL AND attempts < ? AND next_attempt_at <= ?", inboxMaxAttempts, now).
-		Order("created_at, id").Limit(1).Take(&row).Error
+		// Rank all pending rows before the due-time filter above selects a
+		// candidate: only each source's head is eligible, so a delayed retry
+		// blocks later snapshots from that source but no other source. Legacy
+		// rows have no source identity and drain first as one prefix. The
+		// NOT EXISTS form avoids PostgreSQL-only FILTER syntax and works on
+		// both supported dialects.
+		Where(`id IN (
+			SELECT id FROM (
+				SELECT id, source_id,
+					ROW_NUMBER() OVER (
+						PARTITION BY source_id
+						ORDER BY queue_position, created_at, id
+					) AS pos
+				FROM fetch_inbox
+				WHERE processed_at IS NULL
+			) heads
+			WHERE pos = 1 AND (
+				source_id IS NULL OR NOT EXISTS (
+					SELECT 1 FROM fetch_inbox legacy
+					WHERE legacy.processed_at IS NULL AND legacy.source_id IS NULL
+				)
+			)
+		)`).
+		Order("queue_position, created_at, id").Limit(1).Take(&row).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return false, nil
 	}

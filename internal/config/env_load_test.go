@@ -69,6 +69,13 @@ func TestLoadEnvironmentOnly(t *testing.T) {
 // refused at startup with the field named.
 func TestValidateSecrets(t *testing.T) {
 	base := Config{
+		Server: ServerConfig{
+			Port: 21380,
+		},
+		Database: DatabaseConfig{
+			Type: "postgres",
+			DSN:  "host=db.example dbname=example",
+		},
 		Auth: AuthConfig{
 			AdminPassword: "example-admin-value",
 			ServiceSecret: "example-service-value",
@@ -105,7 +112,7 @@ func TestValidateSecrets(t *testing.T) {
 			}
 		})
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(base.Auth.AdminPassword), bcrypt.MinCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(base.Auth.AdminPassword), bcrypt.DefaultCost)
 	if err != nil {
 		t.Fatal(err)
 	}

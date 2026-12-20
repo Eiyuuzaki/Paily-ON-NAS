@@ -18,7 +18,9 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/filter"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/naming"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/scoring"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
@@ -110,7 +112,7 @@ func validateUnmeasuredScoreCap(capRaw, gradeRaw string) error {
 // validateScoringValues rejects non-finite or out-of-range scoring parameters.
 func validateScoringValues(incoming map[string]string) error {
 	for key, raw := range incoming {
-		if _, ok := scoringRefreshKeys[key]; !ok {
+		if _, ok := scoringValidationKeys[key]; !ok {
 			continue
 		}
 		value := strings.TrimSpace(raw)
@@ -164,30 +166,52 @@ func validateScoringValues(incoming map[string]string) error {
 	return nil
 }
 
-// Check each affected group against a single locked snapshot. Never read a
-// missing peer from a second query that could fail or observe a different edit.
+// scoringCrossFieldKeys is every key the cross-field rules read. The
+// rules span several former "groups" (the unmeasured cap reads
+// grade_s_min; speed thresholds interact), so validation always runs
+// over the complete effective map (F1-5).
+var scoringCrossFieldKeys = []string{
+	"score_unmeasured_max",
+	"score_speed_unusable_kbps",
+	"score_speed_neutral_kbps",
+	"score_speed_gate_kbps",
+	"score_speed_anchor_kbps",
+	"score_speed_mult_min",
+	"score_speed_mult_max",
+	"score_weight_latency",
+	"score_weight_stability",
+	"grade_s_min",
+	"grade_a_min",
+	"grade_b_min",
+	"grade_c_min",
+}
+
+// Check the cross-field rules against a single locked snapshot. Never
+// read a missing peer from a second query that could fail or observe a
+// different edit. F1-5: touching ANY cross-field key revalidates the
+// whole effective map — the previous per-group gating let an update
+// that touched only one group persist (or keep) an invalid combination
+// in another group, and the unmeasured-cap early return skipped the
+// speed/grade rules entirely.
 func validateScoringConfig(previous, incoming map[string]string) error {
-	for _, group := range [][]string{
-		{"score_speed_mult_min", "score_speed_mult_max"},
-		{"grade_s_min", "grade_a_min", "grade_b_min", "grade_c_min"},
-		{"score_weight_latency", "score_weight_stability"},
-		{"score_unmeasured_max", "grade_s_min"},
-	} {
-		if !touchesGroup(incoming, group) {
-			continue
-		}
-		values := make(map[string]string, len(group))
-		for _, k := range group {
-			values[k] = effectiveValue(previous, incoming, k)
-		}
-		if err := validateScoringValues(values); err != nil {
-			return err
-		}
-		if err := validateScoringCrossFields(values); err != nil {
-			return err
+	touched := false
+	for _, key := range scoringCrossFieldKeys {
+		if _, ok := incoming[key]; ok {
+			touched = true
+			break
 		}
 	}
-	return nil
+	if !touched {
+		return nil
+	}
+	values := make(map[string]string, len(scoringCrossFieldKeys))
+	for _, key := range scoringCrossFieldKeys {
+		values[key] = effectiveValue(previous, incoming, key)
+	}
+	if err := validateScoringValues(values); err != nil {
+		return err
+	}
+	return validateScoringCrossFields(values)
 }
 
 func touchesGroup(incoming map[string]string, keys []string) bool {
@@ -210,21 +234,34 @@ func effectiveValue(previous, incoming map[string]string, key string) string {
 }
 
 func validateScoringCrossFields(values map[string]string) error {
-	// The group has already passed validateScoringValues.
+	// The map has already passed validateScoringValues.
 	num := func(k string) float64 { n, _ := strconv.ParseFloat(strings.TrimSpace(values[k]), 64); return n }
-	if _, ok := values["score_unmeasured_max"]; ok {
-		return validateUnmeasuredScoreCap(values["score_unmeasured_max"], values["grade_s_min"])
+	// F1-5: the cap check used to return early, skipping every other
+	// cross-field rule whenever score_unmeasured_max was in the group.
+	// The caller now always passes the complete effective map, so all
+	// rules run unconditionally.
+	if err := validateUnmeasuredScoreCap(values["score_unmeasured_max"], values["grade_s_min"]); err != nil {
+		return err
 	}
-	if _, ok := values["score_speed_mult_min"]; ok && num("score_speed_mult_min") > num("score_speed_mult_max") {
+	// Unmeasured scores use neutral speed; ordered thresholds avoid zeroing
+	// them or making the gate/multiplier ceiling unreachable (audit B-M4).
+	if num("score_speed_unusable_kbps") > num("score_speed_neutral_kbps") {
+		return fmt.Errorf("score_speed_unusable_kbps must be <= score_speed_neutral_kbps")
+	}
+	if gate := num("score_speed_gate_kbps"); gate > 0 && gate <= num("score_speed_unusable_kbps") {
+		return fmt.Errorf("score_speed_gate_kbps must be 0 or > score_speed_unusable_kbps")
+	}
+	if num("score_speed_anchor_kbps") <= num("score_speed_neutral_kbps") {
+		return fmt.Errorf("score_speed_anchor_kbps must be > score_speed_neutral_kbps")
+	}
+	if num("score_speed_mult_min") > num("score_speed_mult_max") {
 		return fmt.Errorf("score_speed_mult_min must be <= score_speed_mult_max")
 	}
-	if _, ok := values["score_weight_latency"]; ok && num("score_weight_latency")+num("score_weight_stability") <= 0 {
+	if num("score_weight_latency")+num("score_weight_stability") <= 0 {
 		return fmt.Errorf("score latency/stability weights cannot both be zero")
 	}
-	if _, ok := values["grade_s_min"]; ok {
-		if !(num("grade_s_min") > num("grade_a_min") && num("grade_a_min") > num("grade_b_min") && num("grade_b_min") > num("grade_c_min")) {
-			return fmt.Errorf("grade thresholds must descend S>A>B>C")
-		}
+	if !(num("grade_s_min") > num("grade_a_min") && num("grade_a_min") > num("grade_b_min") && num("grade_b_min") > num("grade_c_min")) {
+		return fmt.Errorf("grade thresholds must descend S>A>B>C")
 	}
 	return nil
 }
@@ -280,7 +317,9 @@ type cacheConfigRefresher interface {
 	TriggerRebuild(context.Context)
 }
 
-var scoringRefreshKeys = map[string]struct{}{
+// The refresh trigger lives in scoring so its predicate stays the single
+// source of truth; this map only bounds float and enum range validation.
+var scoringValidationKeys = map[string]struct{}{
 	"score_decay_alpha":                {},
 	"score_weight_latency":             {},
 	"score_weight_stability":           {},
@@ -328,6 +367,19 @@ func validateDistributeFilter(incoming map[string]string) error {
 	return nil
 }
 
+// validateNodeNameTemplate keeps invalid names from reaching clients that reject
+// the whole subscription on an empty or malformed proxy name (C-L4 / D-03).
+func validateNodeNameTemplate(incoming map[string]string) error {
+	tpl, ok := incoming["node_name_template"]
+	if !ok || strings.TrimSpace(tpl) == "" {
+		return nil
+	}
+	if err := naming.ValidateTemplate(tpl); err != nil {
+		return fmt.Errorf("node_name_template: %w", err)
+	}
+	return nil
+}
+
 func changedConfigKeys(previous, incoming map[string]string) map[string]struct{} {
 	changed := make(map[string]struct{})
 	for key, value := range incoming {
@@ -348,7 +400,7 @@ func hasConfigKey(keys map[string]struct{}, candidates map[string]struct{}) bool
 }
 
 func refreshRuntimeConfig(ctx context.Context, changed map[string]struct{}, scorer scoreConfigRefresher, cache cacheConfigRefresher) {
-	hasScoring := hasConfigKey(changed, scoringRefreshKeys)
+	hasScoring := scoring.AffectsStoredScores(changed)
 	hasCache := hasConfigKey(changed, cacheRefreshKeys)
 	if hasScoring && scorer != nil {
 		safe.Go("config-scoring-refresh", func() {
@@ -399,14 +451,28 @@ func isMachineConfigKey(k string) bool {
 	// extaccess_public_host is likewise owned by the extaccess endpoint
 	// (its doc says to modify it there): a generic PUT restoring a stale
 	// dashboard copy would silently revert the public host (reaudit RA-9).
-	return k == "check_urgent_ids" || k == "cf_exhausted_ids" || k == "cf_exhausted_day" || k == "cf_retest_ids" ||
-		k == "cf_module" || k == "subscribe_token" || k == "extaccess_public_host" || strings.HasPrefix(k, "cf_usage_")
+	for _, key := range machineConfigExactKeys {
+		if k == key {
+			return true
+		}
+	}
+	for _, prefix := range machineConfigKeyPrefixes {
+		if strings.HasPrefix(k, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func configETag(rows []model.Config) string {
+	// F1-20: only declared operator keys describe the editable state.
+	// Machine rows churn constantly (P1-A), and undeclared persisted
+	// rows are preserved by Update but remain excluded — neither may
+	// move the ETag.
+	declared := declaredConfigKeys()
 	copyRows := make([]model.Config, 0, len(rows))
 	for _, row := range rows {
-		if isMachineConfigKey(row.Key) {
+		if isMachineConfigKey(row.Key) || !declared[row.Key] {
 			continue
 		}
 		copyRows = append(copyRows, row)
@@ -434,6 +500,7 @@ func (h *ConfigHandler) Get(c *gin.Context) {
 		cm[r.Key] = r.Value
 	}
 	c.Header("ETag", configETag(rows))
+	c.Header("X-Paily-Machine-Keys", machineConfigKeysHeader())
 	c.JSON(http.StatusOK, cm)
 }
 
@@ -471,16 +538,10 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 		response.BadRequest(c, "config must be an object")
 		return
 	}
-	// Older dashboards send back all keys they read. Ignore machine-owned
-	// rows rather than restoring a stale queue or quota snapshot.
-	for k := range req {
-		if isMachineConfigKey(k) {
-			delete(req, k)
-		}
-	}
 	var previous map[string]string
 	var changed map[string]struct{}
 	var rows []model.Config
+	var ignored, unrecognized []string
 	// Validate and write inside one transaction: a half-applied batch would
 	// leave the cleanup window shorter than the dead-evaluation window, and the
 	// cleanup goroutine would then delete records the dead logic still needs.
@@ -497,15 +558,32 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 			}
 		}
 		var beforeRows []model.Config
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Find(&beforeRows).Error; err != nil {
+		// F1-18 sweep: lock rows in key order so concurrent config
+		// transactions take row locks deterministically.
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Order("key").Find(&beforeRows).Error; err != nil {
 			return err
 		}
 		if expected := c.GetHeader("If-Match"); expected != "" && expected != configETag(beforeRows) {
 			return errConfigConflict
 		}
+		// F1-20: Keep undeclared rows in the database so a rollback or a future
+		// subsystem does not lose its settings. They remain outside `previous`
+		// and configETag, so they are not merged into effective config or its ETag.
+		declared := declaredConfigKeys()
 		previous = make(map[string]string, len(beforeRows))
+		var undeclaredKeys []string
 		for _, row := range beforeRows {
-			previous[row.Key] = row.Value
+			if isMachineConfigKey(row.Key) || declared[row.Key] {
+				previous[row.Key] = row.Value
+				continue
+			}
+			undeclaredKeys = append(undeclaredKeys, row.Key)
+		}
+		// Astra-19 / A-15: old clients may send machine state or typos. Only
+		// accepted settings participate in validation, writes and refreshes.
+		req, ignored, unrecognized = partitionConfigKeys(req)
+		if len(undeclaredKeys) > 0 {
+			log.Warn().Strs("keys", undeclaredKeys).Msg("config update: ignored undeclared persisted keys")
 		}
 		if err := validateNumericConfigs(req); err != nil {
 			validationErr = err
@@ -524,6 +602,10 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 			return err
 		}
 		if err := validateDistributeFilter(req); err != nil {
+			validationErr = err
+			return err
+		}
+		if err := validateNodeNameTemplate(req); err != nil {
 			validationErr = err
 			return err
 		}
@@ -560,5 +642,12 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 		cm[r.Key] = r.Value
 	}
 	c.Header("ETag", configETag(rows))
+	c.Header("X-Paily-Machine-Keys", machineConfigKeysHeader())
+	if value := configKeyListHeader(ignored); value != "" {
+		c.Header("X-Paily-Ignored-Keys", value)
+	}
+	if value := configKeyListHeader(unrecognized); value != "" {
+		c.Header("X-Paily-Unrecognized-Keys", value)
+	}
 	c.JSON(http.StatusOK, cm)
 }

@@ -56,6 +56,9 @@ func SetPerEgressCap(n int) {
 	if n < 0 {
 		n = 0
 	}
+	if n > math.MaxInt32 {
+		n = math.MaxInt32
+	}
 	updateSelectionConfig(func(c *selectionConfig) { c.PerEgressCap = int32(n) })
 }
 
@@ -267,8 +270,8 @@ func applyWorkerBreaker(candidates []*cache.NodeCacheEntry, openWorkers, throttl
 
 // capByEgress keeps at most perEgressCap nodes per egress identity,
 // preferring the highest-scoring ones. Input order is preserved otherwise.
-func capByEgress(entries []*cache.NodeCacheEntry) []*cache.NodeCacheEntry {
-	limit := int(currentSelection().PerEgressCap)
+func capByEgress(entries []*cache.NodeCacheEntry, sel *selectionConfig) []*cache.NodeCacheEntry {
+	limit := int(sel.PerEgressCap)
 	if limit <= 0 || len(entries) == 0 {
 		return entries
 	}
@@ -315,12 +318,14 @@ func capByEgress(entries []*cache.NodeCacheEntry) []*cache.NodeCacheEntry {
 // nodes (SourcePriority >= 1). 0.6 means 60% high-priority, 40% low-priority.
 // If either tier is empty, no mixing is done and the normal algorithm runs.
 func SelectWithPreset(entries []*cache.NodeCacheEntry, maxDistribute int, preset string, priorityRatio float64) []SelectedNode {
+	entries = renderableEntries(entries)
 	if len(entries) == 0 || maxDistribute <= 0 {
 		return nil
 	}
+	sel := currentSelection()
 	// Collapse duplicate entry points before any quota math: a single Worker
 	// fronted by hundreds of IPs must not consume hundreds of client slots.
-	entries = capByEgress(entries)
+	entries = capByEgress(entries, sel)
 
 	// Split by priority tier.
 	var tier1, tier0 []*cache.NodeCacheEntry
@@ -362,6 +367,19 @@ func SelectWithPreset(entries []*cache.NodeCacheEntry, maxDistribute int, preset
 	// Combine and sort by priority first, then region, then score.
 	combined := append(tier1Selected, tier0Selected...)
 	return assembleOutputPriority(combined)
+}
+
+// renderableEntries filters before ranking and quota math: the handler cannot
+// backfill a slot after discovering that its cached node failed to parse (C-L20).
+func renderableEntries(entries []*cache.NodeCacheEntry) []*cache.NodeCacheEntry {
+	out := make([]*cache.NodeCacheEntry, 0, len(entries))
+	for _, e := range entries {
+		if e == nil || e.ProxyNode == nil {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out
 }
 
 // selectByPreset dispatches to the correct collection mode.

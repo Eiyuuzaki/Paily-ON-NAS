@@ -22,12 +22,14 @@ const dialogVisible = ref(false)
 const isEditing = ref(false)
 const editingId = ref('')
 const formLoading = ref(false)
+let formSession = 0
 const form = reactive({ name: '', text: '', filter_expr: '', priority: 0 })
 
 // ── preview ───────────────────────────────────────────────────────────────
 const previewVisible = ref(false)
 const previewLoading = ref(false)
 const previewNodes = ref<NodeSummary[]>([])
+let previewSeq = 0
 
 async function fetchSponsors() {
   const token = begin()
@@ -53,12 +55,22 @@ async function handleDelete(row: SponsorSummary) {
 }
 
 function openCreate() {
+  formSession += 1
+  formLoading.value = false
   isEditing.value = false
   Object.assign(form, { name: '', text: '', filter_expr: '', priority: 0 })
   dialogVisible.value = true
 }
 
+function closeForm() {
+  formSession += 1
+  dialogVisible.value = false
+  formLoading.value = false
+}
+
 function openEdit(row: SponsorSummary) {
+  formSession += 1
+  formLoading.value = false
   isEditing.value = true
   editingId.value = row.id
   Object.assign(form, { name: row.name, text: row.text, filter_expr: row.filter_expr, priority: row.priority })
@@ -66,24 +78,27 @@ function openEdit(row: SponsorSummary) {
 }
 
 async function submitForm() {
+  if (!dialogVisible.value || formLoading.value) return
+  const session = formSession
   if (!form.name.trim()) {
     notify('名称不能为空', 'warning')
     return
   }
   formLoading.value = true
+  const editing = isEditing.value
   try {
     const payload = { name: form.name, text: form.text, filter_expr: form.filter_expr, priority: form.priority }
-    if (isEditing.value) {
+    if (editing) {
       await updateSponsor(editingId.value, payload)
-      notify('已保存')
     } else {
       await createSponsor(payload)
-      notify('已创建')
     }
-    dialogVisible.value = false
+    // 保存已落库，列表必须刷新；会话守卫只管对话框本地状态。
+    notify(editing ? '已保存' : '已创建')
     fetchSponsors()
+    if (session === formSession) closeForm()
   } finally {
-    formLoading.value = false
+    if (session === formSession) formLoading.value = false
   }
 }
 
@@ -92,18 +107,21 @@ async function handlePreview() {
     notify('请先填写过滤表达式', 'warning')
     return
   }
+  const seq = ++previewSeq
   previewLoading.value = true
   previewVisible.value = true
   try {
     const res = await previewFilter({ expr: form.filter_expr, target: 'node' })
+    if (seq !== previewSeq) return
     previewNodes.value = res.data.nodes ?? []
   } catch (e) {
+    if (seq !== previewSeq) return
     // An empty list on its own reads as no match; say that the request failed.
     console.warn('[Sponsors] preview failed', e)
     previewNodes.value = []
     notify('预览失败', 'error')
   } finally {
-    previewLoading.value = false
+    if (seq === previewSeq) previewLoading.value = false
   }
 }
 
@@ -137,7 +155,7 @@ onMounted(fetchSponsors)
     </div>
 
     <v-card flat rounded="xl" class="bg-surface-container-low">
-      <v-data-table :headers="headers" :items="tableData" :loading="loading" item-value="id" hide-default-footer>
+      <v-data-table :headers="headers" :items="tableData" :loading="loading" item-value="id" :items-per-page="-1" hide-default-footer>
         <template #item.filter_expr="{ item }">
           <code class="mono text-caption">{{ item.filter_expr.length > 60 ? item.filter_expr.slice(0, 60) + '…' : item.filter_expr }}</code>
         </template>
@@ -164,7 +182,7 @@ onMounted(fetchSponsors)
     </v-card>
 
     <!-- 新建 / 编辑 -->
-    <v-dialog v-model="dialogVisible" max-width="640" scrollable>
+    <v-dialog :model-value="dialogVisible" @update:model-value="!$event && closeForm()" max-width="640" scrollable>
       <v-card flat rounded="xl" class="bg-surface-container-low">
         <v-card-title>{{ isEditing ? '编辑自建出口' : '新建自建出口' }}</v-card-title>
         <v-card-text>
@@ -177,7 +195,7 @@ onMounted(fetchSponsors)
         <v-card-actions>
           <v-btn variant="text" @click="handlePreview" prepend-icon="mdi-eye-outline">预览匹配节点</v-btn>
           <v-spacer />
-          <v-btn variant="text" @click="dialogVisible = false">取消</v-btn>
+          <v-btn variant="text" @click="closeForm">取消</v-btn>
           <v-btn color="primary" :loading="formLoading" @click="submitForm">
             {{ isEditing ? '保存' : '创建' }}
           </v-btn>

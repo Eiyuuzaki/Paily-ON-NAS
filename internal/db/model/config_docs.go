@@ -82,12 +82,12 @@ var ConfigDocs = map[string]string{
 	"score_max_jitter_ms":              "抖动扣分的上限(ms)",
 	"score_max_latency_ms":             "延迟扣分的上限(ms)",
 	"score_jitter_aggregate":           "抖动聚合方式: median(抗离群,默认) | mean(旧EWMA均值)",
-	"score_speed_anchor_kbps":          "速度倍率的上锚点(kbps), 达到即拿满倍率上限",
+	"score_speed_anchor_kbps":          "速度倍率的上锚点(kbps), 达到即拿满倍率上限; 须 > 中性点",
 	"score_speed_mult_max":             "速度倍率上限",
 	"score_speed_mult_min":             "速度倍率下限",
-	"score_speed_neutral_kbps":         "速度倍率的中性点(kbps), 该速度对应倍率 1.0",
-	"score_speed_unusable_kbps":        "低于该速度(kbps)视为不可用, 倍率降到下限",
-	"score_speed_gate_kbps":            "速度门控阈值(kbps), 低于此值倍率额外打折, 0=关闭",
+	"score_speed_neutral_kbps":         "速度倍率的中性点(kbps), 该速度对应倍率 1.0; 须 >= 不可用阈值且 < 上锚点",
+	"score_speed_unusable_kbps":        "低于该速度(kbps)视为不可用, 分数直接归零(倍率 0); 须 <= 中性点, 否则未测速节点全归零",
+	"score_speed_gate_kbps":            "速度门控阈值(kbps), 低于此值倍率额外打折; 须 > 不可用阈值或 0=关闭",
 	"score_speed_gate_penalty":         "门控折扣系数, 0.75 即打 75 折",
 	"score_unmeasured_max":             "未测速节点的分数上限。0.84 略低于 S 级阈值, 表示「没有速度证据就不进最高档」: 2026-12-07 实测 11 个从未测速的节点拿到 S 级, 其中 2 个还带着空的速度标签进了订阅。0=关闭",
 	"score_weight_latency":             "延迟在总分里的权重",
@@ -96,6 +96,7 @@ var ConfigDocs = map[string]string{
 	"subscribe_token":                  "订阅访问令牌, 泄露等于泄露整个订阅",
 	"warp_config":                      "WARP 出站配置(JSON)",
 	"warp_enabled":                     "1=启用 WARP 出站",
+	"warp_name":                        "WARP 出站节点名",
 }
 
 // Why some defaults are what they are. The numbers were measured on one

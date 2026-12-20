@@ -24,6 +24,11 @@ func TestParsePathVerdict(t *testing.T) {
 		{"verified and failing", `{"path_ok":false,"path_fail_reason":"timeout"}`, true, false},
 		{"malformed json is unverified", `{"path_ok":`, false, false},
 		{"null value is unverified", `{"path_ok":null}`, false, false},
+		{"unknown string is unverified", `{"path_ok":"unknown"}`, false, false},
+		{"boolean string is unverified", `{"path_ok":"true"}`, false, false},
+		{"number is unverified", `{"path_ok":1}`, false, false},
+		{"object is unverified", `{"path_ok":{}}`, false, false},
+		{"array is unverified", `{"path_ok":[]}`, false, false},
 	}
 	for _, c := range cases {
 		checked, ok := ParsePathVerdict(c.metadata)

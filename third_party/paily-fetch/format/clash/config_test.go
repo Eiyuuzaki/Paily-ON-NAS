@@ -2,6 +2,7 @@ package clash
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/internal/format"
@@ -124,5 +125,231 @@ func TestRegionMainSelectionKeepsLogicalNodesOnly(t *testing.T) {
 	}
 	if got := fallback["proxies"].([]any); len(got) != 3 {
 		t.Fatalf("Prisma fallback members = %#v", fallback["proxies"])
+	}
+}
+
+func clashTestProxy(t *testing.T) *node.ProxyNode {
+	t.Helper()
+	proxy, err := node.New(map[string]any{
+		"name":   "node",
+		"type":   "vless",
+		"server": "node.example",
+		"port":   443,
+		"uuid":   "00000000-0000-0000-0000-000000000001",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return proxy
+}
+
+func assertUniqueClashProxyNames(t *testing.T, g *Generator) {
+	t.Helper()
+	seen := make(map[string]struct{}, len(g.items))
+	for i, item := range g.items {
+		name, ok := item["name"].(string)
+		if !ok {
+			t.Fatalf("proxy %d has a non-string name: %#v", i, item["name"])
+		}
+		if _, exists := seen[name]; exists {
+			t.Fatalf("proxy name %q appears more than once", name)
+		}
+		seen[name] = struct{}{}
+	}
+}
+
+func TestGenerateEmitsFallbackWithoutRegionMain(t *testing.T) {
+	proxy := clashTestProxy(t)
+	var g Generator
+	members := g.PushFallback(proxy, "fallback", []string{"192.0.2.1", "192.0.2.2"})
+	config := format.FormatConfig(`{"template":"proxy-groups:\n  - name: Connect\n    type: select\n    proxies: []\n"}`)
+	out, err := g.Generate(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Proxies     []map[string]any `yaml:"proxies"`
+		ProxyGroups []map[string]any `yaml:"proxy-groups"`
+	}
+	if err := yaml.Unmarshal(out, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.ProxyGroups) != 2 || doc.ProxyGroups[0]["name"] != "Connect" || doc.ProxyGroups[1]["name"] != "fallback" {
+		t.Fatalf("proxy-groups = %#v", doc.ProxyGroups)
+	}
+	groups := make(map[string]map[string]any, len(doc.ProxyGroups))
+	for _, group := range doc.ProxyGroups {
+		name, _ := group["name"].(string)
+		groups[name] = group
+	}
+	if _, exists := groups["全部节点"]; exists {
+		t.Fatal("region-main disabled but all-nodes group emitted")
+	}
+	fallback := groups["fallback"]
+	if fallback["type"] != "fallback" || fallback["interval"] != 3600 || fallback["lazy"] != true {
+		t.Fatalf("fallback group = %#v", fallback)
+	}
+	got := fallback["proxies"].([]any)
+	if len(got) != len(members) {
+		t.Fatalf("fallback members = %#v, want %#v", got, members)
+	}
+	for i, member := range members {
+		if got[i] != member {
+			t.Fatalf("fallback members = %#v, want %#v", got, members)
+		}
+	}
+	connect := groups["Connect"]["proxies"].([]any)
+	if len(connect) != 1 || connect[0] != "fallback" {
+		t.Fatalf("Connect members = %#v", connect)
+	}
+	// Ordinary groups expose the logical name, which must resolve to a group.
+	for _, member := range connect {
+		name, _ := member.(string)
+		if _, ok := groups[name]; !ok {
+			t.Fatalf("unresolved ordinary group member %q", name)
+		}
+	}
+}
+
+func TestPushFallbackReservesLogicalNames(t *testing.T) {
+	proxy := clashTestProxy(t)
+	var g Generator
+	g.PushFallback(proxy, "node · 主力", []string{"192.0.2.1"})
+	members := g.PushFallback(proxy, "node", []string{"192.0.2.2"})
+	if len(members) != 1 || members[0] != "node · 主力 (2)" {
+		t.Fatalf("fallback member collided with an earlier group: %#v", members)
+	}
+	assertUniqueClashProxyNames(t, &g)
+}
+
+func TestPushFallbackUniquifiesLeafNames(t *testing.T) {
+	proxy := clashTestProxy(t)
+	var g Generator
+
+	g.Push(proxy, "node · 主力")
+	members := g.PushFallback(proxy, "node", []string{"192.0.2.1", "192.0.2.2"})
+	if len(members) != 2 || members[0] != "node · 主力 (2)" || members[1] != "node · 备用" {
+		t.Fatalf("fallback members = %#v", members)
+	}
+	assertUniqueClashProxyNames(t, &g)
+}
+
+func TestPushFallbackUniquifiesMoreThanThreeLeaves(t *testing.T) {
+	proxy := clashTestProxy(t)
+	var g Generator
+
+	members := g.PushFallback(proxy, "node", []string{
+		"192.0.2.1",
+		"192.0.2.2",
+		"192.0.2.3",
+		"192.0.2.4",
+		"192.0.2.5",
+	})
+	if len(members) != 5 {
+		t.Fatalf("fallback members = %#v", members)
+	}
+	assertUniqueClashProxyNames(t, &g)
+}
+
+func TestPushFallbackWithNoServersReturnsPushedName(t *testing.T) {
+	proxy := clashTestProxy(t)
+	var g Generator
+
+	members := g.PushFallback(proxy, "node", nil)
+	if len(members) != 1 || members[0] != "node" {
+		t.Fatalf("fallback members = %#v", members)
+	}
+	if len(g.items) != 1 || g.items[0]["name"] != "node" {
+		t.Fatalf("pushed items = %#v", g.items)
+	}
+}
+
+func TestGenerateRejectsInvalidTemplatesAndNames(t *testing.T) {
+	proxy, err := node.New(map[string]any{
+		"name":   "node",
+		"type":   "vless",
+		"server": "node.example",
+		"port":   443,
+		"uuid":   "00000000-0000-0000-0000-000000000001",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	push := func(g *Generator) { g.Push(proxy, "node") }
+	regionMain := func(g *Generator) { g.EnableRegionMainSelection() }
+	region := func(g *Generator) { g.PushWithRegion(proxy, "node", "JP") }
+	fallback := func(g *Generator) {
+		g.PushFallback(proxy, "fallback", []string{"192.0.2.1"})
+	}
+	smart := func(g *Generator) {
+		g.Push(proxy, "node")
+		g.Push(proxy, "other")
+		g.PushSmart("JP", "node")
+		g.PushSmart("JP", "other")
+	}
+	fallbackLeaf := func(g *Generator) {
+		g.Push(proxy, "fallback")
+		g.PushFallback(proxy, "fallback", []string{"192.0.2.1"})
+	}
+
+	duplicate := func(g *Generator) {
+		g.Push(proxy, "node")
+		g.Push(proxy, "node")
+	}
+	generatedLeaf := func(g *Generator) {
+		g.EnableRegionMainSelection()
+		g.Push(proxy, "全部节点")
+	}
+	generatedDuplicate := func(g *Generator) {
+		g.EnableRegionMainSelection()
+		g.PushFallback(proxy, "全部节点", []string{"192.0.2.1"})
+	}
+
+	tests := []struct {
+		name     string
+		template string
+		want     string
+		setup    func(*Generator)
+	}{
+		{"null", "null", "template is empty/null", nil},
+		{"tilde", "~", "template is empty/null", nil},
+		{"whitespace", " \n\n", "template is empty/null", nil},
+		{"group members", `{"proxy-groups":[{"name":"Connect","type":"select","proxies":"broken"}]}`, `proxy-group 0 ("Connect") proxies must be a list`, nil},
+		{"group proxy member not a string", `{"proxy-groups":[{"name":"Connect","type":"select","proxies":[7]}]}`, `proxy-group 0 ("Connect") proxies[0] must be a string`, nil},
+		{"region-main group members", `{"proxy-groups":[{"name":"Connect","type":"select","proxies":"broken"}]}`, `proxy-group 0 ("Connect") proxies must be a list`, regionMain},
+		{"groups not a list", `{"proxy-groups":"broken"}`, "template proxy-groups must be a list", nil},
+		{"group not a map", `{"proxy-groups":["broken"]}`, "template proxy-group 0 must be a map", nil},
+		{"missing group name", `{"proxy-groups":[{}]}`, "must have a non-empty string name", nil},
+		{"empty group name", `{"proxy-groups":[{"name":""}]}`, "must have a non-empty string name", nil},
+		{"non-string group name", `{"proxy-groups":[{"name":7}]}`, "must have a non-empty string name", nil},
+		{"missing group type", `{"proxy-groups":[{"name":"Connect"}]}`, `proxy-group 0 ("Connect") type must be a non-empty string`, nil},
+		{"non-string group type", `{"proxy-groups":[{"name":"Connect","type":7}]}`, `proxy-group 0 ("Connect") type must be a non-empty string`, nil},
+		{"region collision", `{"proxy-groups":[{"name":"🇯🇵 JP 节点","type":"select"}]}`, `generated proxy-group name "🇯🇵 JP 节点"`, region},
+		{"all-nodes collision", `{"proxy-groups":[{"name":"全部节点","type":"select"}]}`, `generated proxy-group name "全部节点"`, regionMain},
+		{"fallback collision", `{"proxy-groups":[{"name":"fallback","type":"select"}]}`, `generated proxy-group name "fallback"`, fallback},
+		{"smart collision", `{"proxy-groups":[{"name":"🇯🇵 JP·智能","type":"select"}]}`, `generated proxy-group name "🇯🇵 JP·智能"`, smart},
+		{"group and leaf collision", `{"proxy-groups":[{"name":"node","type":"select"}]}`, `template proxy-group 0 ("node") collides with proxy name`, push},
+		{"duplicate template groups", `{"proxy-groups":[{"name":"Connect","type":"select"},{"name":"Connect","type":"select"}]}`, `duplicate template proxy-group name "Connect"`, nil},
+		{"duplicate pushed names", "", `duplicate proxy name "node"`, duplicate},
+		{"duplicate pushed names with template", `{"proxy-groups":[{"name":"Connect","type":"select"}]}`, `duplicate proxy name "node"`, duplicate},
+		{"generated group and leaf collision", `{"proxy-groups":[{"name":"Connect","type":"select"}]}`, `generated proxy-group name "全部节点" collides with proxy name`, generatedLeaf},
+		{"fallback group and leaf collision without region-main", `{"proxy-groups":[{"name":"Connect","type":"select"}]}`, `generated proxy-group name "fallback" collides with proxy name`, fallbackLeaf},
+		{"duplicate generated groups", `{"proxy-groups":[{"name":"Connect","type":"select"}]}`, `generated proxy-group name "全部节点" collides with another proxy-group`, generatedDuplicate},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			config, err := json.Marshal(map[string]string{"template": tt.template})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var g Generator
+			if tt.setup != nil {
+				tt.setup(&g)
+			}
+			if _, err := g.Generate(format.FormatConfig(config)); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("Generate error = %v, want %q", err, tt.want)
+			}
+		})
 	}
 }

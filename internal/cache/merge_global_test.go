@@ -2,6 +2,7 @@ package cache
 
 import (
 	"testing"
+	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/google/uuid"
@@ -59,6 +60,52 @@ func TestMergeGlobalTieBreaksByTagName(t *testing.T) {
 	}
 }
 
+func TestMergeGlobalNewerEvidenceWins(t *testing.T) {
+	id := uuid.New()
+	t1 := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+	alphaFailed := deepEntry(id, "HK", 0.1, nil, 0)
+	alphaFailed.PathChecked = true
+	alphaFailed.EvidenceCheckedAt = t1
+	zetaPassed := deepEntry(id, "HK", 0.2, map[string]bool{"netflix": true}, 0)
+	zetaPassed.PathChecked = true
+	zetaPassed.PathVerified = true
+	zetaPassed.EvidenceCheckedAt = t2
+	tags := map[string]struct{}{"alpha": {}, "zeta": {}}
+	merge := func(alpha, zeta *NodeCacheEntry) *NodeCacheEntry {
+		return mergeGlobal(map[string]*tagSubCache{
+			"alpha": {entries: map[uuid.UUID]*NodeCacheEntry{id: alpha}},
+			"zeta":  {entries: map[uuid.UUID]*NodeCacheEntry{id: zeta}},
+		}, tags, nil).entries[id]
+	}
+
+	got := merge(alphaFailed, zetaPassed)
+	if !got.PathVerified || !got.StreamingResult["netflix"] {
+		t.Fatalf("newer recovered evidence did not win: %+v", got)
+	}
+
+	alphaFailed.EvidenceCheckedAt = t2
+	zetaPassed.EvidenceCheckedAt = t1
+	got = merge(alphaFailed, zetaPassed)
+	if got.PathVerified || !got.PathChecked {
+		t.Fatalf("newer path failure did not win: %+v", got)
+	}
+
+	alphaFailed.EvidenceCheckedAt = t1
+	zetaPassed.EvidenceCheckedAt = t1
+	got = merge(alphaFailed, zetaPassed)
+	if got.PathVerified {
+		t.Fatalf("equal timestamps should keep alphabetically first tag: %+v", got)
+	}
+
+	evidenceLess := deepEntry(id, "HK", 0.3, nil, 0)
+	evidenceLess.EvidenceCheckedAt = t2.Add(time.Hour)
+	got = merge(alphaFailed, evidenceLess)
+	if !got.PathChecked {
+		t.Fatalf("newer evidence-less copy replaced deep evidence: %+v", got)
+	}
+}
+
 // An empty region keeps landing in its own bucket, as before.
 func TestMergeGlobalBucketsUnknownRegion(t *testing.T) {
 	id := uuid.New()
@@ -95,5 +142,58 @@ func TestMergeGlobalKeepsPathVerdict(t *testing.T) {
 		if pathFailed.StreamingResult["x"] {
 			t.Fatal("global copy aliases the per-tag streaming map")
 		}
+	}
+}
+
+// F1-13: evidence fields merge per-field — the winning copy keeps its
+// fields and the loser fills the gaps, in both directions.
+func TestMergeGlobalFillsEvidenceGaps(t *testing.T) {
+	id := uuid.New()
+	t1 := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	t2 := t1.Add(time.Hour)
+	tags := map[string]struct{}{"alpha": {}, "zeta": {}}
+	nodeByID := map[uuid.UUID]*model.Node{id: {ID: id, Score: 0.55}}
+	merge := func(alpha, zeta *NodeCacheEntry) *NodeCacheEntry {
+		return mergeGlobal(map[string]*tagSubCache{
+			"alpha": {entries: map[uuid.UUID]*NodeCacheEntry{id: alpha}},
+			"zeta":  {entries: map[uuid.UUID]*NodeCacheEntry{id: zeta}},
+		}, tags, nodeByID).entries[id]
+	}
+
+	// Alpha newer with streaming only; zeta older with speed + path.
+	alpha := deepEntry(id, "HK", 0.1, map[string]bool{"netflix": true}, 0)
+	alpha.EvidenceCheckedAt = t2
+	zeta := deepEntry(id, "HK", 0.2, nil, 900)
+	zeta.PathChecked = true
+	zeta.PathVerified = true
+	zeta.EvidenceCheckedAt = t1
+	got := merge(alpha, zeta)
+	if !got.StreamingResult["netflix"] || got.SpeedKbps != 900 || !got.PathChecked || !got.PathVerified {
+		t.Fatalf("loser evidence not filled: %+v", got)
+	}
+	if got.Score != 0.55 {
+		t.Fatalf("score must come from nodes.score, got %v", got.Score)
+	}
+	if !got.EvidenceCheckedAt.Equal(t2) {
+		t.Fatalf("evidence time must be the winner's, got %v", got.EvidenceCheckedAt)
+	}
+	// The merged streaming map must not alias the per-tag map.
+	got.StreamingResult["netflix"] = false
+	if !alpha.StreamingResult["netflix"] {
+		t.Fatal("merged streaming map aliases the per-tag entry")
+	}
+
+	// Reverse: alpha newer with speed only; zeta older with streaming.
+	alpha2 := deepEntry(id, "HK", 0.3, nil, 700)
+	alpha2.EvidenceCheckedAt = t2
+	zeta2 := deepEntry(id, "HK", 0.4, map[string]bool{"netflix": true}, 0)
+	zeta2.EvidenceCheckedAt = t1
+	got = merge(alpha2, zeta2)
+	if got.SpeedKbps != 700 || !got.StreamingResult["netflix"] {
+		t.Fatalf("reverse gap fill failed: %+v", got)
+	}
+	got.StreamingResult["netflix"] = false
+	if !zeta2.StreamingResult["netflix"] {
+		t.Fatal("filled streaming map aliases the loser entry")
 	}
 }

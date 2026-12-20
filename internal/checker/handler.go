@@ -363,10 +363,16 @@ func (h *Handler) GetNodes(c *gin.Context) {
 	// sat at 0.734, and forcing the whole 0.35+ band would add 229 nodes to
 	// every round. 0 disables the rule and restores pure sampling.
 	unverifiedMinScorePct := cfg.Int("check_unverified_min_score_pct", 70)
-	if err := h.db.WithContext(ctx).Raw(probeSetQuery, repMinGroup, repPerServer, repPerServer, repMinGroup, exploreSlots, unverifiedMinScorePct > 0, unverifiedMinScorePct, proofRounds, proofHours).Scan(&nodes).Error; err != nil {
+	retestSnapshot := cfg[cfquota.RetestKey]
+	if err := h.db.WithContext(ctx).Raw(probeSetQuery, repMinGroup, repPerServer, repPerServer, repMinGroup, exploreSlots, unverifiedMinScorePct > 0, unverifiedMinScorePct, proofRounds, proofHours, retestSnapshot).Scan(&nodes).Error; err != nil {
 		checkDBError(c, "failed to query nodes", err)
 		return
 	}
+	// B1-2: revalidate hostname servers before dispatch so a name that
+	// rebounded into reserved space since ingest is not handed to the
+	// checker to dial. Runs before the speed queries so excluded nodes
+	// cost nothing further.
+	nodes = dispatchableNodes(ctx, nodes, nodePkg.ReservedHostClasses)
 
 	type nodeEntry struct {
 		Hash     string                  `json:"hash"`
@@ -483,10 +489,9 @@ func (h *Handler) GetNodes(c *gin.Context) {
 		entries = append(entries, e)
 	}
 
-	// The one-shot CF retest is NOT consumed here: clearing before the
-	// response is delivered loses the forced-retest intent when the
-	// connection drops (B2-S9). PostResults clears it once results for
-	// this delivery actually land.
+	// B-L10: persist exactly the snapshot used by the query, including an empty
+	// snapshot. A failed claim only defers consumption; it must not fail delivery.
+	h.claimRoundRetest(ctx, middleware.CheckerTagFromCtx(c), retestSnapshot)
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, gin.H{"nodes": entries})
 }
@@ -529,6 +534,10 @@ func (h *Handler) PostResults(c *gin.Context) {
 		c.Status(http.StatusNoContent)
 		return
 	}
+	// P2-2: hash the submitted content before unknown-node filtering; the
+	// stored pair (SubmittedCount, ResultsHash) is what a reused run id is
+	// checked against.
+	submittedHash := resultsHash(req.Results)
 
 	tag := middleware.CheckerTagFromCtx(c)
 	runID, hasID := checkRunIDFromHeader(c)
@@ -557,19 +566,38 @@ func (h *Handler) PostResults(c *gin.Context) {
 		}
 		if exists {
 			// A run id is an idempotency key for ONE submission: reuse
-			// across tags, or with more results than were committed, is
-			// a checker bug that must surface instead of silently
-			// dropping a round. Stored NodeCount counts known nodes
-			// only, so a smaller stored count is explained by dropped
-			// unknown ids and is not a conflict.
-			if existing.CheckerTag != tag || existing.NodeCount > len(req.Results) {
-				log.Warn().
+			// with the same submitted content is a retry and succeeds
+			// idempotently; reuse across tags, or with different content
+			// (growth, shrinkage, or same-count substitutions), is a
+			// checker bug that must surface as 409 instead of silently
+			// dropping a round (P2-2). Content identity is the stored
+			// (SubmittedCount, ResultsHash) pair over the raw submission.
+			// Legacy rows without a hash keep the historical rule — only
+			// shrinkage against the known-filtered NodeCount conflicts —
+			// because their raw submission was never recorded.
+			conflict := existing.CheckerTag != tag
+			hashesMatched := false
+			if existing.ResultsHash != "" {
+				hashesMatched = existing.ResultsHash == submittedHash
+				conflict = conflict ||
+					existing.SubmittedCount != len(req.Results) ||
+					!hashesMatched
+			} else {
+				conflict = conflict || existing.NodeCount > len(req.Results)
+			}
+			if conflict {
+				warn := log.Warn().
 					Str("run_id", runID.String()).
 					Str("stored_tag", existing.CheckerTag).
 					Str("request_tag", tag).
 					Int("stored_node_count", existing.NodeCount).
 					Int("request_node_count", len(req.Results)).
-					Msg("checker: run id reused with a different submission")
+					Int("stored_submitted_count", existing.SubmittedCount).
+					Int("request_submitted_count", len(req.Results))
+				if existing.ResultsHash != "" {
+					warn = warn.Bool("hashes_matched", hashesMatched)
+				}
+				warn.Msg("checker: run id reused with a different submission")
 				c.JSON(http.StatusConflict, gin.H{"error": "check run id conflicts with committed submission"})
 				return
 			}
@@ -603,7 +631,17 @@ func (h *Handler) PostResults(c *gin.Context) {
 		checkDBError(c, "failed to prepare check work", err)
 		return
 	}
-	run := model.CheckerRun{ID: runID, CheckerTag: tag, NodeCount: len(results), CompletedAt: now}
+	// persistRound overwrites NodeCount with the in-transaction persisted
+	// count; SubmittedCount/ResultsHash describe the raw submission and
+	// pass through untouched.
+	run := model.CheckerRun{
+		ID:             runID,
+		CheckerTag:     tag,
+		NodeCount:      len(results),
+		SubmittedCount: len(req.Results),
+		ResultsHash:    submittedHash,
+		CompletedAt:    now,
+	}
 	if err := persistRound(h.db.WithContext(ctx), run, initial, deep, work, urgent == "1"); err != nil {
 		if errors.Is(err, checkqueue.ErrLease) {
 			c.Status(http.StatusConflict)
@@ -615,15 +653,7 @@ func (h *Handler) PostResults(c *gin.Context) {
 	if !hasID {
 		h.dedupe.SeenRecently(key, time.Now())
 	}
-	// Results landed, so the node list that carried the one-shot CF
-	// retest was delivered: consume it now (B2-S9). A clear failure only
-	// repeats the retest next round.
-	var retestCfg model.Config
-	if err := h.db.WithContext(ctx).Where("key = ?", cfquota.RetestKey).First(&retestCfg).Error; err == nil && retestCfg.Value != "" {
-		if err := cfquota.ClearRetest(h.db.WithContext(ctx), retestCfg.Value); err != nil {
-			log.Warn().Err(err).Msg("checker: retest clear failed; next round may repeat it")
-		}
-	}
+	h.consumeRoundRetest(ctx, tag, urgent == "1", persistNodeIDs(initial, deep))
 	h.signalWork()
 
 	c.Status(http.StatusNoContent)
@@ -652,6 +682,8 @@ func (h *Handler) handleDeadNodes(ctx context.Context, deadIDs []uuid.UUID) erro
 	}
 
 	for sourceID := range affectedSources {
+		// C-M2: this is only a pre-filter; MarkDeadAndClean re-evaluates the
+		// verdict inside its transaction under sourcelock before marking dead.
 		dead, err := sourcePkg.CheckNodeDead(ctx, h.db, sourceID)
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {

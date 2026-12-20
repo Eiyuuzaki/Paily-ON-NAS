@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const cfModuleConfigKey = "cf_module"
@@ -89,9 +91,9 @@ func (h *CFHandler) loadState(c *gin.Context) (cfModuleState, error) {
 func (h *CFHandler) saveState(c *gin.Context, st cfModuleState) error {
 	b, _ := json.Marshal(st)
 	return h.db.WithContext(c).Exec(
-		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) "+
-			"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-		cfModuleConfigKey, string(b)).Error
+		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) "+
+			"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+		cfModuleConfigKey, string(b), time.Now()).Error
 }
 
 // Status handles GET /api/v1/cf/module.
@@ -262,7 +264,7 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 	// are eligible then acted on that stale verdict, with nothing in the log to
 	// show it had been rolled back. No transaction and no version column, so the
 	// later write simply won.
-	prevEnabled, prevNodeHosts := row.Enabled, row.NodeHosts
+	enabledChanged, hostsChanged := false, false
 	updates := map[string]any{}
 	if req.Name != nil {
 		row.Name = *req.Name
@@ -309,12 +311,44 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 		updates["account_tag"] = row.AccountTag
 	}
 	if len(updates) > 0 {
-		if err := h.db.WithContext(c).Model(&model.CFAccount{}).Where("id = ?", id).Updates(updates).Error; err != nil {
-			response.InternalError(c, "failed to save account")
+		// Re-read under the write lock: the initial response snapshot may be
+		// stale after another editor changes node_hosts (audit D-21).
+		err := h.db.WithContext(c).Transaction(func(tx *gorm.DB) error {
+			lock := tx
+			if tx.Dialector.Name() == "postgres" {
+				lock = lock.Clauses(clause.Locking{Strength: "UPDATE"})
+			}
+			var current model.CFAccount
+			if err := lock.Select("id, enabled, node_hosts").
+				First(&current, "id = ?", id).Error; err != nil {
+				return err
+			}
+			enabledChanged = req.Enabled != nil && row.Enabled != current.Enabled
+			hostsChanged = req.NodeHosts != nil && row.NodeHosts != current.NodeHosts
+			// Existence is already proven by the locked First above; a
+			// same-value UPDATE reports RowsAffected differently across
+			// dialects, so it cannot double as the not-found signal.
+			if err := tx.Model(&model.CFAccount{}).Where("id = ?", id).
+				Updates(updates).Error; err != nil {
+				return err
+			}
+			if hostsChanged {
+				// A failed convergence must also undo the host edit (audit D-21).
+				_, err := cfhealth.ConvergeAssignmentsTx(tx)
+				return err
+			}
+			return nil
+		})
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				response.NotFound(c, "account not found")
+			} else {
+				response.InternalError(c, "failed to save account")
+			}
 			return
 		}
 	}
-	if row.Enabled != prevEnabled || row.NodeHosts != prevNodeHosts {
+	if enabledChanged || hostsChanged {
 		// Enabled and node_hosts decide which nodes may serve and which
 		// are Worker entries; the cache must not keep serving the old
 		// answer until the next checker round (audit 5-11).
@@ -339,18 +373,50 @@ func (h *CFHandler) DeleteAccount(c *gin.Context) {
 	}
 	tokenFileMu.Lock()
 	defer tokenFileMu.Unlock()
-	// Remove the credential FIRST: an orphan token file would keep a deleted
-	// account's Cloudflare access usable on disk. A removal failure keeps
-	// the account row so the operator can retry, instead of reporting a
-	// deletion that left the credential behind (audit 6-3).
-	if err := os.Remove(cfTokenPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Error().Err(err).Str("account", id.String()).Msg("cf: remove token file failed")
+	// Stage the credential before deleting the row: unlinking it first loses
+	// the only local copy if the transaction fails. Keep the lifecycle lock
+	// through restoration or disposal so SetToken cannot race (audit A-33).
+	staged, err := stageTokenForDelete(id)
+	if err != nil {
+		log.Error().Err(err).Str("account", id.String()).Msg("cf: stage token file failed")
 		response.InternalError(c, "failed to remove account token")
 		return
 	}
-	if err := h.db.WithContext(c).Delete(&model.CFAccount{}, "id = ?", id).Error; err != nil {
-		response.InternalError(c, "failed to delete account")
+	// Delete the account before touching nodes, matching convergence's lock
+	// order; rollback must not leave dangling owners or cached usage (audit D-02).
+	err = h.db.WithContext(c).Transaction(func(tx *gorm.DB) error {
+		res := tx.Delete(&model.CFAccount{}, "id = ?", id)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		if err := tx.Model(&model.Node{}).
+			Where("cf_account_id = ?", id).Update("cf_account_id", nil).Error; err != nil {
+			return err
+		}
+		return tx.Where("key = ?", cfquota.CacheKey(id)).Delete(&model.Config{}).Error
+	})
+	if err != nil {
+		if staged {
+			if restoreErr := restoreStagedToken(id); restoreErr != nil {
+				log.Error().Err(restoreErr).Str("account", id.String()).Msg("cf: restore staged token failed")
+			}
+		}
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.NotFound(c, "account not found")
+		} else {
+			response.InternalError(c, "failed to delete account")
+		}
 		return
+	}
+	// The deletion is committed; a disposal failure must not report rollback.
+	// Startup recovery removes the remaining staged credential (audit A-33).
+	if staged {
+		if discardErr := discardStagedToken(id); discardErr != nil {
+			log.Error().Err(discardErr).Str("account", id.String()).Msg("cf: discard staged token failed")
+		}
 	}
 	h.triggerRebuild(c.Request.Context())
 	response.OK(c, gin.H{"deleted": true})
@@ -409,6 +475,12 @@ func (h *CFHandler) CheckAccount(c *gin.Context) {
 	response.OK(c, gin.H{"id": id, "health": health, "node_alive": aliveCnt, "node_total": totalCnt, "checked_at": now})
 }
 
+// echEnabledValue matches the distribution's integer parsing and default of 1.
+func echEnabledValue(raw string) bool {
+	value, err := strconv.Atoi(strings.TrimSpace(raw))
+	return err != nil || value != 0
+}
+
 // Summary handles GET /api/v1/cf/summary - aggregates pool stats,
 // per-account node counts, probe burn and quota countdown for the panel.
 func (h *CFHandler) Summary(c *gin.Context) {
@@ -462,14 +534,24 @@ GROUP BY cf_account_id`).Scan(&counts).Error; err != nil {
 		infos = append(infos, info)
 	}
 
-	// 2. today (UTC) probe burn on CF nodes
+	// Astra-18 / D-18: count initial and deep checks in the enabled-account
+	// pool, matching quota_total. Rows approximate probe requests; analytics
+	// total_today remains the ground truth where available.
 	var probes int64
+	// F1-4: bind the UTC day start from Go; date_trunc/AT TIME ZONE is
+	// PostgreSQL-only.
+	dayStart := time.Now().UTC()
+	dayStart = time.Date(dayStart.Year(), dayStart.Month(), dayStart.Day(), 0, 0, 0, 0, time.UTC)
 	if err := h.db.WithContext(c).Raw(
-		"SELECT count(*) FROM node_initial_checks ic JOIN nodes n ON n.id = ic.node_id " +
-			"WHERE ic.checked_at > (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') " +
-			// Ownership is a derived fact, not a name fragment: match the account a
-			// node belongs to instead of a deployment-specific host literal.
-			"AND n.cf_account_id IS NOT NULL").Scan(&probes).Error; err != nil {
+		"SELECT count(*) FROM ("+
+			"SELECT node_id, checked_at FROM node_initial_checks UNION ALL "+
+			// Deep rows inferred from a sibling never touched a Worker; only
+			// direct measurements burn quota.
+			"SELECT node_id, checked_at FROM node_deep_checks WHERE source = 'direct'"+
+			") probe_checks JOIN nodes n ON n.id = probe_checks.node_id "+
+			"JOIN cf_accounts a ON a.id = n.cf_account_id "+
+			"WHERE a.enabled = true "+
+			"AND probe_checks.checked_at > ?", dayStart).Scan(&probes).Error; err != nil {
 		// A failed count would otherwise be reported as a quiet day: zero probes.
 		log.Warn().Err(err).Msg("cf summary: probe count failed")
 		response.InternalError(c, "failed to count probes")
@@ -507,7 +589,7 @@ GROUP BY cf_account_id`).Scan(&counts).Error; err != nil {
 		return
 	}
 	// Disabled accounts serve nothing, so they must not inflate the pool's
-	// quota: the probes_today counter below is pool-wide.
+	// quota: probes_today counts checks in the same enabled-account pool.
 	enabledAccounts := 0
 	for _, a := range accounts {
 		if a.Enabled {
@@ -520,12 +602,11 @@ GROUP BY cf_account_id`).Scan(&counts).Error; err != nil {
 		"cf_total":     cfTotal,
 		"probes_today": probes,
 		"quota_daily":  100000,
-		// probes_today is counted across the whole CF pool, so its denominator
-		// has to be the pool's quota. Reporting one account's 100k made a
-		// two-account panel show double the real share.
+		// Astra-18: initial and deep checks share the enabled-account pool's
+		// quota; a single-account denominator would overstate their share.
 		"quota_total":       100000 * enabledAccounts,
 		"quota_reset_hours": math.Round(hoursLeft*10) / 10,
-		"ech_enabled":       ech == "1",
+		"ech_enabled":       echEnabledValue(ech),
 		"egress_regions":    regions,
 	})
 }
@@ -645,6 +726,15 @@ func (h *CFHandler) TokenStatus(c *gin.Context) {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
 		response.BadRequest(c, "invalid id")
+		return
+	}
+	if err := h.db.WithContext(c.Request.Context()).
+		Select("id").First(&model.CFAccount{}, "id = ?", id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.NotFound(c, "account not found")
+		} else {
+			response.InternalError(c, "failed to read account")
+		}
 		return
 	}
 	_, statErr := os.Stat(cfTokenPath(id))
@@ -790,6 +880,10 @@ func (h *CFHandler) AccountUsage(c *gin.Context) {
 	}
 	payload, err := h.accountUsage(c.Request.Context(), id, false)
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.NotFound(c, "account not found")
+			return
+		}
 		if errors.Is(err, errNoToken) {
 			response.NotFound(c, "token not configured for this account")
 			return
@@ -815,6 +909,10 @@ var errNoToken = errors.New("token not configured for this account")
 // the cached figure only ever ages while nobody has the UI open, and a stale
 // quota silently disables the account filter.
 func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) (map[string]any, error) {
+	var acc model.CFAccount
+	if err := h.db.WithContext(ctx).Select("account_tag").First(&acc, "id = ?", id).Error; err != nil {
+		return nil, fmt.Errorf("read account: %w", err)
+	}
 	tb, err := os.ReadFile(cfTokenPath(id))
 	if err != nil {
 		// Only a missing file means "not configured". A permission or I/O
@@ -826,10 +924,6 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 		return nil, fmt.Errorf("read token file: %w", err)
 	}
 	token := strings.TrimSpace(string(tb))
-	var acc model.CFAccount
-	if err := h.db.WithContext(ctx).Select("account_tag").First(&acc, "id = ?", id).Error; err != nil {
-		return nil, fmt.Errorf("read account: %w", err)
-	}
 	// 5-min cache in configs table
 	var cached string
 	cacheKey := cfquota.CacheKey(id)
@@ -890,32 +984,13 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 		return nil, fmt.Errorf("decode CF accounts: %w", err)
 	}
 	resp.Body.Close()
-	if len(accts.Result) == 0 {
-		return nil, errors.New("token has no account access")
+	visibleIDs := make([]string, 0, len(accts.Result))
+	for _, a := range accts.Result {
+		visibleIDs = append(visibleIDs, a.ID)
 	}
-	// Bind the reading to THIS local account's CF account (audit 6-1): a
-	// token that can see several CF accounts must not silently bill the
-	// first one. A bound tag must be visible; an unbound account binds
-	// itself only when the token sees exactly one CF account.
-	atag := ""
-	if acc.AccountTag != "" {
-		for _, a := range accts.Result {
-			if a.ID == acc.AccountTag {
-				atag = a.ID
-				break
-			}
-		}
-		if atag == "" {
-			return nil, fmt.Errorf("bound CF account %s is not visible to this token", acc.AccountTag)
-		}
-	} else if len(accts.Result) == 1 {
-		atag = accts.Result[0].ID
-		if err := h.db.WithContext(ctx).Model(&model.CFAccount{}).Where("id = ?", id).
-			Update("account_tag", atag).Error; err != nil {
-			log.Warn().Err(err).Str("account", id.String()).Msg("cf: bind account tag failed")
-		}
-	} else {
-		return nil, fmt.Errorf("token sees %d CF accounts; set account_tag to bind this account", len(accts.Result))
+	atag, err := h.resolveAccountTag(ctx, id, acc.AccountTag, visibleIDs)
+	if err != nil {
+		return nil, err
 	}
 	// 2) GraphQL: today totals + hourly. One time base for the query window
 	// and the cache stamp, so a request straddling UTC midnight cannot label
@@ -1058,9 +1133,9 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 		"payload":    payload,
 	})
 	if err := h.db.WithContext(ctx).Exec(
-		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) "+
-			"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-		cacheKey, string(cb)).Error; err != nil {
+		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) "+
+			"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+		cacheKey, string(cb), time.Now()).Error; err != nil {
 		// The reading is real but unpersisted: return it WITH the failure
 		// so the background refresher logs it instead of publishing from a
 		// stale snapshot as if the refresh had landed (audit 6-6). The
@@ -1103,83 +1178,105 @@ type RebuildTrigger interface{ TriggerRebuild(context.Context) }
 // way back through the retest round, not ride the account's recovery into
 // the subscription unverified (audit 6-2).
 func releaseRecoveredNodes(ctx context.Context, db *gorm.DB, ids []uuid.UUID) error {
-	if len(ids) == 0 {
-		return nil
+	// F1-4: bind the cutoff and timestamps from Go and expand the account
+	// list as IN chunks. The previous ANY(?::uuid[]) / now() / interval
+	// form is PostgreSQL-only, and this update runs inside the quota
+	// publication transaction — on SQLite it rolled back the whole
+	// publication, not just the restore.
+	now := time.Now()
+	cutoff := now.Add(-7 * 24 * time.Hour)
+	for start := 0; start < len(ids); start += 5000 {
+		end := start + 5000
+		if end > len(ids) {
+			end = len(ids)
+		}
+		if err := db.WithContext(ctx).Exec(
+			"UPDATE nodes SET alive = true, updated_at = ?"+
+				" WHERE cf_account_id IN ? AND archived_at IS NULL"+
+				" AND id IN (SELECT node_id FROM node_initial_checks"+
+				"   WHERE latency_ms >= 0 AND checked_at > ?)",
+			now, ids[start:end], cutoff).Error; err != nil {
+			return err
+		}
 	}
-	parts := make([]string, 0, len(ids))
+	return nil
+}
+
+// publishUsageQuota commits publication, optimistic recovery and retest together.
+// Astra-03: a failed step must leave the raw previous set available for retry.
+//
+// The optimistic restore puts a recovered fleet back before the retest
+// measures it: an ended outage is positive evidence about the account, and
+// the nodes behind it were working when the outage began, so waiting for a
+// round to re-prove it would keep a working fleet out of the subscription
+// for up to a cycle after the quota already came back. Restoring them and
+// letting the next round refute is the cheaper mistake: a broken node shows
+// up for one round, whereas a held-back fleet is invisible for hours. The
+// restore stays bounded to nodes with a successful probe in the last week
+// (releaseRecoveredNodes): longer-dead nodes were not the outage's doing.
+func publishUsageQuota(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) error {
+	var published cfquota.PublishResult
+	if err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var err error
+		published, err = cfquota.PublishExhausted(tx)
+		if err != nil {
+			return err
+		}
+		// Astra-03: restore only after retest has been queued in this transaction.
+		// Neither the optimistic restore nor its verification may commit alone.
+		return releaseRecoveredNodes(ctx, tx, published.Released)
+	}); err != nil {
+		return err
+	}
+	// A-35: both removal from and admission to distribution change its cache.
+	if len(published.Released) > 0 || len(published.Added) > 0 {
+		if rebuild != nil {
+			rebuild.TriggerRebuild(ctx)
+		}
+		if len(published.Released) > 0 {
+			log.Info().Int("accounts", len(published.Released)).
+				Msg("cf: quota recovered, fleet restored and queued for retest")
+		}
+	}
+	return nil
+}
+
+// usageRefreshTick cleans up token staging on every refresh so leftovers do not
+// require a restart to be discarded. Keep the startup cleanup as well.
+func usageRefreshTick(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) {
+	if err := CleanupTokenStaging(ctx, db); err != nil {
+		log.Warn().Err(err).Msg("cf: token staging cleanup failed")
+	}
+
+	h := &CFHandler{db: db}
+	var ids []uuid.UUID
+	if err := db.WithContext(ctx).
+		Raw("SELECT id FROM cf_accounts WHERE enabled = true").Scan(&ids).Error; err != nil {
+		log.Warn().Err(err).Msg("cf: usage refresh skipped")
+		return
+	}
 	for _, id := range ids {
-		parts = append(parts, id.String())
+		if _, err := h.accountUsage(ctx, id, true); err != nil {
+			// A missing token is expected for accounts nobody configured;
+			// anything else is worth a line so a silent quota filter does
+			// not go unnoticed.
+			if !errors.Is(err, errNoToken) {
+				log.Warn().Err(err).Str("account", id.String()).Msg("cf: usage refresh failed")
+			}
+		}
 	}
-	return db.WithContext(ctx).Exec(
-		"UPDATE nodes SET alive = true, updated_at = now()"+
-			" WHERE cf_account_id = ANY(?::uuid[]) AND archived_at IS NULL"+
-			" AND id IN (SELECT node_id FROM node_initial_checks"+
-			"   WHERE latency_ms >= 0 AND checked_at > now() - interval '7 days')",
-		"{"+strings.Join(parts, ",")+"}").Error
+	// Publish once, after every reading is refreshed, so SQL readers see a
+	// consistent list rather than a half-updated fleet. Publishing a plain
+	// list is also what keeps the usage JSON out of the queries.
+	if err := publishUsageQuota(ctx, db, rebuild); err != nil {
+		log.Warn().Err(err).Msg("cf: publish exhausted set failed")
+		return
+	}
 }
 
 func StartUsageRefresher(ctx context.Context, db *gorm.DB, interval time.Duration, rebuild RebuildTrigger) {
 	safe.Go("cf-usage-refresher", func() {
-		h := &CFHandler{db: db}
-		refresh := func() {
-			var ids []uuid.UUID
-			if err := db.WithContext(ctx).
-				Raw("SELECT id FROM cf_accounts WHERE enabled = true").Scan(&ids).Error; err != nil {
-				log.Warn().Err(err).Msg("cf: usage refresh skipped")
-				return
-			}
-			for _, id := range ids {
-				if _, err := h.accountUsage(ctx, id, true); err != nil {
-					// A missing token is expected for accounts nobody configured;
-					// anything else is worth a line so a silent quota filter does
-					// not go unnoticed.
-					if !errors.Is(err, errNoToken) {
-						log.Warn().Err(err).Str("account", id.String()).Msg("cf: usage refresh failed")
-					}
-				}
-			}
-			// Publish once, after every reading is refreshed, so SQL readers see a
-			// consistent list rather than a half-updated fleet. Publishing a plain
-			// list is also what keeps the usage JSON out of the queries.
-			released, err := cfquota.StoreExhausted(db.WithContext(ctx))
-			if err != nil {
-				log.Warn().Err(err).Msg("cf: publish exhausted set failed")
-				return
-			}
-			if len(released) > 0 {
-				// Put the fleet back now, and verify it afterwards.
-				//
-				// An ended outage is positive evidence about the account, and the
-				// nodes behind it were working when the outage began; their only
-				// recorded fault belongs to the account, so waiting for a round to
-				// re-prove it would keep a working fleet out of the subscription
-				// for up to a cycle after the quota already came back. Restoring
-				// them and letting the next round refute is the cheaper mistake:
-				// a broken node shows up for one round, whereas a held-back fleet
-				// is invisible for hours. The restore is bounded to nodes with a
-				// successful probe in the last week (releaseRecoveredNodes):
-				// longer-dead nodes were not the outage's doing.
-				releaseErr := releaseRecoveredNodes(ctx, db, released)
-				if releaseErr != nil {
-					log.Warn().Err(releaseErr).Msg("cf: release recovered nodes failed")
-				}
-				// Also queue one full round so the restore is measured, not just
-				// assumed: the same round that confirms them can retire any that
-				// did not actually survive the outage.
-				retestErr := cfquota.StoreRetest(db.WithContext(ctx), released)
-				if retestErr != nil {
-					log.Warn().Err(retestErr).Msg("cf: queue retest failed")
-				}
-				if rebuild != nil {
-					rebuild.TriggerRebuild(ctx)
-				}
-				if releaseErr == nil && retestErr == nil {
-					log.Info().Int("accounts", len(released)).
-						Msg("cf: quota recovered, fleet restored and queued for retest")
-				}
-			}
-		}
-		refresh()
+		usageRefreshTick(ctx, db, rebuild)
 		tick := time.NewTicker(interval)
 		defer tick.Stop()
 		for {
@@ -1187,7 +1284,7 @@ func StartUsageRefresher(ctx context.Context, db *gorm.DB, interval time.Duratio
 			case <-ctx.Done():
 				return
 			case <-tick.C:
-				refresh()
+				usageRefreshTick(ctx, db, rebuild)
 			}
 		}
 	})

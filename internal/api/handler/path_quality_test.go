@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -51,5 +52,71 @@ func TestAggregatePathQualityTreatsNullCapabilityAsUnknown(t *testing.T) {
 	}
 	if c := got[0].Capabilities["quic"]; c.Passed != 0 || c.Failed != 0 || c.Unknown != 1 {
 		t.Fatalf("unprobed QUIC capability=%+v", c)
+	}
+}
+
+func TestPathCoverageQuerySplitsVerdictCoverageFromPassed(t *testing.T) {
+	q := pathCoverageQuery([]string{"HK", "JP"})
+	for _, want := range []string{
+		"WHERE source = 'direct'",
+		"ORDER BY node_id, checked_at DESC, id DESC",
+		"count(*) FILTER (WHERE l.verdict = 'true'::jsonb) AS passed",
+		"count(*) FILTER (WHERE jsonb_typeof(l.verdict) = 'boolean') AS has_verdict",
+		"count(*) FILTER (WHERE l.verdict = 'false'::jsonb) AS failed",
+		"jsonb_typeof(l.verdict) IS DISTINCT FROM 'boolean'",
+		"WHERE n.alive AND n.archived_at IS NULL",
+	} {
+		if !strings.Contains(q, want) {
+			t.Fatalf("coverage query missing %q:\n%s", want, q)
+		}
+	}
+	if strings.Contains(q, "AS verified") {
+		t.Fatalf("verified should be a response alias for has_verdict:\n%s", q)
+	}
+}
+
+func TestPathCoverageDistributablePathGate(t *testing.T) {
+	common := []string{"HK", "JP"}
+	q := pathCoverageQuery(common)
+	want := "AND (NOT ? OR l.verdict IS DISTINCT FROM 'false'::jsonb)) AS distributable"
+	if !strings.Contains(q, want) {
+		t.Fatalf("coverage query missing path gate %q:\n%s", want, q)
+	}
+	if !strings.Contains(q, "upper(n.region) IN (?,?) OR n.score * 100 >= ?") {
+		t.Fatalf("coverage query lost region/score gate:\n%s", q)
+	}
+
+	for _, requirePathOK := range []bool{true, false} {
+		args := pathCoverageArgs(common, 70, 70, requirePathOK)
+		if len(args) != 6 {
+			t.Fatalf("args=%v, want 6 arguments", args)
+		}
+		if args[0] != true || args[1] != 70 ||
+			args[2] != "HK" || args[3] != "JP" ||
+			args[4] != float64(70) || args[5] != requirePathOK {
+			t.Fatalf("require_path_ok=%v: args=%v", requirePathOK, args)
+		}
+
+		// With a false verdict, IS DISTINCT FROM false is false. The
+		// query's OR therefore admits it only when the gate is disabled.
+		gate, ok := args[len(args)-1].(bool)
+		if !ok {
+			t.Fatalf("path gate argument is not bool: %T", args[len(args)-1])
+		}
+		admittedFalseVerdict := !gate
+		if admittedFalseVerdict != !requirePathOK {
+			t.Fatalf("require_path_ok=%v admits failed verdict=%v",
+				requirePathOK, admittedFalseVerdict)
+		}
+	}
+}
+
+func TestPathCoverageArgsDisabledUnverifiedAdmission(t *testing.T) {
+	args := pathCoverageArgs([]string{"JP"}, 0, 55, true)
+	if args[0] != false || args[1] != 0 {
+		t.Fatalf("disabled unverified admission args=%v", args)
+	}
+	if args[len(args)-2] != float64(55) || args[len(args)-1] != true {
+		t.Fatalf("score/path arguments=%v", args)
 	}
 }

@@ -133,6 +133,7 @@ onMounted(() => loadFetchLogs(1))
             <v-data-table
               :headers="fetchHeaders"
               :items="fetchLogs"
+              :items-per-page="-1"
               :loading="fetchLoading"
               density="compact"
               hide-default-footer
@@ -195,6 +196,7 @@ onMounted(() => loadFetchLogs(1))
             <v-data-table
               :headers="checkHeaders"
               :items="checkLogs"
+              :items-per-page="-1"
               :loading="checkLoading"
               density="compact"
               hide-default-footer

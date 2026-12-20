@@ -32,6 +32,10 @@ func NewService(db *gorm.DB, cleanup NodeCleanupPort) *Service {
 var (
 	ErrEmptyContent    = errors.New("source content must not be empty")
 	ErrContentConflict = errors.New("source content duplicates another source")
+	ErrSourceDeleted   = errors.New("source was deleted before fetch history could be written")
+	// ErrInvalidUsage marks usage reports that no retry can fix; the
+	// fetcher logs and continues instead of retrying.
+	ErrInvalidUsage = errors.New("invalid usage")
 )
 
 // Create creates a new source, deduplicating by type+content.
@@ -134,16 +138,24 @@ func (s *Service) List(ctx context.Context, f ListFilter) ([]model.Source, int64
 	}
 	switch f.SortBy {
 	case "node_count":
-		// Correlated subquery: pick node_count from the latest successful fetch
-		// for each source. Written as a raw ORDER clause so GORM does not
-		// inject an extra direction keyword after the closing parenthesis.
-		q = q.Order(gorm.Expr(
-			"(SELECT node_count FROM source_fetch_histories" +
-				" WHERE source_id = sources.id AND success = true" +
-				" ORDER BY fetched_at DESC LIMIT 1) " + dir,
-		))
+		// Astra-07: ORDER BY id DESC matches LatestFetchNodeCounts' MAX(id)
+		// for this autoincrement PK, including fetched_at ties. Raw columns
+		// keep GORM from quoting the subquery or silently dropping an Expr.
+		const subquery = "(SELECT node_count FROM source_fetch_histories" +
+			" WHERE source_id = sources.id AND success = true" +
+			" ORDER BY id DESC LIMIT 1)"
+		// NULLs sort last in both directions on PostgreSQL and SQLite.
+		q = q.Order(clause.OrderBy{Columns: []clause.OrderByColumn{
+			{Column: clause.Column{Name: "(" + subquery + " IS NULL)", Raw: true}},
+			{Column: clause.Column{Name: subquery, Raw: true}, Desc: dir == "DESC"},
+			{Column: clause.Column{Name: "id"}},
+		}})
 	default:
-		q = q.Order("created_at DESC")
+		// Astra-07: timestamps can tie; id keeps pagination deterministic.
+		q = q.Order(clause.OrderBy{Columns: []clause.OrderByColumn{
+			{Column: clause.Column{Name: "created_at"}, Desc: true},
+			{Column: clause.Column{Name: "id"}},
+		}})
 	}
 
 	var sources []model.Source
@@ -213,7 +225,10 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, identifier, info, co
 		// update; the unique index is the backstop, mapped to the same
 		// conflict instead of a 500.
 		message := strings.ToLower(err.Error())
-		if strings.Contains(message, "duplicate key") || strings.Contains(message, "unique constraint") {
+		if errors.Is(err, gorm.ErrDuplicatedKey) ||
+			strings.Contains(message, "duplicate key") ||
+			strings.Contains(message, "duplicated key") ||
+			strings.Contains(message, "unique constraint") {
 			return nil, ErrContentConflict
 		}
 		return nil, err
@@ -231,7 +246,7 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, identifier, info, co
 // 优先级。这是有意的：误判的代价比漏判高（机场被当公益会稀释订阅质量）。
 func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, download, total, expire int64) error {
 	if upload < 0 || download < 0 || total < 0 || expire < 0 {
-		return errors.New("usage values must be non-negative")
+		return fmt.Errorf("usage values must be non-negative: %w", ErrInvalidUsage)
 	}
 	// One transaction, and on PostgreSQL the source row is locked first. Two
 	// reports for the same source used to read the same previous values and
@@ -244,14 +259,66 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, downloa
 		var prev model.Source
 		if err := lock.Select("upload", "download", "total", "expire").
 			Where("id = ?", id).First(&prev).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrSourceDeleted
+			}
 			// Inside a transaction a failed read cannot be logged and skipped:
 			// on PostgreSQL every later statement would be refused.
 			return err
 		}
 
-		if prev.Upload < 0 || prev.Download < 0 || prev.Expire < 0 {
-			return errors.New("invalid stored usage baseline")
+		// F1-8: Heal corrupt usage fields independently. Preserving a valid expiry
+		// keeps counter deltas within the known billing period and avoids booking
+		// the full counters again. A corrupt expiry forces a reset because the
+		// previous billing period is unknown. If another valid counter makes the
+		// report stale, persist the healed baseline before returning; otherwise
+		// the corrupt values would remain stored and every report would trigger
+		// the same warning.
+		baselineWasCorrupt := prev.Upload < 0 || prev.Download < 0 || prev.Total < 0 || prev.Expire < 0
+		expireWasCorrupt := prev.Expire < 0
+		if baselineWasCorrupt {
+			log.Warn().
+				Str("source_id", id.String()).
+				Int64("prev_upload", prev.Upload).
+				Int64("prev_download", prev.Download).
+				Int64("prev_total", prev.Total).
+				Int64("prev_expire", prev.Expire).
+				Msg("source: corrupt stored usage baseline fields reset individually; report evaluated against healed baseline")
+
+			if prev.Upload < 0 {
+				prev.Upload = 0
+			}
+			if prev.Download < 0 {
+				prev.Download = 0
+			}
+			if prev.Total < 0 {
+				prev.Total = 0
+			}
+			if prev.Expire < 0 {
+				prev.Expire = 0
+			}
 		}
+
+		persistHealedBaseline := func() error {
+			if !baselineWasCorrupt {
+				return nil
+			}
+
+			healedUpdates := map[string]any{
+				"upload":     prev.Upload,
+				"download":   prev.Download,
+				"total":      prev.Total,
+				"expire":     prev.Expire,
+				"updated_at": time.Now(),
+			}
+			if err := tx.Model(&model.Source{}).
+				Where("id = ?", id).
+				Updates(healedUpdates).Error; err != nil {
+				return fmt.Errorf("persist healed usage baseline: %w", err)
+			}
+			return nil
+		}
+
 		// A report without an expiry does not erase a known billing period.
 		if expire == 0 {
 			expire = prev.Expire
@@ -266,10 +333,16 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, downloa
 		// older period's report and is likewise ignored. prev.Expire == 0
 		// (no period ever recorded) never counts as a reset.
 		if expire < prev.Expire {
+			if err := persistHealedBaseline(); err != nil {
+				return err
+			}
 			return nil
 		}
-		reset := prev.Expire > 0 && expire > prev.Expire
+		reset := expireWasCorrupt || (prev.Expire > 0 && expire > prev.Expire)
 		if !reset && (upload < prev.Upload || download < prev.Download) {
+			if err := persistHealedBaseline(); err != nil {
+				return err
+			}
 			return nil
 		}
 
@@ -291,10 +364,10 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, downloa
 		}
 
 		// ── 额度差值 → source_traffic_daily ────────────────────────────────────────
-		// subscription-userinfo 是累计值；两次 fetch 的差值 = 该时段的真实流量。
+		// subscription-userinfo 是累计值；两次 fetch 的差值是来源上报的用量增量。
 		// 首次观测（旧值为全零）无法归因历史用量，跳过不记。
 		// 同期回退报告已在上方整体忽略；新计费期（reset）按新累计值入账。
-		if prev.Total > 0 || prev.Upload > 0 || prev.Download > 0 {
+		if baselineWasCorrupt || prev.Total > 0 || prev.Upload > 0 || prev.Download > 0 {
 			// Both operands are non-negative and new >= previous here,
 			// so the subtraction cannot overflow (verify 9-S07).
 			dUpload, dDownload := upload, download
@@ -333,8 +406,16 @@ func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
 	unlock := sourcelock.Lock(id)
 	defer unlock()
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Astra-05: lock the parent before child cleanup. A history writer
+		// already holding KEY SHARE finishes first and its row is included in
+		// cleanup; a writer arriving after FOR UPDATE waits, then sees the
+		// missing-parent sentinel and creates no orphan history.
 		var src model.Source
-		if err := tx.First(&src, "id = ?", id).Error; err != nil {
+		lock := tx
+		if tx.Dialector.Name() == "postgres" {
+			lock = lock.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := lock.Select("id").Where("id = ?", id).First(&src).Error; err != nil {
 			return err
 		}
 		if err := s.cleanup.RemoveSourceMappingsTx(ctx, tx, id); err != nil {
@@ -344,6 +425,10 @@ func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
 		if err := tx.Where("source_id = ?", id).Delete(&model.SourceFetchHistory{}).Error; err != nil {
 			return fmt.Errorf("delete fetch history: %w", err)
 		}
+		// SourceTrafficDaily is intentionally retained: it is the historical
+		// subscription-usage ledger, and deleting a source must not rewrite
+		// past totals. The traffic endpoint labels rows whose source no
+		// longer exists with source_deleted=true and priority=null.
 		return tx.Delete(&model.Source{}, "id = ?", id).Error
 	})
 }
@@ -372,6 +457,9 @@ func (s *Service) MarkDead(ctx context.Context, id uuid.UUID) error {
 // The status flip is guarded by a conditional UPDATE so that if two callers
 // race (e.g. fetcher and checker both evaluate the same source as dead), only
 // the one whose UPDATE actually changes a row proceeds to run cleanup.
+// C-M2: the node-dead verdict is re-evaluated under sourcelock inside the
+// transaction. Check-evidence writes do not take sourcelock, so this narrows
+// their race window to the transaction duration rather than closing it absolutely.
 func (s *Service) MarkDeadAndClean(ctx context.Context, id uuid.UUID) (bool, error) {
 	// The per-source lock is shared with node.UpsertFromFetchResult: an
 	// in-flight upsert that read status=active before this flip must finish
@@ -381,6 +469,16 @@ func (s *Service) MarkDeadAndClean(ctx context.Context, id uuid.UUID) (bool, err
 	defer unlock()
 	changed := false
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		dead, err := CheckNodeDead(ctx, tx, id)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if !dead {
+			return nil
+		}
 		result := tx.Model(&model.Source{}).
 			Where("id = ? AND status = ? AND ignore_dead = ?", id, "active", false).
 			Updates(map[string]any{"status": "dead", "updated_at": time.Now()})
@@ -410,6 +508,10 @@ func (s *Service) MarkFetchDeadAndClean(ctx context.Context, id uuid.UUID) (bool
 	changed := false
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		dead, err := CheckFetchDead(ctx, tx, id)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// C-M2: like the node path, a concurrently deleted source is a no-op.
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -444,22 +546,37 @@ func (s *Service) AddFetchHistory(ctx context.Context, sourceID uuid.UUID, succe
 	// between a death verdict's evidence read and its status flip (9-5).
 	unlock := sourcelock.Lock(sourceID)
 	defer unlock()
-	h := &model.SourceFetchHistory{
-		SourceID:  sourceID,
-		Success:   success,
-		NodeCount: nodeCount,
-		FetchedAt: time.Now(),
-	}
-	if len(inboxIDs) > 0 {
-		h.InboxID = &inboxIDs[0]
-		return s.db.WithContext(ctx).
-			Clauses(clause.OnConflict{
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Astra-05: KEY SHARE on the parent serializes this write with
+		// Delete's FOR UPDATE. A missing parent is the sentinel that returns
+		// ErrSourceDeleted instead of allowing an orphan history row.
+		lock := tx
+		if tx.Dialector.Name() == "postgres" {
+			lock = lock.Clauses(clause.Locking{Strength: "KEY SHARE"})
+		}
+		var src model.Source
+		if err := lock.Select("id").Where("id = ?", sourceID).First(&src).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrSourceDeleted
+			}
+			return err
+		}
+
+		h := &model.SourceFetchHistory{
+			SourceID:  sourceID,
+			Success:   success,
+			NodeCount: nodeCount,
+			FetchedAt: time.Now(),
+		}
+		if len(inboxIDs) > 0 {
+			h.InboxID = &inboxIDs[0]
+			return tx.Clauses(clause.OnConflict{
 				Columns:   []clause.Column{{Name: "inbox_id"}},
 				DoNothing: true,
-			}).
-			Create(h).Error
-	}
-	return s.db.WithContext(ctx).Create(h).Error
+			}).Create(h).Error
+		}
+		return tx.Create(h).Error
+	})
 }
 
 // LatestFetchNodeCounts returns the node_count from the most recent successful

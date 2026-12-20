@@ -6,22 +6,25 @@ func TestAggregatePathQualityExposesNativeEgressObservations(t *testing.T) {
 	rows := []pathQualityObservation{{
 		PathKey: "p", RegionSource: "native_egress", Alive: true, EgressObservedRuns: 3,
 		EgressIP: "203.0.113.7", EgressProvider: "ip-api", EgressASN: 64500, EgressASNOrg: "Example ASN",
+	}, {
+		PathKey: "p", RegionSource: "native_egress", Alive: true, EgressObservedRuns: 2,
+		EgressIP: "203.0.113.8", EgressProvider: "ip-api", EgressASN: 4200000000,
 	}}
 	got := aggregatePathQuality(rows)
 	if len(got) != 1 {
 		t.Fatalf("groups=%d, want 1", len(got))
 	}
 	p := got[0]
-	if p.EgressObservedRuns != 3 || p.EgressObservationNodes != 1 {
+	if p.EgressObservedRuns != 3 || p.EgressObservationNodes != 2 {
 		t.Fatalf("egress observations=%d runs / %d nodes", p.EgressObservedRuns, p.EgressObservationNodes)
 	}
-	if len(p.EgressIPs) != 1 || p.EgressIPs[0] != "203.0.113.7" {
+	if len(p.EgressIPs) != 2 || p.EgressIPs[0] != "203.0.113.7" || p.EgressIPs[1] != "203.0.113.8" {
 		t.Fatalf("egress ips=%v", p.EgressIPs)
 	}
 	if len(p.EgressProviders) != 1 || p.EgressProviders[0] != "ip-api" {
 		t.Fatalf("egress providers=%v", p.EgressProviders)
 	}
-	if len(p.EgressASNs) != 1 || p.EgressASNs[0] != 64500 || len(p.EgressASNOrgs) != 1 {
+	if len(p.EgressASNs) != 2 || p.EgressASNs[0] != 64500 || p.EgressASNs[1] != 4200000000 || len(p.EgressASNOrgs) != 1 {
 		t.Fatalf("egress ASN=%v orgs=%v", p.EgressASNs, p.EgressASNOrgs)
 	}
 }

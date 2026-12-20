@@ -214,22 +214,26 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 	// the next round re-counts the same bytes instead of losing them.
 	sourceByNode := make(map[uuid.UUID][]uuid.UUID, len(nodeIDs))
 	if len(nodeIDs) > 0 {
-		var rows []struct {
-			NodeID   uuid.UUID `gorm:"column:node_id"`
-			SourceID uuid.UUID `gorm:"column:source_id"`
-		}
-		if err := r.db.WithContext(ctx).
-			Table("node_sources ns").
-			Select("ns.node_id, ns.source_id").
-			Joins("JOIN sources s ON s.id = ns.source_id").
-			Where("ns.node_id IN ?", nodeIDs).
-			Order("s.priority DESC, s.created_at ASC, s.id ASC").
-			Scan(&rows).Error; err != nil {
-			log.Warn().Err(err).Msg("traffic reporter: source attribution failed")
-			return
-		}
-		for _, row := range rows {
-			sourceByNode[row.NodeID] = append(sourceByNode[row.NodeID], row.SourceID)
+		for _, chunk := range chunkUUIDs(nodeIDs, 5000) {
+			var rows []struct {
+				NodeID   uuid.UUID `gorm:"column:node_id"`
+				SourceID uuid.UUID `gorm:"column:source_id"`
+			}
+			if err := r.db.WithContext(ctx).
+				Table("node_sources ns").
+				Select("ns.node_id, ns.source_id").
+				Joins("JOIN sources s ON s.id = ns.source_id").
+				Where("ns.node_id IN ?", chunk).
+				Order("s.priority DESC, s.created_at ASC, s.id ASC").
+				Scan(&rows).Error; err != nil {
+				log.Warn().Err(err).Msg("traffic reporter: source attribution failed")
+				// Attribution must succeed for every chunk before the baseline advances.
+				return
+			}
+			// All sources for a node stay in one chunk, preserving its source order.
+			for _, row := range rows {
+				sourceByNode[row.NodeID] = append(sourceByNode[row.NodeID], row.SourceID)
+			}
 		}
 	}
 
@@ -518,4 +522,21 @@ func (r *Reporter) buildNodeMap(ctx context.Context) (map[string]uuid.UUID, map[
 			Msg("traffic reporter: duplicate full proxy keys; later node overwrote earlier node")
 	}
 	return nodeMap, endpointNodes, nil
+}
+
+// chunkUUIDs splits IDs so callers can bound the parameters in each query.
+func chunkUUIDs(ids []uuid.UUID, batchSize int) [][]uuid.UUID {
+	if len(ids) == 0 {
+		return nil
+	}
+	if batchSize <= 0 {
+		return [][]uuid.UUID{ids}
+	}
+
+	var chunks [][]uuid.UUID
+	for len(ids) > batchSize {
+		chunks = append(chunks, ids[:batchSize])
+		ids = ids[batchSize:]
+	}
+	return append(chunks, ids)
 }

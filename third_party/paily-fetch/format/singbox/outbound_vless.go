@@ -3,6 +3,19 @@ package singbox
 // toSingboxVLESS converts a clash VLESS proxy map to a sing-box vless outbound.
 // Only fields that have a sing-box equivalent are emitted.
 func toSingboxVLESS(clash map[string]any, tag string) map[string]any {
+	if !tlsOutboundUsable(clash) || !validUUID(clashStr(clash, "uuid")) || !realityUsable(clash) {
+		return nil
+	}
+	if encryption := clashStr(clash, "encryption"); encryption != "" && encryption != "none" {
+		return nil
+	}
+	packetEncoding := clashStr(clash, "packet-encoding")
+	tls := sbTLS(clash, "servername")
+	trans, ok := sbTransport(clash, tls != nil)
+	flow := clashStr(clash, "flow")
+	if !ok || (flow != "" && flow != "xtls-rprx-vision") || (flow == "xtls-rprx-vision" && trans != nil) {
+		return nil
+	}
 	ob := map[string]any{
 		"type":        "vless",
 		"tag":         tag,
@@ -11,24 +24,30 @@ func toSingboxVLESS(clash map[string]any, tag string) map[string]any {
 		"uuid":        clashStr(clash, "uuid"),
 	}
 
-	if flow := clashStr(clash, "flow"); flow != "" {
+	if flow != "" {
 		ob["flow"] = flow
 	}
-	if pe := clashStr(clash, "packet-encoding"); pe != "" {
-		ob["packet_encoding"] = pe
+	if packetEncoding == "xudp" || packetEncoding == "packetaddr" {
+		ob["packet_encoding"] = packetEncoding
 	}
-
-	// TLS (VLESS uses "servername" for SNI in clash)
-	if tls := sbTLS(clash, "servername"); tls != nil {
-		ob["tls"] = tls
+	if clashExplicitFalse(clash, "udp") {
+		ob["network"] = "tcp"
 	}
-
-	if mux := sbMultiplex(clash); mux != nil {
+	mux, muxOK := sbMultiplex(clash)
+	if !muxOK {
+		return nil
+	}
+	if mux != nil {
 		ob["multiplex"] = mux
 	}
 
+	// TLS (VLESS uses "servername" for SNI in clash)
+	if tls != nil {
+		ob["tls"] = tls
+	}
+
 	// Transport
-	if trans := sbTransport(clash); trans != nil {
+	if trans != nil {
 		ob["transport"] = trans
 	}
 

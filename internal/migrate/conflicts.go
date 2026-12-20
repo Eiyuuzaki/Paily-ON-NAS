@@ -1,0 +1,118 @@
+package migrate
+
+import (
+	"slices"
+
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/google/uuid"
+)
+
+// A-21: compare only portable configuration, not observations that can change
+// independently on either instance.
+func sourceConflicts(src, dst []model.Source) []string {
+	conflicts, _ := compareSources(src, dst)
+	return conflicts
+}
+
+func sponsorConflicts(src, dst []model.Sponsor) []string {
+	conflicts, _ := compareSponsors(src, dst)
+	return conflicts
+}
+
+func cfAccountConflicts(src, dst []model.CFAccount) []string {
+	conflicts, _ := compareCFAccounts(src, dst)
+	return conflicts
+}
+
+// A-21: even an identical ID match is not safely skipped when another target
+// ID owns the same identity; importing must not preserve that collision.
+func compareSources(src, dst []model.Source) (conflicts, skipped []string) {
+	existing := make(map[uuid.UUID]model.Source, len(dst))
+	identities := make(map[string][]uuid.UUID, len(dst))
+	for _, s := range dst {
+		existing[s.ID] = s
+		key := sourceIdentity(s)
+		identities[key] = append(identities[key], s.ID)
+	}
+	for _, s := range src {
+		target, found := existing[s.ID]
+		conflict := found && !sameSourceContent(s, target)
+		for _, id := range identities[sourceIdentity(s)] {
+			if id != s.ID {
+				conflict = true
+				break
+			}
+		}
+		if conflict {
+			conflicts = append(conflicts, s.ID.String())
+		} else if found {
+			skipped = append(skipped, s.ID.String())
+		}
+	}
+	slices.Sort(conflicts)
+	slices.Sort(skipped)
+	return conflicts, skipped
+}
+
+// Recompute derived hashes: legacy targets may not have backfilled them.
+func sourceIdentity(s model.Source) string {
+	return s.Type + "\x00" + model.ContentHashFor(s.Content)
+}
+
+func compareSponsors(src, dst []model.Sponsor) (conflicts, skipped []string) {
+	existing := make(map[uuid.UUID]model.Sponsor, len(dst))
+	for _, s := range dst {
+		existing[s.ID] = s
+	}
+	for _, s := range src {
+		if target, found := existing[s.ID]; found {
+			if !sameSponsorContent(s, target) {
+				conflicts = append(conflicts, s.ID.String())
+			} else {
+				skipped = append(skipped, s.ID.String())
+			}
+		}
+	}
+	slices.Sort(conflicts)
+	slices.Sort(skipped)
+	return conflicts, skipped
+}
+
+func compareCFAccounts(src, dst []model.CFAccount) (conflicts, skipped []string) {
+	existing := make(map[uuid.UUID]model.CFAccount, len(dst))
+	for _, a := range dst {
+		existing[a.ID] = a
+	}
+	for _, a := range src {
+		if target, found := existing[a.ID]; found {
+			if !sameCFAccountContent(a, target) {
+				conflicts = append(conflicts, a.ID.String())
+			} else {
+				skipped = append(skipped, a.ID.String())
+			}
+		}
+	}
+	slices.Sort(conflicts)
+	slices.Sort(skipped)
+	return conflicts, skipped
+}
+
+func sameSourceContent(a, b model.Source) bool {
+	return a.Type == b.Type && a.Identifier == b.Identifier &&
+		a.Info == b.Info && a.Content == b.Content &&
+		a.Status == b.Status && a.IgnoreDead == b.IgnoreDead &&
+		a.Origin == b.Origin && a.Priority == b.Priority
+}
+
+func sameSponsorContent(a, b model.Sponsor) bool {
+	return a.Name == b.Name && a.Text == b.Text &&
+		a.FilterExpr == b.FilterExpr && a.Priority == b.Priority
+}
+
+func sameCFAccountContent(a, b model.CFAccount) bool {
+	return a.Name == b.Name && a.Role == b.Role &&
+		a.WorkerURL == b.WorkerURL && a.WorkerName == b.WorkerName &&
+		a.Subdomain == b.Subdomain && a.NodeHosts == b.NodeHosts &&
+		a.UUID == b.UUID && a.AccountTag == b.AccountTag &&
+		a.RepoURL == b.RepoURL && a.Enabled == b.Enabled && a.Note == b.Note
+}

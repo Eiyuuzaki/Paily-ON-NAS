@@ -2,6 +2,8 @@ package fetcher
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,8 +12,10 @@ import (
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtest"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/source"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
 func TestPostResultsPersistsToInbox(t *testing.T) {
@@ -20,8 +24,8 @@ func TestPostResultsPersistsToInbox(t *testing.T) {
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
-		dbtest.Step{SQL: "count(*)", Columns: "count", Rows: []dbtest.Row{{int64(0)}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
@@ -48,15 +52,15 @@ func TestPostResultsDoesNotInsertDuplicatePendingPayload(t *testing.T) {
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
-		dbtest.Step{SQL: "count(*)", Columns: "count", Rows: []dbtest.Row{{int64(0)}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
-		dbtest.Step{SQL: "count(*)", Columns: "count", Rows: []dbtest.Row{{int64(0)}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{{pendingID.String()}}},
+		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{{pendingID.String(), nil}}},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
 	h := NewHandler(nil, nil, nil, nil, db)
@@ -75,27 +79,49 @@ func TestPostResultsDoesNotInsertDuplicatePendingPayload(t *testing.T) {
 	}
 }
 
-// The scripted dbtest driver does not retain row state between statements.
-// The explicit UPDATE models processing the first row and clearing its key;
-// the subsequent empty SELECT represents the dedupe lookup finding no pending
-// match, so the second POST must insert a new row.
-func TestPostResultsAllowsDuplicateAfterDedupeKeyIsCleared(t *testing.T) {
+// F1-10: a whole-batch retry arriving shortly after processing finds the
+// processed row's tombstone and is discarded instead of double-ingesting.
+func TestPostResultsDiscardsRetryOfRecentlyProcessedPayload(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	existingID := uuid.New()
 
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
-		dbtest.Step{SQL: "count(*)", Columns: "count", Rows: []dbtest.Row{{int64(0)}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
-		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
+		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{{existingID.String(), time.Now()}}},
 		dbtest.Step{SQL: "COMMIT", Write: true},
+	)
+	h := NewHandler(nil, nil, nil, nil, db)
+	r := gin.New()
+	r.POST("/results", h.PostResults)
 
-		dbtest.Step{SQL: "UPDATE fetch_inbox SET dedupe_key = NULL", Write: true},
+	w := postFetchResults(t, r, fetchResultsBody(uuid.New()))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"processed":0`) {
+		t.Fatalf("retry POST: status=%d body=%s; want processed=0", w.Code, w.Body.String())
+	}
+}
 
+// F1-10: once the tombstone outlives the retry window, admission retires
+// it and admits a later legitimate fetch with the identical payload.
+func TestPostResultsAcceptsIdenticalPayloadAfterTombstoneWindow(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	existingID := uuid.New()
+
+	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
-		dbtest.Step{SQL: "count(*)", Columns: "count", Rows: []dbtest.Row{{int64(0)}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{{existingID.String(), time.Now().Add(-time.Hour)}}},
+		dbtest.Step{
+			SQL:   `UPDATE "fetch_inbox"`,
+			Write: true,
+			Check: func(sql string) {
+				if !strings.Contains(sql, "dedupe_key") {
+					t.Fatalf("tombstone retirement must update dedupe_key: %q", sql)
+				}
+			},
+		},
 		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
@@ -103,39 +129,154 @@ func TestPostResultsAllowsDuplicateAfterDedupeKeyIsCleared(t *testing.T) {
 	r := gin.New()
 	r.POST("/results", h.PostResults)
 
-	body := fetchResultsBody(uuid.New())
-	first := postFetchResults(t, r, body)
-	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"processed":1`) {
-		t.Fatalf("first POST: status=%d body=%s; want processed=1", first.Code, first.Body.String())
-	}
-
-	if err := db.Exec("UPDATE fetch_inbox SET dedupe_key = NULL").Error; err != nil {
-		t.Fatalf("clear processed row dedupe key: %v", err)
-	}
-
-	second := postFetchResults(t, r, body)
-	if second.Code != http.StatusOK || !strings.Contains(second.Body.String(), `"processed":1`) {
-		t.Fatalf("POST after processing: status=%d body=%s; want processed=1", second.Code, second.Body.String())
+	w := postFetchResults(t, r, fetchResultsBody(uuid.New()))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"processed":1`) {
+		t.Fatalf("POST after tombstone window: status=%d body=%s; want processed=1", w.Code, w.Body.String())
 	}
 }
 
-// Verify 9-S05: a full inbox answers 503 (retry later) instead of growing
-// without bound.
+// Verify C-M3: a full inbox commits a partial admission response with
+// explicit processed and deferred counts.
 func TestPostResultsInboxFullReturns503(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
-		dbtest.Step{SQL: "count(*)", Columns: "count", Rows: []dbtest.Row{{int64(inboxPendingLimit)}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
-		dbtest.Step{SQL: "ROLLBACK", Write: true},
+		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(inboxPendingLimit), int64(0)}}},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
-	h := NewHandler(nil, nil, nil, nil, db)
+	h := NewHandler(source.NewService(db, source.NoopCleanup{}), NoopUpsert{}, nil, nil, db)
 	r := gin.New()
 	r.POST("/results", h.PostResults)
 	w := postFetchResults(t, r, fetchResultsBody(uuid.New()))
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status=%d body=%s, want 503", w.Code, w.Body.String())
+	}
+	for _, want := range []string{`"processed":0`, `"deferred":1`} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Fatalf("body=%s, want it to contain %s", w.Body.String(), want)
+		}
+	}
+}
+
+// Verify C-M3: partial admission reports accepted and deferred results and
+// wakes the inbox worker after admitting a result.
+func TestPostResultsPartialAdmissionReportsCountsAndSignalsInbox(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := dbtest.Open(t,
+		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
+		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(inboxPendingLimit - 1), int64(0)}}},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "COMMIT", Write: true},
+	)
+	h := NewHandler(source.NewService(db, source.NoopCleanup{}), NoopUpsert{}, nil, nil, db)
+	r := gin.New()
+	r.POST("/results", h.PostResults)
+
+	sourceID1 := uuid.New()
+	sourceID2 := uuid.New()
+	body := `{"results":[{"source_id":"` + sourceID1.String() + `","success":true,"node_count":1,"nodes":[{"type":"http","server":"node-1.invalid","port":443}]},{"source_id":"` + sourceID2.String() + `","success":true,"node_count":1,"nodes":[{"type":"http","server":"node-2.invalid","port":443}]}]}`
+	w := postFetchResults(t, r, body)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d body=%s, want 503", w.Code, w.Body.String())
+	}
+	for _, want := range []string{`"processed":1`, `"deferred":1`} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Fatalf("body=%s, want it to contain %s", w.Body.String(), want)
+		}
+	}
+	if got := len(h.inboxWake); got != 1 {
+		t.Fatalf("inbox wake length=%d, want 1", got)
+	}
+}
+
+// Verify C-L8: a retryable usage update failure leaves the inbox row eligible
+// for retry and preserves the original database error.
+func TestProcessInboxNextUsageFailureRetries(t *testing.T) {
+	sourceID := uuid.New()
+	rowID := uuid.New()
+	now := time.Now()
+	nodeCount := 0
+	payload, err := json.Marshal(api.FetchResult{
+		SourceId:  openapi_types.UUID(sourceID),
+		Success:   true,
+		NodeCount: &nodeCount,
+		UsageInfo: &api.UsageInfo{Upload: 7, Download: 10, Total: 0, Expire: 0},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	db := dbtest.Open(t,
+		dbtest.Step{
+			SQL:     "fetch_inbox",
+			Columns: "id created_at payload attempts last_error next_attempt_at processed_at",
+			Rows:    []dbtest.Row{{rowID.String(), now, payload, 0, "", now, nil}},
+		},
+		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{SQL: "sources", Columns: "id", Rows: []dbtest.Row{{sourceID.String()}}},
+		dbtest.Step{SQL: `INSERT INTO "source_fetch_histories"`},
+		dbtest.Step{SQL: "COMMIT", Write: true},
+		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{
+			SQL:     "sources",
+			Columns: "upload download total expire",
+			Rows:    []dbtest.Row{{int64(3), int64(1), int64(1000), int64(0)}},
+		},
+		dbtest.Step{SQL: "source_traffic_daily", Err: dbtest.ErrRead},
+		dbtest.Step{SQL: "ROLLBACK", Write: true},
+		dbtest.Step{SQL: `UPDATE "fetch_inbox" SET "attempts"`, Write: true},
+	)
+	h := NewHandler(source.NewService(db, source.NoopCleanup{}), NoopUpsert{}, nil, nil, db)
+
+	more, err := h.processInboxNext(context.Background())
+	if !more {
+		t.Fatal("processInboxNext returned more=false, want true")
+	}
+	if err == nil {
+		t.Fatal("processInboxNext returned nil error")
+	}
+	if !errors.Is(err, dbtest.ErrRead) {
+		t.Fatalf("error=%v, want errors.Is(..., dbtest.ErrRead)", err)
+	}
+	if !strings.Contains(err.Error(), "update usage") {
+		t.Fatalf("error=%v, want it to contain %q", err, "update usage")
+	}
+}
+
+// Verify C-L8: invalid usage is handled as a non-retryable result for a
+// non-subscribe source.
+func TestProcessOneInvalidUsageIsNonRetryable(t *testing.T) {
+	sourceID := uuid.New()
+	rowID := uuid.New()
+	now := time.Now()
+	nodeCount := 0
+	result := api.FetchResult{
+		SourceId:  openapi_types.UUID(sourceID),
+		Success:   true,
+		NodeCount: &nodeCount,
+		UsageInfo: &api.UsageInfo{Upload: -1, Download: 10, Total: 0, Expire: 0},
+	}
+
+	db := dbtest.Open(t,
+		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{SQL: "sources", Columns: "id", Rows: []dbtest.Row{{sourceID.String()}}},
+		dbtest.Step{SQL: `INSERT INTO "source_fetch_histories"`},
+		dbtest.Step{SQL: "COMMIT", Write: true},
+		dbtest.Step{
+			SQL:     "sources",
+			Columns: "id type status ignore_dead created_at",
+			Rows:    []dbtest.Row{{sourceID.String(), "node", "active", false, now}},
+		},
+	)
+	h := NewHandler(source.NewService(db, source.NoopCleanup{}), NoopUpsert{}, nil, nil, db)
+
+	if err := h.processOne(context.Background(), rowID, result); err != nil {
+		t.Fatalf("processOne returned error: %v", err)
 	}
 }
 
@@ -202,6 +343,9 @@ func TestProcessedInboxUpdateUsesNonNilEmptyPayload(t *testing.T) {
 	}
 	if len(payload) != 0 {
 		t.Fatalf("processed inbox payload length=%d, want 0", len(payload))
+	}
+	if _, ok := updates["dedupe_key"]; ok {
+		t.Fatal("processed updates must retain dedupe_key as a tombstone (F1-10)")
 	}
 }
 

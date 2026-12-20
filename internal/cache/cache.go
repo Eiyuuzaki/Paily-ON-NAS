@@ -31,7 +31,11 @@ type NodeCacheEntry struct {
 	Alive           bool
 	StreamingResult map[string]bool // decoded from latest deep_check.streaming_result for this tag
 	SpeedKbps       int             // from latest deep_check for this tag
-	SourceIDs       []string        // all source UUIDs that map to this node
+	// EvidenceCheckedAt is the checked_at of the deep row supplying this
+	// entry's streaming/path evidence (zero when the tag has no deep row);
+	// mergeGlobal uses it to choose the freshest copy (audit A-09).
+	EvidenceCheckedAt time.Time
+	SourceIDs         []string // all source UUIDs that map to this node
 
 	// 来源优先级（取该节点所有来源中的最大值）
 	// 0=公益, 1=机场/付费, 2=最高

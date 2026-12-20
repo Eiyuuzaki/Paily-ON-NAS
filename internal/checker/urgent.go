@@ -11,6 +11,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/middleware"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/checkqueue"
+	nodePkg "github.com/Eiyuuzaki/paily-on-nas/internal/node"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
@@ -37,6 +38,11 @@ func (h *Handler) getUrgentNodes(c *gin.Context) {
 		checkDBError(c, "failed to claim urgent checks", err)
 		return
 	}
+	// B1-2: same dispatch-time DNS revalidation as GetNodes. Dropped nodes
+	// keep their lease until it expires or this round's Acknowledge
+	// releases unmeasured rows, so they are re-claimed later rather than
+	// failure-voted during a DNS outage.
+	nodes = dispatchableNodes(c.Request.Context(), nodes, nodePkg.ReservedHostClasses)
 	c.Header("Cache-Control", "no-store")
 	c.Header("X-Check-Run-Id", id.String())
 

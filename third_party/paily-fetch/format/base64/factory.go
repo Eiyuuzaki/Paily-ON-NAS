@@ -40,6 +40,9 @@ var _ iformat.FormatGenerator = (*generator)(nil)
 
 func (g *generator) EntryCount() int { return g.inner.EntryCount() }
 
+// EmittedNames delegates to the wrapped links generator.
+func (g *generator) EmittedNames() []string { return g.inner.EmittedNames() }
+
 func (g *generator) Push(n *node.ProxyNode, name string) {
 	g.inner.Push(n, name)
 }

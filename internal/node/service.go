@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 
@@ -11,6 +10,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/sourcelock"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Service manages the node pool and implements source.NodeCleanupPort.
@@ -84,15 +84,21 @@ func (s *Service) List(ctx context.Context, f NodeListFilter) ([]model.Node, int
 		q = q.Where("score <= ?", *f.MaxScore)
 	}
 	if len(f.HasStreaming) > 0 {
-		ids, err := streamingNodeIDs(ctx, s.db, f.HasStreaming)
-		if err != nil {
-			// An error here used to read as no matching node.
-			return nil, 0, err
+		condition, args, ok := streamingFilterCondition(s.db.Dialector.Name(), f.HasStreaming)
+		if !ok {
+			q = q.Where("1 = 0")
+		} else {
+			// Keep filtering in SQL so bind parameters grow only with service count.
+			// Materializing pool-wide node IDs into an IN list can exceed database limits.
+			q = q.Where(
+				"nodes.id IN (SELECT node_id FROM ("+
+					"SELECT node_id, streaming_result, "+
+					"ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY checked_at DESC, id DESC) AS rn "+
+					"FROM node_deep_checks"+
+					") ranked WHERE rn = 1 AND "+condition+")",
+				args...,
+			)
 		}
-		if len(ids) == 0 {
-			return nil, 0, nil // no nodes match, short-circuit
-		}
-		q = q.Where("nodes.id IN ?", ids)
 	}
 	if f.CheckerTag != nil && *f.CheckerTag != "" {
 		tag := *f.CheckerTag
@@ -158,7 +164,16 @@ func (s *Service) Get(ctx context.Context, id uuid.UUID) (*model.Node, []model.S
 // only the last statement ever reported an error.
 func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
 	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("id = ?", id).First(&model.Node{}).Error; err != nil {
+		// Astra-05: take FOR UPDATE before child cleanup. This makes
+		// persistRound and upsert's KEY SHARE reads wait on the parent; a
+		// writer that already holds KEY SHARE finishes first, so cleanup
+		// includes its children, while later writes cannot appear after it.
+		lock := tx
+		if tx.Dialector.Name() == "postgres" {
+			lock = lock.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		var node model.Node
+		if err := lock.Select("id").Where("id = ?", id).First(&node).Error; err != nil {
 			return err
 		}
 		for _, m := range []any{&model.NodeSource{}, &model.NodeInitialCheck{}, &model.NodeDeepCheck{}, &model.NodeTagScore{}, &model.UrgentCheck{}, &model.NodeTimeHealth{}} {
@@ -185,6 +200,9 @@ func splitCSV(s string) []string {
 // GetInitialChecks returns paginated initial check records for a node, newest first.
 // When tag is non-nil, results are filtered to that checker tag.
 func (s *Service) GetInitialChecks(ctx context.Context, nodeID uuid.UUID, page, limit int, tag *string) ([]model.NodeInitialCheck, int64, error) {
+	if err := s.db.WithContext(ctx).Select("id").First(&model.Node{}, "id = ?", nodeID).Error; err != nil {
+		return nil, 0, err
+	}
 	page, limit = paging.Normalise(page, limit)
 	q := s.db.WithContext(ctx).Model(&model.NodeInitialCheck{}).Where("node_id = ?", nodeID).Order("checked_at DESC, id DESC")
 	if tag != nil && *tag != "" {
@@ -204,6 +222,9 @@ func (s *Service) GetInitialChecks(ctx context.Context, nodeID uuid.UUID, page, 
 // GetDeepChecks returns paginated deep check records for a node, newest first.
 // When tag is non-nil, results are filtered to that checker tag.
 func (s *Service) GetDeepChecks(ctx context.Context, nodeID uuid.UUID, page, limit int, tag *string) ([]model.NodeDeepCheck, int64, error) {
+	if err := s.db.WithContext(ctx).Select("id").First(&model.Node{}, "id = ?", nodeID).Error; err != nil {
+		return nil, 0, err
+	}
 	page, limit = paging.Normalise(page, limit)
 	q := s.db.WithContext(ctx).Model(&model.NodeDeepCheck{}).Where("node_id = ?", nodeID).Order("checked_at DESC, id DESC")
 	if tag != nil && *tag != "" {
@@ -233,42 +254,48 @@ func (s *Service) GetLatestDeepCheck(ctx context.Context, nodeID uuid.UUID) (*mo
 	return &check, nil
 }
 
-// streamingNodeIDs returns node UUIDs whose latest deep check has ALL of the
-// requested streaming services set to true. Runs as a separate query and filters
-// in Go memory so the logic is database-agnostic (SQLite + PostgreSQL both work).
-func streamingNodeIDs(ctx context.Context, db *gorm.DB, services []string) ([]uuid.UUID, error) {
-	type row struct {
-		NodeID          uuid.UUID
-		StreamingResult string
-	}
-	// Break timestamp ties by id, as in the detail and latest-check queries.
-	var rows []row
-	if err := db.WithContext(ctx).Raw(`
-		SELECT node_id, streaming_result FROM (
-			SELECT node_id, streaming_result,
-			       row_number() OVER (PARTITION BY node_id ORDER BY checked_at DESC, id DESC) AS rn
-			FROM node_deep_checks
-		) ranked WHERE rn = 1`).
-		Scan(&rows).Error; err != nil {
-		return nil, err
+// streamingFilterCondition builds predicates for the latest deep-check row.
+// Validation keeps unsupported service names out of JSON paths, while
+// deduplication avoids spending bind parameters on equivalent service names.
+func streamingFilterCondition(dialect string, services []string) (string, []any, bool) {
+	// Keep SQLite and PostgreSQL truth sets aligned. SQLite needs text '1'
+	// because json_extract returns JSON string "1" as SQL text, which does
+	// not equal integer 1; PostgreSQL's ->> operator converts JSON values to text.
+	predicate := `(json_valid(streaming_result) AND json_extract(streaming_result, '$."' || ? || '"') IN (1, 'true', '1'))`
+	if dialect == "postgres" {
+		predicate = `(paily_safe_jsonb(streaming_result) ->> ?) IN ('true', '1')`
 	}
 
-	var ids []uuid.UUID
-	for _, r := range rows {
-		var m map[string]bool
-		if err := json.Unmarshal([]byte(r.StreamingResult), &m); err != nil {
-			continue
+	seen := make(map[string]struct{}, len(services))
+	conditions := make([]string, 0, len(services))
+	args := make([]any, 0, len(services))
+
+	for _, service := range services {
+		service = strings.ToLower(service)
+		if service == "" || len(service) > 64 {
+			return "", nil, false
 		}
-		allMatch := true
-		for _, svc := range services {
-			if !m[strings.ToLower(svc)] {
-				allMatch = false
-				break
+		// SQLite places the key inside a double-quoted JSON path label, so reject
+		// quotes and path syntax characters even though the key is a bind parameter.
+		for _, c := range service {
+			if !((c >= 'a' && c <= 'z') ||
+				(c >= '0' && c <= '9') ||
+				c == '-' || c == '_' || c == '.' || c == '+') {
+				return "", nil, false
 			}
 		}
-		if allMatch {
-			ids = append(ids, r.NodeID)
+
+		if _, exists := seen[service]; exists {
+			continue
 		}
+		seen[service] = struct{}{}
+
+		conditions = append(conditions, predicate)
+		args = append(args, service)
 	}
-	return ids, nil
+
+	if len(conditions) == 0 {
+		return "1 = 1", nil, true
+	}
+	return strings.Join(conditions, " AND "), args, true
 }

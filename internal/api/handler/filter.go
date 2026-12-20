@@ -110,11 +110,10 @@ func (h *FilterHandler) Preview(c *gin.Context) {
 func previewNodes(ctx context.Context, db *gorm.DB, expression string, max int) ([]model.Node, error) {
 	// Load all nodes with their latest streaming results and source IDs.
 	//
-	// 只取过滤器会用到的列。nodes.raw 存的是完整 clash proxy 配置（每行
-	// 最宽可达数百字节），而 preview 从不读它，SELECT * 会白白多传一份。
+	// 只取过滤器会用到的列；raw 现在用于 RawConfig，与分发口径一致。
 	var nodes []model.Node
 	if err := db.WithContext(ctx).Select(
-		"id, server, protocol, password, hash, region, alive, score",
+		"id, server, protocol, password, hash, region, alive, score, raw",
 	).Where("archived_at IS NULL").Find(&nodes).Error; err != nil {
 		return nil, err
 	}
@@ -167,6 +166,18 @@ func previewNodes(ctx context.Context, db *gorm.DB, expression string, max int) 
 		}
 	}
 
+	// Preload source details so Sources/SourcePriority expressions see the
+	// same values distribution sees (A-02); a failed load must not degrade
+	// into silently empty source lists.
+	var sources map[string]filter.SourceData
+	if len(nodes) > 0 {
+		var err error
+		sources, err = loadFilterSources(ctx, db)
+		if err != nil {
+			return nil, fmt.Errorf("load filter sources: %w", err)
+		}
+	}
+
 	// Preload latest initial-check latency per node (for the Latency filter field).
 	// 同上，换成 GROUP BY 聚合，这是最大的热点表（65 万行）。「最新」统一为 checked_at DESC, id DESC，与节点列表/详情口径一致（审计 7-6）。
 	latencyMap := make(map[string]int)
@@ -200,22 +211,9 @@ func previewNodes(ctx context.Context, db *gorm.DB, expression string, max int) 
 		if len(result) >= max {
 			break
 		}
-		lat := latencyMap[n.ID.String()]
-		if _, ok := latencyMap[n.ID.String()]; !ok {
-			lat = -1
-		}
-		env := filter.NodeFilterEnv{
-			Server:    n.Server,
-			Protocol:  n.Protocol,
-			Password:  n.Password,
-			Hash:      n.Hash,
-			Region:    n.Region,
-			Alive:     n.Alive,
-			Score:     n.Score,
-			Latency:   lat,
-			SourceIDs: sourceMap[n.ID.String()],
-			Streaming: decodeStreamingMap(streamMap[n.ID.String()]),
-		}
+		nid := n.ID.String()
+		lat, hasLatency := latencyMap[nid]
+		env := handlerNodeEnv(n, sourceMap[nid], sources, lat, hasLatency, streamMap[nid])
 		ok, err := filter.EvalBool(expression, env)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", errPreviewExpr, err)

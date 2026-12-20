@@ -2,10 +2,12 @@ package workerhealth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -36,6 +38,10 @@ const (
 	// Whichever bound is reached first steps the state toward healthy.
 	InconclusiveDecayRounds = 2
 	InconclusiveDecayTTL    = 12 * time.Hour
+	// MaxWorkerIDLen is both the DNS name limit for an SNI and the widened
+	// worker_health column width. D-01 skips externally supplied values beyond
+	// this limit before they can reach a database write.
+	MaxWorkerIDLen = 253
 )
 
 type RoundKind string
@@ -219,8 +225,20 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 		airMed = int(*air.Med)
 	}
 	now := time.Now().UTC()
+	var workerErr error
 	for _, row := range cfs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if row.SNI == "" {
+			continue
+		}
+		if len(row.SNI) > MaxWorkerIDLen {
+			log.Warn().
+				Int("sni_len", len(row.SNI)).
+				Str("sni_prefix", workerIDPrefix(row.SNI, 64)).
+				Str("run_id", runID).
+				Msg("workerhealth: skipping worker SNI beyond DNS/column limit")
 			continue
 		}
 		cfMed := 0
@@ -309,10 +327,30 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 			return nil
 		})
 		if err != nil {
-			return err
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			log.Error().
+				Err(err).
+				Str("worker_id", row.SNI).
+				Str("run_id", runID).
+				Msg("workerhealth: worker evaluation failed; continuing with next worker")
+			workerErr = errors.Join(workerErr, err)
+			continue
 		}
 	}
-	return nil
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return workerErr
+}
+
+func workerIDPrefix(s string, limit int) string {
+	runes := []rune(s)
+	if len(runes) > limit {
+		runes = runes[:limit]
+	}
+	return string(runes)
 }
 
 // skipStateWrite reports whether a round left the decision completely

@@ -1,17 +1,11 @@
 package checker
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"io"
 	"net"
-	"net/http"
-	"time"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/google/uuid"
-	"github.com/rs/zerolog/log"
 )
 
 // collectEgressIPs maps node id -> measured egress IP from deep metadata.
@@ -55,63 +49,14 @@ func enrichRegionFromEgress(ctx context.Context, egressIPs map[uuid.UUID]string,
 		return
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	const batchSize = 100
-	for start := 0; start < len(order); start += batchSize {
-		end := start + batchSize
-		if end > len(order) {
-			end = len(order)
-		}
-		batch := order[start:end]
-		body, _ := json.Marshal(batch)
-		req, err := http.NewRequestWithContext(ctx, "POST",
-			geoIPBatchURL, bytes.NewReader(body))
-		if err != nil {
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
-		if err != nil {
-			return
-		}
-		if resp.StatusCode != http.StatusOK {
-			log.Warn().Msgf("geoip: ip-api batch returned %s; skipping batch", resp.Status)
-			// Drain before close so the connection can be reused, and pace
-			// like the success path: a sustained 429 must not turn the batch
-			// loop into a back-to-back hammer (cross-audit residual).
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			resp.Body.Close()
-			if start+batchSize < len(order) {
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(1500 * time.Millisecond):
-				}
-			}
-			continue
-		}
-		var results []geoipEntry
-		err = json.NewDecoder(resp.Body).Decode(&results)
-		resp.Body.Close()
-		if err != nil {
-			return
-		}
-		for _, r := range results {
-			if r.CountryCode == "" {
-				continue
-			}
-			for _, id := range ipToNodes[r.Query] {
-				if _, exists := regionUpdates[id]; !exists {
-					regionUpdates[id] = r.CountryCode
-					regionSources[id] = "native_egress"
-				}
-			}
-		}
-		if start+batchSize < len(order) {
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(1500 * time.Millisecond):
+	// The shared lookup applies the same normalization as every other region
+	// write, so native_egress cannot bypass country handling (audit B-M3).
+	countries := lookupGeoIPCountries(ctx, order)
+	for ip, country := range countries {
+		for _, id := range ipToNodes[ip] {
+			if _, exists := regionUpdates[id]; !exists {
+				regionUpdates[id] = country
+				regionSources[id] = "native_egress"
 			}
 		}
 	}

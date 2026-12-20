@@ -103,10 +103,10 @@ func TestChangedConfigKeysOnlyIncludesActualChanges(t *testing.T) {
 }
 
 func TestConfigRefreshKeyAllowLists(t *testing.T) {
-	if !hasConfigKey(map[string]struct{}{"grade_s_min": {}}, scoringRefreshKeys) {
+	if !hasConfigKey(map[string]struct{}{"grade_s_min": {}}, scoringValidationKeys) {
 		t.Fatal("grade threshold must trigger scoring refresh")
 	}
-	if hasConfigKey(map[string]struct{}{"dist_max_nodes": {}}, scoringRefreshKeys) {
+	if hasConfigKey(map[string]struct{}{"dist_max_nodes": {}}, scoringValidationKeys) {
 		t.Fatal("distribution count must not trigger scoring refresh")
 	}
 	if !hasConfigKey(map[string]struct{}{"node_distribute_filter": {}}, cacheRefreshKeys) {

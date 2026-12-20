@@ -13,6 +13,7 @@ import {
 import { getExtAccess } from '../api/extaccess'
 import { getTrafficStats, type TrafficStatsResponse, type TrafficRange } from '../api/traffic'
 import { copyText } from '../utils/clipboard'
+import { formatPublicHostForUrl } from '../utils/share'
 import TrafficSetupGuide from '../components/TrafficSetupGuide.vue'
 import DashboardObservability from '../components/DashboardObservability.vue'
 import DashboardOverview from '../components/DashboardOverview.vue'
@@ -80,7 +81,7 @@ const subscriptions = computed(() => {
   const configured = publicHost.value.trim()
   const lanBase = `${window.location.protocol}//${window.location.hostname}:${lanPort.value}`
   const base = linkMode.value === 'public' && configured
-    ? `https://${configured.split('://').pop()}`
+    ? `https://${formatPublicHostForUrl(configured)}`
     : lanBase
   return [
     { key: 'clash', label: 'Clash', url: `${base}/clash${q}`, desc: 'Clash / Mihomo YAML', icon: 'mdi-shield-half-full' },
@@ -146,28 +147,26 @@ const ratioColor = computed(() =>
 
 const trafficSplit = computed(() => {
   const list = traffic.value?.sources || []
+  let unknown = 0
   let airport = 0
   let free = 0
   for (const s of list) {
     const total = s.upload + s.download
-    if (s.priority >= 1) airport += total
+    if (s.source_deleted || s.priority == null) unknown += total
+    else if (s.priority >= 1) airport += total
     else free += total
   }
-  const sum = airport + free
-  // 只对一边四舍五入，另一边取补数，保证两段合计恰好 100%。
-  const airportPct = sum > 0 ? Math.round((airport / sum) * 100) : 0
+  const sum = airport + free + unknown
+  // Round cumulative boundaries so the three widths always add up to 100.
+  const airportPct = sum ? Math.round(100 * airport / sum) : 0
+  const knownPct = sum ? Math.round(100 * (airport + free) / sum) : 0
   return {
-    airport,
-    free,
-    airportPct,
-    freePct: sum > 0 ? 100 - airportPct : 0,
+    airport, free, unknown, airportPct,
+    freePct: knownPct - airportPct,
+    unknownPct: sum ? 100 - knownPct : 0,
     hasData: sum > 0,
   }
 })
-
-// 后端是否配了 MIHOMO_API_URL。用于在空状态下给出正确的排查方向：
-// 没配置要改 .env 重启 core，配了但没数据要把设备代理指过来。
-const trafficConfigured = computed(() => traffic.value?.mihomo_configured ?? false)
 
 async function copyUrl(key: string, url: string) {
   const ok = await copyText(url)
@@ -337,7 +336,6 @@ onMounted(() => {
       :ratio-color="ratioColor"
       :traffic="traffic"
       :traffic-split="trafficSplit"
-      :traffic-configured="trafficConfigured"
       :traffic-loading="trafficLoading"
       :traffic-error="trafficError"
       :traffic-range="trafficRange"
@@ -370,18 +368,18 @@ onMounted(() => {
       @update:hours="(v: number) => { obsHours = v; fetchObservability() }"
     />
 
-    <!-- 流量统计接入指引（宽屏用 dialog，避免把同 grid 行的卡片拉长） -->
+    <!-- 订阅用量统计说明（宽屏用 dialog，避免把同 grid 行的卡片拉长） -->
     <v-dialog v-model="trafficHelpOpen" max-width="560" scrollable>
       <v-card rounded="xl">
         <v-card-title class="d-flex align-center">
           <v-icon icon="mdi-information-outline" size="20" class="mr-2" color="primary" />
-          流量统计接入方法
+          订阅用量统计说明
           <v-spacer />
           <v-btn icon="mdi-close" variant="text" size="small" @click="trafficHelpOpen = false" />
         </v-card-title>
         <v-divider />
         <v-card-text>
-          <TrafficSetupGuide :configured="trafficConfigured" />
+          <TrafficSetupGuide />
         </v-card-text>
         <v-divider />
         <v-card-actions>

@@ -61,6 +61,15 @@ func TestConfigUpdateKeepsSystemQueueAndDescription(t *testing.T) {
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &values) != nil || values["check_urgent_ids"] != "new" || values["dist_max_nodes"] != "40" || w.Header().Get("ETag") == "" {
 		t.Fatalf("save: %d %s", w.Code, w.Body.String())
 	}
+	if got := w.Header().Get("X-Paily-Machine-Keys"); got != machineConfigKeysHeader() {
+		t.Fatalf("machine keys header: %q", got)
+	}
+	if got := w.Header().Get("X-Paily-Ignored-Keys"); got != "check_urgent_ids" {
+		t.Fatalf("ignored keys header: %q", got)
+	}
+	if got := w.Header().Get("X-Paily-Unrecognized-Keys"); got != "" {
+		t.Fatalf("unexpected unrecognized keys header: %q", got)
+	}
 }
 
 // P1-A: the ETag describes the operator-editable settings only — machine
@@ -90,5 +99,61 @@ func TestScoringOnlyRefreshPublishesCache(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatalf("missing %s", want)
 		}
+	}
+}
+
+func TestSpeedRefreshHoursTriggersScoringAndCacheRefresh(t *testing.T) {
+	events := make(chan string, 2)
+	refreshRuntimeConfig(
+		context.Background(),
+		map[string]struct{}{"check_speed_refresh_hours": {}},
+		fakeScoreRefresh{events: events},
+		fakeCacheRefresh{events: events},
+	)
+	for _, want := range []string{"score", "cache"} {
+		select {
+		case got := <-events:
+			if got != want {
+				t.Fatalf("got %s want %s", got, want)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("missing %s", want)
+		}
+	}
+}
+
+func TestUnrelatedConfigDoesNotTriggerRefresh(t *testing.T) {
+	events := make(chan string, 2)
+	refreshRuntimeConfig(
+		context.Background(),
+		map[string]struct{}{"some_unrelated_key": {}},
+		fakeScoreRefresh{events: events},
+		fakeCacheRefresh{events: events},
+	)
+	select {
+	case got := <-events:
+		t.Fatalf("unexpected refresh event %q", got)
+	case <-time.After(20 * time.Millisecond):
+	}
+}
+
+// F1-20: an undeclared persisted row is preserved, but remains outside the
+// merge and configETag (F1-18: the locking read takes rows in key order).
+func TestConfigUpdatePreservesUndeclaredDBRows(t *testing.T) {
+	const body = `{"dist_max_nodes":"40"}`
+	db := dbtest.Open(t, dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{SQL: "pg_advisory_xact_lock", Write: true},
+		dbtest.Step{SQL: "FOR UPDATE", Columns: "key value", Rows: []dbtest.Row{{"dist_max_nodes", "40"}, {"legacy_typo_key", "stale"}}, Check: func(query string) {
+			if !strings.Contains(query, "ORDER BY") {
+				t.Errorf("locking read lacks deterministic key order: %s", query)
+			}
+		}},
+		dbtest.Step{SQL: "COMMIT", Write: true})
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPut, "/config", strings.NewReader(body))
+	(&ConfigHandler{db: db}).Update(c)
+	if w.Code != 200 {
+		t.Fatalf("save: %d %s", w.Code, w.Body.String())
 	}
 }

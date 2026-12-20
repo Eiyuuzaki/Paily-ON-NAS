@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
@@ -43,14 +44,12 @@ func (h *SearchHandler) NodeSearch(c *gin.Context) {
 	}
 
 	var nodes []model.Node
-	// Only the columns the filter can address are read. nodes.raw holds the full
-	// clash proxy config (hundreds of bytes per row) and is never consulted here;
-	// SELECT * pulled the whole table plus that column into memory on every
-	// search. filter.go already trims the same way, for the same reason.
+	// Only the columns the filter can address are read. raw is needed for
+	// RawConfig parity with distribution; unrelated columns stay out.
 	// Retired nodes are kept as rows so their hash keeps blocking re-ingestion;
 	// without the archived_at condition they stay searchable and stay counted.
 	if err := h.db.WithContext(c.Request.Context()).
-		Select("id, server, protocol, password, hash, region, alive, score").
+		Select("id, server, protocol, password, hash, region, alive, score, raw").
 		Where("archived_at IS NULL").
 		Order("id ASC"). // stable pagination order (audit 7-3)
 		Find(&nodes).Error; err != nil {
@@ -77,28 +76,21 @@ func (h *SearchHandler) NodeSearch(c *gin.Context) {
 			response.InternalError(c, "failed to load node filter data")
 			return
 		}
+		sources, err := loadFilterSources(c.Request.Context(), h.db)
+		if err != nil {
+			log.Warn().Err(err).Msg("search: failed to load node filter sources")
+			response.InternalError(c, "failed to load node filter data")
+			return
+		}
 		for _, n := range nodes {
 			// A disconnected client must not keep the whole pool evaluated:
 			// check the request context between rows (audit M32 residual).
 			if c.Request.Context().Err() != nil {
 				return
 			}
-			lat := latencyMap[n.ID.String()]
-			if _, ok := latencyMap[n.ID.String()]; !ok {
-				lat = -1
-			}
-			env := filter.NodeFilterEnv{
-				Server:    n.Server,
-				Protocol:  n.Protocol,
-				Password:  n.Password,
-				Hash:      n.Hash,
-				Region:    n.Region,
-				Alive:     n.Alive,
-				Score:     n.Score,
-				Latency:   lat,
-				SourceIDs: sourceMap[n.ID.String()],
-				Streaming: decodeStreamingMap(streamMap[n.ID.String()]),
-			}
+			nid := n.ID.String()
+			lat, hasLatency := latencyMap[nid]
+			env := handlerNodeEnv(n, sourceMap[nid], sources, lat, hasLatency, streamMap[nid])
 			ok, err := filter.EvalBool(*req.Expr, env)
 			if err != nil {
 				response.BadRequest(c, "filter expression error: "+err.Error())
@@ -221,6 +213,15 @@ func (h *SearchHandler) SourceGetNodes(c *gin.Context, id openapi_types.UUID, pa
 	page, limit = paging.Normalise(page, limit)
 
 	sourceID := uuid.UUID(id)
+	if err := h.db.WithContext(c.Request.Context()).
+		Select("id").First(&model.Source{}, "id = ?", sourceID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			response.NotFound(c, "source not found")
+		} else {
+			response.InternalError(c, "failed to read source")
+		}
+		return
+	}
 	// Retired nodes stay in the table only so their hash keeps blocking
 	// re-ingestion. Counting or listing them here would disagree with NodeSearch,
 	// which excludes them for that reason.
@@ -335,6 +336,83 @@ func loadNodeMaps(ctx context.Context, db *gorm.DB) (streamMap map[string]string
 		sourceMap[nid] = append(sourceMap[nid], m.SourceID.String())
 	}
 	return streamMap, sourceMap, latencyMap, nil
+}
+
+// nodeFilterSourceRow keeps the source read limited to expression inputs.
+type nodeFilterSourceRow struct {
+	ID         string
+	Type       string
+	Identifier string
+	Info       string
+	Status     string
+	Content    string
+	Priority   int
+}
+
+// loadFilterSources fails rather than turning a source expression into a
+// confident empty result. Callers must not evaluate with a partial index:
+// an empty Sources list is exactly how preview/search used to disagree with
+// distribution (A-02).
+func loadFilterSources(ctx context.Context, db *gorm.DB) (map[string]filter.SourceData, error) {
+	var rows []nodeFilterSourceRow
+	if err := db.WithContext(ctx).Model(&model.Source{}).
+		Select("id, type, identifier, info, status, content, priority").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return indexNodeFilterSources(rows), nil
+}
+
+func indexNodeFilterSources(rows []nodeFilterSourceRow) map[string]filter.SourceData {
+	out := make(map[string]filter.SourceData, len(rows))
+	for _, s := range rows {
+		out[s.ID] = filter.SourceData{
+			ID:         s.ID,
+			Type:       s.Type,
+			Identifier: s.Identifier,
+			Info:       s.Info,
+			Status:     s.Status,
+			Content:    s.Content,
+			Priority:   s.Priority,
+		}
+	}
+	return out
+}
+
+// sourceDataForIDs preserves mapping order; missing source rows do not invent
+// source details, but their IDs remain available through SourceIDs.
+func sourceDataForIDs(ids []string, sources map[string]filter.SourceData) []filter.SourceData {
+	var out []filter.SourceData
+	for _, id := range ids {
+		if s, ok := sources[id]; ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// handlerNodeEnv builds the expression environment for preview/search through
+// the same constructor distribution uses, so one expression means one thing
+// on every path (A-02). Score is the global nodes.score: preview/search have
+// no checker tag in scope, while rebuild evaluates per tag.
+func handlerNodeEnv(n model.Node, sourceIDs []string, sources map[string]filter.SourceData, latency int, hasLatency bool, streamingRaw string) filter.NodeFilterEnv {
+	srcs := sourceDataForIDs(sourceIDs, sources)
+	return filter.NewNodeEnv(filter.NodeEnvInputs{
+		Server:         n.Server,
+		Protocol:       n.Protocol,
+		Password:       n.Password,
+		Hash:           n.Hash,
+		Region:         n.Region,
+		Alive:          n.Alive,
+		Score:          n.Score,
+		Latency:        latency,
+		HasLatency:     hasLatency,
+		SourceIDs:      sourceIDs,
+		Sources:        filter.BuildSourceInfos(srcs),
+		SourcePriority: filter.MaxSourcePriority(srcs),
+		RawConfig:      parseNodeRaw(n.Raw),
+		Streaming:      decodeStreamingMap(streamingRaw),
+	})
 }
 
 // pageBounds returns the slice range for a page, clamped so it can never go

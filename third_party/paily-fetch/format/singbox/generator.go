@@ -32,14 +32,6 @@ var skipTypes = map[string]bool{
 	"trusttunnel": true,
 }
 
-// nonStandardSSPlugins are SS plugins unsupported by sing-box.
-var nonStandardSSPlugins = map[string]bool{
-	"shadow-tls":  true,
-	"restls":      true,
-	"gost-plugin": true,
-	"kcptun":      true,
-}
-
 // Push converts n's ClashMap to a sing-box outbound and appends it to internal state.
 // Unsupported protocols or configurations are skipped with a log message.
 // The name parameter overrides the tag in the output; empty string keeps n.Name().
@@ -65,15 +57,6 @@ func (g *Generator) Push(n *node.ProxyNode, name string) {
 		}
 		if clashStr(clash, "protocol") == "faketcp" {
 			// log.Printf("[SKIP][format/singbox] %q (%s): protocol=faketcp not supported by sing-box", resolvedName, ptype)
-			return
-		}
-	}
-
-	// SS non-standard plugins
-	if ptype == "ss" {
-		if nonStandardSSPlugins[clashStr(clash, "plugin")] {
-			// log.Printf("[SKIP][format/singbox] %q (%s): plugin %q not supported by sing-box",
-			// 	resolvedName, ptype, clashStr(clash, "plugin"))
 			return
 		}
 	}
@@ -143,7 +126,24 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("singbox generator: parse config: %w", err)
 	}
+	seenTags := make(map[string]bool)
+	checkTag := func(ob map[string]any) error {
+		tag, _ := ob["tag"].(string)
+		if tag == "" {
+			return nil
+		}
+		if seenTags[tag] {
+			return fmt.Errorf("singbox generator: duplicate outbound tag %q", tag)
+		}
+		seenTags[tag] = true
+		return nil
+	}
 	if c.Template == "" {
+		for _, item := range g.items {
+			if err := checkTag(item); err != nil {
+				return nil, err
+			}
+		}
 		out := map[string]any{
 			"outbounds": g.items,
 			// sing-box 1.12+ deprecates dialing a domain without an explicit
@@ -169,6 +169,18 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 	if err := json.Unmarshal([]byte(c.Template), &doc); err != nil {
 		return nil, fmt.Errorf("singbox generator: parse template JSON: %w", err)
 	}
+	if doc == nil {
+		return nil, fmt.Errorf("singbox generator: template is empty/null")
+	}
+	if raw := doc["route"]; raw != nil {
+		route, ok := raw.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("singbox generator: template route must be a map")
+		}
+		if err := validateRouteShape(route); err != nil {
+			return nil, err
+		}
+	}
 
 	// Collect tags of all pushed proxy outbounds.
 	nodeTags := make([]string, 0, len(g.items))
@@ -182,19 +194,36 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 	var preProxy []any  // selector, urltest (reference proxies — come first)
 	var postProxy []any // direct, dns, block, tun, etc. (come last)
 
-	if rawObs, ok := doc["outbounds"].([]any); ok {
-		for _, raw := range rawObs {
+	rawObs, obsOK := doc["outbounds"].([]any)
+	if doc["outbounds"] != nil && !obsOK {
+		return nil, fmt.Errorf("singbox generator: template outbounds must be a list")
+	}
+	if obsOK {
+		for i, raw := range rawObs {
 			ob, ok := raw.(map[string]any)
 			if !ok {
-				continue
+				return nil, fmt.Errorf("singbox generator: template outbound %d must be a map", i)
 			}
 			obType, _ := ob["type"].(string)
 			if !managementTypes[obType] {
 				continue // discard old proxy outbounds
 			}
 			if obType == "selector" || obType == "urltest" {
+				if rawDefault, present := ob["default"]; present && rawDefault != nil {
+					if _, ok := rawDefault.(string); !ok {
+						return nil, fmt.Errorf("singbox generator: template outbound %d (%q) default must be a string", i, clashStr(ob, "tag"))
+					}
+				}
 				// Append pushed node tags to this outbound's list.
-				existing, _ := ob["outbounds"].([]any)
+				existing, ok := ob["outbounds"].([]any)
+				if ob["outbounds"] != nil && !ok {
+					return nil, fmt.Errorf("singbox generator: template outbound %d (%q) outbounds must be a list", i, clashStr(ob, "tag"))
+				}
+				for j, ref := range existing {
+					if _, ok := ref.(string); !ok {
+						return nil, fmt.Errorf("singbox generator: template outbound %d (%q) outbounds[%d] must be a string", i, clashStr(ob, "tag"), j)
+					}
+				}
 				for _, t := range nodeTags {
 					existing = append(existing, t)
 				}
@@ -218,11 +247,67 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 		finalObs = append(finalObs, ob)
 	}
 
+	// Check the assembled list so discarded template proxies cannot cause collisions.
+	for _, raw := range finalObs {
+		if err := checkTag(raw.(map[string]any)); err != nil {
+			return nil, err
+		}
+	}
+
 	doc["outbounds"] = finalObs
+	if err := validateOutboundReferences(doc, finalObs); err != nil {
+		return nil, err
+	}
 
 	data, err := json.Marshal(doc)
 	if err != nil {
 		return nil, fmt.Errorf("singbox generator: json.Marshal template: %w", err)
 	}
 	return data, nil
+}
+
+func validateRouteShape(route map[string]any) error {
+	if rawFinal, present := route["final"]; present && rawFinal != nil {
+		if _, ok := rawFinal.(string); !ok {
+			return fmt.Errorf("singbox generator: template route.final must be a string")
+		}
+	}
+
+	rawRules, present := route["rules"]
+	if !present || rawRules == nil {
+		return nil
+	}
+	rules, ok := rawRules.([]any)
+	if !ok {
+		return fmt.Errorf("singbox generator: template route.rules must be a list")
+	}
+	return validateRouteRules(rules, "route.rules")
+}
+
+func validateRouteRules(rules []any, path string) error {
+	for i, rawRule := range rules {
+		rule, ok := rawRule.(map[string]any)
+		if !ok {
+			return fmt.Errorf("singbox generator: template %s[%d] must be a map", path, i)
+		}
+
+		if rawOutbound, present := rule["outbound"]; present && rawOutbound != nil {
+			if _, ok := rawOutbound.(string); !ok {
+				return fmt.Errorf("singbox generator: template %s[%d].outbound must be a string", path, i)
+			}
+		}
+
+		rawNested, present := rule["rules"]
+		if !present || rawNested == nil {
+			continue
+		}
+		nested, ok := rawNested.([]any)
+		if !ok {
+			return fmt.Errorf("singbox generator: template %s[%d].rules must be a list", path, i)
+		}
+		if err := validateRouteRules(nested, fmt.Sprintf("%s[%d].rules", path, i)); err != nil {
+			return err
+		}
+	}
+	return nil
 }

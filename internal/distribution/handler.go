@@ -20,6 +20,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/naming"
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/format"
+	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/format/links"
 	node "github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -31,7 +32,7 @@ type clashDistributionGenerator interface {
 	PushWithRegion(n *node.ProxyNode, name, region string)
 	EnableRegionMainSelection()
 	AddRegionMember(name, region string)
-	PushFallback(n *node.ProxyNode, name string, servers []string)
+	PushFallback(n *node.ProxyNode, name string, servers []string) []string
 }
 
 type fallbackSpec struct {
@@ -47,7 +48,7 @@ var (
 
 // Handler implements the GET /{format} distribution endpoint.
 type Handler struct {
-	cache *cache.AliveCache
+	cache distributionCache
 	db    *gorm.DB
 	cfg   *config.Config
 
@@ -56,6 +57,7 @@ type Handler struct {
 	// same rows, and none of those rows changes between requests.
 	cfgMu     sync.RWMutex
 	cfgValues map[string]string
+	cfgSel    *selectionConfig
 	cfgExpire time.Time
 }
 
@@ -68,29 +70,36 @@ const configCacheTTL = 30 * time.Second
 // DB outage would otherwise be retried on every request.
 const configFailBackoff = 5 * time.Second
 
+// distributionCache is the cache surface Distribute needs: entry reads for
+// selection and served-set publication after generation.
+type distributionCache interface {
+	ForTag(tag string) []*cache.NodeCacheEntry
+	RecordDistributionSelection(ids map[uuid.UUID]struct{})
+	RecordGeneration(format string, entries int)
+}
+
 // NewHandler creates a distribution Handler.
 func NewHandler(c *cache.AliveCache, db *gorm.DB, cfg *config.Config) *Handler {
 	return &Handler{cache: c, db: db, cfg: cfg}
 }
 
-// configSnapshot returns the configs table as a map, refreshing it at most once
-// per configCacheTTL. The bool reports whether this call refreshed the snapshot,
-// so the caller can publish the selection knobs once instead of rewriting them
-// on every request.
-func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, bool, error) {
+// configSnapshot returns one configs-table generation and its matching selector
+// knobs. Publishing both under cfgMu keeps a request from pairing new limits
+// with floors and caps from the previous refresh (P1-A).
+func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, *selectionConfig, error) {
 	now := time.Now()
 	h.cfgMu.RLock()
 	if h.cfgValues != nil && now.Before(h.cfgExpire) {
-		values := h.cfgValues
+		values, sel := h.cfgValues, h.cfgSel
 		h.cfgMu.RUnlock()
-		return values, false, nil
+		return values, sel, nil
 	}
 	h.cfgMu.RUnlock()
 
 	h.cfgMu.Lock()
 	defer h.cfgMu.Unlock()
 	if h.cfgValues != nil && now.Before(h.cfgExpire) {
-		return h.cfgValues, false, nil
+		return h.cfgValues, h.cfgSel, nil
 	}
 	var rows []model.Config
 	if err := h.db.WithContext(ctx).Select("key", "value").Find(&rows).Error; err != nil {
@@ -101,28 +110,38 @@ func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, bool, 
 		log.Warn().Err(err).Msg("distribution: config snapshot failed, keeping previous values")
 		h.cfgExpire = now.Add(configFailBackoff)
 		if h.cfgValues != nil {
-			return h.cfgValues, false, nil
+			return h.cfgValues, h.cfgSel, nil
 		}
 		// No previous snapshot: refuse the request (503) rather than serve the
 		// factory defaults, which can only widen the selection policy.
-		return nil, false, err
+		return nil, nil, err
 	}
 	values := make(map[string]string, len(rows))
 	for _, r := range rows {
 		values[r.Key] = r.Value
 	}
+	sel := buildSelectionConfig(values)
 	h.cfgValues = values
+	h.cfgSel = sel
+	selectionCfg.Store(sel)
 	h.cfgExpire = now.Add(configCacheTTL)
-	return values, true, nil
+	return values, sel, nil
 }
 
-// applySelectionConfig publishes one whole generation of the selection knobs.
-// Storing one pointer swaps all five together: the old per-knob atomics let a
-// request see a half-applied refresh (new floor with old cap) (P1-A).
+// applySelectionConfig remains for tests and legacy callers; requests publish
+// selection knobs together with config values through configSnapshot.
 func applySelectionConfig(values map[string]string) {
+	selectionCfg.Store(buildSelectionConfig(values))
+}
+
+// buildSelectionConfig constructs one clamped generation of selector knobs.
+func buildSelectionConfig(values map[string]string) *selectionConfig {
 	perCap := cfgInt(values, "distribute_per_egress_max", DefaultPerEgressMax)
 	if perCap < 0 {
 		perCap = 0
+	}
+	if perCap > math.MaxInt32 {
+		perCap = math.MaxInt32
 	}
 	other := cfgFloat(values, "dist_other_min_score", DefaultOtherMinScore)
 	if other < 0 {
@@ -139,13 +158,13 @@ func applySelectionConfig(values map[string]string) {
 	if fb < 0 {
 		fb = 0
 	}
-	selectionCfg.Store(&selectionConfig{
+	return &selectionConfig{
 		PerEgressCap:      int32(perCap),
 		OtherMinScore:     other,
 		FallbackMin:       fb,
 		SelfBuiltMinScore: self,
 		SameServerDedup:   cfgInt(values, "dist_dedupe_same_server", 1) != 0,
-	})
+	}
 }
 
 // Distribute handles GET /{format} with region, filter_unlock, filter_mode params.
@@ -162,13 +181,10 @@ func (h *Handler) Distribute(
 
 	// One snapshot per request: every knob below is read from the same configs
 	// table, and the snapshot refreshes at most every configCacheTTL.
-	values, refreshed, err := h.configSnapshot(c.Request.Context())
+	values, sel, err := h.configSnapshot(c.Request.Context())
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "config snapshot unavailable"})
 		return
-	}
-	if refreshed {
-		applySelectionConfig(values)
 	}
 
 	// ── 1. Collect alive entries and apply unlock filter ──────────────────────
@@ -271,6 +287,13 @@ func (h *Handler) Distribute(
 		if hc, ok := timeHealth[e.ID]; ok && hc.Total >= minHourlySamples && hc.Rate < minHourlyAliveRate {
 			continue
 		}
+		// B1-2: revalidate DNS at distribution time — a hostname that
+		// answered public at ingest can rebind into reserved space before
+		// a client dials it. Resolver errors fail open (see
+		// resolvesToReserved) so a DNS hiccup cannot empty subscriptions.
+		if resolvesToReserved(c.Request.Context(), e.Server) {
+			continue
+		}
 		// Optional: drop endpoints that publish no A record. Off by default because
 		// the line's IPv6 does reach them (measured 70-77ms from the NAS on the
 		// v6-only Singapore trojan), so removing them wastes good capacity for any
@@ -302,9 +325,8 @@ func (h *Handler) Distribute(
 	}
 	maxDistribute := cfgInt(values, "dist_max_nodes", 200)
 	// Selection knobs (per-egress cap, score floors, same-server dedupe) are
-	// published by applySelectionConfig when the snapshot refreshes, not here:
-	// rewriting process-wide state on every request made concurrent
-	// subscriptions race on values they all shared anyway.
+	// published atomically with the config snapshot, so these values and the
+	// selector knobs used below belong to the same generation.
 	cfPerWorker := cfgInt(values, "cf_per_worker_max", 4)
 	otherMax := cfgInt(values, "dist_region_other_max", 16)
 
@@ -361,7 +383,6 @@ func (h *Handler) Distribute(
 	// One selection snapshot per request: every knob the selector reads
 	// comes from this generation, so a mid-request refresh cannot mix
 	// floors from two configs (audit 3-2 / reaudit RA-7).
-	sel := currentSelection()
 	selected := SelectRegionQuota(candidates, sel, preset, cfPerWorker, otherMax, pathMax, allowPaid, allowPlain, fallback)
 	if maxDistribute > 0 && len(selected) > maxDistribute {
 		log.Info().Int("before", len(selected)).Int("max", maxDistribute).
@@ -369,16 +390,6 @@ func (h *Handler) Distribute(
 		selected = capTotalNodes(selected, maxDistribute)
 	}
 	log.Debug().Int("max", maxDistribute).Int("selected", len(selected)).Msg("distribution: region-quota selection")
-
-	// Publish the served set so checker speed testing covers nodes ranked
-	// below the per-group top-N (B2-S3).
-	if h.cache != nil {
-		served := make(map[uuid.UUID]struct{}, len(selected))
-		for _, e := range selected {
-			served[e.Entry.ID] = struct{}{}
-		}
-		h.cache.RecordDistributionSelection(served)
-	}
 
 	log.Debug().
 		Str("format", string(formatName)).
@@ -405,6 +416,11 @@ func (h *Handler) Distribute(
 		if pathFilterEnabled && e.PathChecked && !e.PathVerified {
 			continue
 		}
+		// B1-2: chain entries are dialed by clients too; same reserved
+		// revalidation as the exit candidate loop above.
+		if resolvesToReserved(c.Request.Context(), e.Server) {
+			continue
+		}
 		if requireIPv4 && !reachableByFamily(c.Request.Context(), e.Server) {
 			continue
 		}
@@ -427,6 +443,9 @@ func (h *Handler) Distribute(
 	smartBest := make(map[string]smartPick)
 	// Entries are emitted first so every "dialer-proxy" target exists in the
 	// output before the exits that reference it (mihomo resolves by name).
+	// Entry names have distinct seq values and chain planning is disabled.
+	// Leave them unchanged so chainPlan references stay valid; exits and port
+	// variants are uniquified against them below.
 	for i, name := range entryNames {
 		if i < len(usedEntries) && usedEntries[i].ProxyNode != nil {
 			gen.Push(usedEntries[i].ProxyNode, name)
@@ -459,7 +478,23 @@ func (h *Handler) Distribute(
 	// Naming inputs are loaded once per generation: Render used to run five
 	// config queries per node (thousands of round trips on a big subscription).
 	nameCfg := naming.LoadNameConfig(c.Request.Context(), h.db)
+	// Served-set accounting follows actual emission, not Push: synchronous
+	// generators accept or reject at Push (EntryCount delta), while the
+	// deferred link encoders (links/base64) only reveal failures at
+	// Generate, so their pushed names are mapped back after generation.
+	counter, _ := gen.(interface{ EntryCount() int })
+	_, deferredEncoding := gen.(interface{ EmittedNames() []string })
+	// Without EntryCount or EmittedNames there is no evidence of emission:
+	// recording candidates as served could mark un-emitted nodes as covered,
+	// while recording none leaves publishRenderedSelection's coverage guard
+	// to keep the previous set.
+	if counter == nil && !deferredEncoding {
+		log.Warn().Str("format", string(formatName)).
+			Msg("distribution: generator has no EntryCount; this run records no entries as served")
+	}
+	emittedCandidates := make(map[string]uuid.UUID, len(selected))
 	rendered := 0
+	renderedIDs := make(map[uuid.UUID]struct{}, len(selected))
 	takenNames := make(map[string]struct{}, len(selected)+len(entryNames))
 	for _, name := range entryNames {
 		takenNames[name] = struct{}{}
@@ -479,10 +514,11 @@ func (h *Handler) Distribute(
 			log.Warn().Err(err).Str("node_id", sn.Entry.ID.String()).Msg("distribution: ECH policy render failed; node skipped")
 			continue
 		}
-		rendered++
 		unlockFlags := assembleUnlockFlags(sn.Entry, requestedUnlocks, filterMode)
+		// Render supplies region+seq on empty results, so prefixing cannot
+		// leave a blank final name.
 		name := withV6Tag(originPrefix(sn.Entry), sn.Entry) + " " + naming.Render(c.Request.Context(), sn.Entry, sn.SeqNo, unlockFlags, filterMode, preset, nameCfg)
-		takenNames[name] = struct{}{}
+		name = uniqueName(name, takenNames)
 
 		// Smart balance: keep the best node per (region, account-SNI).
 		if len(smartRegions) > 0 && smartRegions[sn.Entry.Region] {
@@ -495,13 +531,26 @@ func (h *Handler) Distribute(
 		}
 		fallback, hasFallback := fallbackSpecForEntry(sn.Entry)
 		logicalFallback := regionMain && clashGen != nil && hasFallback
+		before := 0
+		if counter != nil {
+			before = counter.EntryCount()
+		}
 		if logicalFallback {
-			clashGen.PushFallback(proxy, name, fallbackServers(sn.Entry, fallback))
+			memberNames := clashGen.PushFallback(proxy, name, fallbackServers(sn.Entry, fallback))
+			for _, memberName := range memberNames {
+				takenNames[memberName] = struct{}{}
+			}
 			clashGen.AddRegionMember(name, sn.Entry.Region)
 		} else if hasRegion {
 			rg.PushWithRegion(proxy, name, sn.Entry.Region)
 		} else {
 			gen.Push(proxy, name)
+		}
+		rendered++
+		if deferredEncoding {
+			emittedCandidates[name] = sn.Entry.ID
+		} else {
+			recordRenderedEntry(renderedIDs, sn.Entry, counterAccepted(counter, before))
 		}
 		if logicalFallback {
 			continue
@@ -523,13 +572,20 @@ func (h *Handler) Distribute(
 			if variant == nil {
 				continue
 			}
-			variantName := name + " (" + strconv.Itoa(altPort) + ")"
-			takenNames[variantName] = struct{}{}
+			variantName := uniqueName(name+" ("+strconv.Itoa(altPort)+")", takenNames)
 			if hasRegion {
 				rg.PushWithRegion(variant, variantName, sn.Entry.Region)
 			} else {
 				gen.Push(variant, variantName)
 			}
+			if deferredEncoding {
+				emittedCandidates[variantName] = sn.Entry.ID
+			}
+		}
+		if !deferredEncoding {
+			// Variant-only acceptance still counts the node as served;
+			// accounting follows actual emission.
+			recordRenderedEntry(renderedIDs, sn.Entry, counterAccepted(counter, before))
 		}
 	}
 	if rendered == 0 && len(selected) > 0 {
@@ -567,8 +623,16 @@ func (h *Handler) Distribute(
 
 	output, err := gen.Generate(fmtConfig)
 	if err != nil {
+		if errors.Is(err, links.ErrNoLinksEmitted) {
+			log.Warn().Err(err).Str("format", string(formatName)).Msg("no nodes could be rendered in the requested format")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "no nodes could be rendered in the requested format"})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "generate failed: " + err.Error()})
 		return
+	}
+	if emitter, ok := gen.(interface{ EmittedNames() []string }); ok {
+		recordEmittedNames(renderedIDs, emittedCandidates, emitter.EmittedNames())
 	}
 
 	contentType := contentTypeFor(string(formatName))
@@ -580,8 +644,13 @@ func (h *Handler) Distribute(
 		c.Header("Profile-Update-Interval",
 			strconv.Itoa(cfgInt(values, "dist_profile_update_interval", 24)))
 	}
-	if counter, ok := gen.(interface{ EntryCount() int }); ok {
-		h.cache.RecordGeneration(string(formatName), counter.EntryCount())
+	if h.cache != nil {
+		// This set drives checker speed coverage (B2-S3). Publishing failed
+		// output spends probes on undelivered nodes and starves the last good set.
+		publishRenderedSelection(h.cache, renderedIDs, len(selected), err)
+		if counter, ok := gen.(interface{ EntryCount() int }); ok {
+			h.cache.RecordGeneration(string(formatName), counter.EntryCount())
+		}
 	}
 	c.Data(http.StatusOK, contentType, output)
 }
@@ -630,21 +699,28 @@ func (h *Handler) originPrefixResolver(ctx context.Context, selected []SelectedN
 	origin := make(map[string]string, len(ids))
 	isApex := make(map[string]bool, len(ids))
 	if len(ids) > 0 {
-		var rows []struct {
-			ID         string
-			Identifier string
-			Origin     string
-		}
-		// A failed lookup only costs the origin prefix and the self-built test,
-		// which both fall back to their defaults; it must not pass unmentioned.
-		if err := h.db.WithContext(ctx).Table("sources").
-			Select("id, identifier, origin").Where("id IN ?", ids).Scan(&rows).Error; err != nil {
-			log.Warn().Err(err).Msg("distribution: source origin query failed; prefixes fall back")
-		}
-		for _, r := range rows {
-			origin[r.ID] = r.Origin
-			if r.Identifier == "cf-apex-sub" {
-				isApex[r.ID] = true
+		warned := false
+		for _, chunk := range chunkStrings(ids, 5000) {
+			var rows []struct {
+				ID         string
+				Identifier string
+				Origin     string
+			}
+			if err := h.db.WithContext(ctx).Table("sources").
+				Select("id, identifier, origin").Where("id IN ?", chunk).Scan(&rows).Error; err != nil {
+				// Failed chunks use the defaults; keep trying other chunks, but
+				// report only the first failure to avoid flooding the logs.
+				if !warned {
+					log.Warn().Err(err).Msg("distribution: source origin query failed; prefixes fall back")
+					warned = true
+				}
+				continue
+			}
+			for _, r := range rows {
+				origin[r.ID] = r.Origin
+				if r.Identifier == "cf-apex-sub" {
+					isApex[r.ID] = true
+				}
 			}
 		}
 	}

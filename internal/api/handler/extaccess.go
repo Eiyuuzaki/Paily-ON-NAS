@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -67,7 +69,7 @@ func (m *SubscribeTokenManager) Get() (string, error) {
 	}
 	if res.RowsAffected == 0 && m.yamlVal != "" {
 		// Another process may have set the token since the initial read.
-		result := m.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) ON CONFLICT (key) DO NOTHING", subscribeTokenKey, m.yamlVal)
+		result := m.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING", subscribeTokenKey, m.yamlVal, time.Now())
 		if result.Error != nil {
 			return "", result.Error
 		}
@@ -91,8 +93,8 @@ func (m *SubscribeTokenManager) Get() (string, error) {
 func (m *SubscribeTokenManager) Set(tok string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := m.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-		subscribeTokenKey, tok).Error; err != nil {
+	if err := m.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+		subscribeTokenKey, tok, time.Now()).Error; err != nil {
 		return err
 	}
 	m.snap.Store(&tokenSnapshot{value: tok, until: time.Now().Add(10 * time.Second)})
@@ -306,13 +308,59 @@ func (h *ExtAccessHandler) SetHost(c *gin.Context) {
 			}
 		}
 	}
-	if err := h.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-		extAccessHostKey, host).Error; err != nil {
+	if err := h.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+		extAccessHostKey, host, time.Now()).Error; err != nil {
 		log.Error().Err(err).Str("host", host).Msg("extaccess: store public host failed")
 		response.InternalError(c, "failed to store host")
 		return
 	}
 	response.OK(c, gin.H{"public_host": host})
+}
+
+var lookupProbeHost = net.DefaultResolver.LookupHost
+
+func resolveProbeAddrs(ctx context.Context, host string) ([]string, error) {
+	addrs, err := lookupProbeHost(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("stored host resolution failed: %w", err)
+	}
+	if len(addrs) == 0 {
+		return nil, errors.New("stored host resolution returned no addresses")
+	}
+	for _, addr := range addrs {
+		if node.IsUnroutableServer(addr) {
+			return nil, errors.New("stored host resolves into a reserved address range")
+		}
+	}
+	return addrs, nil
+}
+
+func pinnedProbeTransport(host string, addrs []string) *http.Transport {
+	return &http.Transport{
+		Proxy: nil,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			_, port, err := net.SplitHostPort(addr)
+			if err != nil || port == "" {
+				port = "443"
+			}
+			lastErr := errors.New("probe has no verified addresses")
+			dialer := &net.Dialer{Timeout: 20 * time.Second}
+			for _, ip := range addrs {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
+				if err == nil {
+					return conn, nil
+				}
+				lastErr = err
+			}
+			return nil, lastErr
+		},
+		TLSClientConfig:     &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
+		DisableKeepAlives:   true,
+		TLSHandshakeTimeout: 20 * time.Second,
+	}
 }
 
 // POST /api/v1/extaccess/test — server-side probe of the public URL. The
@@ -334,14 +382,11 @@ func (h *ExtAccessHandler) Test(c *gin.Context) {
 			"error": "stored host invalid: " + err.Error()})
 		return
 	}
-	if addrs, rerr := net.DefaultResolver.LookupHost(c.Request.Context(), host); rerr == nil {
-		for _, a := range addrs {
-			if node.IsUnroutableServer(a) {
-				response.OK(c, gin.H{"ok": false, "http_code": 0, "latency_ms": 0,
-					"error": "stored host resolves into a reserved address range"})
-				return
-			}
-		}
+	addrs, err := resolveProbeAddrs(c.Request.Context(), host)
+	if err != nil {
+		response.OK(c, gin.H{"ok": false, "http_code": 0, "latency_ms": 0,
+			"error": err.Error()})
+		return
 	}
 	tok, err := h.mgr.Get()
 	if err != nil {
@@ -351,9 +396,13 @@ func (h *ExtAccessHandler) Test(c *gin.Context) {
 	// The probe URL carries the subscribe token — never follow redirects, or a
 	// misconfigured host could forward the token to a third party. The first
 	// response (including a 3xx) is itself the answer the operator needs.
-	client := &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
-		return http.ErrUseLastResponse
-	}}
+	client := &http.Client{
+		Timeout:   20 * time.Second,
+		Transport: pinnedProbeTransport(host, addrs),
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	start := time.Now()
 	// Checked: an empty or unparsable host yields a nil request, and client.Do(nil)
 	// dereferences it. The old code discarded this error, so a host the operator
@@ -368,6 +417,11 @@ func (h *ExtAccessHandler) Test(c *gin.Context) {
 		// A nil req here means the URL could not be built (host with control
 		// characters reachable only via direct configs writes): report it the
 		// same way a failed probe reports, instead of panicking client.Do(nil).
+		// url.Error includes the token-bearing URL; report only the cause.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
 		response.OK(c, gin.H{
 			"ok":         false,
 			"http_code":  0,
@@ -378,6 +432,11 @@ func (h *ExtAccessHandler) Test(c *gin.Context) {
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		// url.Error includes the token-bearing URL; report only the cause.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
 		response.OK(c, gin.H{
 			"ok": false, "http_code": 0,
 			"latency_ms": time.Since(start).Milliseconds(),

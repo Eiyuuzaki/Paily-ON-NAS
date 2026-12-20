@@ -45,6 +45,8 @@ async function deactivate() {
 
 // ── accounts ─────────────────────────────────────────────────────────
 const accounts = ref<CFAccount[]>([])
+const accountsLoaded = ref(false)
+const accountsError = ref("")
 const loading = ref(false)
 const dialogVisible = ref(false)
 const isEditing = ref(false)
@@ -57,12 +59,26 @@ const healthText = (h: string) =>
   ({ ok: "正常", degraded: "入口偏少", down: "宕机", exhausted: "配额耗尽", unknown: "未知" }[h] || h)
 const roleText = (r: string) => ({ main: "主力", backup: "备用", asset: "资产" }[r] || r)
 
+let accountsSeq = 0
+
 async function loadAccounts() {
+  const seq = ++accountsSeq
+  accountsLoaded.value = false
   loading.value = true
   try {
     const res = await getCFAccounts()
+    if (seq !== accountsSeq) return
     accounts.value = res.data.data
-  } finally { loading.value = false }
+    accountsLoaded.value = true
+    accountsError.value = ""
+  } catch (e) {
+    if (seq !== accountsSeq) return
+    accountsLoaded.value = false
+    accountsError.value = errMsg(e)
+    notify('加载账号失败：' + errMsg(e), 'error')
+  } finally {
+    if (seq === accountsSeq) loading.value = false
+  }
 }
 
 // 账号的完整字段（uuid / worker_name / subdomain / note）只在 /cf/accounts 里，
@@ -128,14 +144,24 @@ async function check(a: CFAccount) {
 
 // ── summary ──────────────────────────────────────────────────────────
 const summary = ref<CFSummary | null>(null)
+const summaryLoaded = ref(false)
+
+let summarySeq = 0
 
 async function loadSummary() {
+  const seq = ++summarySeq
+  summaryLoaded.value = false
   try {
     const res = await getCFSummary()
+    if (seq !== summarySeq) return
     summary.value = res.data
+    summaryLoaded.value = true
   } catch (e) {
+    if (seq !== summarySeq) return
+    summaryLoaded.value = false
     // The previous numbers stay on screen; say that they are no longer fresh.
     console.warn('[CFPanel] summary failed', e)
+    notify('加载 CF 统计失败：' + errMsg(e), 'error')
   }
 }
 
@@ -148,15 +174,21 @@ const mergedAccounts = computed(() => {
 
 // 每号配额取自接口，而不是写死 100k。两个数字目前相同，所以写死时看不出问题；
 // 一旦后端调配额，比例与轴标会一起错，而且不会有任何报错。
-const quotaDaily = computed(() => summary.value?.quota_daily ?? 100000)
-// probes_today 是全池统计（所有 CF 节点今天的初筛次数），分母必须是全池额度：
-// 账号数 × 单号额度。用单号额度当分母时，两个号的面板会显示成两倍的占比。
-// 老后端没有 quota_total 时退回单号额度，至少不会除零。
-const quotaTotal = computed(() => {
-  const total = summary.value?.quota_total ?? 0
-  return total > 0 ? total : quotaDaily.value
+const quotaDaily = computed(() => {
+  const daily = summary.value?.quota_daily
+  return typeof daily === 'number' ? daily : 100000
 })
-const quotaTotalK = computed(() => quotaTotal.value / 1000)
+const enabledAccounts = computed(() => accounts.value.filter((a) => a.enabled))
+// Astra-18 / D-18：初筛和复筛都计入启用账号池。服务端明确返回的 0 不能回退；
+// 只有老后端缺少 quota_total 时，才按启用账号数推算同口径的额度。
+const quotaTotal = computed(() => {
+  const total = summary.value?.quota_total
+  return typeof total === 'number' ? total : enabledAccounts.value.length * quotaDaily.value
+})
+// 零额度态必须等账号与汇总都成功落定：老后端缺少 quota_total 时依赖账号数，
+// 任一输入还未就绪时算出的 0 不是「无启用账号」，不能误导用户。
+const zeroQuota = computed(() => accountsLoaded.value && summaryLoaded.value && summary.value !== null && quotaTotal.value === 0)
+const quotaTotalK = computed(() => quotaTotal.value === 0 ? 0 : quotaTotal.value / 1000)
 
 // 全池真实用量 = Σ 每号 analytics 用量（只计启用且读到的号）。
 //
@@ -179,9 +211,11 @@ const poolUsage = computed(() => {
   return { sum, known, enabled, partial: known < enabled }
 })
 const haveUsage = computed(() => poolUsage.value.known > 0)
-const poolUsagePct = computed(() => Math.min(100, (poolUsage.value.sum / quotaTotal.value) * 100))
+const poolUsagePct = computed(() =>
+  quotaTotal.value === 0 ? 0 : Math.min(100, (poolUsage.value.sum / quotaTotal.value) * 100),
+)
 const probeSharePct = computed(() =>
-  Math.min(100, ((summary.value?.probes_today ?? 0) / quotaTotal.value) * 100),
+  quotaTotal.value === 0 ? 0 : Math.min(100, ((summary.value?.probes_today ?? 0) / quotaTotal.value) * 100),
 )
 // 探针段永远不超过用量段：analytics 有延迟（或某个号没读到）时会短暂出现
 // 探针多于已统计用量，夹住即可，不额外解释。
@@ -244,14 +278,34 @@ async function openQr() {
 // ── 每号用量 ──
 const usageMap = ref<Record<string, number>>({})
 
+let usagesSeq = 0
+
 async function loadUsages() {
+  const seq = ++usagesSeq
+  const listSeq = accountsSeq
+  const accountSnapshot = accounts.value
+  const ids = enabledAccounts.value.map((a) => a.id)
+  // A newer refresh or account list must not receive usage from an older list.
+  const isCurrent = () =>
+    seq === usagesSeq && listSeq === accountsSeq && accounts.value === accountSnapshot &&
+    ids.length === enabledAccounts.value.length &&
+    ids.every((id, i) => id === enabledAccounts.value[i]?.id)
+
+  // 停用账号不拉用量，但用量列要落到「—」而不是永远停在加载中的「…」。
   for (const a of accounts.value) {
+    if (!a.enabled) usageMap.value[a.id] = -1
+  }
+  for (const id of ids) {
+    if (!isCurrent()) return
     try {
-      const res = await getAccountUsage(a.id)
-      usageMap.value[a.id] = (res.data as any)?.total_today ?? 0
+      const res = await getAccountUsage(id)
+      if (!isCurrent()) return
+      const value = (res.data as { total_today?: unknown } | null | undefined)?.total_today
+      usageMap.value[id] = typeof value === 'number' && Number.isFinite(value) ? value : -1
     } catch (e) {
-      usageMap.value[a.id] = -1
-      console.warn('[CFPanel] usage failed', a.id, e)
+      if (!isCurrent()) return
+      usageMap.value[id] = -1
+      console.warn('[CFPanel] usage failed', id, e)
     }
   }
 }
@@ -286,6 +340,8 @@ async function saveToken() {
   }
 }
 const remainingQuota = computed(() => {
+  if (!(accountsLoaded.value && summaryLoaded.value)) return null
+  if (zeroQuota.value) return 0
   if (!summary.value) return null
   // 有 analytics 就用真实用量算剩余；没有时退回探针数，并已在条上标明口径。
   const used = haveUsage.value ? poolUsage.value.sum : (summary.value.probes_today ?? 0)
@@ -312,6 +368,9 @@ async function bootstrap() {
     await loadStatus()
     if (activated.value) {
       await loadAccounts()
+      if (!accountsLoaded.value) {
+        loadError.value = accountsError.value || '账号列表加载失败'
+      }
       await loadSummary()
       loadUsages()
     }
@@ -420,7 +479,10 @@ onMounted(bootstrap)
           <span class="text-subtitle-2 font-weight-medium">配额</span>
           <v-spacer />
           <span class="text-body-2 text-medium-emphasis">
-            <template v-if="haveUsage">
+            <template v-if="zeroQuota">
+              <b>全池</b> 0（无可用额度）
+            </template>
+            <template v-else-if="haveUsage">
               <b>全池</b> {{ poolUsage.sum.toLocaleString() }}{{ poolUsage.partial ? '+' : '' }} / {{ quotaTotalK }}k（{{ poolUsagePct.toFixed(1) }}%）
               · 其中探针 {{ summary?.probes_today?.toLocaleString() ?? 0 }}（斜纹段 {{ probeSharePct.toFixed(1) }}%）
             </template>
@@ -435,7 +497,7 @@ onMounted(bootstrap)
         <div
           class="quota-track"
           role="img"
-          :aria-label="`全池额度 ${quotaTotalK}k，已用 ${barUsagePct.toFixed(1)}%，其中探针 ${probeSharePct.toFixed(1)}%`"
+          :aria-label="zeroQuota ? '全池无可用额度' : `全池额度 ${quotaTotalK}k，已用 ${barUsagePct.toFixed(1)}%，其中探针 ${probeSharePct.toFixed(1)}%`"
         >
           <div class="quota-seg quota-seg--usage" :class="`tone-${barTone}`" :style="{ width: barUsagePct + '%' }" />
           <div v-if="barProbePct > 0" class="quota-seg quota-seg--probe" :style="{ width: barProbePct + '%' }" />

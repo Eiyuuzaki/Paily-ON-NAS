@@ -14,8 +14,9 @@ import (
 func TestDefaultsMatchProductionDeployment(t *testing.T) {
 	t.Chdir(t.TempDir()) // never pick up a developer's real config.yaml
 	t.Setenv("PAILY_AUTH_JWT_SECRET", strings.Repeat("k", 32))
-	t.Setenv("PAILY_AUTH_SERVICE_SECRET", "svc-token-value")
+	t.Setenv("PAILY_AUTH_SERVICE_SECRET", "svc-token-value-long")
 	t.Setenv("PAILY_AUTH_ADMIN_PASSWORD", "admin-pass-value")
+	t.Setenv("PAILY_DATABASE_DSN", "host=db.example dbname=example")
 
 	cfg, err := Load("")
 	if err != nil {
@@ -27,17 +28,18 @@ func TestDefaultsMatchProductionDeployment(t *testing.T) {
 	if cfg.Database.Type != "postgres" {
 		t.Fatalf("database.type = %q, want production default postgres", cfg.Database.Type)
 	}
-	if cfg.Database.DSN != "" {
-		t.Fatalf("database.dsn = %q, want empty default so a missing DSN is explicit", cfg.Database.DSN)
+	if cfg.Database.DSN != "host=db.example dbname=example" {
+		t.Fatalf("database.dsn = %q, want configured DSN from env", cfg.Database.DSN)
 	}
 }
 
 func TestSubscribeTokenReadsFromEnv(t *testing.T) {
 	t.Chdir(t.TempDir()) // never pick up a developer's real config.yaml
 	t.Setenv("PAILY_AUTH_JWT_SECRET", strings.Repeat("k", 32))
-	t.Setenv("PAILY_AUTH_SERVICE_SECRET", "svc-token-value")
+	t.Setenv("PAILY_AUTH_SERVICE_SECRET", "svc-token-value-long")
 	t.Setenv("PAILY_AUTH_ADMIN_PASSWORD", "admin-pass-value")
 	t.Setenv("PAILY_AUTH_SUBSCRIBE_TOKEN", "sub-token-from-env")
+	t.Setenv("PAILY_DATABASE_DSN", "host=db.example dbname=example")
 
 	cfg, err := Load("")
 	if err != nil {
@@ -45,6 +47,9 @@ func TestSubscribeTokenReadsFromEnv(t *testing.T) {
 	}
 	if cfg.Auth.SubscribeToken != "sub-token-from-env" {
 		t.Fatalf("auth.subscribe_token not read from env, got %q", cfg.Auth.SubscribeToken)
+	}
+	if cfg.Database.DSN != "host=db.example dbname=example" {
+		t.Fatalf("database.dsn = %q, want configured DSN from env", cfg.Database.DSN)
 	}
 }
 

@@ -8,9 +8,18 @@ import (
 
 // CheckerRun records a single atomic submission batch from one checker.
 type CheckerRun struct {
-	ID          uuid.UUID `gorm:"type:uuid;primaryKey"`
-	CheckerTag  string    `gorm:"not null;index"`
-	NodeCount   int       `gorm:"not null"`
+	ID         uuid.UUID `gorm:"type:uuid;primaryKey"`
+	CheckerTag string    `gorm:"not null;index"`
+	// NodeCount counts persisted results after unknown-node filtering.
+	NodeCount int `gorm:"not null"`
+	// SubmittedCount is the raw submitted result count, before unknown-node
+	// filtering. Together with ResultsHash it identifies the submitted
+	// content for run-id conflict detection (P2-2).
+	SubmittedCount int `gorm:"not null;default:0"`
+	// ResultsHash is the canonical hash of the submitted results (see
+	// checker.resultsHash). Rows written before P2-2 carry "" and fall back
+	// to the historical NodeCount shrinkage rule.
+	ResultsHash string    `gorm:"size:64;not null;default:''"`
 	CompletedAt time.Time `gorm:"not null;index"`
 }
 
@@ -81,8 +90,9 @@ type Node struct {
 
 // NodeSource is the many-to-many join table between nodes and sources.
 type NodeSource struct {
-	NodeID   uuid.UUID `gorm:"type:uuid;primaryKey"`
-	SourceID uuid.UUID `gorm:"type:uuid;primaryKey"`
+	NodeID    uuid.UUID `gorm:"type:uuid;primaryKey"`
+	SourceID  uuid.UUID `gorm:"type:uuid;primaryKey"`
+	CreatedAt time.Time
 }
 
 // NodeInitialCheck records each initial latency check for a node.

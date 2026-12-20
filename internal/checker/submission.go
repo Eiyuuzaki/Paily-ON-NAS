@@ -1,8 +1,11 @@
 package checker
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"sort"
 	"time"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
@@ -10,6 +13,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Decode required numeric fields as pointers. Zero is a valid observation;
@@ -65,6 +69,81 @@ func decodeResults(body []byte) (api.CheckResultsRequest, error) {
 
 var errTooManyResults = errors.New("too many results in one submission")
 
+// resultsHash identifies submitted content independently of result order
+// (P2-2): results are sorted by node id (decodeResults rejects duplicate
+// ids within one submission, so the key is unique) and encoded through a
+// canonical struct whose pointer fields are normalized to the values
+// buildCheckRecords stores (nil string -> "", nil speed -> 0, nil
+// streaming/metadata -> "{}"), so a retry that differs only in
+// nil-vs-empty representation still hashes identically. Measurement values
+// are hashed as submitted, not clamped: the hash names the submitted
+// content. encoding/json sorts string map keys, so streaming/metadata map
+// order cannot leak into the hash.
+func resultsHash(results []api.CheckResult) string {
+	type canonicalResult struct {
+		NodeID       string `json:"node_id"`
+		CheckedAtSet bool   `json:"checked_at_set"`
+		CheckedAt    string `json:"checked_at"`
+		LatencyMs    int    `json:"latency_ms"`
+		FailReason   string `json:"fail_reason"`
+		DeepPresent  bool   `json:"deep_present"`
+		AvgLatencyMs int    `json:"avg_latency_ms"`
+		JitterMs     int    `json:"jitter_ms"`
+		SpeedKbps    int    `json:"speed_kbps"`
+		Region       string `json:"region"`
+		RegionSource string `json:"region_source"`
+		Streaming    string `json:"streaming"`
+		Metadata     string `json:"metadata"`
+	}
+
+	ordered := append([]api.CheckResult(nil), results...)
+	sort.Slice(ordered, func(i, j int) bool {
+		return ordered[i].NodeId.String() < ordered[j].NodeId.String()
+	})
+
+	canonical := make([]canonicalResult, 0, len(ordered))
+	for _, result := range ordered {
+		entry := canonicalResult{
+			NodeID:     result.NodeId.String(),
+			LatencyMs:  result.Initial.LatencyMs,
+			FailReason: stringValue(result.Initial.FailReason),
+			Streaming:  "{}",
+			Metadata:   "{}",
+		}
+		if result.CheckedAt != nil {
+			entry.CheckedAtSet = true
+			entry.CheckedAt = result.CheckedAt.UTC().Format(time.RFC3339Nano)
+		}
+		if result.Deep != nil {
+			deep := result.Deep
+			entry.DeepPresent = true
+			entry.AvgLatencyMs = deep.AvgLatencyMs
+			entry.JitterMs = deep.JitterMs
+			if deep.SpeedKbps != nil {
+				entry.SpeedKbps = *deep.SpeedKbps
+			}
+			entry.Region = stringValue(deep.Region)
+			entry.RegionSource = stringValue(deep.RegionSource)
+			if deep.Streaming != nil {
+				if b, err := json.Marshal(deep.Streaming); err == nil {
+					entry.Streaming = string(b)
+				}
+			}
+			if deep.Metadata != nil {
+				if b, err := json.Marshal(deep.Metadata); err == nil {
+					entry.Metadata = string(b)
+				}
+			}
+		}
+		canonical = append(canonical, entry)
+	}
+
+	// Marshal cannot fail on this all-plain-fields struct.
+	encoded, _ := json.Marshal(canonical)
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:])
+}
+
 func (d *batchDeduper) Recent(key [32]byte, now time.Time) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -76,11 +155,43 @@ func (d *batchDeduper) Recent(key [32]byte, now time.Time) bool {
 // claimant cannot insert a second set of observations or delete new work.
 func persistRound(db *gorm.DB, run model.CheckerRun, initial []model.NodeInitialCheck, deep []model.NodeDeepCheck, work model.CheckWork, urgent bool) error {
 	return db.Transaction(func(tx *gorm.DB) error {
+		ids := persistNodeIDs(initial, deep)
+		known := make(map[uuid.UUID]struct{}, len(ids))
+		if len(ids) > 0 {
+			// Astra-05: recheck existence under lock inside the write
+			// transaction, closing the deletion window between onlyKnownNodes
+			// discovery and the inserts. KEY SHARE conflicts with node
+			// Delete's FOR UPDATE, so deleted nodes are absent from known or
+			// deletion waits for this transaction to finish.
+			lock := tx
+			if tx.Dialector.Name() == "postgres" {
+				lock = lock.Clauses(clause.Locking{Strength: "KEY SHARE"})
+			}
+			for _, batch := range chunkUUIDs(ids, 5000) {
+				var found []uuid.UUID
+				if err := lock.Model(&model.Node{}).
+					Select("id").
+					Where("id IN ?", batch).
+					Order("id").
+					Pluck("id", &found).Error; err != nil {
+					return err
+				}
+				for _, id := range found {
+					known[id] = struct{}{}
+				}
+			}
+		}
+
+		initial, deep = filterPersistChecks(initial, deep, known)
+		run.NodeCount = len(initial)
+
 		if err := tx.Create(&run).Error; err != nil {
 			return err
 		}
-		if err := tx.CreateInBatches(initial, 500).Error; err != nil {
-			return err
+		if len(initial) > 0 {
+			if err := tx.CreateInBatches(initial, 500).Error; err != nil {
+				return err
+			}
 		}
 		if len(deep) > 0 {
 			if err := tx.CreateInBatches(deep, 500).Error; err != nil {
@@ -92,10 +203,52 @@ func persistRound(db *gorm.DB, run model.CheckerRun, initial []model.NodeInitial
 			for i := range initial {
 				ids[i] = initial[i].NodeID
 			}
-			if err := checkqueue.Acknowledge(tx, run.CheckerTag, run.ID, ids); err != nil {
-				return err
+			if len(ids) > 0 {
+				if err := checkqueue.Acknowledge(tx, run.CheckerTag, run.ID, ids); err != nil {
+					return err
+				}
 			}
 		}
 		return tx.Create(&work).Error
 	})
+}
+
+func persistNodeIDs(initial []model.NodeInitialCheck, deep []model.NodeDeepCheck) []uuid.UUID {
+	seen := make(map[uuid.UUID]struct{}, len(initial)+len(deep))
+	ids := make([]uuid.UUID, 0, len(initial)+len(deep))
+	for _, row := range initial {
+		if _, ok := seen[row.NodeID]; ok {
+			continue
+		}
+		seen[row.NodeID] = struct{}{}
+		ids = append(ids, row.NodeID)
+	}
+	for _, row := range deep {
+		if _, ok := seen[row.NodeID]; ok {
+			continue
+		}
+		seen[row.NodeID] = struct{}{}
+		ids = append(ids, row.NodeID)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		return ids[i].String() < ids[j].String()
+	})
+	return ids
+}
+
+func filterPersistChecks(initial []model.NodeInitialCheck, deep []model.NodeDeepCheck, known map[uuid.UUID]struct{}) ([]model.NodeInitialCheck, []model.NodeDeepCheck) {
+	keptInitial := make([]model.NodeInitialCheck, 0, len(initial))
+	for _, row := range initial {
+		if _, ok := known[row.NodeID]; ok {
+			keptInitial = append(keptInitial, row)
+		}
+	}
+
+	keptDeep := make([]model.NodeDeepCheck, 0, len(deep))
+	for _, row := range deep {
+		if _, ok := known[row.NodeID]; ok {
+			keptDeep = append(keptDeep, row)
+		}
+	}
+	return keptInitial, keptDeep
 }

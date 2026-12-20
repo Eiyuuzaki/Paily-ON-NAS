@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,10 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+// errNodeRetired marks an archived tombstone hash (F1-16): the node was
+// deliberately retired and must not be refreshed or re-mapped.
+var errNodeRetired = errors.New("node upsert: node hash is retired (archived tombstone)")
 
 // UpsertService implements fetcher.NodeUpsertPort.
 type UpsertService struct {
@@ -37,21 +42,31 @@ func NewUpsertService(db *gorm.DB) *UpsertService {
 // It is only called after a transaction rolled back on the hash unique index,
 // so the winning row already exists and must be re-read in a fresh transaction;
 // without this the loser of the race silently loses its source mapping.
-func (u *UpsertService) ensureMappingAfterConflict(ctx context.Context, sourceID uuid.UUID, hash string) (uuid.UUID, bool) {
+func (u *UpsertService) ensureMappingAfterConflict(ctx context.Context, sourceID uuid.UUID, hash string) (uuid.UUID, error) {
 	var nodeID uuid.UUID
 	err := u.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var existing model.Node
-		if err := tx.Where("hash = ?", hash).First(&existing).Error; err != nil {
+		lock := tx
+		if tx.Dialector.Name() == "postgres" {
+			lock = lock.Clauses(clause.Locking{Strength: "KEY SHARE"})
+		}
+		if err := lock.Select("id", "archived_at").Where("hash = ?", hash).First(&existing).Error; err != nil {
 			return err
 		}
+		if existing.ArchivedAt != nil {
+			return errNodeRetired
+		}
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).
-			Create(&model.NodeSource{NodeID: existing.ID, SourceID: sourceID}).Error; err != nil {
+			Create(&model.NodeSource{NodeID: existing.ID, SourceID: sourceID, CreatedAt: time.Now()}).Error; err != nil {
 			return err
 		}
 		nodeID = existing.ID
 		return nil
 	})
-	return nodeID, err == nil
+	if err != nil {
+		return uuid.Nil, err
+	}
+	return nodeID, nil
 }
 
 // UpsertFromFetchResult processes a fetch result:
@@ -247,65 +262,39 @@ func (u *UpsertService) UpsertFromFetchResult(
 	// INSERT fails with a UNIQUE constraint violation.
 	newNodeIDs := make(map[uuid.UUID]struct{}, len(incoming))
 	for _, p := range incoming {
-		var nodeID uuid.UUID
-		err := u.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-			var existing model.Node
-			if err := tx.Where("hash = ?", p.hash).First(&existing).Error; err == nil {
-				// Exists: refresh raw content and ensure mapping.
-				if err := tx.Model(&existing).Updates(map[string]interface{}{
-					"raw":        string(p.rawJSON),
-					"port":       p.port,
-					"server":     p.server, // identity is stable, address is not: refresh the dial target
-					"updated_at": time.Now(),
-				}).Error; err != nil {
-					return fmt.Errorf("refresh existing node: %w", err)
-				}
-				nodeID = existing.ID
-			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-				return fmt.Errorf("read existing node: %w", err)
-			} else {
-				// New node: insert.
-				n := &model.Node{
-					ID:        uuid.New(),
-					Hash:      p.hash,
-					Server:    p.server,
-					Port:      p.port,
-					Password:  p.password,
-					Protocol:  p.protocol,
-					Raw:       string(p.rawJSON),
-					Alive:     false,
-					Score:     0,
-					CreatedAt: time.Now(),
-					UpdatedAt: time.Now(),
-				}
-				if err2 := tx.Create(n).Error; err2 != nil {
-					return err2
-				}
-				nodeID = n.ID
-			}
-			// Ensure source → node mapping (idempotent).
-			// A failed write used to end the closure with nil, so the transaction
-			// committed as if the refresh and the mapping had both happened.
-			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).
-				Create(&model.NodeSource{NodeID: nodeID, SourceID: sourceID}).Error; err != nil {
-				return fmt.Errorf("ensure source mapping: %w", err)
-			}
-			return nil
-		})
+		nodeID, err := u.upsertOne(ctx, sourceID, p)
 		if err != nil {
+			if errors.Is(err, errNodeRetired) {
+				// Archived between the gate and this write (F1-16):
+				// the tombstone must not be refreshed or re-mapped.
+				// Skipping leaves any old mapping to the stale pass.
+				log.Info().Str("hash", p.hash).Msg("node upsert: skipping node retired during ingest")
+				continue
+			}
 			// Two sources can introduce the same new node at the same time. The
 			// loser hits the hash unique index and its whole transaction rolls
 			// back, so adopt the winner in a fresh transaction instead of
 			// dropping the mapping entirely.
+			// With TranslateError enabled, duplicate key errors from PostgreSQL
+			// and SQLite are normalized to gorm.ErrDuplicatedKey. Keep the
+			// SQLState check for drivers that return an untranslated PostgreSQL
+			// error.
 			var state interface{ SQLState() string }
 			if !errors.Is(err, gorm.ErrDuplicatedKey) && !(errors.As(err, &state) && state.SQLState() == "23505") {
 				return fmt.Errorf("node upsert: preserving old mappings after write failure: %w", err)
 			}
-			if id, ok := u.ensureMappingAfterConflict(ctx, sourceID, p.hash); ok {
-				newNodeIDs[id] = struct{}{}
+			id, cerr := u.ensureMappingAfterConflict(ctx, sourceID, p.hash)
+			if errors.Is(cerr, errNodeRetired) {
+				// F1-16: the concurrent winner is already an archived
+				// tombstone; do not attach a mapping to it.
+				log.Info().Str("hash", p.hash).Msg("node upsert: skipping node retired during ingest")
 				continue
 			}
-			return fmt.Errorf("node upsert: could not adopt concurrent insert: %w", err)
+			if cerr != nil {
+				return fmt.Errorf("node upsert: could not adopt concurrent insert: %w", cerr)
+			}
+			newNodeIDs[id] = struct{}{}
+			continue
 		}
 		newNodeIDs[nodeID] = struct{}{}
 	}
@@ -345,7 +334,19 @@ func removeSourceMappings(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) 
 }
 
 func pruneMappings(tx *gorm.DB, mappings []model.NodeSource) error {
-	for _, m := range mappings {
+	// Keep node row locks in one global order when several mappings are
+	// pruned in one transaction. This matches persistRound's multi-node lock
+	// order and prevents a cross-node deadlock (Astra-05).
+	ordered := append([]model.NodeSource(nil), mappings...)
+	sort.Slice(ordered, func(i, j int) bool {
+		left, right := ordered[i], ordered[j]
+		if left.NodeID.String() == right.NodeID.String() {
+			return left.SourceID.String() < right.SourceID.String()
+		}
+		return left.NodeID.String() < right.NodeID.String()
+	})
+
+	for _, m := range ordered {
 		result := tx.Delete(&model.NodeSource{}, "node_id = ? AND source_id = ?", m.NodeID, m.SourceID)
 		if result.Error != nil {
 			return fmt.Errorf("delete source mapping: %w", result.Error)
@@ -353,20 +354,99 @@ func pruneMappings(tx *gorm.DB, mappings []model.NodeSource) error {
 		if result.RowsAffected == 0 {
 			continue
 		}
-		orphan := tx.Exec("DELETE FROM nodes WHERE id = ? AND NOT EXISTS (SELECT 1 FROM node_sources WHERE node_id = ?)", m.NodeID, m.NodeID)
+		// B-M1: archived nodes are hash-blocking tombstones. The archived_at
+		// guard keeps physical deletion from releasing that hash and starting
+		// a re-ingestion loop; node_sources mapping cleanup remains independent.
+		orphan := tx.Exec("DELETE FROM nodes WHERE id = ? AND archived_at IS NULL AND NOT EXISTS (SELECT 1 FROM node_sources WHERE node_id = ?)", m.NodeID, m.NodeID)
 		if orphan.Error != nil {
 			return fmt.Errorf("delete orphan: %w", orphan.Error)
 		}
 		if orphan.RowsAffected == 0 {
 			continue
 		}
-		for _, table := range []any{&model.NodeInitialCheck{}, &model.NodeDeepCheck{}, &model.NodeTagScore{}, &model.NodeTimeHealth{}} {
+		for _, table := range []any{&model.NodeInitialCheck{}, &model.NodeDeepCheck{}, &model.NodeTagScore{}, &model.NodeTimeHealth{}, &model.UrgentCheck{}} {
 			if err := tx.Delete(table, "node_id = ?", m.NodeID).Error; err != nil {
 				return fmt.Errorf("delete orphan history: %w", err)
 			}
 		}
 	}
 	return nil
+}
+
+// upsertOne performs one node refresh and mapping write in one transaction.
+// The parent row is locked before updating it so node deletion cannot
+// interleave between the refresh and mapping insert (Astra-05).
+func (u *UpsertService) upsertOne(ctx context.Context, sourceID uuid.UUID, p parsedNode) (uuid.UUID, error) {
+	var nodeID uuid.UUID
+	err := u.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		createNode := func() error {
+			n := &model.Node{
+				ID:        uuid.New(),
+				Hash:      p.hash,
+				Server:    p.server,
+				Port:      p.port,
+				Password:  p.password,
+				Protocol:  p.protocol,
+				Raw:       string(p.rawJSON),
+				Alive:     false,
+				Score:     0,
+				CreatedAt: time.Now(),
+				UpdatedAt: time.Now(),
+			}
+			if err := tx.Create(n).Error; err != nil {
+				return err
+			}
+			nodeID = n.ID
+			return nil
+		}
+
+		var existing model.Node
+		lock := tx
+		if tx.Dialector.Name() == "postgres" {
+			lock = lock.Clauses(clause.Locking{Strength: "KEY SHARE"})
+		}
+		err := lock.Select("id", "archived_at").Where("hash = ?", p.hash).First(&existing).Error
+		if err == nil {
+			if existing.ArchivedAt != nil {
+				return errNodeRetired
+			}
+			result := tx.Model(&existing).Where("archived_at IS NULL").Updates(map[string]interface{}{
+				"raw":        string(p.rawJSON),
+				"port":       p.port,
+				"server":     p.server, // identity is stable, address is not: refresh the dial target
+				"updated_at": time.Now(),
+			})
+			if result.Error != nil {
+				return fmt.Errorf("refresh existing node: %w", result.Error)
+			}
+			if result.RowsAffected == 0 {
+				// A zero-row update means the parent disappeared or the lock
+				// was bypassed. Re-enter the new-node branch so no orphan
+				// mapping can be committed (Astra-05(3) / B-L3).
+				if err := createNode(); err != nil {
+					return err
+				}
+			} else {
+				nodeID = existing.ID
+			}
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("read existing node: %w", err)
+		} else {
+			if err := createNode(); err != nil {
+				return err
+			}
+		}
+
+		// Ensure source → node mapping (idempotent).
+		// A failed write used to end the closure with nil, so the transaction
+		// committed as if the refresh and the mapping had both happened.
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).
+			Create(&model.NodeSource{NodeID: nodeID, SourceID: sourceID, CreatedAt: time.Now()}).Error; err != nil {
+			return fmt.Errorf("ensure source mapping: %w", err)
+		}
+		return nil
+	})
+	return nodeID, err
 }
 
 // nodeHash returns a stable, content-based identifier for a proxy node.
@@ -740,6 +820,11 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, so
 	return out, nil
 }
 
+// lookupHost is the resolver seam for the hostname guard, mirroring
+// extaccess's lookupProbeHost: production uses the system resolver, tests
+// stub it so no test depends on real DNS answers.
+var lookupHost = net.DefaultResolver.LookupHost
+
 // reservedHosts resolves every hostname in the batch and classifies it:
 // "reserved" for names that resolve into reserved space (dangerous — prune
 // their old mappings), "failed" for names the resolver could not answer
@@ -767,7 +852,7 @@ func reservedHosts(ctx context.Context, hosts []string) map[string]string {
 			defer wg.Done()
 			for host := range jobs {
 				rctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-				addrs, err := net.DefaultResolver.LookupHost(rctx, host)
+				addrs, err := lookupHost(rctx, host)
 				cancel()
 				if err != nil || len(addrs) == 0 {
 					// Fail closed: an unresolvable name is skipped rather than
@@ -797,11 +882,21 @@ func reservedHosts(ctx context.Context, hosts []string) map[string]string {
 	return out
 }
 
+// ReservedHostClasses resolves hostnames and returns the same classifications
+// used during ingest ("reserved", "failed"; absent = passed). The checker
+// dispatch path re-runs it at dispatch time so a name that answered public at
+// ingest but rebinds into reserved space before the external checker dials
+// it is withheld from that round (B1-2).
+func ReservedHostClasses(ctx context.Context, hosts []string) map[string]string {
+	return reservedHosts(ctx, hosts)
+}
+
 // IsUnroutableServer reports whether a node's server address is structurally
 // undialable: loopback, unspecified, private, link-local, CGNAT or multicast
-// space. Only literal IPs are judged; hostnames are left alone because
-// resolving them is the dialer's job and a name may legitimately point
-// anywhere. Hostnames are gated separately by reservedHosts at ingest time.
+// space. Only literal IPs are judged; hostnames are left alone because a
+// name may legitimately point anywhere. Hostnames are gated by
+// reservedHosts at ingest time and revalidated at dispatch time in the
+// checker and distribution paths.
 func IsUnroutableServer(srv string) bool {
 	s := strings.TrimSpace(srv)
 	if s == "" {

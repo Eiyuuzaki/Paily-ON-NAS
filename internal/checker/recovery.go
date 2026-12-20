@@ -16,7 +16,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
+)
+
+const (
+	// checkWorkMaxAttempts follows the fetcher inbox precedent. The one-minute
+	// recovery ticker provides retry pacing while strict head order is retained:
+	// breaker verdicts must apply in round order, so retries are not reordered.
+	checkWorkMaxAttempts = 5
 )
 
 // Only the region evidence is not already available in the observation tables.
@@ -45,12 +51,10 @@ func newWork(id uuid.UUID, at time.Time, results []api.CheckResult) (model.Check
 			e.Sources[r.NodeId] = normalizeRegionSource(d.RegionSource)
 			// Carry the measurement time: without it a late submission of an
 			// older round can overwrite a newer region (audit 2-2). The wire
-			// format carries one checked_at per result, deep included.
-			checkedAt := at
-			if r.CheckedAt != nil {
-				checkedAt = *r.CheckedAt
-			}
-			e.CheckedAt[r.NodeId] = checkedAt
+			// format carries one checked_at per result, deep included. Clamp
+			// client times like observation rows so future or stale values
+			// cannot pin region freshness (audit B2-M1).
+			e.CheckedAt[r.NodeId] = checkTimestamp(r.CheckedAt, at)
 		}
 	}
 	payload, err := json.Marshal(e)
@@ -89,47 +93,186 @@ func (h *Handler) StartRecovery(ctx context.Context) {
 }
 
 func (h *Handler) processNext(parent context.Context) (more bool, err error) {
-	// Recover per iteration, not only at the goroutine boundary: later retries
-	// must still run after a panic in an optional enrichment provider.
-	defer func() {
-		if p := recover(); p != nil {
-			err = fmt.Errorf("round processing panic: %T", p)
-		}
-	}()
 	ctx, cancel := context.WithTimeout(parent, 30*time.Minute)
 	defer cancel()
+
 	var work model.CheckWork
+	workFound := false
+
+	// Recover per iteration, not only at the goroutine boundary: later retries
+	// must still run after a panic in an optional enrichment provider. A panic
+	// after the head was identified is a failed processing attempt and must not
+	// bypass the B-L11 dead-letter transition.
+	defer func() {
+		if p := recover(); p != nil {
+			panicErr := fmt.Errorf("round processing panic: %T", p)
+			if workFound {
+				// F1-7: bookkeeping gets a fresh, bounded lifetime at the
+				// moment it starts, so processing cannot consume its timeout
+				// or cancel its updates.
+				bookCtx, bookCancel := bookkeepingContext(parent)
+				defer bookCancel()
+				more, err = h.recordFailedAttempt(bookCtx, work, panicErr)
+			} else {
+				more, err = false, panicErr
+			}
+		}
+	}()
+
 	res := h.db.WithContext(ctx).Where("finished_at IS NULL").Order("created_at, run_id").Limit(1).Find(&work)
 	if res.Error != nil || res.RowsAffected == 0 {
 		return false, res.Error
 	}
+	workFound = true
+	if work.Attempts >= checkWorkMaxAttempts {
+		bookCtx, bookCancel := bookkeepingContext(parent)
+		defer bookCancel()
+		return h.deadLetterExhausted(bookCtx, work)
+	}
+
 	var run model.CheckerRun
 	if err := h.db.WithContext(ctx).First(&run, "id = ?", work.RunID).Error; err != nil {
-		return false, err
+		bookCtx, bookCancel := bookkeepingContext(parent)
+		defer bookCancel()
+		return h.recordFailedAttempt(bookCtx, work, err)
 	}
 	if err := h.processRound(ctx, work, run); err != nil {
-		return false, fmt.Errorf("run %s: %w", run.ID, err)
+		bookCtx, bookCancel := bookkeepingContext(parent)
+		defer bookCancel()
+		return h.recordFailedAttempt(bookCtx, work, fmt.Errorf("run %s: %w", run.ID, err))
 	}
 	return true, nil
 }
 
-// The breaker advances counters; replaying it is not idempotent. Commit the
-// transition and its checkpoint together. Remaining operations derive absolute
-// values from the observation tables and can safely be repeated.
+// The breaker advances counters; replaying it is not idempotent. Each worker
+// now commits independently inside EvaluateRun, and its last_evaluated_run_id
+// guard makes replaying already-applied workers a no-op after another worker
+// fails (D-01). StartRecovery has one recovery goroutine, so there is no
+// concurrent advanceBreaker competing for this checkpoint.
 func (h *Handler) advanceBreaker(ctx context.Context, id uuid.UUID) error {
-	return h.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var work model.CheckWork
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("run_id", "breaker_done").First(&work, "run_id = ?", id).Error; err != nil {
-			return err
-		}
-		if work.BreakerDone {
-			return nil
-		}
-		if err := workerhealth.EvaluateRun(ctx, tx, id.String()); err != nil {
-			return err
-		}
-		return tx.Model(&work).Update("breaker_done", true).Error
-	})
+	var work model.CheckWork
+	if err := h.db.WithContext(ctx).
+		Select("run_id", "breaker_done").
+		First(&work, "run_id = ?", id).Error; err != nil {
+		return err
+	}
+	if work.BreakerDone {
+		return nil
+	}
+	if err := workerhealth.EvaluateRun(ctx, h.db, id.String()); err != nil {
+		return err
+	}
+	return h.db.WithContext(ctx).
+		Model(&model.CheckWork{}).
+		Where("run_id = ? AND breaker_done = ?", id, false).
+		Update("breaker_done", true).Error
+}
+
+// recordFailedAttempt preserves the failed payload and records the error under
+// a compare-and-swap on the attempts value. At the cap, the same update marks
+// the row finished so a deterministic poison pill cannot hold the queue head.
+func (h *Handler) recordFailedAttempt(ctx context.Context, work model.CheckWork, original error) (bool, error) {
+	attempts := work.Attempts + 1
+	updates := map[string]any{
+		"attempts":   attempts,
+		"last_error": original.Error(),
+	}
+	if attempts >= checkWorkMaxAttempts {
+		now := time.Now()
+		updates["finished_at"] = &now
+		updates["dead_lettered_at"] = &now
+	}
+
+	result := h.db.WithContext(ctx).
+		Model(&model.CheckWork{}).
+		Where("run_id = ? AND finished_at IS NULL AND attempts = ?", work.RunID, work.Attempts).
+		Updates(updates)
+	if result.Error != nil {
+		log.Error().
+			Err(result.Error).
+			Str("run_id", work.RunID.String()).
+			Msg("checker: failed to update round retry state")
+		return false, original
+	}
+	if result.RowsAffected == 0 {
+		// F1-7: retain the original failure, including recovered panics,
+		// even when another worker already transitioned the retry state.
+		log.Warn().
+			Err(original).
+			Str("run_id", work.RunID.String()).
+			Msg("checker: round retry state was already transitioned")
+		return true, nil
+	}
+	if attempts >= checkWorkMaxAttempts {
+		log.Error().
+			Err(original).
+			Str("run_id", work.RunID.String()).
+			Int("attempts", attempts).
+			Msgf("checker: round dead-lettered after %d attempts", attempts)
+		// F1-7: a terminal round must run its tail even if no round follows.
+		h.runDeadLetterTail(ctx)
+		return true, nil
+	}
+	return false, original
+}
+
+// deadLetterExhausted handles rows left unfinished by an older build or a
+// crash between the retry update and its terminal transition.
+func (h *Handler) deadLetterExhausted(ctx context.Context, work model.CheckWork) (bool, error) {
+	now := time.Now()
+	result := h.db.WithContext(ctx).
+		Model(&model.CheckWork{}).
+		Where("run_id = ? AND finished_at IS NULL AND attempts = ?", work.RunID, work.Attempts).
+		Updates(map[string]any{
+			"finished_at":      &now,
+			"dead_lettered_at": &now,
+		})
+	if result.Error != nil {
+		log.Error().
+			Err(result.Error).
+			Str("run_id", work.RunID.String()).
+			Int("attempts", work.Attempts).
+			Msg("checker: failed to dead-letter exhausted round")
+		return false, result.Error
+	}
+	if result.RowsAffected == 0 {
+		log.Info().
+			Str("run_id", work.RunID.String()).
+			Msg("checker: exhausted round was already transitioned")
+		return true, nil
+	}
+	log.Error().
+		Str("run_id", work.RunID.String()).
+		Int("attempts", work.Attempts).
+		Str("last_error", work.LastError).
+		Msgf("checker: round dead-lettered after %d attempts", work.Attempts)
+	// F1-7: only the successful transition owns these tail effects.
+	h.runDeadLetterTail(ctx)
+	return true, nil
+}
+
+// bookkeepingContext gives failure bookkeeping a fresh, bounded lifetime
+// independent of processing or parent cancellation (F1-7).
+func bookkeepingContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parent), 30*time.Second)
+}
+
+// runDeadLetterTail preserves normal completion's final enrichment and cache
+// rebuild after a successful dead-letter transition (F1-7).
+func (h *Handler) runDeadLetterTail(ctx context.Context) {
+	// CF ownership convergence returns changed rows (audit D-21); assignment
+	// and health refresh are local, final enrichment steps, not quota spends.
+	// Failure must not replay the completed breaker, alive, region, scoring,
+	// or dead-handling phases. Warn and finish; the next round retries
+	// convergence before rebuilding distribution.
+	if _, err := cfhealth.AssignAccounts(ctx, h.db); err != nil {
+		log.Warn().Err(err).Msg("checker: cf account assignment failed; finishing round without it")
+	} else if _, err := cfhealth.RefreshAll(ctx, h.db); err != nil {
+		log.Warn().Err(err).Msg("checker: cf health refresh failed; finishing round without it")
+	}
+	if h.cache != nil {
+		h.cache.TriggerRebuild(ctx)
+	}
 }
 
 func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run model.CheckerRun) error {
@@ -137,6 +280,15 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 	var evidence regionEvidence
 	if err := json.Unmarshal(work.Payload, &evidence); err != nil {
 		return err
+	}
+	if !run.CompletedAt.IsZero() {
+		for id, at := range evidence.CheckedAt {
+			t := at
+			// Older outbox rows may contain an unclamped client time; clamp
+			// against the submission time before comparing region evidence
+			// (audit B2-M1).
+			evidence.CheckedAt[id] = checkTimestamp(&t, run.CompletedAt)
+		}
 	}
 	var ids, deep []uuid.UUID
 	if err := db.Model(&model.NodeInitialCheck{}).Where("check_run_id = ?", run.ID).Pluck("node_id", &ids).Error; err != nil {
@@ -193,31 +345,43 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 	if err := h.applyRegionUpdates(ctx, evidence.Regions, evidence.Sources, evidence.CheckedAt, run.CompletedAt); err != nil {
 		return err
 	}
-	for _, id := range deep {
-		if err := h.scoring.ComputeAndUpdateTagScore(ctx, id, run.CheckerTag); err != nil {
-			// One node's scoring failure (malformed measurement, transient DB
-			// hiccup) must not wedge the queue head on itself forever: the round
-			// restarts from the top and would fail on the same node every time
-			// (audit: 恢复队首阻塞). Log it, keep going.
-			log.Warn().Err(err).Str("node_id", id.String()).Msg("checker: tag score update failed; node skipped this round")
-			continue
+	if !work.ScoringDone {
+		for _, id := range deep {
+			if err := h.scoring.ComputeAndUpdateTagScore(ctx, id, run.CheckerTag); err != nil {
+				// One node's scoring failure (malformed measurement, transient DB
+				// hiccup) must not wedge the queue head on itself forever: the round
+				// restarts from the top and would fail on the same node every time
+				// (audit: 恢复队首阻塞). Log it, keep going.
+				log.Warn().Err(err).Str("node_id", id.String()).Msg("checker: tag score update failed; node skipped this round")
+				continue
+			}
 		}
+		// Checkpoint the completed scoring stage so a later retry does not
+		// recompute scores after dead-source handling fails (audit B2-M2).
+		result := db.Model(&model.CheckWork{}).
+			Where("run_id = ? AND scoring_done = ?", run.ID, false).
+			Update("scoring_done", true)
+		if result.Error != nil {
+			return result.Error
+		}
+		// A zero-row update means another attempt already checkpointed scoring.
+		work.ScoringDone = true
 	}
 	if err := h.handleDeadNodes(ctx, dead); err != nil {
 		return err
 	}
-	// CF account assignment and health refresh spend Worker quota and are the
-	// last enrichment steps. A persistent failure here (quota exhausted) must
-	// not wedge the queue head: the essential phases — breaker, alive decision,
-	// region, scoring, dead handling — have already run, and re-running the
-	// round would re-apply non-idempotent scoring. Log loudly and finish.
+	// CF ownership convergence returns changed rows (audit D-21); assignment
+	// and health refresh are local, final enrichment steps, not quota spends.
+	// Failure must not replay the completed breaker, alive, region, scoring,
+	// or dead-handling phases. Warn and finish; the next round retries
+	// convergence before rebuilding distribution.
 	if _, err := cfhealth.AssignAccounts(ctx, db); err != nil {
 		log.Warn().Err(err).Msg("checker: cf account assignment failed; finishing round without it")
 	} else if _, err := cfhealth.RefreshAll(ctx, db); err != nil {
 		log.Warn().Err(err).Msg("checker: cf health refresh failed; finishing round without it")
 	}
 	h.cache.TriggerRebuild(ctx)
-	res := db.Model(&model.CheckWork{}).Where("run_id = ? AND finished_at IS NULL", run.ID).Updates(map[string]any{"finished_at": time.Now(), "payload": nil})
+	res := db.Model(&model.CheckWork{}).Where("run_id = ? AND finished_at IS NULL", run.ID).Updates(map[string]any{"finished_at": time.Now(), "payload": nil, "last_error": ""})
 	if res.Error != nil {
 		return res.Error
 	}

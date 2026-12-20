@@ -12,20 +12,24 @@ func emitSOCKS(clash map[string]any, name string) (string, bool) {
 	if server == "" || port == 0 {
 		return "", false
 	}
+	authority, ok := hostPort(server, port)
+	if !ok {
+		return "", false
+	}
 
 	userpart := ""
 	if user := lStr(clash, "username"); user != "" {
 		pass := lStr(clash, "password")
 		if pass != "" {
-			userpart = url.QueryEscape(user) + ":" + url.QueryEscape(pass) + "@"
+			userpart = url.UserPassword(user, pass).String() + "@"
 		} else {
-			userpart = url.QueryEscape(user) + "@"
+			userpart = url.User(user).String() + "@"
 		}
 	}
 
 	link := fmt.Sprintf("socks5://%s%s#%s",
 		userpart,
-		hostPort(server, port),
+		authority,
 		fragment(name),
 	)
 	return link, true
@@ -38,6 +42,10 @@ func emitHTTP(clash map[string]any, name string) (string, bool) {
 	if server == "" || port == 0 {
 		return "", false
 	}
+	authority, ok := hostPort(server, port)
+	if !ok {
+		return "", false
+	}
 
 	scheme := "http"
 	if lBool(clash, "tls") {
@@ -48,16 +56,16 @@ func emitHTTP(clash map[string]any, name string) (string, bool) {
 	if user := lStr(clash, "username"); user != "" {
 		pass := lStr(clash, "password")
 		if pass != "" {
-			userpart = url.QueryEscape(user) + ":" + url.QueryEscape(pass) + "@"
+			userpart = url.UserPassword(user, pass).String() + "@"
 		} else {
-			userpart = url.QueryEscape(user) + "@"
+			userpart = url.User(user).String() + "@"
 		}
 	}
 
 	link := fmt.Sprintf("%s://%s%s#%s",
 		scheme,
 		userpart,
-		hostPort(server, port),
+		authority,
 		fragment(name),
 	)
 	return link, true

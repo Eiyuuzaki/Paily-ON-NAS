@@ -146,12 +146,16 @@ const scoreColor = (s: number) => (s >= 0.6 ? 'success' : s >= 0.3 ? 'warning' :
 
 const pageOptions = [20, 50, 100]
 
-async function getShareUri(id: string): Promise<string | null> {
+let copyShareSeq = 0
+
+async function getShareUri(id: string, seq: number): Promise<string | null> {
   try {
     const res = await getNode(id)
+    if (seq !== copyShareSeq) return null
     const raw = (res.data as unknown as Record<string, unknown>).raw
     return rawToShareUri(raw as string | Record<string, unknown>)
   } catch (e) {
+    if (seq !== copyShareSeq) return null
     // The caller reads an empty link as "protocol not supported", which sent
     // people looking at the node when the request itself had failed.
     console.warn('[Nodes] share link: node detail failed', e)
@@ -161,13 +165,16 @@ async function getShareUri(id: string): Promise<string | null> {
 }
 
 async function copyShare(item: { id: string }) {
+  const seq = ++copyShareSeq
   // 列表接口不含 raw，按需拉详情
-  const uri = await getShareUri(item.id)
+  const uri = await getShareUri(item.id, seq)
+  if (seq !== copyShareSeq) return
   if (uri === null) return
   if (!uri) { alert('仅支持 vless/trojan 节点导出'); return }
   // http 内网非 secure context 无 navigator.clipboard，降级 execCommand
   if (navigator.clipboard && window.isSecureContext) {
     await navigator.clipboard.writeText(uri)
+    if (seq !== copyShareSeq) return
     notify('节点链接已复制')
     return
   }

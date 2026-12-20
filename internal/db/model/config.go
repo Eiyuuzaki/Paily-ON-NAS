@@ -77,7 +77,7 @@ var DefaultConfigs = map[string]string{
 	// Must stay identical to naming.defaultTemplate: the seed is what the
 	// naming package reads, and it only falls back to its own constant when
 	// this row is missing or empty.
-	"node_name_template":           `(unlock_flags != "" ? "[" + unlock_flags + "] " : "") + node.grade + (node.speed != "" ? " " + node.speed + (node.entry_kind == "relay" ? " R" : "") : "") + " · " + (node.entry_region == "" || node.entry_region == node.region ? node.region_flag + node.region : node.entry_region + "→" + node.region) + " " + node.seq + (node.sponsor != "" ? " [" + node.sponsor + "]" : "")`,
+	"node_name_template":           `(unlock_flags != "" ? "[" + unlock_flags + "] " : "") + (node.grade != "" ? node.grade + (node.speed != "" ? " " + node.speed + (node.entry_kind == "relay" ? " R" : "") : "") : node.speed + (node.speed != "" && node.entry_kind == "relay" ? " R" : "")) + (node.grade != "" || node.speed != "" ? " · " : "") + (node.entry_region == "" || node.entry_region == node.region ? node.region_flag + node.region : node.entry_region + "→" + node.region) + " " + node.seq + (node.sponsor != "" ? " [" + node.sponsor + "]" : "")`,
 	"filename_clash":               "Paily Connect.yaml",
 	"filename_singbox":             "Paily Connect.json",
 	"filename_base64":              "Paily Connect.txt",
@@ -128,6 +128,8 @@ var DefaultConfigs = map[string]string{
 	// disables. 8443 measured reachable on both custom-domain and workers.dev
 	// entries; 2053 is not, so it is not a default.
 	"dist_cf_port_variants": "8443",
+	// Enable ECH for eligible nodes, matching the distribution default.
+	"ech_enabled": "1",
 	// ── Distribution rules (editable in the UI) ─────────────────────────
 	"cf_per_worker_max":     "4",
 	"dist_region_other_max": "16",
@@ -167,4 +169,9 @@ var DefaultConfigs = map[string]string{
 	// S: measured 2026-12-07, 11 alive nodes were S with zero speed records and two
 	// of them shipped with no speed label. 0.84 sits just under the default S edge.
 	"score_unmeasured_max": "0.84",
+	// Name stamped on the WARP outbound in generated subscriptions;
+	// distribution reads it with this same fallback (F1-20 sweep: the
+	// key was read by code but declared nowhere, so the allowlist
+	// rejected operator edits to it).
+	"warp_name": "WARP",
 }
