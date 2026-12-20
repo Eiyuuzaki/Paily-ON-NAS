@@ -929,10 +929,13 @@ func (h *CFHandler) AccountUsage(c *gin.Context) {
 // background refresher can skip the account quietly.
 var errNoToken = errors.New("token not configured for this account")
 
-// accountUsage resolves one account's daily Workers quota. force=true bypasses
-// the five-minute cache, which is what the periodic refresher uses: without it
-// the cached figure only ever ages while nobody has the UI open, and a stale
-// quota silently disables the account filter.
+// accountUsage resolves one account's daily Workers quota. It returns a cached
+// value only when force is false, the entry is less than five minutes old, its
+// date is today, and its account_tag matches the account's binding. Unbound
+// accounts never use the cache. force=true skips the cache return, performs a
+// live query, and updates the cache; the periodic refresher uses it so a stale
+// quota does not silently disable the account filter while nobody has the UI
+// open.
 func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) (map[string]any, error) {
 	var acc model.CFAccount
 	if err := h.db.WithContext(ctx).Select("account_tag").First(&acc, "id = ?", id).Error; err != nil {
