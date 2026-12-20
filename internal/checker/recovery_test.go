@@ -93,6 +93,9 @@ func TestProcessNextDeadLettersAndAdvancesToNextRound(t *testing.T) {
 			Rows:    []dbtest.Row{recoveryRunRow(firstRun, now)},
 		},
 		{SQL: `UPDATE "check_works"`, Write: true},
+		// F1-7: the dead-letter tail runs CF assignment; fail it fast so
+		// the tail warns and still triggers the rebuild.
+		{SQL: "BEGIN", Write: true, Err: dbtest.ErrRead},
 
 		{
 			SQL:     `FROM "check_works"`,
@@ -133,6 +136,8 @@ func TestProcessNextDeadLettersAlreadyExhaustedHead(t *testing.T) {
 			Rows:    []dbtest.Row{recoveryWorkRow(runID, now, []byte("not-json"), checkWorkMaxAttempts)},
 		},
 		{SQL: `UPDATE "check_works"`, Write: true},
+		// F1-7: dead-letter tail CF assignment, failed fast (see above).
+		{SQL: "BEGIN", Write: true, Err: dbtest.ErrRead},
 	}
 	db := dbtest.Open(t, steps...)
 	h := NewHandler(db, nil, nil, NoopScoring{}, NoopCacheRebuild{}, nil)

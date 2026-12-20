@@ -107,7 +107,12 @@ func (h *Handler) processNext(parent context.Context) (more bool, err error) {
 		if p := recover(); p != nil {
 			panicErr := fmt.Errorf("round processing panic: %T", p)
 			if workFound {
-				more, err = h.recordFailedAttempt(ctx, work, panicErr)
+				// F1-7: bookkeeping gets a fresh, bounded lifetime at the
+				// moment it starts, so processing cannot consume its timeout
+				// or cancel its updates.
+				bookCtx, bookCancel := bookkeepingContext(parent)
+				defer bookCancel()
+				more, err = h.recordFailedAttempt(bookCtx, work, panicErr)
 			} else {
 				more, err = false, panicErr
 			}
@@ -120,15 +125,21 @@ func (h *Handler) processNext(parent context.Context) (more bool, err error) {
 	}
 	workFound = true
 	if work.Attempts >= checkWorkMaxAttempts {
-		return h.deadLetterExhausted(ctx, work)
+		bookCtx, bookCancel := bookkeepingContext(parent)
+		defer bookCancel()
+		return h.deadLetterExhausted(bookCtx, work)
 	}
 
 	var run model.CheckerRun
 	if err := h.db.WithContext(ctx).First(&run, "id = ?", work.RunID).Error; err != nil {
-		return h.recordFailedAttempt(ctx, work, err)
+		bookCtx, bookCancel := bookkeepingContext(parent)
+		defer bookCancel()
+		return h.recordFailedAttempt(bookCtx, work, err)
 	}
 	if err := h.processRound(ctx, work, run); err != nil {
-		return h.recordFailedAttempt(ctx, work, fmt.Errorf("run %s: %w", run.ID, err))
+		bookCtx, bookCancel := bookkeepingContext(parent)
+		defer bookCancel()
+		return h.recordFailedAttempt(bookCtx, work, fmt.Errorf("run %s: %w", run.ID, err))
 	}
 	return true, nil
 }
@@ -184,7 +195,10 @@ func (h *Handler) recordFailedAttempt(ctx context.Context, work model.CheckWork,
 		return false, original
 	}
 	if result.RowsAffected == 0 {
-		log.Info().
+		// F1-7: retain the original failure, including recovered panics,
+		// even when another worker already transitioned the retry state.
+		log.Warn().
+			Err(original).
 			Str("run_id", work.RunID.String()).
 			Msg("checker: round retry state was already transitioned")
 		return true, nil
@@ -195,6 +209,8 @@ func (h *Handler) recordFailedAttempt(ctx context.Context, work model.CheckWork,
 			Str("run_id", work.RunID.String()).
 			Int("attempts", attempts).
 			Msgf("checker: round dead-lettered after %d attempts", attempts)
+		// F1-7: a terminal round must run its tail even if no round follows.
+		h.runDeadLetterTail(ctx)
 		return true, nil
 	}
 	return false, original
@@ -230,7 +246,33 @@ func (h *Handler) deadLetterExhausted(ctx context.Context, work model.CheckWork)
 		Int("attempts", work.Attempts).
 		Str("last_error", work.LastError).
 		Msgf("checker: round dead-lettered after %d attempts", work.Attempts)
+	// F1-7: only the successful transition owns these tail effects.
+	h.runDeadLetterTail(ctx)
 	return true, nil
+}
+
+// bookkeepingContext gives failure bookkeeping a fresh, bounded lifetime
+// independent of processing or parent cancellation (F1-7).
+func bookkeepingContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parent), 30*time.Second)
+}
+
+// runDeadLetterTail preserves normal completion's final enrichment and cache
+// rebuild after a successful dead-letter transition (F1-7).
+func (h *Handler) runDeadLetterTail(ctx context.Context) {
+	// CF ownership convergence returns changed rows (audit D-21); assignment
+	// and health refresh are local, final enrichment steps, not quota spends.
+	// Failure must not replay the completed breaker, alive, region, scoring,
+	// or dead-handling phases. Warn and finish; the next round retries
+	// convergence before rebuilding distribution.
+	if _, err := cfhealth.AssignAccounts(ctx, h.db); err != nil {
+		log.Warn().Err(err).Msg("checker: cf account assignment failed; finishing round without it")
+	} else if _, err := cfhealth.RefreshAll(ctx, h.db); err != nil {
+		log.Warn().Err(err).Msg("checker: cf health refresh failed; finishing round without it")
+	}
+	if h.cache != nil {
+		h.cache.TriggerRebuild(ctx)
+	}
 }
 
 func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run model.CheckerRun) error {

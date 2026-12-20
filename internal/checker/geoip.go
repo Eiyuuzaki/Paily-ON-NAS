@@ -93,7 +93,7 @@ func lookupGeoIPCountries(ctx context.Context, ips []string) map[string]string {
 				if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 					return
 				}
-				if result.IP != "" && result.IP != ip {
+				if !geoIPResponseMatchesIP(result.IP, ip) {
 					return
 				}
 				if country := normalizeRegionValue(result.Location.CountryCode); country != "" {
@@ -214,4 +214,20 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 			regionSources[nodeID] = "inbound_mmdb"
 		}
 	}
+}
+
+// geoIPResponseMatchesIP reports whether the provider's echoed address is
+// the queried one. Comparison is on parsed addresses (F1-11): equivalent
+// textual forms of one address must not reject a valid answer. An empty
+// echo is accepted (the endpoint answered the per-IP path); a non-empty
+// echo that does not parse is treated as a mismatch and dropped.
+func geoIPResponseMatchesIP(echoed, queried string) bool {
+	if echoed == "" {
+		return true
+	}
+	a, b := net.ParseIP(echoed), net.ParseIP(queried)
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Equal(b)
 }
