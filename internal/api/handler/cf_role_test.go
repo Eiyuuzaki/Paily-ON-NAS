@@ -8,8 +8,13 @@ func TestNormalizeCFRole(t *testing.T) {
 		want  string
 		bad   bool
 	}{
-		{"primary", "primary", false},
+		{"main", "main", false},
+		{" MAIN ", "main", false},
+		{"asset", "asset", false},
+		{" ASSET ", "asset", false},
+		{"backup", "backup", false},
 		{" BACKUP ", "backup", false},
+		{"primary", "main", false},
 		{"", "backup", false},
 		{"invalid", "", true},
 	}

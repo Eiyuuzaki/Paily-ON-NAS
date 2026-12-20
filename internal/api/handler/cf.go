@@ -231,7 +231,9 @@ func normalizeCFRole(role string) (string, error) {
 		role = "backup"
 	}
 	switch role {
-	case "primary", "backup":
+	case "primary":
+		return "main", nil
+	case "main", "backup", "asset":
 		return role, nil
 	default:
 		return "", fmt.Errorf("invalid role")
