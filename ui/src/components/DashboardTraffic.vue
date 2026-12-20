@@ -7,12 +7,17 @@ import type { TrafficRange, TrafficStatsResponse } from '../api/traffic'
 export interface TrafficSplit {
   unknown: number
   unknownPct: number
+  unknownShare: number
   airport: number
   free: number
   airportPct: number
   freePct: number
+  airportShare: number
+  freeShare: number
   hasData: boolean
 }
+
+function formatTrafficShare(share: number, intPct: number): string { return share === 0 ? '0%' : share < 1 ? '<1%' : `${intPct}%` }
 
 defineProps<{
   stats: { aliveNodes: number | null; totalNodes: number | null }
@@ -108,9 +113,9 @@ const emit = defineEmits<{
 
         <template v-else-if="trafficSplit.hasData">
           <div class="split-bar">
-            <div class="split-seg split-airport" :style="{ width: trafficSplit.airportPct + '%' }" />
-            <div class="split-seg split-free" :style="{ width: trafficSplit.freePct + '%' }" />
-            <div class="split-seg unknown" :style="{ width: trafficSplit.unknownPct + '%' }" />
+            <div class="split-seg split-airport" :style="{ width: trafficSplit.airportShare + '%' }" />
+            <div class="split-seg split-free" :style="{ width: trafficSplit.freeShare + '%' }" />
+            <div class="split-seg unknown" :style="{ width: trafficSplit.unknownShare + '%' }" />
           </div>
 
           <div class="split-legend">
@@ -119,7 +124,7 @@ const emit = defineEmits<{
               <div>
                 <div class="md3-label-medium legend-name">优先级 ≥ 1</div>
                 <div class="md3-title-large legend-val">{{ formatBytes(trafficSplit.airport) }}</div>
-                <div class="md3-body-small legend-pct">{{ trafficSplit.airportPct }}%</div>
+                <div class="md3-body-small legend-pct">{{ formatTrafficShare(trafficSplit.airportShare, trafficSplit.airportPct) }}</div>
               </div>
             </div>
             <div class="legend-item">
@@ -127,7 +132,7 @@ const emit = defineEmits<{
               <div>
                 <div class="md3-label-medium legend-name">优先级 0</div>
                 <div class="md3-title-large legend-val">{{ formatBytes(trafficSplit.free) }}</div>
-                <div class="md3-body-small legend-pct">{{ trafficSplit.freePct }}%</div>
+                <div class="md3-body-small legend-pct">{{ formatTrafficShare(trafficSplit.freeShare, trafficSplit.freePct) }}</div>
               </div>
             </div>
             <div v-if="trafficSplit.unknown" class="legend-item">
@@ -135,7 +140,7 @@ const emit = defineEmits<{
               <div>
                 <div class="md3-label-medium legend-name">来源已删除或未知</div>
                 <div class="md3-title-large legend-val">{{ formatBytes(trafficSplit.unknown) }}</div>
-                <div class="md3-body-small legend-pct">{{ trafficSplit.unknownPct }}%</div>
+                <div class="md3-body-small legend-pct">{{ formatTrafficShare(trafficSplit.unknownShare, trafficSplit.unknownPct) }}</div>
               </div>
             </div>
           </div>
