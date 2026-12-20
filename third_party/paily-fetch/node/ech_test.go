@@ -8,6 +8,7 @@ func TestExplicitECHRealityAndNativeShapes(t *testing.T) {
 		clash      map[string]any
 		wantOK     bool
 		wantConfig bool
+		wantOff    bool
 	}{
 		{
 			name: "nil reality opts falls through to legacy ECH",
@@ -51,6 +52,40 @@ func TestExplicitECHRealityAndNativeShapes(t *testing.T) {
 			wantConfig: true,
 		},
 		{
+			name: "empty native ECH opts falls through to legacy ECH",
+			clash: map[string]any{
+				"ech-opts": map[string]any{},
+				"ech":      "+/8=",
+			},
+			wantOK:     true,
+			wantConfig: true,
+		},
+		{
+			name: "native config without enable falls through to legacy ECH",
+			clash: map[string]any{
+				"ech-opts": map[string]any{"config": "AAE="},
+				"ech":      "+/8=",
+			},
+			wantOK:     true,
+			wantConfig: true,
+		},
+		{
+			name: "malformed native enable suppresses legacy ECH",
+			clash: map[string]any{
+				"ech-opts": map[string]any{"enable": "true"},
+				"ech":      "+/8=",
+			},
+		},
+		{
+			name: "native disable overrides legacy ECH",
+			clash: map[string]any{
+				"ech-opts": map[string]any{"enable": false},
+				"ech":      "+/8=",
+			},
+			wantOK:  true,
+			wantOff: true,
+		},
+		{
 			name: "native ECH opts remain supported",
 			clash: map[string]any{
 				"ech-opts": map[string]any{
@@ -69,8 +104,11 @@ func TestExplicitECHRealityAndNativeShapes(t *testing.T) {
 			if ok != tt.wantOK {
 				t.Fatalf("ExplicitECH ok = %v, want %v", ok, tt.wantOK)
 			}
-			if tt.wantConfig && len(got.Config) == 0 {
-				t.Fatal("ExplicitECH returned no config")
+			if tt.wantConfig && (!got.Enabled || string(got.Config) != "\xfb\xff") {
+				t.Fatalf("ExplicitECH = %#v, want enabled legacy/fixture config", got)
+			}
+			if tt.wantOff && (got.Enabled || len(got.Config) != 0) {
+				t.Fatalf("ExplicitECH = %#v, want disabled without config", got)
 			}
 		})
 	}

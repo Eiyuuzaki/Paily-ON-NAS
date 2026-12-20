@@ -24,18 +24,22 @@ func ExplicitECH(clash map[string]any) (ECHOptions, bool) {
 		if !ok {
 			return ECHOptions{}, false
 		}
-		enabled, ok := opts["enable"].(bool)
-		if !ok {
-			return ECHOptions{}, false
+		// Native options without enable do not explicitly disable ECH.
+		// Only a present enable key overrides legacy input, even if malformed.
+		if rawEnabled, present := opts["enable"]; present {
+			enabled, ok := rawEnabled.(bool)
+			if !ok {
+				return ECHOptions{}, false
+			}
+			rawConfig := opts["config"]
+			config, isString := rawConfig.(string)
+			if pinned, ok := pinnedECH(config); ok {
+				pinned.Enabled = enabled
+				return pinned, true
+			}
+			// Malformed pinned input never becomes an enabled DNS lookup.
+			return ECHOptions{Enabled: enabled}, !enabled || rawConfig == nil || (isString && config == "")
 		}
-		rawConfig := opts["config"]
-		config, isString := rawConfig.(string)
-		if pinned, ok := pinnedECH(config); ok {
-			pinned.Enabled = enabled
-			return pinned, true
-		}
-		// Malformed pinned input never becomes an enabled DNS lookup.
-		return ECHOptions{Enabled: enabled}, !enabled || rawConfig == nil || (isString && config == "")
 	}
 	if config, ok := clash["ech"].(string); ok {
 		return pinnedECH(config)

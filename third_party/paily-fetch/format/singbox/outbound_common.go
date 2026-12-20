@@ -163,8 +163,18 @@ func validUUID(s string) bool {
 	return true
 }
 
-func realityUsable(clash map[string]any) bool {
+// realityOpts treats empty native options as absent, so they neither require a
+// public key nor implicitly enable TLS, uTLS or Reality.
+func realityOpts(clash map[string]any) map[string]any {
 	opts := clashMap(clash, "reality-opts")
+	if len(opts) == 0 {
+		return nil
+	}
+	return opts
+}
+
+func realityUsable(clash map[string]any) bool {
+	opts := realityOpts(clash)
 	return opts == nil || clashStr(opts, "public-key") != ""
 }
 
@@ -184,7 +194,7 @@ func tlsOutboundUsable(clash map[string]any) bool {
 // sniKey is the clash field name for SNI ("servername" for VMess/VLESS, "sni" for others).
 // Returns nil if TLS is disabled and Reality is absent.
 func sbTLS(clash map[string]any, sniKey string) map[string]any {
-	if !clashBool(clash, "tls") && clashMap(clash, "reality-opts") == nil {
+	if !clashBool(clash, "tls") && realityOpts(clash) == nil {
 		return nil
 	}
 	return sbTLSAlways(clash, sniKey)
@@ -223,7 +233,7 @@ func sbTLSAlways(clash map[string]any, sniKey string) map[string]any {
 	}
 	if fp := sbFingerprint(clashStr(clash, "client-fingerprint")); fp != "" {
 		tls["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
-	} else if clashMap(clash, "reality-opts") != nil {
+	} else if realityOpts(clash) != nil {
 		// Reality requires uTLS even when no usable fingerprint was supplied.
 		tls["utls"] = map[string]any{"enabled": true, "fingerprint": "chrome"}
 	}
@@ -236,7 +246,7 @@ func sbTLSAlways(clash map[string]any, sniKey string) map[string]any {
 		tls["ech"] = options
 	}
 	// Reality options
-	if ro := clashMap(clash, "reality-opts"); ro != nil {
+	if ro := realityOpts(clash); ro != nil {
 		reality := map[string]any{"enabled": true}
 		if pbk := clashStr(ro, "public-key"); pbk != "" {
 			reality["public_key"] = pbk

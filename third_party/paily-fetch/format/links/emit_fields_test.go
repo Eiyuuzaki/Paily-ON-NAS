@@ -146,6 +146,62 @@ func TestEmitFieldsWireGuard(t *testing.T) {
 	fieldsAbsent(t, q, "presharedkey", "allowedips", "dns")
 }
 
+func TestEmitFieldsVLESSRealityOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts map[string]any
+	}{
+		{"empty", map[string]any{}},
+		{"missing-public-key", map[string]any{"short-id": "0123"}},
+	} {
+		for _, tlsEnabled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/tls=%v", tc.name, tlsEnabled), func(t *testing.T) {
+				clash := fieldsNode()
+				clash["tls"] = tlsEnabled
+				clash["reality-opts"] = tc.opts
+				q := fieldsQuery(t, emitVLESS, clash)
+				if q.Get("security") == "reality" {
+					t.Fatalf("unusable Reality emitted: %v", q)
+				}
+				if tlsEnabled {
+					fieldsWantQuery(t, q, map[string]string{"security": "tls"})
+				}
+				fieldsAbsent(t, q, "pbk", "sid")
+			})
+		}
+	}
+}
+
+func TestEmitFieldsVMessRealityOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts map[string]any
+	}{
+		{"empty", map[string]any{}},
+		{"missing-public-key", map[string]any{"short-id": "0123"}},
+	} {
+		for _, tlsEnabled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/tls=%v", tc.name, tlsEnabled), func(t *testing.T) {
+				clash := fieldsNode()
+				clash["tls"] = tlsEnabled
+				clash["reality-opts"] = tc.opts
+				obj := fieldsVMess(t, clash)
+				if obj["tls"] == "reality" {
+					t.Fatalf("unusable Reality emitted: %#v", obj)
+				}
+				if tlsEnabled {
+					fieldsWantVMess(t, obj, map[string]string{"tls": "tls"})
+				} else {
+					fieldsWantVMess(t, obj, map[string]string{"tls": ""})
+				}
+				if _, ok := obj["pbk"]; ok {
+					t.Errorf("unexpected pbk: %#v", obj["pbk"])
+				}
+			})
+		}
+	}
+}
+
 func TestEmitFieldsTLSClients(t *testing.T) {
 	hy2 := func(clash map[string]any, name string) (string, bool) {
 		return emitHysteria2(clash, name, "")

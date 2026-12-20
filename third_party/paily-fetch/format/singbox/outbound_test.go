@@ -142,7 +142,7 @@ func TestRealityValidation(t *testing.T) {
 			want int
 		}{
 			{"null", nil, 1},
-			{"empty", map[string]any{}, 0},
+			{"empty", map[string]any{}, 1},
 			{"missing-key", map[string]any{"short-id": "0123"}, 0},
 			{"valid", map[string]any{"public-key": "fixture"}, 1},
 		} {
@@ -162,6 +162,12 @@ func TestRealityValidation(t *testing.T) {
 						t.Fatalf("HTTP outbound must not contain TLS: %#v", g.items[0])
 					}
 					return
+				}
+				if tc.name == "empty" {
+					tls := clashMap(g.items[0], "tls")
+					if _, exists := tls["reality"]; exists {
+						t.Fatalf("empty reality-opts must not enable Reality: %#v", tls)
+					}
 				}
 				if tc.name == "valid" {
 					tls := clashMap(g.items[0], "tls")

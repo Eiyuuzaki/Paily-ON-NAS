@@ -244,11 +244,11 @@ func setTLSParams(q url.Values, clash map[string]any, sniKey string) {
 	if fm := lStr(clash, "finalmask"); fm != "" {
 		q.Set("fm", fm)
 	}
-	if ro := lMap(clash, "reality-opts"); ro != nil {
+	// Empty options are absent; non-empty Reality without a public key cannot
+	// be expressed in a link, so leave the ordinary TLS parameters intact.
+	if ro := lMap(clash, "reality-opts"); len(ro) > 0 && lStr(ro, "public-key") != "" {
 		q.Set("security", "reality")
-		if pbk := lStr(ro, "public-key"); pbk != "" {
-			q.Set("pbk", pbk)
-		}
+		q.Set("pbk", lStr(ro, "public-key"))
 		if sid := lStr(ro, "short-id"); sid != "" {
 			q.Set("sid", sid)
 		}

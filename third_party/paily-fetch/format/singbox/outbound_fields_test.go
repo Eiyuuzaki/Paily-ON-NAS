@@ -52,6 +52,16 @@ func TestOutboundFields(t *testing.T) {
 		{"socks-fingerprint", "socks5", map[string]any{"fingerprint": "fixture"}, checkOutboundFields(nil, "tls"), 1},
 		{"http-fingerprint", "http", map[string]any{"fingerprint": "fixture"}, checkOutboundFields(nil, "tls"), 1},
 		{"vless-fingerprint", "vless", map[string]any{"tls": true, "fingerprint": "fixture"}, nil, 0},
+		{"vless-empty-reality-no-tls", "vless", map[string]any{"tls": false, "reality-opts": map[string]any{}}, checkOutboundFields(nil, "tls"), 1},
+		{"vless-empty-reality-tls", "vless", map[string]any{"tls": true, "reality-opts": map[string]any{}}, func(t *testing.T, ob map[string]any) {
+			tls, ok := ob["tls"].(map[string]any)
+			if !ok || tls["enabled"] != true {
+				t.Fatalf("missing enabled TLS: %#v", ob)
+			}
+			if _, exists := tls["reality"]; exists {
+				t.Fatalf("empty reality-opts emitted Reality: %#v", tls)
+			}
+		}, 1},
 		{"ws-early-null", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws?ed=2048", "max-early-data": nil}}, checkOutboundFields(map[string]any{"transport": map[string]any{"type": "ws", "path": "/ws", "max_early_data": 2048, "early_data_header_name": "Sec-WebSocket-Protocol"}}), 1},
 		{"ws-early-negative", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws?ed=2048", "max-early-data": -5}}, checkOutboundFields(map[string]any{"transport": map[string]any{"type": "ws", "path": "/ws", "max_early_data": 2048, "early_data_header_name": "Sec-WebSocket-Protocol"}}), 1},
 		{"ws-early-invalid", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws?ed=2048", "max-early-data": "bad"}}, checkOutboundFields(map[string]any{"transport": map[string]any{"type": "ws", "path": "/ws", "max_early_data": 2048, "early_data_header_name": "Sec-WebSocket-Protocol"}}), 1},

@@ -89,9 +89,9 @@ func (g *Generator) PushFallback(n *node.ProxyNode, name string, servers []strin
 		}
 		return []string{name}
 	}
-	if g.emittedNames == nil {
-		g.emittedNames = make(map[string]struct{})
-	}
+	// Reserve the group in the leaf namespace before uniquifying members.
+	// Existing leaf collisions remain errors for Generate, not silent renames.
+	g.recordEmittedName(name)
 	items := make([]map[string]any, 0, len(servers))
 	members := make([]string, 0, len(servers))
 	for i, server := range servers {
@@ -266,9 +266,14 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 			groupNames[name] = true
 		}
 
+		// Use the same gate for fallback emission and collision validation;
+		// exposed fallback names must exist even outside region-main mode.
+		emitFallbackGroups := len(g.fallbackGroups) > 0
 		var generatedNames []string
 		if g.regionMainEnabled {
 			generatedNames = append(generatedNames, "全部节点")
+		}
+		if emitFallbackGroups {
 			for _, fallback := range g.fallbackGroups {
 				generatedNames = append(generatedNames, fallback.name)
 			}
@@ -320,6 +325,8 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 				"type":    "select",
 				"proxies": namesToAny(names),
 			})
+		}
+		if emitFallbackGroups {
 			for _, fallback := range g.fallbackGroups {
 				groups = append(groups, map[string]any{
 					"name":     fallback.name,

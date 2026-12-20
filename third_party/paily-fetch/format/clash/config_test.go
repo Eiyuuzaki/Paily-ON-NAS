@@ -158,6 +158,70 @@ func assertUniqueClashProxyNames(t *testing.T, g *Generator) {
 	}
 }
 
+func TestGenerateEmitsFallbackWithoutRegionMain(t *testing.T) {
+	proxy := clashTestProxy(t)
+	var g Generator
+	members := g.PushFallback(proxy, "fallback", []string{"192.0.2.1", "192.0.2.2"})
+	config := format.FormatConfig(`{"template":"proxy-groups:\n  - name: Connect\n    type: select\n    proxies: []\n"}`)
+	out, err := g.Generate(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Proxies     []map[string]any `yaml:"proxies"`
+		ProxyGroups []map[string]any `yaml:"proxy-groups"`
+	}
+	if err := yaml.Unmarshal(out, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.ProxyGroups) != 2 || doc.ProxyGroups[0]["name"] != "Connect" || doc.ProxyGroups[1]["name"] != "fallback" {
+		t.Fatalf("proxy-groups = %#v", doc.ProxyGroups)
+	}
+	groups := make(map[string]map[string]any, len(doc.ProxyGroups))
+	for _, group := range doc.ProxyGroups {
+		name, _ := group["name"].(string)
+		groups[name] = group
+	}
+	if _, exists := groups["全部节点"]; exists {
+		t.Fatal("region-main disabled but all-nodes group emitted")
+	}
+	fallback := groups["fallback"]
+	if fallback["type"] != "fallback" || fallback["interval"] != 3600 || fallback["lazy"] != true {
+		t.Fatalf("fallback group = %#v", fallback)
+	}
+	got := fallback["proxies"].([]any)
+	if len(got) != len(members) {
+		t.Fatalf("fallback members = %#v, want %#v", got, members)
+	}
+	for i, member := range members {
+		if got[i] != member {
+			t.Fatalf("fallback members = %#v, want %#v", got, members)
+		}
+	}
+	connect := groups["Connect"]["proxies"].([]any)
+	if len(connect) != 1 || connect[0] != "fallback" {
+		t.Fatalf("Connect members = %#v", connect)
+	}
+	// Ordinary groups expose the logical name, which must resolve to a group.
+	for _, member := range connect {
+		name, _ := member.(string)
+		if _, ok := groups[name]; !ok {
+			t.Fatalf("unresolved ordinary group member %q", name)
+		}
+	}
+}
+
+func TestPushFallbackReservesLogicalNames(t *testing.T) {
+	proxy := clashTestProxy(t)
+	var g Generator
+	g.PushFallback(proxy, "node · 主力", []string{"192.0.2.1"})
+	members := g.PushFallback(proxy, "node", []string{"192.0.2.2"})
+	if len(members) != 1 || members[0] != "node · 主力 (2)" {
+		t.Fatalf("fallback member collided with an earlier group: %#v", members)
+	}
+	assertUniqueClashProxyNames(t, &g)
+}
+
 func TestPushFallbackUniquifiesLeafNames(t *testing.T) {
 	proxy := clashTestProxy(t)
 	var g Generator
@@ -216,7 +280,6 @@ func TestGenerateRejectsInvalidTemplatesAndNames(t *testing.T) {
 	regionMain := func(g *Generator) { g.EnableRegionMainSelection() }
 	region := func(g *Generator) { g.PushWithRegion(proxy, "node", "JP") }
 	fallback := func(g *Generator) {
-		g.EnableRegionMainSelection()
 		g.PushFallback(proxy, "fallback", []string{"192.0.2.1"})
 	}
 	smart := func(g *Generator) {
@@ -225,6 +288,11 @@ func TestGenerateRejectsInvalidTemplatesAndNames(t *testing.T) {
 		g.PushSmart("JP", "node")
 		g.PushSmart("JP", "other")
 	}
+	fallbackLeaf := func(g *Generator) {
+		g.Push(proxy, "fallback")
+		g.PushFallback(proxy, "fallback", []string{"192.0.2.1"})
+	}
+
 	duplicate := func(g *Generator) {
 		g.Push(proxy, "node")
 		g.Push(proxy, "node")
@@ -266,6 +334,7 @@ func TestGenerateRejectsInvalidTemplatesAndNames(t *testing.T) {
 		{"duplicate pushed names", "", `duplicate proxy name "node"`, duplicate},
 		{"duplicate pushed names with template", `{"proxy-groups":[{"name":"Connect","type":"select"}]}`, `duplicate proxy name "node"`, duplicate},
 		{"generated group and leaf collision", `{"proxy-groups":[{"name":"Connect","type":"select"}]}`, `generated proxy-group name "全部节点" collides with proxy name`, generatedLeaf},
+		{"fallback group and leaf collision without region-main", `{"proxy-groups":[{"name":"Connect","type":"select"}]}`, `generated proxy-group name "fallback" collides with proxy name`, fallbackLeaf},
 		{"duplicate generated groups", `{"proxy-groups":[{"name":"Connect","type":"select"}]}`, `generated proxy-group name "全部节点" collides with another proxy-group`, generatedDuplicate},
 	}
 	for _, tt := range tests {
