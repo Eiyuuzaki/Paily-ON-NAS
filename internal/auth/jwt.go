@@ -75,18 +75,27 @@ func ParseRefreshToken(secret, tokenStr, adminPassword string) error {
 	return parseToken(secret, tokenStr, tokenTypeRefresh, adminPassword)
 }
 
-func refreshTokenID(secret, tokenStr, password string) (string, error) {
+func refreshTokenIDAndExpiry(secret, tokenStr, password string) (string, time.Time, error) {
 	c := &claims{}
 	if err := parseTokenInto(secret, tokenStr, c); err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	if c.TokenType != tokenTypeRefresh || c.ID == "" {
-		return "", errors.New("invalid refresh token")
+		return "", time.Time{}, errors.New("invalid refresh token")
 	}
 	if c.PwdEpoch != passwordEpoch(secret, password) {
-		return "", errors.New("password epoch mismatch")
+		return "", time.Time{}, errors.New("password epoch mismatch")
 	}
-	return c.ID, nil
+	expiresAt := time.Now().Add(refreshTokenDuration)
+	if c.ExpiresAt != nil {
+		expiresAt = c.ExpiresAt.Time
+	}
+	return c.ID, expiresAt, nil
+}
+
+func refreshTokenID(secret, tokenStr, password string) (string, error) {
+	jti, _, err := refreshTokenIDAndExpiry(secret, tokenStr, password)
+	return jti, err
 }
 
 func parseToken(secret, tokenStr string, expected tokenType, password string) error {

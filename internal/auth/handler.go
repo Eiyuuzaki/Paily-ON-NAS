@@ -36,13 +36,13 @@ type Handler struct {
 	jwtSecret     string
 	throttle      *loginThrottle
 	refreshMu     sync.Mutex
-	usedRefresh   map[string]struct{}
+	usedRefresh   map[string]time.Time
 }
 
 // NewHandler creates an auth handler.
 // adminPassword is the plaintext password from config; it is never stored in DB.
 func NewHandler(adminPassword, jwtSecret string) *Handler {
-	return &Handler{adminPassword: adminPassword, jwtSecret: jwtSecret, throttle: newLoginThrottle(), usedRefresh: make(map[string]struct{})}
+	return &Handler{adminPassword: adminPassword, jwtSecret: jwtSecret, throttle: newLoginThrottle(), usedRefresh: make(map[string]time.Time)}
 }
 
 // loginThrottle is the in-process, single-instance brake on password guessing:
@@ -235,6 +235,17 @@ type refreshRequest struct {
 	RefreshToken string `json:"refresh_token" binding:"required"`
 }
 
+// pruneUsedRefreshLocked removes refresh token IDs whose tokens have expired,
+// bounding usedRefresh by the number of refreshes inside one token lifetime
+// instead of growing for the process lifetime. The caller must hold refreshMu.
+func (h *Handler) pruneUsedRefreshLocked(now time.Time) {
+	for jti, expiresAt := range h.usedRefresh {
+		if !expiresAt.After(now) {
+			delete(h.usedRefresh, jti)
+		}
+	}
+}
+
 // Refresh handles POST /api/v1/auth/refresh.
 func (h *Handler) Refresh(c *gin.Context) {
 	var req refreshRequest
@@ -242,18 +253,19 @@ func (h *Handler) Refresh(c *gin.Context) {
 		return
 	}
 
-	jti, err := refreshTokenID(h.jwtSecret, req.RefreshToken, h.adminPassword)
+	jti, expiresAt, err := refreshTokenIDAndExpiry(h.jwtSecret, req.RefreshToken, h.adminPassword)
 	if err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired refresh token"})
 		return
 	}
 	h.refreshMu.Lock()
+	h.pruneUsedRefreshLocked(time.Now())
 	if _, used := h.usedRefresh[jti]; used {
 		h.refreshMu.Unlock()
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired refresh token"})
 		return
 	}
-	h.usedRefresh[jti] = struct{}{}
+	h.usedRefresh[jti] = expiresAt
 	h.refreshMu.Unlock()
 
 	accessToken, err := IssueAccessToken(h.jwtSecret, h.adminPassword)
