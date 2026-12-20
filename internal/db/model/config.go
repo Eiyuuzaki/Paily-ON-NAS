@@ -169,4 +169,9 @@ var DefaultConfigs = map[string]string{
 	// S: measured 2026-12-07, 11 alive nodes were S with zero speed records and two
 	// of them shipped with no speed label. 0.84 sits just under the default S edge.
 	"score_unmeasured_max": "0.84",
+	// Name stamped on the WARP outbound in generated subscriptions;
+	// distribution reads it with this same fallback (F1-20 sweep: the
+	// key was read by code but declared nowhere, so the allowlist
+	// rejected operator edits to it).
+	"warp_name": "WARP",
 }

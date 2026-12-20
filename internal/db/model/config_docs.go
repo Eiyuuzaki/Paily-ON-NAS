@@ -96,6 +96,7 @@ var ConfigDocs = map[string]string{
 	"subscribe_token":                  "订阅访问令牌, 泄露等于泄露整个订阅",
 	"warp_config":                      "WARP 出站配置(JSON)",
 	"warp_enabled":                     "1=启用 WARP 出站",
+	"warp_name":                        "WARP 出站节点名",
 }
 
 // Why some defaults are what they are. The numbers were measured on one

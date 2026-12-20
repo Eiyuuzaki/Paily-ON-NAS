@@ -31,29 +31,29 @@ func TestPartitionConfigKeys(t *testing.T) {
 		"known_numeric":   "3",
 		"known_scoring":   "4",
 		"known_cache":     "5",
-		"existing_key":    "6",
 		"ech_checker_tag": "7",
 	}
 	req := make(map[string]string)
 	for key, value := range wantAccepted {
 		req[key] = value
 	}
-	for _, key := range []string{"cf_module", "cf_usage_account", "cf_retest_claim_account", "dist_max_nods", "false_existing"} {
+	for _, key := range []string{"cf_module", "cf_usage_account", "cf_retest_claim_account", "dist_max_nods", "existing_key", "false_existing"} {
 		req[key] = "stale"
 	}
 	before := make(map[string]string)
 	for key, value := range req {
 		before[key] = value
 	}
-	existing := map[string]bool{"existing_key": true, "cf_module": true, "false_existing": false}
-	accepted, ignored, unrecognized := partitionConfigKeys(req, existing)
+	// F1-20: a persisted row no longer legitimizes its key — existing_key
+	// is unrecognized even though a database row for it may exist.
+	accepted, ignored, unrecognized := partitionConfigKeys(req)
 	if !reflect.DeepEqual(accepted, wantAccepted) {
 		t.Fatalf("accepted: got %v want %v", accepted, wantAccepted)
 	}
 	if want := []string{"cf_module", "cf_retest_claim_account", "cf_usage_account"}; !reflect.DeepEqual(ignored, want) {
 		t.Fatalf("ignored: got %v want %v", ignored, want)
 	}
-	if want := []string{"dist_max_nods", "false_existing"}; !reflect.DeepEqual(unrecognized, want) {
+	if want := []string{"dist_max_nods", "existing_key", "false_existing"}; !reflect.DeepEqual(unrecognized, want) {
 		t.Fatalf("unrecognized: got %v want %v", unrecognized, want)
 	}
 	if !reflect.DeepEqual(req, before) {
@@ -111,5 +111,22 @@ func TestIsMachineConfigKeyRegression(t *testing.T) {
 		if isMachineConfigKey(key) {
 			t.Errorf("%q incorrectly classified as machine-owned", key)
 		}
+	}
+}
+
+// F1-20: an undeclared persisted row must not move the operator ETag —
+// Update discards such rows, so they are not part of the editable state.
+func TestConfigETagIgnoresUndeclaredKeys(t *testing.T) {
+	base := []model.Config{{Key: "dist_max_nodes", Value: "40"}}
+	withUndeclared := []model.Config{
+		{Key: "dist_max_nodes", Value: "40"},
+		{Key: "legacy_typo_key", Value: "stale"},
+	}
+	if configETag(base) != configETag(withUndeclared) {
+		t.Fatal("undeclared persisted key moved the operator ETag")
+	}
+	changed := []model.Config{{Key: "dist_max_nodes", Value: "41"}}
+	if configETag(base) == configETag(changed) {
+		t.Fatal("a declared-key change did not move the ETag")
 	}
 }

@@ -30,9 +30,13 @@ func machineConfigKeysHeader() string {
 	return strings.Join(entries, ",")
 }
 
-// A-15: reject dead typo rows without breaking existing, unseeded settings.
-// Machine ownership takes precedence even when a key is documented or persisted.
-func partitionConfigKeys(req map[string]string, existing map[string]bool) (accepted map[string]string, ignored, unrecognized []string) {
+// F1-20: the allowlist is exactly the declared key registries. A key
+// that merely exists as a database row no longer legitimizes itself —
+// the previous "existing rows are recognized" rule let one typo'd write
+// (or a key from a removed feature) stay editable forever and re-enter
+// every later merge through `previous`. Rebuilt on every call because
+// tests replace the registries.
+func declaredConfigKeys() map[string]bool {
 	recognized := map[string]bool{"ech_checker_tag": true}
 	for key := range model.DefaultConfigs {
 		recognized[key] = true
@@ -49,9 +53,13 @@ func partitionConfigKeys(req map[string]string, existing map[string]bool) (accep
 	for _, rule := range numericConfigRules {
 		recognized[rule.key] = true
 	}
-	for key, exists := range existing {
-		recognized[key] = recognized[key] || exists
-	}
+	return recognized
+}
+
+// A-15: reject dead typo rows without breaking existing, unseeded settings.
+// Machine ownership takes precedence even when a key is documented or persisted.
+func partitionConfigKeys(req map[string]string) (accepted map[string]string, ignored, unrecognized []string) {
+	recognized := declaredConfigKeys()
 	accepted = make(map[string]string)
 	for key, value := range req {
 		switch {
