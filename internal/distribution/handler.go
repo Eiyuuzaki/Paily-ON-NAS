@@ -207,13 +207,29 @@ func (h *Handler) Distribute(
 	all := h.cache.ForTag(tag)
 	requireIPv4 := cfgInt(values, "dist_require_ipv4", 0) != 0
 
-	// Unlock filter + mode.
+	// Unlock filter + mode. Bound both the raw input and the number of
+	// distinct services before doing any per-node matching.
 	var requestedUnlocks []string
 	if params.FilterUnlock != nil && *params.FilterUnlock != "" {
+		if len(*params.FilterUnlock) > 4096 {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "filter_unlock exceeds 4096 bytes"})
+			return
+		}
+		seenUnlocks := make(map[string]struct{})
 		for _, s := range strings.Split(*params.FilterUnlock, "|") {
-			if t := strings.TrimSpace(s); t != "" {
-				requestedUnlocks = append(requestedUnlocks, strings.ToLower(t))
+			t := strings.ToLower(strings.TrimSpace(s))
+			if t == "" {
+				continue
 			}
+			if _, exists := seenUnlocks[t]; exists {
+				continue
+			}
+			if len(requestedUnlocks) >= 64 {
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "filter_unlock exceeds 64 values"})
+				return
+			}
+			seenUnlocks[t] = struct{}{}
+			requestedUnlocks = append(requestedUnlocks, t)
 		}
 	}
 
@@ -635,6 +651,16 @@ func (h *Handler) Distribute(
 		recordEmittedNames(renderedIDs, emittedCandidates, emitter.EmittedNames())
 	}
 
+	// Some generators accept Push calls but later omit unsupported entries.
+	// singbox rejects masque entries, including WARP, so EntryCount == 0
+	// means no usable output even when WARP is present. Return 500 to
+	// preserve the previous subscription. WARP provides a fallback in
+	// formats such as clash that can emit masque.
+	if string(formatName) == "singbox" && len(selected) > 0 && counter != nil && counter.EntryCount() == 0 {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "no nodes could be rendered in the requested format"})
+		return
+	}
+
 	contentType := contentTypeFor(string(formatName))
 	if filename := cfgString(values, "filename_"+string(formatName), ""); filename != "" {
 		c.Header("Content-Disposition", contentDisposition(filename))
@@ -792,11 +818,10 @@ func (h *Handler) subscriptionUserinfo(ctx context.Context) string {
 // nodeMatchesAnyUnlock returns true if the node's StreamingResult unlocks AT
 // LEAST ONE of the requested services (union semantics for mark mode).
 func nodeMatchesAnyUnlock(e *cache.NodeCacheEntry, unlocks []string) bool {
+	services := unlockedServiceSet(e)
 	for _, u := range unlocks {
-		for svc, ok := range e.StreamingResult {
-			if ok && strings.EqualFold(svc, u) {
-				return true
-			}
+		if _, ok := services[strings.ToLower(u)]; ok {
+			return true
 		}
 	}
 	return false
@@ -805,22 +830,26 @@ func nodeMatchesAnyUnlock(e *cache.NodeCacheEntry, unlocks []string) bool {
 // nodeMatchesUnlocks returns true if the node's StreamingResult unlocks ALL of
 // the requested services (intersection semantics for select mode).
 func nodeMatchesUnlocks(e *cache.NodeCacheEntry, unlocks []string) bool {
-	if len(e.StreamingResult) == 0 {
+	services := unlockedServiceSet(e)
+	if len(services) == 0 {
 		return false
 	}
 	for _, u := range unlocks {
-		found := false
-		for svc, ok := range e.StreamingResult {
-			if ok && strings.EqualFold(svc, u) {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if _, ok := services[strings.ToLower(u)]; !ok {
 			return false
 		}
 	}
 	return true
+}
+
+func unlockedServiceSet(e *cache.NodeCacheEntry) map[string]struct{} {
+	services := make(map[string]struct{}, len(e.StreamingResult))
+	for service, unlocked := range e.StreamingResult {
+		if unlocked {
+			services[strings.ToLower(service)] = struct{}{}
+		}
+	}
+	return services
 }
 
 // fallbackHostBoundary reports whether host is the entry domain itself or a

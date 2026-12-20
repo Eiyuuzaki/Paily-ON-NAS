@@ -1546,8 +1546,8 @@ paths:
         - {
             name: filter_unlock,
             in: query,
-            schema: { type: string },
-            description: "Vertical bar-separated streaming service names",
+            schema: { type: string, maxLength: 4096 },
+            description: "Vertical bar-separated streaming service names; at most 64 distinct non-empty values",
           }
         - {
             name: filter_mode,
