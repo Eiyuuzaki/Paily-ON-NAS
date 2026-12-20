@@ -264,25 +264,35 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, downloa
 			return err
 		}
 
-		// F1-8: a negative stored baseline is data corruption, not bad
-		// input — the entry guard above already rejects negative reports,
-		// so only a legacy bug or manual edit can have written it.
-		// Failing here would brick this source's usage tracking forever:
-		// no later report could ever repair the row. Self-heal instead:
-		// discard the corrupt baseline and treat the report as a reset,
-		// so the validated incoming values become the new baseline and
-		// today's ledger takes the full cumulative value (there is no
-		// trustworthy previous value to subtract).
-		corruptBaseline := prev.Upload < 0 || prev.Download < 0 || prev.Total < 0 || prev.Expire < 0
-		if corruptBaseline {
+		// F1-8: Heal corrupt usage fields independently. Preserving a valid expiry
+		// keeps counter deltas within the known billing period and avoids booking
+		// the full counters again. A corrupt expiry forces a reset because the
+		// previous billing period is unknown. If another valid counter makes the
+		// report stale, return without persisting; a later report can heal the
+		// stored fields.
+		baselineWasCorrupt := prev.Upload < 0 || prev.Download < 0 || prev.Total < 0 || prev.Expire < 0
+		expireWasCorrupt := prev.Expire < 0
+		if baselineWasCorrupt {
 			log.Warn().
 				Str("source_id", id.String()).
 				Int64("prev_upload", prev.Upload).
 				Int64("prev_download", prev.Download).
 				Int64("prev_total", prev.Total).
 				Int64("prev_expire", prev.Expire).
-				Msg("source: corrupt stored usage baseline discarded; report accepted as new baseline")
-			prev = model.Source{}
+				Msg("source: corrupt stored usage baseline fields reset individually; report evaluated against healed baseline")
+
+			if prev.Upload < 0 {
+				prev.Upload = 0
+			}
+			if prev.Download < 0 {
+				prev.Download = 0
+			}
+			if prev.Total < 0 {
+				prev.Total = 0
+			}
+			if prev.Expire < 0 {
+				prev.Expire = 0
+			}
 		}
 		// A report without an expiry does not erase a known billing period.
 		if expire == 0 {
@@ -300,7 +310,7 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, downloa
 		if expire < prev.Expire {
 			return nil
 		}
-		reset := corruptBaseline || (prev.Expire > 0 && expire > prev.Expire)
+		reset := expireWasCorrupt || (prev.Expire > 0 && expire > prev.Expire)
 		if !reset && (upload < prev.Upload || download < prev.Download) {
 			return nil
 		}
@@ -326,7 +336,7 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, downloa
 		// subscription-userinfo 是累计值；两次 fetch 的差值是来源上报的用量增量。
 		// 首次观测（旧值为全零）无法归因历史用量，跳过不记。
 		// 同期回退报告已在上方整体忽略；新计费期（reset）按新累计值入账。
-		if corruptBaseline || prev.Total > 0 || prev.Upload > 0 || prev.Download > 0 {
+		if baselineWasCorrupt || prev.Total > 0 || prev.Upload > 0 || prev.Download > 0 {
 			// Both operands are non-negative and new >= previous here,
 			// so the subtraction cannot overflow (verify 9-S07).
 			dUpload, dDownload := upload, download
