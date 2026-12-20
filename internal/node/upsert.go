@@ -160,7 +160,7 @@ func (u *UpsertService) UpsertFromFetchResult(
 		// and hash the same trimmed value: a whitespace-wrapped variant
 		// would read as a different node and slip the reserved-space gate
 		// (round 3 finding N1).
-		srv := normalizeIdentityServer(strField(fields, "server"))
+		srv := pailyfetchnode.NormalizeIdentityServer(strField(fields, "server"))
 		if _, has := fields["server"]; has {
 			fields["server"] = srv
 		}
@@ -451,70 +451,6 @@ func (u *UpsertService) upsertOne(ctx context.Context, sourceID uuid.UUID, p par
 // calculation to the paily-fetch implementation used by ingestion migrations.
 func nodeHash(clash map[string]any) string {
 	return pailyfetchnode.Hash(clash)
-}
-
-// normalizeIdentityServer is shared by ingest storage and node identity.
-// IPv6 zones are retained (they select an interface) while the address portion
-// is compressed by net.IP.String. Brackets are syntax, not part of the stored
-// server value.
-func normalizeIdentityServer(server string) string {
-	server = strings.ToLower(strings.TrimSpace(server))
-	server = strings.TrimSuffix(server, ".")
-	if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") {
-		server = strings.TrimSuffix(strings.TrimPrefix(server, "["), "]")
-	}
-	zone := ""
-	address := server
-	if i := strings.LastIndex(server, "%"); i >= 0 {
-		address, zone = server[:i], server[i:]
-	}
-	if ip := net.ParseIP(address); ip != nil {
-		server = ip.String() + zone
-	}
-	return server
-}
-
-// hashIdentityServer collapses a rotating hostname prefix to the stable
-// backend name it decorates, so re-fetching the same node does not mint a new
-// identity every round.
-//
-// Observed scheme (ikuuu, 2026-11-18): the subscription returns
-// "<7 random alnum>-g03.<stable>.entry.<domain>" and picks a NEW random prefix
-// on every request, e.g.
-//
-//	15ofrbw-g03.jp06-jz-vm0.entry.fr0528.art
-//	7phwdel-g03.jp06-jz-vm0.entry.fr0528.art
-//
-// Because nodeHash covers server, every fetch produced 7 brand-new hashes; the
-// previous rows were deleted with their check history, so the source could never
-// accumulate a measurement (0 deep checks ever, verified before this change).
-// The rotating label is transport decoration, not identity — the backend is the
-// stable remainder — so it is stripped for hashing only.
-//
-// The match is deliberately narrow (exactly one short alnum label in front of
-// "g03.") so no other source changes identity: at introduction this pattern
-// occurred in 7 nodes of exactly one source and nowhere else in the pool.
-func hashIdentityServer(server string) string {
-	const marker = "-g03."
-	if i := strings.Index(server, marker); i > 0 {
-		head := server[:i]
-		if len(head) >= 6 && len(head) <= 8 && isLowerAlnum(head) {
-			return server[i+1:] // keep "g03.<stable>", drop the rotating label
-		}
-	}
-	return server
-}
-
-// isLowerAlnum reports whether s consists only of [a-z0-9].
-func isLowerAlnum(s string) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
-			continue
-		}
-		return false
-	}
-	return true
 }
 
 // normalizeCredential repeatedly percent-decodes a credential string until

@@ -70,6 +70,19 @@ func clashString(m map[string]any, key string) string {
 	return s
 }
 
+// NormalizeIdentityServer is the exported storage-side form of
+// normalizeIdentityServer, shared with internal/node ingest so storage and
+// identity hashing can never drift apart.
+func NormalizeIdentityServer(server string) string {
+	return normalizeIdentityServer(server)
+}
+
+// HashIdentityServer is the exported form of hashIdentityServer for tests
+// outside this package.
+func HashIdentityServer(server string) string {
+	return hashIdentityServer(server)
+}
+
 func normalizeIdentityServer(server string) string {
 	server = strings.ToLower(strings.TrimSpace(server))
 	server = strings.TrimSuffix(server, ".")

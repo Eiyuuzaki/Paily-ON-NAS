@@ -34,16 +34,16 @@ func TestHashIdentityServerCollapsesSameBackend(t *testing.T) {
 	}
 	want := "g03.jp06-jz-vm0.entry.fr0528.art"
 	for _, in := range same {
-		if got := hashIdentityServer(in); got != want {
-			t.Errorf("hashIdentityServer(%q) = %q, want %q", in, got, want)
+		if got := pailyfetchnode.HashIdentityServer(in); got != want {
+			t.Errorf("pailyfetchnode.HashIdentityServer(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
 
 // Different backends must stay different even after normalization.
 func TestHashIdentityServerKeepsBackendsSeparate(t *testing.T) {
-	a := hashIdentityServer("15ofrbw-g03.jp06-jz-vm0.entry.fr0528.art")
-	b := hashIdentityServer("npwwebx-g03.jp04-1d-vm0.entry.fr0528.art")
+	a := pailyfetchnode.HashIdentityServer("15ofrbw-g03.jp06-jz-vm0.entry.fr0528.art")
+	b := pailyfetchnode.HashIdentityServer("npwwebx-g03.jp04-1d-vm0.entry.fr0528.art")
 	if a == b {
 		t.Fatalf("distinct backends collapsed to %q", a)
 	}
@@ -65,8 +65,8 @@ func TestHashIdentityServerLeavesOthersAlone(t *testing.T) {
 		"ABC1234-g03.jp01.entry.example",        // uppercase is not a rotating token
 	}
 	for _, in := range untouched {
-		if got := hashIdentityServer(in); got != in {
-			t.Errorf("hashIdentityServer(%q) = %q, want unchanged", in, got)
+		if got := pailyfetchnode.HashIdentityServer(in); got != in {
+			t.Errorf("pailyfetchnode.HashIdentityServer(%q) = %q, want unchanged", in, got)
 		}
 	}
 }
