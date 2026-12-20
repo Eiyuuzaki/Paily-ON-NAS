@@ -46,6 +46,49 @@ func TestChainEntryCandidate_NoCredentials(t *testing.T) {
 	}
 }
 
+// MF-4: use normalized regions for the CN-only domestic entry allowance.
+// Credentials remain mandatory; HK does not qualify.
+func TestChainEntryCandidate_HTTPNormalizedRegions(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		region string
+		raw    map[string]any
+		want   bool
+	}{
+		{
+			name:   "noncanonical CN with credentials",
+			region: " cn ",
+			raw:    map[string]any{"username": "u", "password": "p"},
+			want:   true,
+		},
+		{
+			name:   "HK with credentials rejected",
+			region: "HK",
+			raw:    map[string]any{"username": "u", "password": "p"},
+			want:   false,
+		},
+		{
+			name:   "noncanonical CN without credentials",
+			region: " cn ",
+			raw:    map[string]any{"server": "relay.example.test"},
+			want:   false,
+		},
+		{
+			name:   "HK without credentials",
+			region: "HK",
+			raw:    map[string]any{"server": "relay.example.test"},
+			want:   false,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			n := &model.Node{Region: tt.region, Protocol: "http"}
+			if got := chainEntryCandidate(n, tt.raw); got != tt.want {
+				t.Fatalf("chainEntryCandidate(region=%q, http) = %v, want %v", tt.region, got, tt.want)
+			}
+		})
+	}
+}
+
 // The entry allowance is scoped to domestic nodes: an overseas plaintext node
 // gains nothing from being a relay and stays excluded.
 func TestChainEntryCandidate_NonCNRejected(t *testing.T) {
