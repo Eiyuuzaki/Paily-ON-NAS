@@ -527,6 +527,11 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 // A copy with deep evidence wins over one without it; among copies with the
 // same evidence status, the newest measurement wins. Sorted tags provide a
 // stable tie break for equal timestamps (audit A-09).
+//
+// Evidence fields merge per-field (F1-13): streaming, speed and path
+// evidence are produced by different probe cadences, so whole-entry
+// replacement silently dropped whichever fields the winning copy lacked.
+// The winner's fields take priority; the loser fills only the gaps.
 func mergeGlobal(newTags map[string]*tagSubCache, tagSet map[string]struct{}, nodeByID map[uuid.UUID]*model.Node) *tagSubCache {
 	globalEntries := make(map[uuid.UUID]*NodeCacheEntry)
 	tags := make([]string, 0, len(tagSet))
@@ -537,23 +542,17 @@ func mergeGlobal(newTags map[string]*tagSubCache, tagSet map[string]struct{}, no
 	for _, tag := range tags {
 		for id, e := range newTags[tag].entries {
 			cur, exists := globalEntries[id]
-			if exists && !globalEntryWins(cur, e) {
+			if !exists {
+				globalEntries[id] = copyGlobalEntry(e, nodeByID[id])
 				continue
 			}
-			cp := *e // copy entry; override score with the global AVG
-			// The global copy must not alias the per-tag entry's mutable
-			// map: published entries are read-only, and an aliased map is
-			// the one place a future mutation would leak across views.
-			if e.StreamingResult != nil {
-				cp.StreamingResult = make(map[string]bool, len(e.StreamingResult))
-				for k, v := range e.StreamingResult {
-					cp.StreamingResult[k] = v
-				}
+			winner, loser := cur, e
+			if globalEntryWins(cur, e) {
+				winner, loser = e, cur
 			}
-			if n, ok := nodeByID[id]; ok {
-				cp.Score = n.Score
-			}
-			globalEntries[id] = &cp
+			merged := copyGlobalEntry(winner, nodeByID[id])
+			fillEvidenceGaps(merged, loser)
+			globalEntries[id] = merged
 		}
 	}
 	byRegion := make(map[string][]*NodeCacheEntry)
@@ -565,6 +564,42 @@ func mergeGlobal(newTags map[string]*tagSubCache, tagSet map[string]struct{}, no
 		byRegion[region] = append(byRegion[region], e)
 	}
 	return &tagSubCache{entries: globalEntries, byRegion: byRegion}
+}
+
+func copyGlobalEntry(e *NodeCacheEntry, n *model.Node) *NodeCacheEntry {
+	cp := *e // copy entry; override score with the global AVG
+	// The global copy must not alias the per-tag entry's mutable
+	// map: published entries are read-only, and an aliased map is
+	// the one place a future mutation would leak across views.
+	if e.StreamingResult != nil {
+		cp.StreamingResult = make(map[string]bool, len(e.StreamingResult))
+		for k, v := range e.StreamingResult {
+			cp.StreamingResult[k] = v
+		}
+	}
+	if n != nil {
+		cp.Score = n.Score
+	}
+	return &cp
+}
+
+// fillEvidenceGaps copies evidence fields dst lacks from src (F1-13).
+// The streaming map is deep-copied so the global entry never aliases a
+// per-tag map.
+func fillEvidenceGaps(dst, src *NodeCacheEntry) {
+	if len(dst.StreamingResult) == 0 && len(src.StreamingResult) > 0 {
+		dst.StreamingResult = make(map[string]bool, len(src.StreamingResult))
+		for k, v := range src.StreamingResult {
+			dst.StreamingResult[k] = v
+		}
+	}
+	if dst.SpeedKbps == 0 && src.SpeedKbps > 0 {
+		dst.SpeedKbps = src.SpeedKbps
+	}
+	if !dst.PathChecked && src.PathChecked {
+		dst.PathChecked = src.PathChecked
+		dst.PathVerified = src.PathVerified
+	}
 }
 
 // globalEntryWins preserves the deep-evidence priority, then selects the
