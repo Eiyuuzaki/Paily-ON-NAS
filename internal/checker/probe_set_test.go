@@ -6,10 +6,74 @@ import (
 )
 
 func TestProbeSetQueryUsesSafeMetadataJSON(t *testing.T) {
-	if !strings.Contains(probeSetQuery, "jsonb_typeof(paily_safe_jsonb(d.metadata)->'path_ok') = 'boolean'") {
+	const verdictPredicate = "jsonb_typeof(paily_safe_jsonb(d.metadata)->'path_ok') = 'boolean'"
+	if !strings.Contains(probeSetQuery, verdictPredicate) {
 		t.Error("probeSetQuery must check verdict types through paily_safe_jsonb")
 	}
 	if strings.Contains(probeSetQuery, "metadata::jsonb") {
 		t.Error("probeSetQuery must not cast metadata directly to jsonb")
 	}
+
+	query := strings.Join(strings.Fields(probeSetQuery), " ")
+	if count := strings.Count(query, verdictPredicate); count != 1 {
+		t.Errorf("probeSetQuery must contain exactly one verdict predicate, got %d", count)
+	}
+
+	// NOT EXISTS means no direct check carries a boolean verdict only when
+	// the verdict predicate is inside that subquery's WHERE. Match balanced
+	// parentheses so moving it outside cannot pass a substring assertion.
+	const marker = "NOT EXISTS ("
+	start := strings.Index(query, marker)
+	if start < 0 {
+		t.Fatal("probeSetQuery must contain the direct-check NOT EXISTS subquery")
+	}
+	depth, end := 1, -1
+	inString := false
+	for i := start + len(marker); i < len(query); i++ {
+		if query[i] == '\'' {
+			// SQL escapes a quote within a string literal by doubling it.
+			if inString && i+1 < len(query) && query[i+1] == '\'' {
+				i++
+				continue
+			}
+			inString = !inString
+			continue
+		}
+		if inString {
+			continue
+		}
+		switch query[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		}
+		if depth == 0 {
+			end = i + 1
+			break
+		}
+	}
+	if end < 0 {
+		t.Fatal("probeSetQuery has an unbalanced NOT EXISTS subquery")
+	}
+
+	subquery := query[start:end]
+	// Anchor the correlated conditions to WHERE, not a JOIN ON clause.
+	if !strings.Contains(subquery, "WHERE d.node_id = n.id AND d.source = 'direct'") {
+		t.Fatal("NOT EXISTS must filter the correlated direct checks in WHERE")
+	}
+	remaining := subquery
+	for _, predicate := range []string{
+		"d.node_id = n.id",
+		"d.source = 'direct'",
+		verdictPredicate,
+	} {
+		index := strings.Index(remaining, predicate)
+		if index < 0 {
+			t.Fatalf("NOT EXISTS must contain %q in predicate order", predicate)
+		}
+		remaining = remaining[index+len(predicate):]
+	}
+	// The ordered match inside plus the global count of one also excludes
+	// any copy of the verdict predicate outside this NOT EXISTS subquery.
 }
