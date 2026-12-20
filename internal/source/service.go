@@ -225,7 +225,10 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, identifier, info, co
 		// update; the unique index is the backstop, mapped to the same
 		// conflict instead of a 500.
 		message := strings.ToLower(err.Error())
-		if strings.Contains(message, "duplicate key") || strings.Contains(message, "unique constraint") {
+		if errors.Is(err, gorm.ErrDuplicatedKey) ||
+			strings.Contains(message, "duplicate key") ||
+			strings.Contains(message, "duplicated key") ||
+			strings.Contains(message, "unique constraint") {
 			return nil, ErrContentConflict
 		}
 		return nil, err

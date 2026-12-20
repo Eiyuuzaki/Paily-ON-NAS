@@ -38,7 +38,10 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 	}
 
 	db, err := gorm.Open(dialector, &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Silent),
+		// Normalize dialect-specific duplicate key errors so callers can handle
+		// PostgreSQL and SQLite conflicts through gorm.ErrDuplicatedKey.
+		TranslateError: true,
+		Logger:         logger.Default.LogMode(logger.Silent),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)

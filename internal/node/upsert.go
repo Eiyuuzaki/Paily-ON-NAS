@@ -275,6 +275,10 @@ func (u *UpsertService) UpsertFromFetchResult(
 			// loser hits the hash unique index and its whole transaction rolls
 			// back, so adopt the winner in a fresh transaction instead of
 			// dropping the mapping entirely.
+			// With TranslateError enabled, duplicate key errors from PostgreSQL
+			// and SQLite are normalized to gorm.ErrDuplicatedKey. Keep the
+			// SQLState check for drivers that return an untranslated PostgreSQL
+			// error.
 			var state interface{ SQLState() string }
 			if !errors.Is(err, gorm.ErrDuplicatedKey) && !(errors.As(err, &state) && state.SQLState() == "23505") {
 				return fmt.Errorf("node upsert: preserving old mappings after write failure: %w", err)
