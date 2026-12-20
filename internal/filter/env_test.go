@@ -95,7 +95,7 @@ func TestNewNodeEnvRegionAndAIGate(t *testing.T) {
 		{region: "CU", want: "CU"},
 		{region: "SY", want: "SY"},
 		{region: " jp ", want: "JP", access: true},
-		{region: "hkg", access: true},
+		{region: "hkg", want: "HK", access: false}, // F1-21: alpha-3 maps to alpha-2, HK is AI-gated
 		{region: "", access: true},
 		{region: "1A", access: true},
 	}

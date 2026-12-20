@@ -39,7 +39,8 @@ func TestEnrichRegionFromEgressNormalizesCountry(t *testing.T) {
 	}{
 		{"lowercase", "cn", "CN"},
 		{"padded", " cn ", "CN"},
-		{"invalid", " usa ", ""},
+		{"alpha3", " usa ", "US"}, // F1-21: alpha-3 maps to alpha-2
+		{"invalid", " xxx ", ""},
 		{"uppercase", "HK", "HK"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

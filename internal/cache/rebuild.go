@@ -784,10 +784,7 @@ func ParsePathVerdict(metadata string) (checked, ok bool) {
 // upper-case code, dropping anything else. The checker write path
 // normalises on ingest; this guards legacy rows already in the table
 // (B3-S6).
+// F1-21: use the shared alpha-3 mapping so legacy values retain their region.
 func normalizeRegion(s string) string {
-	s = strings.ToUpper(strings.TrimSpace(s))
-	if len(s) != 2 || s[0] < 'A' || s[0] > 'Z' || s[1] < 'A' || s[1] > 'Z' {
-		return ""
-	}
-	return s
+	return filter.NormalizeRegion(s)
 }

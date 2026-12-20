@@ -19,6 +19,7 @@ import (
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/entryip"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/filter"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/naming"
 	"github.com/google/uuid"
 )
@@ -586,14 +587,13 @@ func (h *Handler) applyRegionUpdates(
 	return nil
 }
 
-// normalizeRegionValue accepts only two-letter region codes (including
-// UN), upper-cased and trimmed. Anything else returns "" so the value is
-// dropped instead of reaching exact-match region logic ("cn" bypassing
-// the CN exclusion, " HK " splitting quota blocks — B2-S4/B3-S6).
+// normalizeRegionValue accepts two-letter region codes (including
+// UN) and recognized alpha-3 codes, upper-cased and trimmed. Anything else
+// returns "" so the value is dropped instead of reaching exact-match region
+// logic ("cn" bypassing the CN exclusion, " HK " splitting quota blocks —
+// B2-S4/B3-S6).
+// F1-21: map alpha-3 through the shared normalizer so checker and GeoIP
+// evidence cannot silently bypass the AI gate or region quotas.
 func normalizeRegionValue(s string) string {
-	s = strings.ToUpper(strings.TrimSpace(s))
-	if len(s) != 2 || s[0] < 'A' || s[0] > 'Z' || s[1] < 'A' || s[1] > 'Z' {
-		return ""
-	}
-	return s
+	return filter.NormalizeRegion(s)
 }

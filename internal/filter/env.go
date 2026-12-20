@@ -206,13 +206,72 @@ func ApplyAIGate(region string, streaming map[string]bool) {
 	}
 }
 
+// NormalizeRegion canonicalises a region to a two-letter upper-case code,
+// mapping recognized alpha-3 codes and dropping other values. Two-letter
+// ASCII codes, including UN, retain the existing pass-through behavior.
+// F1-21: alpha-3 from a checker/GeoIP source previously normalized to ""
+// and silently bypassed the AI gate and region quotas.
+func NormalizeRegion(s string) string {
+	s = strings.ToUpper(strings.TrimSpace(s))
+	switch len(s) {
+	case 2:
+		if s[0] < 'A' || s[0] > 'Z' || s[1] < 'A' || s[1] > 'Z' {
+			return ""
+		}
+		return s
+	case 3:
+		if s[0] < 'A' || s[0] > 'Z' ||
+			s[1] < 'A' || s[1] > 'Z' ||
+			s[2] < 'A' || s[2] > 'Z' {
+			return ""
+		}
+		return regionAlpha3ToAlpha2[s]
+	default:
+		return ""
+	}
+}
+
+// regionAlpha3ToAlpha2 keeps recognized alpha-3 values compatible with
+// downstream alpha-2 exact-match logic (F1-21). XKX is commonly used for Kosovo.
+var regionAlpha3ToAlpha2 = map[string]string{
+	"CHN": "CN", "HKG": "HK", "MAC": "MO", "TWN": "TW",
+	"JPN": "JP", "KOR": "KR", "PRK": "KP", "SGP": "SG",
+	"USA": "US", "GBR": "GB", "DEU": "DE", "FRA": "FR",
+	"NLD": "NL", "RUS": "RU", "IRN": "IR", "CUB": "CU",
+	"SYR": "SY", "CAN": "CA", "AUS": "AU", "IND": "IN",
+	"IDN": "ID", "MYS": "MY", "THA": "TH", "VNM": "VN",
+	"PHL": "PH", "CHE": "CH", "SWE": "SE", "NOR": "NO",
+	"FIN": "FI", "DNK": "DK", "POL": "PL", "ESP": "ES",
+	"ITA": "IT", "BRA": "BR", "MEX": "MX", "TUR": "TR",
+	"ARE": "AE", "ISR": "IL", "ZAF": "ZA", "NZL": "NZ",
+	"IRL": "IE", "AUT": "AT", "BEL": "BE", "CZE": "CZ",
+	"UKR": "UA", "ROU": "RO", "HUN": "HU", "GRC": "GR",
+	"PRT": "PT", "ARG": "AR", "CHL": "CL", "COL": "CO",
+	"PER": "PE", "KAZ": "KZ", "PAK": "PK", "BGD": "BD",
+	"LKA": "LK", "NPL": "NP", "MMR": "MM", "KHM": "KH",
+	"LAO": "LA", "BRN": "BN", "MNG": "MN", "LUX": "LU",
+	"ISL": "IS", "EST": "EE", "LVA": "LV", "LTU": "LT",
+	"SVK": "SK", "SVN": "SI", "HRV": "HR", "SRB": "RS",
+	"BGR": "BG", "MDA": "MD", "BLR": "BY", "GEO": "GE",
+	"ARM": "AM", "AZE": "AZ", "UZB": "UZ", "KGZ": "KG",
+	"TJK": "TJ", "TKM": "TM", "AFG": "AF", "IRQ": "IQ",
+	"SAU": "SA", "QAT": "QA", "KWT": "KW", "OMN": "OM",
+	"BHR": "BH", "JOR": "JO", "LBN": "LB", "YEM": "YE",
+	"EGY": "EG", "NGA": "NG", "KEN": "KE", "ETH": "ET",
+	"GHA": "GH", "MAR": "MA", "DZA": "DZ", "TUN": "TN",
+	"AGO": "AO", "MOZ": "MZ", "TZA": "TZ", "UGA": "UG",
+	"ZMB": "ZM", "ZWE": "ZW", "CMR": "CM", "CIV": "CI",
+	"SEN": "SN", "MLT": "MT", "CYP": "CY", "MCO": "MC",
+	"LIE": "LI", "AND": "AD", "SMR": "SM", "VAT": "VA",
+	"FRO": "FO", "GIB": "GI", "IMN": "IM", "JEY": "JE",
+	"GGY": "GG", "ALB": "AL", "MKD": "MK", "MNE": "ME",
+	"BIH": "BA", "XKX": "XK",
+}
+
 // normalizeRegion canonicalises a stored region value to a two-letter
 // upper-case code, dropping anything else. It also guards legacy rows that
 // predate ingest normalization (B3-S6).
+// F1-21: recognized alpha-3 values are mapped by the shared normalizer.
 func normalizeRegion(s string) string {
-	s = strings.ToUpper(strings.TrimSpace(s))
-	if len(s) != 2 || s[0] < 'A' || s[0] > 'Z' || s[1] < 'A' || s[1] > 'Z' {
-		return ""
-	}
-	return s
+	return NormalizeRegion(s)
 }
