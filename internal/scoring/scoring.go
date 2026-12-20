@@ -535,6 +535,10 @@ func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[stri
 	// score_decay_alpha in the panel left every row ranked by the old formula
 	// until someone set RESCORE_ALL_ON_START, and nothing in the UI said so.
 	if !AffectsStoredScores(changed) {
+		// Nothing to recompute is a successful run: without this the defer
+		// above re-seeds the merged set forever and pendingChanged never
+		// drains for non-score keys.
+		completed = true
 		return 0, nil
 	}
 

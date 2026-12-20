@@ -85,3 +85,27 @@ func TestMF8RefreshFailureRestoresInheritedPendingChanged(t *testing.T) {
 		}
 	}
 }
+
+func TestRefreshAfterConfigChangeClearsUnrelatedPending(t *testing.T) {
+	const unrelatedKey = "some_unrelated_key"
+	if _, ok := scoreAffectingKeys[unrelatedKey]; ok {
+		t.Fatalf("%q must not affect stored scores", unrelatedKey)
+	}
+
+	// db stays nil: the !AffectsStoredScores path returns before loadParams.
+	svc := &Service{
+		pendingChanged: map[string]struct{}{
+			unrelatedKey: {},
+		},
+	}
+	changed := map[string]struct{}{unrelatedKey: {}}
+	if _, err := svc.RefreshAfterConfigChange(context.Background(), changed); err != nil {
+		t.Fatalf("RefreshAfterConfigChange() error = %v", err)
+	}
+
+	svc.refreshMu.Lock()
+	defer svc.refreshMu.Unlock()
+	if len(svc.pendingChanged) != 0 {
+		t.Fatalf("pendingChanged = %v, want empty after unrelated-only change", svc.pendingChanged)
+	}
+}
