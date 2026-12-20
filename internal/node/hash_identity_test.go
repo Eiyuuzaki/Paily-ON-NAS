@@ -1,6 +1,27 @@
 package node
 
-import "testing"
+import (
+	"testing"
+
+	pailyfetchnode "github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
+)
+
+func TestNodeHashMatchesPailyFetch(t *testing.T) {
+	samples := []map[string]any{
+		{"type": "trojan", "server": "EXAMPLE.COM.", "port": float64(443), "password": "%252B"},
+		{"type": "trojan", "server": "example.com", "port": "443", "password": "+"},
+		{"type": "trojan", "server": "example.com", "port": 443.5, "password": "+"},
+		{"type": "trojan", "server": "example.com", "port": 65536, "password": "+"},
+		{"type": "vless", "server": "[2001:0db8::1]", "port": 443, "uuid": "u"},
+		{"type": "vless", "server": "2001:db8::1", "port": 443, "uuid": "u"},
+		{"type": "unknown", "server": "EXAMPLE.COM.", "port": 443, "password": "x", "custom": "y"},
+	}
+	for _, sample := range samples {
+		if got, want := nodeHash(sample), pailyfetchnode.Hash(sample); got != want {
+			t.Errorf("hash mismatch for %#v: internal=%q fetch=%q", sample, got, want)
+		}
+	}
+}
 
 // The rotating-hostname scheme observed from ikuuu (2026-11-18): the same
 // backend is republished under a new random label on every request.

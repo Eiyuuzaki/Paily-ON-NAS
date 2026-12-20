@@ -2,19 +2,17 @@ package node
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	pailyfetchnode "github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/sourcelock"
@@ -162,7 +160,7 @@ func (u *UpsertService) UpsertFromFetchResult(
 		// and hash the same trimmed value: a whitespace-wrapped variant
 		// would read as a different node and slip the reserved-space gate
 		// (round 3 finding N1).
-		srv := strings.TrimSpace(strField(fields, "server"))
+		srv := normalizeIdentityServer(strField(fields, "server"))
 		if _, has := fields["server"]; has {
 			fields["server"] = srv
 		}
@@ -449,27 +447,31 @@ func (u *UpsertService) upsertOne(ctx context.Context, sourceID uuid.UUID, p par
 	return nodeID, err
 }
 
-// nodeHash returns a stable, content-based identifier for a proxy node.
-// Algorithm mirrors paily-fetch's node.Hash:
-//
-//	canonical = "type|server|port_int|auth_credential"
-//	digest    = hex(sha256(canonical)[:16])  — 32-char hex string
-//
-// The protocol type is lower-cased first: feeds that spell the same protocol
-// "VLESS" and "vless" across pulls must hash to one identity (round 3 finding
-// C5), and nodeAuth's switch is case-sensitive by construction.
+// nodeHash retains its historical call site while delegating identity
+// calculation to the paily-fetch implementation used by ingestion migrations.
 func nodeHash(clash map[string]any) string {
-	ptype, _ := clash["type"].(string)
-	ptype = strings.ToLower(ptype)
-	server, _ := clash["server"].(string)
-	port := clashPort(clash)
-	if ptype == "" || server == "" || port == 0 {
-		return ""
+	return pailyfetchnode.Hash(clash)
+}
+
+// normalizeIdentityServer is shared by ingest storage and node identity.
+// IPv6 zones are retained (they select an interface) while the address portion
+// is compressed by net.IP.String. Brackets are syntax, not part of the stored
+// server value.
+func normalizeIdentityServer(server string) string {
+	server = strings.ToLower(strings.TrimSpace(server))
+	server = strings.TrimSuffix(server, ".")
+	if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") {
+		server = strings.TrimSuffix(strings.TrimPrefix(server, "["), "]")
 	}
-	auth := normalizeCredential(nodeAuth(ptype, clash))
-	canonical := fmt.Sprintf("%s|%s|%d|%s", ptype, hashIdentityServer(server), port, auth)
-	sum := sha256.Sum256([]byte(canonical))
-	return hex.EncodeToString(sum[:16])
+	zone := ""
+	address := server
+	if i := strings.LastIndex(server, "%"); i >= 0 {
+		address, zone = server[:i], server[i:]
+	}
+	if ip := net.ParseIP(address); ip != nil {
+		server = ip.String() + zone
+	}
+	return server
 }
 
 // hashIdentityServer collapses a rotating hostname prefix to the stable
@@ -520,56 +522,13 @@ func isLowerAlnum(s string) bool {
 // at different nesting depths (e.g. %25-escaped multiple times) always
 // produces the same canonical form for hashing.
 func normalizeCredential(s string) string {
-	for {
-		decoded, err := url.PathUnescape(s)
-		if err != nil || decoded == s {
-			return s
-		}
-		s = decoded
-	}
+	return pailyfetchnode.NormalizeCredential(s)
 }
 
 // nodeAuth returns the primary authentication credential for the given protocol.
 // Mirrors paily-fetch's node.authField.
 func nodeAuth(ptype string, clash map[string]any) string {
-	switch ptype {
-	case "vmess", "vless":
-		s, _ := clash["uuid"].(string)
-		return s
-	case "trojan", "anytls", "hysteria", "hysteria2":
-		s, _ := clash["password"].(string)
-		return s
-	case "tuic":
-		// TUIC V5 uses uuid; V4 uses only password.
-		if uuid, ok := clash["uuid"].(string); ok && uuid != "" {
-			s, _ := clash["password"].(string)
-			return uuid + ":" + s
-		}
-		s, _ := clash["password"].(string)
-		return s
-	case "ss", "ssr":
-		s, _ := clash["password"].(string)
-		return s
-	case "wireguard":
-		s, _ := clash["private-key"].(string)
-		return s
-	case "socks5", "http":
-		user, _ := clash["username"].(string)
-		pass, _ := clash["password"].(string)
-		return user + ":" + pass
-	case "mieru":
-		user, _ := clash["username"].(string)
-		pass, _ := clash["password"].(string)
-		return user + ":" + pass
-	case "sudoku":
-		s, _ := clash["key"].(string)
-		return s
-	case "snell":
-		s, _ := clash["psk"].(string)
-		return s
-	default:
-		return ""
-	}
+	return pailyfetchnode.AuthField(ptype, clash)
 }
 
 // clashPort extracts the port field as int (handles float64/int/int64).
@@ -578,24 +537,7 @@ func nodeAuth(ptype string, clash map[string]any) string {
 // A port outside 1..65535, or a fractional JSON number, is not a valid dial
 // target: return 0 so nodeHash rejects the node as incomplete identity (P1-E).
 func clashPort(clash map[string]any) int {
-	var p int
-	switch v := clash["port"].(type) {
-	case int:
-		p = v
-	case float64:
-		p = int(v)
-		if float64(p) != v {
-			return 0
-		}
-	case int64:
-		p = int(v)
-	default:
-		return 0
-	}
-	if p < 1 || p > 65535 {
-		return 0
-	}
-	return p
+	return pailyfetchnode.ClashPort(clash)
 }
 
 // strField extracts a string value from a map[string]interface{}.

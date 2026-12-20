@@ -1,0 +1,119 @@
+package db
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	pailyfetchnode "github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+func openNodeHashBackfillTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "node_hash.sqlite")), &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := db.Exec(`CREATE TABLE nodes (
+		id text PRIMARY KEY, hash text NOT NULL, raw text NOT NULL,
+		archived_at datetime, updated_at datetime NOT NULL
+	)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+func insertBackfillNode(t *testing.T, db *gorm.DB, id, hash, raw string, updated time.Time, archived any) {
+	t.Helper()
+	if err := db.Exec(
+		`INSERT INTO nodes (id, hash, raw, archived_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+		id, hash, raw, archived, updated,
+	).Error; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBackfillNodeIdentityHashes(t *testing.T) {
+	db := openNodeHashBackfillTestDB(t)
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+
+	rawSingle := `{"server":"single.example","port":443,"type":"vless"}`
+	rawCollisionA := `{"server":"Case.example","port":443,"type":"vless"}`
+	rawCollisionB := `{"server":"case.example","port":443,"type":"vless"}`
+	rawBroken := `{"server":`
+
+	singleHash := pailyfetchnode.Hash(map[string]any{"server": "single.example", "port": float64(443), "type": "vless"})
+	collisionHash := pailyfetchnode.Hash(map[string]any{"server": "Case.example", "port": float64(443), "type": "vless"})
+	if collisionHash != pailyfetchnode.Hash(map[string]any{"server": "case.example", "port": float64(443), "type": "vless"}) {
+		t.Fatal("fixture must form one case-insensitive identity group")
+	}
+
+	insertBackfillNode(t, db, "11111111-1111-1111-1111-111111111111", "legacy-single", rawSingle, now, nil)
+	insertBackfillNode(t, db, "22222222-2222-2222-2222-222222222222", "legacy-old", rawCollisionA, now, nil)
+	insertBackfillNode(t, db, "33333333-3333-3333-3333-333333333333", "legacy-new", rawCollisionB, now.Add(time.Minute), nil)
+	insertBackfillNode(t, db, "44444444-4444-4444-4444-444444444444", "legacy-broken", rawBroken, now, nil)
+
+	if err := backfillNodeIdentityHashes(db); err != nil {
+		t.Fatal(err)
+	}
+
+	type state struct {
+		Hash       string
+		ArchivedAt *time.Time
+	}
+	read := func(id string) state {
+		t.Helper()
+		var got state
+		if err := db.Raw(`SELECT hash, archived_at FROM nodes WHERE id = ?`, id).Scan(&got).Error; err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	single := read("11111111-1111-1111-1111-111111111111")
+	if single.Hash != singleHash || single.ArchivedAt != nil {
+		t.Fatalf("single row = %+v, want hash %q and not archived", single, singleHash)
+	}
+	loser := read("22222222-2222-2222-2222-222222222222")
+	if loser.ArchivedAt == nil || !strings.Contains(loser.Hash, "#m") {
+		t.Fatalf("collision loser = %+v, want archived tombstone", loser)
+	}
+	winner := read("33333333-3333-3333-3333-333333333333")
+	if winner.Hash != collisionHash || winner.ArchivedAt != nil {
+		t.Fatalf("collision winner = %+v, want hash %q and not archived", winner, collisionHash)
+	}
+	broken := read("44444444-4444-4444-4444-444444444444")
+	if broken.Hash != "legacy-broken" || broken.ArchivedAt != nil {
+		t.Fatalf("invalid raw row changed: %+v", broken)
+	}
+
+	beforeLoser, beforeWinner := loser, winner
+	if err := backfillNodeIdentityHashes(db); err != nil {
+		t.Fatal(err)
+	}
+	loser, winner = read("22222222-2222-2222-2222-222222222222"), read("33333333-3333-3333-3333-333333333333")
+	if loser.Hash != beforeLoser.Hash || loser.ArchivedAt == nil || !loser.ArchivedAt.Equal(*beforeLoser.ArchivedAt) {
+		t.Fatalf("second run changed loser: before=%+v after=%+v", beforeLoser, loser)
+	}
+	if winner.Hash != beforeWinner.Hash || winner.ArchivedAt != nil {
+		t.Fatalf("second run changed winner: before=%+v after=%+v", beforeWinner, winner)
+	}
+
+	// Keep encoding/json imported in this test as a compile-time guard that the
+	// malformed fixture is indeed rejected by the same decoder used by backfill.
+	var parsed map[string]any
+	if json.Unmarshal([]byte(rawBroken), &parsed) == nil {
+		t.Fatal("broken raw fixture unexpectedly decoded")
+	}
+}

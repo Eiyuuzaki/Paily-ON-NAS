@@ -3,7 +3,9 @@ package node
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"fmt"
+	"encoding/json"
+	"net"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -28,20 +30,85 @@ import (
 // an empty string (rather than panicking) so callers can treat it as unknown.
 func Hash(clash map[string]any) string {
 	ptype, _ := clash["type"].(string)
-	server, _ := clash["server"].(string)
-	port := clashPort(clash)
+	ptype = strings.ToLower(strings.TrimSpace(ptype))
+	server := normalizeIdentityServer(clashString(clash, "server"))
+	port := ClashPort(clash)
 	if ptype == "" || server == "" || port == 0 {
 		return ""
 	}
 
-	auth := authField(ptype, clash)
-	canonical := fmt.Sprintf("%s|%s|%d|%s", ptype, server, port, auth)
+	auth := NormalizeCredential(AuthField(ptype, clash))
+	network := strings.ToLower(strings.TrimSpace(clashString(clash, "network")))
+	if network == "" {
+		network = "tcp"
+	}
+	security := ""
+	if v, ok := clash["tls"].(bool); ok {
+		security = strconv.FormatBool(v)
+	} else {
+		security = strings.ToLower(strings.TrimSpace(clashString(clash, "security")))
+	}
+	ws, _ := clash["ws-opts"].(map[string]any)
+	reality, _ := clash["reality-opts"].(map[string]any)
+	grpc, _ := clash["grpc-opts"].(map[string]any)
+	sni := clashString(clash, "servername")
+	if strings.TrimSpace(sni) == "" {
+		sni = clashString(clash, "sni")
+	}
+	canonical := strings.Join([]string{
+		ptype, hashIdentityServer(server), strconv.Itoa(port), auth,
+		network, security, clashString(ws, "path"), strings.TrimSpace(sni),
+		clashString(reality, "public-key"), clashString(clash, "flow"),
+		clashString(grpc, "grpc-service-name"),
+	}, "|")
 	sum := sha256.Sum256([]byte(canonical))
-	return hex.EncodeToString(sum[:16]) // 32-char hex string
+	return hex.EncodeToString(sum[:16])
 }
 
-// authField returns the primary authentication credential for the given protocol.
-func authField(ptype string, clash map[string]any) string {
+func clashString(m map[string]any, key string) string {
+	s, _ := m[key].(string)
+	return s
+}
+
+func normalizeIdentityServer(server string) string {
+	server = strings.ToLower(strings.TrimSpace(server))
+	server = strings.TrimSuffix(server, ".")
+	if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") {
+		server = strings.TrimSuffix(strings.TrimPrefix(server, "["), "]")
+	}
+	zone, address := "", server
+	if i := strings.LastIndex(server, "%"); i >= 0 {
+		address, zone = server[:i], server[i:]
+	}
+	if ip := net.ParseIP(address); ip != nil {
+		server = ip.String() + zone
+	}
+	return server
+}
+
+func hashIdentityServer(server string) string {
+	const marker = "-g03."
+	if i := strings.Index(server, marker); i > 0 {
+		head := server[:i]
+		if len(head) >= 6 && len(head) <= 8 && isLowerAlnum(head) {
+			return server[i+1:]
+		}
+	}
+	return server
+}
+
+func isLowerAlnum(s string) bool {
+	for i := range s {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+// AuthField returns the primary authentication credential for the given protocol.
+func AuthField(ptype string, clash map[string]any) string {
 	switch ptype {
 	case "vmess", "vless":
 		s, _ := clash["uuid"].(string)
@@ -78,28 +145,53 @@ func authField(ptype string, clash map[string]any) string {
 		s, _ := clash["psk"].(string)
 		return s
 	default:
-		return ""
+		stable := make(map[string]any, len(clash))
+		for k, v := range clash {
+			switch strings.ToLower(k) {
+			case "name", "server", "port", "type", "udp", "tfo", "skip-cert-verify",
+				"client-fingerprint", "smux", "dialer-proxy", "interface-name",
+				"ip-version", "test-url", "timeout":
+				continue
+			default:
+				stable[k] = v
+			}
+		}
+		b, _ := json.Marshal(stable)
+		return string(b)
 	}
 }
 
-// clashPort converts the "port" field (may be stored as int, float64, or numeric string).
-func clashPort(clash map[string]any) int {
+// NormalizeCredential repeatedly percent-decodes a credential until it
+// stabilises. Invalid escapes are preserved verbatim.
+func NormalizeCredential(s string) string {
+	for {
+		decoded, err := url.PathUnescape(s)
+		if err != nil || decoded == s {
+			return s
+		}
+		s = decoded
+	}
+}
+
+// ClashPort accepts only integral numeric values in the valid TCP/UDP port
+// range. Numeric strings and fractional values are deliberately rejected.
+func ClashPort(clash map[string]any) int {
+	var p int
 	switch v := clash["port"].(type) {
 	case int:
-		return v
+		p = v
 	case float64:
-		return int(v)
-	case int64:
-		return int(v)
-	case string:
-		// Sources disagree on whether port is a number or a numeric string.
-		// A string used to fall through to 0 and emptied the hash.
-		n, err := strconv.Atoi(strings.TrimSpace(v))
-		if err != nil {
+		p = int(v)
+		if float64(p) != v {
 			return 0
 		}
-		return n
+	case int64:
+		p = int(v)
 	default:
 		return 0
 	}
+	if p < 1 || p > 65535 {
+		return 0
+	}
+	return p
 }

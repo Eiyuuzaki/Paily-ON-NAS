@@ -94,6 +94,9 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 	if err := backfillSourceContentHashes(db); err != nil {
 		return nil, fmt.Errorf("backfill source content hashes: %w", err)
 	}
+	if err := backfillNodeIdentityHashes(db); err != nil {
+		return nil, fmt.Errorf("backfill node identity hashes: %w", err)
+	}
 
 	// Move retired keys before seeding: the seed only inserts missing keys, so a
 	// renamed key would otherwise take its default while the operator's tuned
