@@ -128,6 +128,8 @@ function openEdit() {
 }
 
 async function submitEdit() {
+  const sourceId = props.sourceId
+  const version = requestVersion
   editLoading.value = true
   try {
     const payload: SourceUpdateRequest = {
@@ -136,12 +138,13 @@ async function submitEdit() {
       priority: editForm.value.priority,
     }
     if (detail.value?.type === 'subscribe') payload.content = editForm.value.content
-    await updateSource(props.sourceId, payload)
+    await updateSource(sourceId, payload)
     notify('已保存')
-    // 保存已落库，父列表必须刷新，不受抽屉会话状态影响。
-    emit('updated', props.sourceId)
-    editDialogVisible.value = false
-    await loadDetail()
+    emit('updated', sourceId)
+    if (version === requestVersion && sourceId === props.sourceId) {
+      editDialogVisible.value = false
+      await loadDetail()
+    }
   } finally {
     editLoading.value = false
   }
@@ -149,14 +152,15 @@ async function submitEdit() {
 
 async function handleDelete() {
   if (!confirm('确定删除该来源？此操作不可恢复。')) return
+  const sourceId = props.sourceId
   // Closing the drawer and emitting 'deleted' only on success: otherwise the
   // parent reloads a list that still contains the row and the user believes the
   // delete worked because the dialog went away.
   try {
-    await deleteSource(props.sourceId)
+    await deleteSource(sourceId)
     notify('已删除')
-    emit('update:modelValue', false)
-    emit('deleted', props.sourceId)
+    emit('deleted', sourceId)
+    if (sourceId === props.sourceId) emit('update:modelValue', false)
   } catch (e: unknown) {
     notify('删除失败：' + errMsg(e), 'error')
   }
@@ -164,11 +168,14 @@ async function handleDelete() {
 
 async function handleIgnoreDead(val: boolean) {
   if (!detail.value) return
+  const sourceId = props.sourceId
+  const version = requestVersion
   try {
-    await ignoreDeadSource(props.sourceId, val)
-    // 保存已落库，父列表必须刷新，不受抽屉会话状态影响。
-    emit('updated', props.sourceId)
-    detail.value.ignore_dead = val
+    await ignoreDeadSource(sourceId, val)
+    emit('updated', sourceId)
+    if (version === requestVersion && sourceId === props.sourceId && detail.value) {
+      detail.value.ignore_dead = val
+    }
   } catch (e: unknown) {
     notify('保存失败：' + errMsg(e), 'error')
   }
@@ -176,15 +183,19 @@ async function handleIgnoreDead(val: boolean) {
 
 async function changePriority(val: number) {
   if (!detail.value) return
-  const prev = detail.value.priority ?? 0
-  detail.value.priority = val
+  const sourceId = props.sourceId
+  const version = requestVersion
+  const currentDetail = detail.value
+  const prev = currentDetail.priority ?? 0
+  currentDetail.priority = val
   try {
-    await updateSource(props.sourceId, { priority: val })
+    await updateSource(sourceId, { priority: val })
     notify(`优先级改为 ${val}`)
-    // 保存已落库，父列表必须刷新，不受抽屉会话状态影响。
-    emit('updated', props.sourceId)
+    emit('updated', sourceId)
   } catch (e: unknown) {
-    detail.value.priority = prev
+    if (version === requestVersion && sourceId === props.sourceId && detail.value === currentDetail) {
+      detail.value.priority = prev
+    }
     notify('保存失败：' + errMsg(e), 'error')
   }
 }

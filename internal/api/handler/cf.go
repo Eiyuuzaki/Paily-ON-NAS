@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,7 +31,12 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-const cfModuleConfigKey = "cf_module"
+const (
+	cfModuleConfigKey = "cf_module"
+	cfQuotaDaily      = 100000
+)
+
+var cfAPIBaseURL = "https://api.cloudflare.com"
 
 // CFHandler implements the CF module endpoints (hand-registered, not in
 // the openapi spec - this is an opt-in advanced module).
@@ -60,7 +66,6 @@ func (h *CFHandler) triggerRebuild(ctx context.Context) {
 var tokenFileMu sync.Mutex
 
 type cfModuleState struct {
-	HasToken    bool   `json:"has_token"`
 	Activated   bool   `json:"activated"`
 	RepoURL     string `json:"repo_url"`
 	ActivatedAt string `json:"activated_at,omitempty"`
@@ -202,10 +207,12 @@ func (h *CFHandler) CreateAccount(c *gin.Context) {
 		response.BadRequest(c, "name is required")
 		return
 	}
-	req.Role = strings.ToLower(strings.TrimSpace(req.Role))
-	if req.Role == "" {
-		req.Role = "backup"
+	role, err := normalizeCFRole(req.Role)
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
 	}
+	req.Role = role
 	if req.Health == "" {
 		req.Health = "unknown"
 	}
@@ -216,6 +223,21 @@ func (h *CFHandler) CreateAccount(c *gin.Context) {
 		return
 	}
 	response.OK(c, req)
+}
+
+func normalizeCFRole(role string) (string, error) {
+	role = strings.ToLower(strings.TrimSpace(role))
+	if role == "" {
+		role = "backup"
+	}
+	switch role {
+	case "primary":
+		return "main", nil
+	case "main", "backup", "asset":
+		return role, nil
+	default:
+		return "", fmt.Errorf("invalid role")
+	}
 }
 
 // UpdateAccount handles PUT /api/v1/cf/accounts/{id}.
@@ -271,7 +293,12 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 		updates["name"] = row.Name
 	}
 	if req.Role != nil {
-		row.Role = *req.Role
+		role, roleErr := normalizeCFRole(*req.Role)
+		if roleErr != nil {
+			response.BadRequest(c, roleErr.Error())
+			return
+		}
+		row.Role = role
 		updates["role"] = row.Role
 	}
 	if req.WorkerURL != nil {
@@ -601,10 +628,10 @@ GROUP BY cf_account_id`).Scan(&counts).Error; err != nil {
 		"cf_alive":     cfAlive,
 		"cf_total":     cfTotal,
 		"probes_today": probes,
-		"quota_daily":  100000,
+		"quota_daily":  cfQuotaDaily,
 		// Astra-18: initial and deep checks share the enabled-account pool's
 		// quota; a single-account denominator would overstate their share.
-		"quota_total":       100000 * enabledAccounts,
+		"quota_total":       cfQuotaDaily * enabledAccounts,
 		"quota_reset_hours": math.Round(hoursLeft*10) / 10,
 		"ech_enabled":       echEnabledValue(ech),
 		"egress_regions":    regions,
@@ -714,9 +741,7 @@ func (h *CFHandler) SetToken(c *gin.Context) {
 			`CASE WHEN strpos(COALESCE(note, ''), 'has_' || 'token' || chr(61)) > 0 THEN note
 			      WHEN COALESCE(note, '') = '' THEN 'has_' || 'token' || chr(61) || 'true'
 			      ELSE note || ' | has_' || 'token' || chr(61) || 'true' END`)).Error; err != nil {
-		log.Error().Err(err).Str("account", id.String()).Msg("cf: update account note failed")
-		response.InternalError(c, "failed to record token state")
-		return
+		log.Warn().Err(err).Str("account", id.String()).Msg("cf: token stored but note marker update failed")
 	}
 	response.OK(c, gin.H{"account_id": id.String(), "has_token": true})
 }
@@ -904,10 +929,13 @@ func (h *CFHandler) AccountUsage(c *gin.Context) {
 // background refresher can skip the account quietly.
 var errNoToken = errors.New("token not configured for this account")
 
-// accountUsage resolves one account's daily Workers quota. force=true bypasses
-// the five-minute cache, which is what the periodic refresher uses: without it
-// the cached figure only ever ages while nobody has the UI open, and a stale
-// quota silently disables the account filter.
+// accountUsage resolves one account's daily Workers quota. It returns a cached
+// value only when force is false, the entry is less than five minutes old, its
+// date is today, and its account_tag matches the account's binding. Unbound
+// accounts never use the cache. force=true skips the cache return, performs a
+// live query, and updates the cache; the periodic refresher uses it so a stale
+// quota does not silently disable the account filter while nobody has the UI
+// open.
 func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) (map[string]any, error) {
 	var acc model.CFAccount
 	if err := h.db.WithContext(ctx).Select("account_tag").First(&acc, "id = ?", id).Error; err != nil {
@@ -950,15 +978,17 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 			if json.Unmarshal(entry.Payload, &payload) == nil && payload != nil {
 				// A legacy entry billed to a different CF account must not
 				// survive the binding (audit 6-1).
-				if tag, _ := payload["account_tag"].(string); acc.AccountTag == "" || tag == acc.AccountTag {
-					return payload, nil
+				if acc.AccountTag != "" {
+					if tag, _ := payload["account_tag"].(string); tag == acc.AccountTag {
+						return payload, nil
+					}
 				}
 			}
 		}
 	}
 	client := &http.Client{Timeout: 20 * time.Second}
 	// 1) resolve accountTag
-	req, _ := http.NewRequestWithContext(ctx, "GET", "https://api.cloudflare.com/client/v4/accounts", nil)
+	req, _ := http.NewRequestWithContext(ctx, "GET", cfAPIBaseURL+"/client/v4/accounts", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := client.Do(req)
 	if err != nil {
@@ -991,6 +1021,17 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 	atag, err := h.resolveAccountTag(ctx, id, acc.AccountTag, visibleIDs)
 	if err != nil {
 		return nil, err
+	}
+	var current model.CFAccount
+	if err := h.db.WithContext(ctx).Select("account_tag").First(&current, "id = ?", id).Error; err != nil {
+		return nil, fmt.Errorf("recheck account binding: %w", err)
+	}
+	currentToken, err := os.ReadFile(cfTokenPath(id))
+	if err != nil {
+		return nil, fmt.Errorf("recheck token file: %w", err)
+	}
+	if current.AccountTag != atag || sha256.Sum256(currentToken) != sha256.Sum256(tb) {
+		return nil, errors.New("account binding or token changed during usage lookup")
 	}
 	// 2) GraphQL: today totals + hourly. One time base for the query window
 	// and the cache stamp, so a request straddling UTC midnight cannot label
@@ -1029,7 +1070,7 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 		return nil, fmt.Errorf("encode CF GraphQL request: %w", err)
 	}
 	gqlReq, _ := http.NewRequestWithContext(ctx, "POST",
-		"https://api.cloudflare.com/client/v4/graphql", bytes.NewReader(gqlBody))
+		cfAPIBaseURL+"/client/v4/graphql", bytes.NewReader(gqlBody))
 	gqlReq.Header.Set("Authorization", "Bearer "+token)
 	gqlReq.Header.Set("Content-Type", "application/json")
 	gresp, err := client.Do(gqlReq)
@@ -1118,13 +1159,26 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 	}
 	payload := gin.H{
 		"total_today": total,
-		"quota_daily": 100000,
+		"quota_daily": cfQuotaDaily,
 		// 0-100, not a 0-1 fraction: divided by the quota and multiplied by 100.
 		// The old total/1000/100 divided by the quota only, so a full 100k day
 		// reported 1% instead of 100%.
-		"percent":     float64(total) * 100 / 100000,
+		"percent":     float64(total) * 100 / cfQuotaDaily,
 		"hourly":      hourly,
 		"account_tag": atag,
+	}
+	// Do not write a reading if the binding or credential changed while it
+	// was being fetched. The fresh result is still returned to this caller.
+	var latest model.CFAccount
+	if err := h.db.WithContext(ctx).Select("account_tag").First(&latest, "id = ?", id).Error; err != nil {
+		return payload, fmt.Errorf("recheck account before cache write: %w", err)
+	}
+	latestToken, err := os.ReadFile(cfTokenPath(id))
+	if err != nil {
+		return payload, fmt.Errorf("recheck token before cache write: %w", err)
+	}
+	if latest.AccountTag != current.AccountTag || sha256.Sum256(latestToken) != sha256.Sum256(currentToken) {
+		return nil, errors.New("account binding or token changed during usage lookup")
 	}
 	// cache
 	cb, _ := json.Marshal(map[string]any{

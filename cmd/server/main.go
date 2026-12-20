@@ -341,8 +341,8 @@ func main() {
 	// Service credentials are restricted to the machine-to-machine endpoints.
 	// All other API routes require an administrator JWT.
 	svcMW := auth.ServiceBearerMiddleware(cfg.Auth.ServiceSecret)
-	adminMW := auth.AdminJWTMiddleware(cfg.Auth.JWTSecret)
-	sourceCreateMW := auth.AdminOrServiceMiddleware(cfg.Auth.JWTSecret, cfg.Auth.ServiceSecret)
+	adminMW := auth.AdminJWTMiddleware(cfg.Auth.JWTSecret, cfg.Auth.AdminPassword)
+	sourceCreateMW := auth.AdminOrServiceMiddleware(cfg.Auth.JWTSecret, cfg.Auth.AdminPassword, cfg.Auth.ServiceSecret)
 	tokenMgr := handler.NewSubscribeTokenManager(database, cfg.Auth.SubscribeToken)
 	subMW := auth.SubscribeTokenMiddleware(tokenMgr.Get, cfg.Auth.SubscribeRequireToken)
 	if tok, err := tokenMgr.Get(); err != nil {

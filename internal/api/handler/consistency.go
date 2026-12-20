@@ -72,9 +72,23 @@ func (h *ConsistencyHandler) Get(c *gin.Context) {
 		counts[pair.name] = n
 		total += n
 	}
+	var duplicateSourceGroups int64
+	const duplicateSourceGroupsQuery = `SELECT count(*) FROM (
+		SELECT 1 FROM sources
+		WHERE content_hash <> ''
+		GROUP BY type, content_hash
+		HAVING count(*) > 1
+	) duplicate_groups`
+	if err := h.db.WithContext(c.Request.Context()).Raw(duplicateSourceGroupsQuery).Scan(&duplicateSourceGroups).Error; err != nil {
+		log.Error().Err(err).Msg("consistency duplicate source groups query failed")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "query failed"})
+		return
+	}
+
 	c.JSON(http.StatusOK, gin.H{
-		"orphans": counts,
-		"total":   total,
+		"orphans":                 counts,
+		"total":                   total,
+		"duplicate_source_groups": duplicateSourceGroups,
 		// Deliberately not patrolled: source traffic tables (retention
 		// contract undecided) and fetch-history inbox ids (processed
 		// inbox rows expire after 7 days by design).

@@ -667,8 +667,8 @@ onMounted(fetchSources)
       v-model="drawerVisible"
       :source-id="selectedSourceId"
       @open-node="openNodeDrawer"
-      @deleted="fetchSources()"
-      @updated="fetchSources()"
+      @deleted="() => fetchSources()"
+      @updated="() => fetchSources()"
     />
     <NodeDetailDrawer
       v-if="selectedNodeId"

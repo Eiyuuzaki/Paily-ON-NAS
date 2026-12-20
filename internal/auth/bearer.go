@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"net/http"
 	"strings"
@@ -9,15 +10,15 @@ import (
 )
 
 // AdminJWTMiddleware validates the Bearer JWT for admin endpoints.
-// Requires the secret to be injected at server startup.
-func AdminJWTMiddleware(jwtSecret string) gin.HandlerFunc {
+// Requires the secret and current administrator password to be injected at server startup.
+func AdminJWTMiddleware(jwtSecret, adminPassword string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		token, ok := bearerToken(c)
 		if !ok {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing bearer token"})
 			return
 		}
-		if err := ParseAccessToken(jwtSecret, token); err != nil {
+		if err := ParseAccessToken(jwtSecret, token, adminPassword); err != nil {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired token"})
 			return
 		}
@@ -33,7 +34,9 @@ func ServiceBearerMiddleware(serviceSecret string) gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing bearer token"})
 			return
 		}
-		if subtle.ConstantTimeCompare([]byte(token), []byte(serviceSecret)) != 1 {
+		tokenHash := sha256.Sum256([]byte(token))
+		secretHash := sha256.Sum256([]byte(serviceSecret))
+		if subtle.ConstantTimeCompare(tokenHash[:], secretHash[:]) != 1 {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid service secret"})
 			return
 		}
@@ -43,18 +46,20 @@ func ServiceBearerMiddleware(serviceSecret string) gin.HandlerFunc {
 
 // AdminOrServiceMiddleware accepts an administrator JWT or a service credential.
 // Use it only for routes that are intentionally shared with service clients.
-func AdminOrServiceMiddleware(jwtSecret, serviceSecret string) gin.HandlerFunc {
+func AdminOrServiceMiddleware(jwtSecret, adminPassword, serviceSecret string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		token, ok := bearerToken(c)
 		if !ok {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing bearer token"})
 			return
 		}
-		if subtle.ConstantTimeCompare([]byte(token), []byte(serviceSecret)) == 1 {
+		tokenHash := sha256.Sum256([]byte(token))
+		secretHash := sha256.Sum256([]byte(serviceSecret))
+		if subtle.ConstantTimeCompare(tokenHash[:], secretHash[:]) == 1 {
 			c.Next()
 			return
 		}
-		if err := ParseAccessToken(jwtSecret, token); err != nil {
+		if err := ParseAccessToken(jwtSecret, token, adminPassword); err != nil {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired token"})
 			return
 		}
@@ -102,7 +107,9 @@ func SubscribeTokenMiddleware(expected func() (string, error), requireToken bool
 				token = h
 			}
 		}
-		if subtle.ConstantTimeCompare([]byte(token), []byte(exp)) != 1 {
+		tokenHash := sha256.Sum256([]byte(token))
+		expectedHash := sha256.Sum256([]byte(exp))
+		if subtle.ConstantTimeCompare(tokenHash[:], expectedHash[:]) != 1 {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing subscribe token"})
 			return
 		}

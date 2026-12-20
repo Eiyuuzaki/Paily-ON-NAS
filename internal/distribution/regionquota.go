@@ -51,7 +51,8 @@ func isCFEntry(e *cache.NodeCacheEntry) bool {
 // isPlaintext reports whether the node's wire protocol carries no encryption
 // on the hop the client dials. Judged per protocol:
 //
-//   - http/socks/socks5 never encrypt, with or without a tls field;
+//   - http/socks/socks5 encrypt the dialled hop when tls=true; without TLS
+//     they carry plaintext;
 //   - ss/ssr/trojan/hysteria/hysteria2/hy2/tuic/anytls/ssh/naive/wireguard
 //     encrypt by construction (their clash configs carry no tls field — the
 //     round-trip regression where trojan and wireguard were flagged plaintext
@@ -67,7 +68,7 @@ func isPlaintext(e *cache.NodeCacheEntry) bool {
 	}
 	switch e.Protocol {
 	case "http", "socks", "socks5":
-		return true
+		return !parsed.TLS
 	case "ss", "ssr":
 		// Encrypted by cipher, but a missing or "none" cipher ships raw bytes.
 		c, ok := parseRaw(e.Raw)

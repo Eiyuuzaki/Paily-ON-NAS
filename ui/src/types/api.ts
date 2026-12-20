@@ -16,6 +16,7 @@ export interface LoginResponse {
 
 export interface RefreshResponse {
     token: string
+    refresh_token: string
 }
 
 // ── Source ────────────────────────────────────────────────────────────────

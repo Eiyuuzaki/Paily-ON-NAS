@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,7 @@ func newLoginRouter(h *Handler) *gin.Engine {
 		panic(err)
 	}
 	r.POST("/login", h.Login)
+	r.POST("/refresh", h.Refresh)
 	return r
 }
 
@@ -59,6 +61,33 @@ func clientIP(r *gin.Engine, remoteAddr, forwardedFor string) string {
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	return w.Body.String()
+}
+
+func TestRefreshRotationRejectsReplay(t *testing.T) {
+	h := NewHandler("correct-horse", strings.Repeat("k", 32))
+	login := newLoginRouter(h)
+	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(loginBody("correct-horse")))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	login.ServeHTTP(w, req)
+	var issued loginResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &issued); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"refresh_token":%q}`, issued.RefreshToken)
+	refresh := func() int {
+		req := httptest.NewRequest(http.MethodPost, "/refresh", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		login.ServeHTTP(w, req)
+		return w.Code
+	}
+	if got := refresh(); got != http.StatusOK {
+		t.Fatalf("first refresh: got %d", got)
+	}
+	if got := refresh(); got != http.StatusUnauthorized {
+		t.Fatalf("replayed refresh: got %d, want 401", got)
+	}
 }
 
 func TestLoginRejectsOversizedBody(t *testing.T) {

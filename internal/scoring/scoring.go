@@ -517,6 +517,17 @@ func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[stri
 		changed = merged
 		s.pendingChanged = nil
 	}
+
+	// Restore the full change set on every unsuccessful run. A partial rescore
+	// may have updated some rows, but repeating those rows is safe and keeps
+	// failed rows from being lost without tracking per-row retry state.
+	completed := false
+	defer func() {
+		if !completed {
+			s.recordPendingChanged(changed)
+		}
+	}()
+
 	// Recompute whenever a setting that feeds the stored score or the grade
 	// changes. The earlier version only accepted three keys and documented the
 	// rest as "do not change the stored score", which was untrue for the
@@ -524,6 +535,10 @@ func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[stri
 	// score_decay_alpha in the panel left every row ranked by the old formula
 	// until someone set RESCORE_ALL_ON_START, and nothing in the UI said so.
 	if !AffectsStoredScores(changed) {
+		// Nothing to recompute is a successful run: without this the defer
+		// above re-seeds the merged set forever and pendingChanged never
+		// drains for non-score keys.
+		completed = true
 		return 0, nil
 	}
 
@@ -601,11 +616,13 @@ WHERE n.archived_at IS NULL AND n.alive`
 		return updated, err
 	}
 	if generation != s.refreshGeneration.Load() {
-		// Superseded mid-run: hand this round's change set to the newer one.
-		s.recordPendingChanged(changed)
 		return updated, context.Canceled
 	}
-	return updated, firstErr
+	if firstErr != nil {
+		return updated, firstErr
+	}
+	completed = true
+	return updated, nil
 }
 
 // recordPendingChanged merges changed into pendingChanged; caller holds refreshMu.

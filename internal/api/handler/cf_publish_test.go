@@ -50,17 +50,17 @@ func TestPublishUsageQuotaRebuildsOnEffectiveSetChanges(t *testing.T) {
 			var usage []dbtest.Row
 			if tc.exhausted {
 				value := fmt.Sprintf(
-					`{"fetched_at":%q,"payload":{"total_today":100,"quota_daily":100}}`,
+					`{"fetched_at":%q,"payload":{"account_tag":"visible-tag","total_today":100,"quota_daily":100}}`,
 					now.Format(time.RFC3339Nano),
 				)
-				usage = []dbtest.Row{{account, value}}
+				usage = []dbtest.Row{{account, "visible-tag", value}}
 			}
 			counter := &quotaAuditRebuildCounter{}
 			db := dbtest.Open(t,
 				dbtest.Step{SQL: "BEGIN", Write: true},
 				dbtest.Step{SQL: "pg_advisory_xact_lock", Write: true},
 				dbtest.Step{
-					SQL: "FROM cf_accounts a", Columns: "id value", Rows: usage,
+					SQL: "FROM cf_accounts a", Columns: "id account_tag value", Rows: usage,
 				},
 				dbtest.Step{
 					SQL: "SELECT value FROM configs", Columns: "value",

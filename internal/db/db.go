@@ -94,6 +94,9 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 	if err := backfillSourceContentHashes(db); err != nil {
 		return nil, fmt.Errorf("backfill source content hashes: %w", err)
 	}
+	if err := backfillNodeIdentityHashes(db); err != nil {
+		return nil, fmt.Errorf("backfill node identity hashes: %w", err)
+	}
 
 	// Move retired keys before seeding: the seed only inserts missing keys, so a
 	// renamed key would otherwise take its default while the operator's tuned
@@ -563,8 +566,7 @@ func ensureSourceUniqueIndex(db *gorm.DB, concurrently string) error {
 		N           int64  `gorm:"column:n"`
 	}
 	if err := db.Raw("SELECT type, content_hash, count(*) AS n FROM sources WHERE content_hash <> '' GROUP BY type, content_hash HAVING count(*) > 1").Scan(&dups).Error; err != nil {
-		log.Warn().Err(err).Msg("db: could not check source duplicates; skipping unique index")
-		return nil
+		return fmt.Errorf("check duplicate sources before unique index: %w", err)
 	}
 	if len(dups) > 0 {
 		log.Error().Int("duplicate_groups", len(dups)).
@@ -573,10 +575,10 @@ func ensureSourceUniqueIndex(db *gorm.DB, concurrently string) error {
 	}
 	ix := sourceUniqueIndex(concurrently)
 	if err := db.Exec(ix.ddl).Error; err != nil {
-		log.Warn().Err(err).Msg("db: source unique index build failed; dedup stays check-then-insert")
 		if concurrently != "" {
 			dropManagedIndex(db, ix.name)
 		}
+		return fmt.Errorf("build source unique index: %w", err)
 	}
 	return nil
 }

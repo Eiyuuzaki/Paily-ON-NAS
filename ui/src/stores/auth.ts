@@ -33,6 +33,10 @@ export const useAuthStore = defineStore('auth', {
       const res = await apiRefresh(this.refreshToken)
       if (session !== this.session) throw new Error('Session changed')
       this.accessToken = res.data.token
+      if (res.data.refresh_token) {
+        this.refreshToken = res.data.refresh_token
+        localStorage.setItem(REFRESH_TOKEN_KEY, this.refreshToken)
+      }
       localStorage.setItem(ACCESS_TOKEN_KEY, this.accessToken)
     },
 

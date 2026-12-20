@@ -685,7 +685,7 @@ func TestEmitFieldsTCPHeaderPrecedence(t *testing.T) {
 	tests := []struct {
 		name                   string
 		fields                 map[string]any
-		headerType, host, path  string
+		headerType, host, path string
 	}{
 		{
 			"options-string",
@@ -718,7 +718,7 @@ func TestEmitFieldsTCPHeaderPrecedence(t *testing.T) {
 				"header-type": "http",
 				"http-opts": map[string]any{
 					"headers": map[string]any{"Host": []string{"header.example", "second.example"}},
-					"host": "opts.example", "path": "/opts",
+					"host":    "opts.example", "path": "/opts",
 				},
 			},
 			"http", "header.example", "/opts",

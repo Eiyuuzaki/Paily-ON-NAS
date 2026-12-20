@@ -27,7 +27,7 @@ func TestNodeAuthPerProtocol(t *testing.T) {
 		{"mieru", map[string]any{"type": "mieru", "username": "u-5", "password": "CHANGE_ME"}, "u-5:CHANGE_ME"},
 		{"sudoku", map[string]any{"type": "sudoku", "key": "k-2"}, "k-2"},
 		{"snell", map[string]any{"type": "snell", "psk": "k-3"}, "k-3"},
-		{"unknown protocol", map[string]any{"type": "wireguard2", "private-key": "CHANGE_ME"}, ""},
+		{"unknown protocol", map[string]any{"type": "wireguard2", "private-key": "CHANGE_ME"}, `{"private-key":"CHANGE_ME"}`},
 		{"missing credential", map[string]any{"type": "vmess"}, ""},
 	}
 	for _, tc := range cases {
@@ -81,5 +81,17 @@ func TestNodeHashNormalisesCredentialEncoding(t *testing.T) {
 	other := map[string]any{"type": "trojan", "server": "other.example.com", "port": float64(443), "password": plainValue}
 	if nodeHash(other) == nodeHash(plain) {
 		t.Fatal("different servers produced the same hash")
+	}
+}
+
+func TestUnknownProtocolAuthSerializationIsDeterministic(t *testing.T) {
+	a := map[string]any{"type": "other", "username": "alice", "password": "secret"}
+	b := map[string]any{"password": "secret", "username": "alice", "type": "other"}
+	c := map[string]any{"type": "other", "username": "alice", "password": "different"}
+	if nodeAuth("other", a) == "" || nodeAuth("other", a) != nodeAuth("other", b) {
+		t.Fatal("unknown protocol auth must be non-empty and independent of map field order")
+	}
+	if nodeAuth("other", a) == nodeAuth("other", c) {
+		t.Fatal("different unknown-protocol credentials produced the same auth value")
 	}
 }

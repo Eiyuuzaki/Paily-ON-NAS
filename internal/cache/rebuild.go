@@ -197,13 +197,13 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 				SELECT DISTINCT ON (node_id, checker_tag)
 				       node_id, checker_tag, streaming_result, metadata, checked_at
 				FROM node_deep_checks
-				WHERE node_id IN ?
+				WHERE node_id IN ? AND source = 'direct'
 				ORDER BY node_id, checker_tag, checked_at DESC, id DESC
 			), latest_speed AS (
 				SELECT DISTINCT ON (node_id, checker_tag)
 				       node_id, checker_tag, speed_kbps
 				FROM node_deep_checks
-				WHERE node_id IN ? AND speed_kbps > 0 AND checked_at > ?
+				WHERE node_id IN ? AND source = 'direct' AND speed_kbps > 0 AND checked_at > ?
 				ORDER BY node_id, checker_tag, checked_at DESC, id DESC
 			)
 			SELECT l.node_id, l.checker_tag, l.streaming_result, l.checked_at,
@@ -341,6 +341,9 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 
 	// ── Phase B: per-tag sub-caches ───────────────────────────────────────
 	// Build the set of tags to cache: from cfg.Checkers + tags with runs.
+	// Membership is based on the global alive verdict. A node with no score
+	// for a tag still enters that tag's cache, but the distribution score
+	// floor prevents an unmeasured node from being shipped.
 	tagSet := make(map[string]struct{})
 	for _, entry := range cfg.Checkers {
 		if entry.Tag != "" {
@@ -702,7 +705,7 @@ func chunkUUIDs(ids []uuid.UUID, batchSize int) [][]uuid.UUID {
 //     anyone could impersonate it and hijack the relay
 //   - protocol must be one the chain machinery supports
 func chainEntryCandidate(n *model.Node, raw map[string]any) bool {
-	if n.Region != "CN" {
+	if normalizeRegion(n.Region) != "CN" {
 		return false
 	}
 	switch n.Protocol {

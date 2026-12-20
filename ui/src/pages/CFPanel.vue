@@ -86,6 +86,7 @@ async function loadAccounts() {
 // 统计字段从 summary 按 id 合并进来，避免编辑对话框读到 undefined 后把原值清空。
 async function reloadAll() {
   await Promise.all([loadAccounts(), loadSummary()])
+  await loadUsages()
 }
 
 function openCreate() {
@@ -245,6 +246,15 @@ const extToken = ref('')
 // The core reports the port it listens on. A literal here was wrong as soon
 // as a deployment moved the port.
 const lanPort = ref(21380)
+function safeHref(value: string): string {
+  try {
+    const url = new URL(value)
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : ''
+  } catch {
+    return ''
+  }
+}
+
 const subUrl = computed(() => {
   const host = window.location.hostname
   const proto = window.location.protocol
@@ -342,7 +352,7 @@ async function saveToken() {
 const remainingQuota = computed(() => {
   if (!(accountsLoaded.value && summaryLoaded.value)) return null
   if (zeroQuota.value) return 0
-  if (!summary.value) return null
+  if (!summary.value || poolUsage.value.partial) return null
   // 有 analytics 就用真实用量算剩余；没有时退回探针数，并已在条上标明口径。
   const used = haveUsage.value ? poolUsage.value.sum : (summary.value.probes_today ?? 0)
   return Math.max(0, quotaTotal.value - used)
@@ -400,7 +410,8 @@ onMounted(bootstrap)
         <p class="page-sub">
           Cloudflare 号池与 Worker 运行观测
           <template v-if="activated === true">
-            · <a :href="repoUrl" target="_blank" class="cf-link">{{ repoUrl }}</a>
+            · <a v-if="safeHref(repoUrl)" :href="safeHref(repoUrl)" target="_blank" rel="noopener noreferrer" class="cf-link">{{ repoUrl }}</a>
+            <span v-else-if="repoUrl">{{ repoUrl }}</span>
           </template>
         </p>
       </div>
@@ -515,9 +526,9 @@ onMounted(bootstrap)
               <v-btn v-bind="props" size="small" variant="tonal" prepend-icon="mdi-pulse" :loading="checking !== null" @click="checkAll">全部探活</v-btn>
             </template>
           </v-tooltip>
-          <v-tooltip text="重新加载账号列表与统计" location="bottom">
+          <v-tooltip text="重新加载账号列表、统计与用量" location="bottom">
             <template #activator="{ props }">
-              <v-btn v-bind="props" size="small" variant="text" icon="mdi-refresh" :loading="loading" @click="loadAccounts(); loadSummary()" />
+              <v-btn v-bind="props" size="small" variant="text" icon="mdi-refresh" :loading="loading" @click="reloadAll" />
             </template>
           </v-tooltip>
           <v-btn color="primary" prepend-icon="mdi-plus" @click="openCreate">添加账号</v-btn>
@@ -545,8 +556,8 @@ onMounted(bootstrap)
               <v-chip size="small" :color="item.role === 'main' ? 'primary' : 'default'" variant="tonal">{{ roleText(item.role) }}</v-chip>
             </template>
             <template #item.worker_url="{ item }">
-              <a v-if="item.worker_url" :href="item.worker_url" target="_blank" class="cf-link">{{ item.worker_url }}</a>
-              <span v-else class="text-medium-emphasis">—</span>
+              <a v-if="safeHref(item.worker_url)" :href="safeHref(item.worker_url)" target="_blank" rel="noopener noreferrer" class="cf-link">{{ item.worker_url }}</a>
+              <span v-else class="text-medium-emphasis">{{ item.worker_url || "—" }}</span>
             </template>
             <template #item.nodes="{ item }">
               <span class="text-body-2">{{ item.node_alive ?? 0 }} / {{ item.node_total ?? 0 }}</span>
