@@ -258,9 +258,9 @@ func (s *Service) GetLatestDeepCheck(ctx context.Context, nodeID uuid.UUID) (*mo
 // Validation keeps unsupported service names out of JSON paths, while
 // deduplication avoids spending bind parameters on equivalent service names.
 func streamingFilterCondition(dialect string, services []string) (string, []any, bool) {
-	predicate := `(json_valid(streaming_result) AND json_extract(streaming_result, '$."' || ? || '"') = 1)`
+	predicate := `(json_valid(streaming_result) AND json_extract(streaming_result, '$."' || ? || '"') IN (1, 'true'))`
 	if dialect == "postgres" {
-		predicate = `(paily_safe_jsonb(streaming_result) ->> ?) = 'true'`
+		predicate = `(paily_safe_jsonb(streaming_result) ->> ?) IN ('true', '1')`
 	}
 
 	seen := make(map[string]struct{}, len(services))
@@ -269,13 +269,15 @@ func streamingFilterCondition(dialect string, services []string) (string, []any,
 
 	for _, service := range services {
 		service = strings.ToLower(service)
-		if service == "" {
+		if service == "" || len(service) > 64 {
 			return "", nil, false
 		}
+		// SQLite places the key inside a double-quoted JSON path label, so reject
+		// quotes and path syntax characters even though the key is a bind parameter.
 		for _, c := range service {
 			if !((c >= 'a' && c <= 'z') ||
 				(c >= '0' && c <= '9') ||
-				c == '-') {
+				c == '-' || c == '_' || c == '.' || c == '+') {
 				return "", nil, false
 			}
 		}

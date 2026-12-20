@@ -4,9 +4,16 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func TestStreamingFilterConditionValidServices(t *testing.T) {
+	services := []string{"Netflix", "hulu", "Disney+", "HBO_Max", "netflix"}
+	wantArgs := []any{"netflix", "hulu", "disney+", "hbo_max"}
+
 	tests := []struct {
 		name      string
 		dialect   string
@@ -15,49 +22,38 @@ func TestStreamingFilterConditionValidServices(t *testing.T) {
 		{
 			name:      "postgres",
 			dialect:   "postgres",
-			predicate: `(paily_safe_jsonb(streaming_result) ->> ?) = 'true'`,
+			predicate: `(paily_safe_jsonb(streaming_result) ->> ?) IN ('true', '1')`,
 		},
 		{
 			name:      "sqlite",
 			dialect:   "sqlite",
-			predicate: `(json_valid(streaming_result) AND json_extract(streaming_result, '$."' || ? || '"') = 1)`,
+			predicate: `(json_valid(streaming_result) AND json_extract(streaming_result, '$."' || ? || '"') IN (1, 'true'))`,
 		},
 		{
-			name:      "default uses sqlite",
+			name:      "default",
 			dialect:   "",
-			predicate: `(json_valid(streaming_result) AND json_extract(streaming_result, '$."' || ? || '"') = 1)`,
+			predicate: `(json_valid(streaming_result) AND json_extract(streaming_result, '$."' || ? || '"') IN (1, 'true'))`,
 		},
 	}
-
-	services := []string{
-		"NETFLIX",
-		"netflix",
-		"Access-ChatGPT",
-		"ACCESS-CHATGPT",
-		"Svc2",
-	}
-	wantArgs := []any{"netflix", "access-chatgpt", "svc2"}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			condition, args, ok := streamingFilterCondition(tt.dialect, services)
 			if !ok {
-				t.Fatal("valid services unexpectedly rejected")
+				t.Fatal("streamingFilterCondition returned false for valid services")
 			}
 
 			wantCondition := strings.Join([]string{
 				tt.predicate,
 				tt.predicate,
 				tt.predicate,
+				tt.predicate,
 			}, " AND ")
 			if condition != wantCondition {
-				t.Fatalf("condition:\n got: %s\nwant: %s", condition, wantCondition)
+				t.Errorf("condition mismatch:\n got: %q\nwant: %q", condition, wantCondition)
 			}
 			if !reflect.DeepEqual(args, wantArgs) {
-				t.Fatalf("args = %#v, want %#v", args, wantArgs)
-			}
-			if count := strings.Count(condition, "?"); count != len(wantArgs) {
-				t.Fatalf("placeholder count = %d, want %d", count, len(wantArgs))
+				t.Errorf("args mismatch: got %#v, want %#v", args, wantArgs)
 			}
 		})
 	}
@@ -69,10 +65,10 @@ func TestStreamingFilterConditionInvalidServices(t *testing.T) {
 		"net flix",
 		`net"flix`,
 		"net'flix",
-		"net.flix",
-		"net_flix",
 		"netflix\n",
+		`net\flix`,
 		"网飞",
+		strings.Repeat("a", 65),
 	}
 
 	for _, dialect := range []string{"postgres", "sqlite"} {
@@ -111,5 +107,60 @@ func TestStreamingFilterConditionEmptyServices(t *testing.T) {
 				)
 			}
 		})
+	}
+}
+
+func TestStreamingFilterConditionSQLiteLegacyShapes(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open("file::memory:?cache=shared"), &gorm.Config{
+		Logger: logger.Discard,
+	})
+	if err != nil {
+		t.Fatalf("open sqlite database: %v", err)
+	}
+
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("get sql database: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	defer sqlDB.Close()
+
+	if err := db.Exec(`CREATE TABLE t (streaming_result TEXT)`).Error; err != nil {
+		t.Fatalf("create table: %v", err)
+	}
+
+	rows := []string{
+		`{"netflix": true}`,
+		`{"netflix": 1}`,
+		`{"netflix": "true"}`,
+		`{"netflix": false}`,
+		`{"netflix": "false"}`,
+	}
+	for _, row := range rows {
+		if err := db.Exec(`INSERT INTO t (streaming_result) VALUES (?)`, row).Error; err != nil {
+			t.Fatalf("insert row %q: %v", row, err)
+		}
+	}
+
+	condition, args, ok := streamingFilterCondition("sqlite", []string{"netflix"})
+	if !ok {
+		t.Fatal("streamingFilterCondition returned false for netflix")
+	}
+
+	var count int64
+	query := `SELECT count(*) FROM t WHERE ` + condition
+	if err := db.Raw(query, args...).Scan(&count).Error; err != nil {
+		t.Fatalf("query matching rows: %v", err)
+	}
+	if count != 3 {
+		t.Errorf("matching row count = %d, want 3", count)
+	}
+
+	pgCondition, _, ok := streamingFilterCondition("postgres", []string{"netflix"})
+	if !ok {
+		t.Fatal("streamingFilterCondition returned false for postgres")
+	}
+	if !strings.Contains(pgCondition, `IN ('true', '1')`) {
+		t.Errorf("postgres condition %q does not include the shared truth set", pgCondition)
 	}
 }
