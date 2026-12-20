@@ -247,13 +247,11 @@ async function saveConfig() {
     const warnings: string[] = []
     if (ignored.length) warnings.push(`系统维护键：${ignored.join('、')}`)
     if (unrecognized.length) warnings.push(`未识别键：${unrecognized.join('、')}`)
-    if (warnings.length) {
-      notify(`以下键未保存（其余配置已保存）：${warnings.join('；')}`, 'warning')
-    } else if (retained.length) {
-      notify('已提交的配置已保存，仍有新的未保存修改')
-    } else {
-      notify('配置已保存')
-    }
+    const messages: string[] = []
+    if (warnings.length) messages.push(`以下键未保存（其余配置已保存）：${warnings.join('；')}`)
+    if (retained.length) messages.push('已提交的配置已保存，仍有新的未保存修改')
+    // 单一 snackbar 会覆盖前一条通知，因此合并消息而不是连续通知。
+    notify(messages.length ? messages.join('；') : '配置已保存', warnings.length ? 'warning' : 'success')
   } catch (err) {
     console.warn('保存配置失败', err)
     notify('保存失败，请检查配置值', 'error')

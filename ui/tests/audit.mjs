@@ -120,6 +120,37 @@ test('18 disabled accounts and explicit zero quota',async()=>{
   assert.deepEqual([card.totalQuota.value,card.rows.value[0].pct,panel.quotaTotal.value,panel.poolUsagePct.value,panel.probeSharePct.value],[0,0,0,0,0])
 })
 
+test('F4 Config save shows warnings and retained edits together',async()=>{
+  const s=src('pages/Config.vue')
+  const code = block(s,'const HIDE_KEYS','const FALLBACK_OPTS') +
+    block(s,'const DEFAULTS','function replaceConfig') +
+    block(s,'function replaceConfig','async function loadConfig') +
+    block(s,'const editableKeys','\n\n') + '\n' + block(s,'async function saveConfig','const configDocs')
+  for (const retainEdits of [true,false]) {
+    const localConfig=reactive({a:'1',b:'2'})
+    const notifications=[]
+    const {saveConfig}=setup(code,'saveConfig',{
+      serverKeys:ref(['a','b','cf_exhausted_day','subscribe_token','extaccess_public_host']),
+      loading:ref(false),saving:ref(false),validate:()=>true,configEtag:ref('v'),localConfig,
+      notify:(message,color)=>{notifications.push({message,color})},
+      updateConfig:async()=>{
+        if(retainEdits) localConfig.b='editing'
+        return {headers:{'x-paily-ignored-keys':'cf_exhausted_day'},data:{a:'0',b:'2'}}
+      }})
+    await saveConfig()
+    assert.equal(notifications.length,1)
+    assert.match(notifications[0].message,/cf_exhausted_day/)
+    assert.equal(notifications[0].color,'warning')
+    if(retainEdits) {
+      assert.match(notifications[0].message,/新的未保存修改/)
+      assert.equal(localConfig.b,'editing')
+    } else {
+      assert.doesNotMatch(notifications[0].message,/新的未保存修改/)
+    }
+  }
+})
+
+
 test('19 machine keys omitted from payload and in-flight edits retained',async()=>{
   const s=src('pages/Config.vue')
   const localConfig=reactive({a:'1',b:'2'})
