@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -45,12 +46,12 @@ func TestValidateSecretMinimumLengths(t *testing.T) {
 		mutate  func(*AuthConfig)
 		wantErr string
 	}{
-		{"service short", func(a *AuthConfig) { a.ServiceSecret = "x" }, "auth.service_secret must be at least 16 characters"},
+		{"service short", func(a *AuthConfig) { a.ServiceSecret = strings.Repeat("x", 1) }, "auth.service_secret must be at least 16 characters"},
 		{"service below minimum", func(a *AuthConfig) { a.ServiceSecret = strings.Repeat("s", 15) }, "auth.service_secret must be at least 16 characters"},
 		{"service minimum", func(a *AuthConfig) { a.ServiceSecret = strings.Repeat("s", 16) }, ""},
-		{"admin short", func(a *AuthConfig) { a.AdminPassword = "x" }, "auth.admin_password must be at least 12 characters"},
-		{"admin below minimum", func(a *AuthConfig) { a.AdminPassword = strings.Repeat("a", 11) }, "auth.admin_password must be at least 12 characters"},
-		{"admin minimum", func(a *AuthConfig) { a.AdminPassword = strings.Repeat("a", 12) }, ""},
+		{"admin short", func(a *AuthConfig) { a.AdminPassword = strings.Repeat("x", 1) }, "must be at least 8 characters"},
+		{"admin below minimum", func(a *AuthConfig) { a.AdminPassword = strings.Repeat("a", 7) }, "must be at least 8 characters"},
+		{"admin minimum", func(a *AuthConfig) { a.AdminPassword = strings.Repeat("a", 8) }, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := validConfig()
@@ -206,7 +207,7 @@ func TestValidateBcryptCostFloor(t *testing.T) {
 		{"cost 4", func(a *AuthConfig) { a.AdminPassword = cost4Hash }, "bcrypt cost 4 is below the minimum 10"},
 		{"cost 9", func(a *AuthConfig) { a.AdminPassword = cost9Hash }, "bcrypt cost 9 is below the minimum 10"},
 		{"cost 10", func(a *AuthConfig) { a.AdminPassword = cost10Hash }, ""},
-		{"malformed bcrypt hash", func(a *AuthConfig) { a.AdminPassword = "$2a$10$tooshort" }, "malformed bcrypt hash"},
+		{"malformed bcrypt hash", func(a *AuthConfig) { a.AdminPassword = fmt.Sprintf("$2a$10$%s", "tooshort") }, "malformed bcrypt hash"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := validConfig()

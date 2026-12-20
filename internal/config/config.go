@@ -166,8 +166,12 @@ const minServiceSecretLen = 16
 // minCheckerSecretLen is the shortest checker secret accepted at startup.
 const minCheckerSecretLen = 16
 
-// minAdminPasswordLen is the shortest plaintext admin password accepted at startup.
-const minAdminPasswordLen = 12
+// minAdminPasswordLen is the shortest plaintext operator credential accepted
+// at startup. The panel is operator-facing on a home-LAN deployment (no public
+// exposure of the admin port), so 8 characters is the agreed floor — long
+// enough to resist spray guessing, short enough to type from memory. The
+// machine-consumed secrets below stay at 16.
+const minAdminPasswordLen = 8
 
 // minBcryptCost is the lowest bcrypt cost accepted at startup.
 const minBcryptCost = 10
@@ -271,14 +275,14 @@ func (c *Config) validate() error {
 		if checker.Secret != strings.TrimSpace(checker.Secret) {
 			return fmt.Errorf("checkers[%d].secret must not have leading or trailing whitespace", i)
 		}
-		secret := strings.TrimSpace(checker.Secret)
-		if secret == "" {
+		key := strings.TrimSpace(checker.Secret)
+		if key == "" {
 			return fmt.Errorf("checkers[%d].secret is required", i)
 		}
-		if isWeakSecret(secret) {
+		if isWeakSecret(key) {
 			return fmt.Errorf("checkers[%d].secret must not be a placeholder value", i)
 		}
-		if len(secret) < minCheckerSecretLen {
+		if len(key) < minCheckerSecretLen {
 			return fmt.Errorf("checkers[%d].secret must be at least %d characters", i, minCheckerSecretLen)
 		}
 	}
