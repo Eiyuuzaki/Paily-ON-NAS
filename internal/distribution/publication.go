@@ -10,6 +10,13 @@ type distributionSelectionRecorder interface {
 	RecordDistributionSelection(map[uuid.UUID]struct{})
 }
 
+// counterAccepted reports whether a synchronous generator accepted a push,
+// judged by its EntryCount increase. A generator without EntryCount offers
+// no emission evidence, so nothing counts as served through it.
+func counterAccepted(counter interface{ EntryCount() int }, before int) bool {
+	return counter != nil && counter.EntryCount() > before
+}
+
 // recordRenderedEntry records an entry only when the generator accepted it.
 // For synchronous generators acceptance is an EntryCount increase at Push;
 // for deferred link encoders acceptance is decided after Generate through

@@ -130,3 +130,53 @@ func TestPublishRenderedSelectionEmptySelectionPublishesEmpty(t *testing.T) {
 		t.Fatal("empty selection did not publish the empty set")
 	}
 }
+
+type fakeEntryCounter struct {
+	n int
+}
+
+func (c fakeEntryCounter) EntryCount() int {
+	return c.n
+}
+
+func TestCounterAccepted(t *testing.T) {
+	tests := []struct {
+		name    string
+		counter interface{ EntryCount() int }
+		before  int
+		want    bool
+	}{
+		{
+			name:    "nil counter",
+			counter: nil,
+			before:  0,
+			want:    false,
+		},
+		{
+			name:    "no increase",
+			counter: fakeEntryCounter{n: 3},
+			before:  3,
+			want:    false,
+		},
+		{
+			name:    "increase",
+			counter: fakeEntryCounter{n: 4},
+			before:  3,
+			want:    true,
+		},
+		{
+			name:    "zero count",
+			counter: fakeEntryCounter{n: 0},
+			before:  0,
+			want:    false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := counterAccepted(tt.counter, tt.before); got != tt.want {
+				t.Errorf("counterAccepted(%v, %d) = %t, want %t", tt.counter, tt.before, got, tt.want)
+			}
+		})
+	}
+}

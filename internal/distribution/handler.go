@@ -484,6 +484,14 @@ func (h *Handler) Distribute(
 	// Generate, so their pushed names are mapped back after generation.
 	counter, _ := gen.(interface{ EntryCount() int })
 	_, deferredEncoding := gen.(interface{ EmittedNames() []string })
+	// Without EntryCount or EmittedNames there is no evidence of emission:
+	// recording candidates as served could mark un-emitted nodes as covered,
+	// while recording none leaves publishRenderedSelection's coverage guard
+	// to keep the previous set.
+	if counter == nil && !deferredEncoding {
+		log.Warn().Str("format", string(formatName)).
+			Msg("distribution: generator has no EntryCount; this run records no entries as served")
+	}
 	emittedCandidates := make(map[string]uuid.UUID, len(selected))
 	rendered := 0
 	renderedIDs := make(map[uuid.UUID]struct{}, len(selected))
@@ -542,7 +550,7 @@ func (h *Handler) Distribute(
 		if deferredEncoding {
 			emittedCandidates[name] = sn.Entry.ID
 		} else {
-			recordRenderedEntry(renderedIDs, sn.Entry, counter == nil || counter.EntryCount() > before)
+			recordRenderedEntry(renderedIDs, sn.Entry, counterAccepted(counter, before))
 		}
 		if logicalFallback {
 			continue
@@ -577,7 +585,7 @@ func (h *Handler) Distribute(
 		if !deferredEncoding {
 			// Variant-only acceptance still counts the node as served;
 			// accounting follows actual emission.
-			recordRenderedEntry(renderedIDs, sn.Entry, counter == nil || counter.EntryCount() > before)
+			recordRenderedEntry(renderedIDs, sn.Entry, counterAccepted(counter, before))
 		}
 	}
 	if rendered == 0 && len(selected) > 0 {
