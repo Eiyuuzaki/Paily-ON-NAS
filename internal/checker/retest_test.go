@@ -36,10 +36,8 @@ func TestGetNodesBindsAndClaimsRetestSnapshot(t *testing.T) {
 						}
 					},
 				},
-				dbtest.Step{
-					SQL: "INSERT INTO configs", Write: true,
-					Args: dbtest.Row{cfquota.RetestClaimKey(""), snapshot},
-				},
+				// Args dropped: putConfig now also binds a Go timestamp (F1-4).
+				dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 			)
 			if w.Code != http.StatusOK {
 				t.Fatalf("delivery: %d %s", w.Code, w.Body.String())
@@ -86,14 +84,9 @@ func TestOrdinaryRoundConsumesClaimWithoutDroppingLaterAppend(t *testing.T) {
 			SQL: "SELECT a.id FROM cf_accounts", Columns: "id",
 			Rows: []dbtest.Row{{account}},
 		},
-		dbtest.Step{
-			SQL: "UPDATE configs", Write: true,
-			Args: dbtest.Row{later, cfquota.RetestKey},
-		},
-		dbtest.Step{
-			SQL: "UPDATE configs", Write: true,
-			Args: dbtest.Row{cfquota.RetestClaimKey("edge")},
-		},
+		// Args dropped: ConsumeRetest updates now bind a Go timestamp (F1-4).
+		dbtest.Step{SQL: "UPDATE configs", Write: true},
+		dbtest.Step{SQL: "UPDATE configs", Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)}
 

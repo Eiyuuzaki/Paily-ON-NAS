@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -148,7 +149,14 @@ func TestPublishUsageQuotaRecoveryNotifiesAfterCommit(t *testing.T) {
 			Args: dbtest.Row{cfquota.RetestKey},
 		},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
-		dbtest.Step{SQL: "UPDATE nodes", Write: true},
+		dbtest.Step{
+			SQL: "UPDATE nodes", Write: true,
+			Check: func(sql string) {
+				if !strings.Contains(sql, "cf_account_id IN") || strings.Contains(sql, "ANY(") {
+					t.Fatalf("restore must use dialect-neutral IN, got %q", sql)
+				}
+			},
+		},
 		dbtest.Step{
 			SQL: "COMMIT", Write: true,
 			Check: func(string) {

@@ -69,7 +69,7 @@ func (m *SubscribeTokenManager) Get() (string, error) {
 	}
 	if res.RowsAffected == 0 && m.yamlVal != "" {
 		// Another process may have set the token since the initial read.
-		result := m.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) ON CONFLICT (key) DO NOTHING", subscribeTokenKey, m.yamlVal)
+		result := m.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING", subscribeTokenKey, m.yamlVal, time.Now())
 		if result.Error != nil {
 			return "", result.Error
 		}
@@ -93,8 +93,8 @@ func (m *SubscribeTokenManager) Get() (string, error) {
 func (m *SubscribeTokenManager) Set(tok string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := m.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-		subscribeTokenKey, tok).Error; err != nil {
+	if err := m.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+		subscribeTokenKey, tok, time.Now()).Error; err != nil {
 		return err
 	}
 	m.snap.Store(&tokenSnapshot{value: tok, until: time.Now().Add(10 * time.Second)})
@@ -308,8 +308,8 @@ func (h *ExtAccessHandler) SetHost(c *gin.Context) {
 			}
 		}
 	}
-	if err := h.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-		extAccessHostKey, host).Error; err != nil {
+	if err := h.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+		extAccessHostKey, host, time.Now()).Error; err != nil {
 		log.Error().Err(err).Str("host", host).Msg("extaccess: store public host failed")
 		response.InternalError(c, "failed to store host")
 		return

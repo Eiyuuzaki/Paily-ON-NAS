@@ -88,7 +88,7 @@ func TestArchiveOuterEvidencePredicates(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			db := dbtest.Open(t, dbtest.Step{
-				SQL:   "UPDATE nodes SET archived_at = NOW()",
+				SQL:   "UPDATE nodes SET archived_at =",
 				Write: true,
 				Check: func(query string) {
 					query = strings.Join(strings.Fields(query), " ")
@@ -98,7 +98,7 @@ func TestArchiveOuterEvidencePredicates(t *testing.T) {
 					}
 					outer, candidates := query[:at], query[at:]
 					for _, want := range []string{
-						"UPDATE nodes SET archived_at = NOW() WHERE alive = false AND archived_at IS NULL",
+						"UPDATE nodes SET archived_at = $1 WHERE alive = false AND archived_at IS NULL",
 						tt.success,
 						"AND EXISTS (SELECT 1 FROM node_initial_checks c WHERE c.node_id = nodes.id AND c.checked_at > ",
 					} {

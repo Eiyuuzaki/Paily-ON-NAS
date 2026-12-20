@@ -506,7 +506,7 @@ func archiveNeverAliveNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) 
 	// idx_nic_node_time rather than a per-node aggregate. Cross-table reads
 	// still use the statement snapshot; alive votes close the remaining
 	// persist/archive race by reviving the in-flight success (C-M1).
-	query := "UPDATE nodes SET archived_at = NOW() WHERE alive = false AND archived_at IS NULL" +
+	query := "UPDATE nodes SET archived_at = ? WHERE alive = false AND archived_at IS NULL" +
 		" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c" +
 		" WHERE c.node_id = nodes.id AND c.latency_ms <> -1)" +
 		" AND EXISTS (SELECT 1 FROM node_initial_checks c" +
@@ -521,8 +521,9 @@ func archiveNeverAliveNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) 
 		" AND c.last_probe > ? LIMIT ?)"
 	var total int64
 	for {
-		freshCutoff := probeCutoff(time.Now())
-		res := db.WithContext(ctx).Exec(query, freshCutoff, cutoff, freshCutoff, deleteBatchSize)
+		now := time.Now()
+		freshCutoff := probeCutoff(now)
+		res := db.WithContext(ctx).Exec(query, now, freshCutoff, cutoff, freshCutoff, deleteBatchSize)
 		if res.Error != nil {
 			return total, res.Error
 		}
@@ -549,7 +550,7 @@ func archiveNeverAliveByChecks(ctx context.Context, db *gorm.DB, minChecks int) 
 	// The count only grows while checker writes; history retention runs in
 	// this cleanup goroutine before archiving, so a correlated COUNT would
 	// add hot-table work without covering another dangerous direction.
-	query := "UPDATE nodes SET archived_at = NOW() WHERE alive = false AND archived_at IS NULL" +
+	query := "UPDATE nodes SET archived_at = ? WHERE alive = false AND archived_at IS NULL" +
 		" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c" +
 		" WHERE c.node_id = nodes.id AND c.latency_ms <> -1)" +
 		" AND EXISTS (SELECT 1 FROM node_initial_checks c" +
@@ -565,8 +566,9 @@ func archiveNeverAliveByChecks(ctx context.Context, db *gorm.DB, minChecks int) 
 		" AND c.last_probe > ? LIMIT ?)"
 	var total int64
 	for {
-		freshCutoff := probeCutoff(time.Now())
-		res := db.WithContext(ctx).Exec(query, freshCutoff, minChecks, freshCutoff, deleteBatchSize)
+		now := time.Now()
+		freshCutoff := probeCutoff(now)
+		res := db.WithContext(ctx).Exec(query, now, freshCutoff, minChecks, freshCutoff, deleteBatchSize)
 		if res.Error != nil {
 			return total, res.Error
 		}
@@ -600,7 +602,7 @@ func archiveExhaustedNodes(ctx context.Context, db *gorm.DB, cutoff time.Time, m
 		"SELECT c.node_id, COUNT(*) AS checks FROM node_initial_checks c" +
 		" JOIN evidence e ON e.node_id = c.node_id" +
 		" WHERE c.latency_ms < 0 AND c.checked_at > e.last_success GROUP BY c.node_id" +
-		") UPDATE nodes SET archived_at = NOW() WHERE alive = false AND archived_at IS NULL" +
+		") UPDATE nodes SET archived_at = ? WHERE alive = false AND archived_at IS NULL" +
 		" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c" +
 		" WHERE c.node_id = nodes.id AND c.latency_ms >= 0 AND c.checked_at > ?)" +
 		" AND EXISTS (SELECT 1 FROM node_initial_checks c" +
@@ -613,8 +615,9 @@ func archiveExhaustedNodes(ctx context.Context, db *gorm.DB, cutoff time.Time, m
 		" AND e.last_probe > ? LIMIT ?)"
 	var total int64
 	for {
-		freshCutoff := probeCutoff(time.Now())
-		res := db.WithContext(ctx).Exec(query, cutoff, freshCutoff, minChecks, cutoff, freshCutoff, deleteBatchSize)
+		now := time.Now()
+		freshCutoff := probeCutoff(now)
+		res := db.WithContext(ctx).Exec(query, now, cutoff, freshCutoff, minChecks, cutoff, freshCutoff, deleteBatchSize)
 		if res.Error != nil {
 			return total, res.Error
 		}
@@ -636,7 +639,7 @@ func archiveStaleDeadNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) (
 	// other passes apply.
 	// C-M1: success and probe evidence must also be outer predicates;
 	// the candidate aggregate alone cannot provide EPQ predicate rechecks.
-	query := "UPDATE nodes SET archived_at = NOW() WHERE alive = false AND archived_at IS NULL" +
+	query := "UPDATE nodes SET archived_at = ? WHERE alive = false AND archived_at IS NULL" +
 		" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c" +
 		" WHERE c.node_id = nodes.id AND c.latency_ms <> -1 AND c.checked_at > ?)" +
 		" AND EXISTS (SELECT 1 FROM node_initial_checks c" +
@@ -650,8 +653,9 @@ func archiveStaleDeadNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) (
 		" AND c.last_success <= ? AND c.last_probe > ? LIMIT ?)"
 	var total int64
 	for {
-		freshCutoff := probeCutoff(time.Now())
-		res := db.WithContext(ctx).Exec(query, cutoff, freshCutoff, cutoff, freshCutoff, deleteBatchSize)
+		now := time.Now()
+		freshCutoff := probeCutoff(now)
+		res := db.WithContext(ctx).Exec(query, now, cutoff, freshCutoff, cutoff, freshCutoff, deleteBatchSize)
 		if res.Error != nil {
 			return total, res.Error
 		}

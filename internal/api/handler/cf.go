@@ -91,9 +91,9 @@ func (h *CFHandler) loadState(c *gin.Context) (cfModuleState, error) {
 func (h *CFHandler) saveState(c *gin.Context, st cfModuleState) error {
 	b, _ := json.Marshal(st)
 	return h.db.WithContext(c).Exec(
-		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) "+
-			"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-		cfModuleConfigKey, string(b)).Error
+		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) "+
+			"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+		cfModuleConfigKey, string(b), time.Now()).Error
 }
 
 // Status handles GET /api/v1/cf/module.
@@ -538,16 +538,20 @@ GROUP BY cf_account_id`).Scan(&counts).Error; err != nil {
 	// pool, matching quota_total. Rows approximate probe requests; analytics
 	// total_today remains the ground truth where available.
 	var probes int64
+	// F1-4: bind the UTC day start from Go; date_trunc/AT TIME ZONE is
+	// PostgreSQL-only.
+	dayStart := time.Now().UTC()
+	dayStart = time.Date(dayStart.Year(), dayStart.Month(), dayStart.Day(), 0, 0, 0, 0, time.UTC)
 	if err := h.db.WithContext(c).Raw(
-		"SELECT count(*) FROM (" +
-			"SELECT node_id, checked_at FROM node_initial_checks UNION ALL " +
+		"SELECT count(*) FROM ("+
+			"SELECT node_id, checked_at FROM node_initial_checks UNION ALL "+
 			// Deep rows inferred from a sibling never touched a Worker; only
 			// direct measurements burn quota.
-			"SELECT node_id, checked_at FROM node_deep_checks WHERE source = 'direct'" +
-			") probe_checks JOIN nodes n ON n.id = probe_checks.node_id " +
-			"JOIN cf_accounts a ON a.id = n.cf_account_id " +
-			"WHERE a.enabled = true " +
-			"AND probe_checks.checked_at > (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')").Scan(&probes).Error; err != nil {
+			"SELECT node_id, checked_at FROM node_deep_checks WHERE source = 'direct'"+
+			") probe_checks JOIN nodes n ON n.id = probe_checks.node_id "+
+			"JOIN cf_accounts a ON a.id = n.cf_account_id "+
+			"WHERE a.enabled = true "+
+			"AND probe_checks.checked_at > ?", dayStart).Scan(&probes).Error; err != nil {
 		// A failed count would otherwise be reported as a quiet day: zero probes.
 		log.Warn().Err(err).Msg("cf summary: probe count failed")
 		response.InternalError(c, "failed to count probes")
@@ -1129,9 +1133,9 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 		"payload":    payload,
 	})
 	if err := h.db.WithContext(ctx).Exec(
-		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) "+
-			"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-		cacheKey, string(cb)).Error; err != nil {
+		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) "+
+			"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+		cacheKey, string(cb), time.Now()).Error; err != nil {
 		// The reading is real but unpersisted: return it WITH the failure
 		// so the background refresher logs it instead of publishing from a
 		// stale snapshot as if the refresh had landed (audit 6-6). The
@@ -1174,19 +1178,28 @@ type RebuildTrigger interface{ TriggerRebuild(context.Context) }
 // way back through the retest round, not ride the account's recovery into
 // the subscription unverified (audit 6-2).
 func releaseRecoveredNodes(ctx context.Context, db *gorm.DB, ids []uuid.UUID) error {
-	if len(ids) == 0 {
-		return nil
+	// F1-4: bind the cutoff and timestamps from Go and expand the account
+	// list as IN chunks. The previous ANY(?::uuid[]) / now() / interval
+	// form is PostgreSQL-only, and this update runs inside the quota
+	// publication transaction — on SQLite it rolled back the whole
+	// publication, not just the restore.
+	now := time.Now()
+	cutoff := now.Add(-7 * 24 * time.Hour)
+	for start := 0; start < len(ids); start += 5000 {
+		end := start + 5000
+		if end > len(ids) {
+			end = len(ids)
+		}
+		if err := db.WithContext(ctx).Exec(
+			"UPDATE nodes SET alive = true, updated_at = ?"+
+				" WHERE cf_account_id IN ? AND archived_at IS NULL"+
+				" AND id IN (SELECT node_id FROM node_initial_checks"+
+				"   WHERE latency_ms >= 0 AND checked_at > ?)",
+			now, ids[start:end], cutoff).Error; err != nil {
+			return err
+		}
 	}
-	parts := make([]string, 0, len(ids))
-	for _, id := range ids {
-		parts = append(parts, id.String())
-	}
-	return db.WithContext(ctx).Exec(
-		"UPDATE nodes SET alive = true, updated_at = now()"+
-			" WHERE cf_account_id = ANY(?::uuid[]) AND archived_at IS NULL"+
-			" AND id IN (SELECT node_id FROM node_initial_checks"+
-			"   WHERE latency_ms >= 0 AND checked_at > now() - interval '7 days')",
-		"{"+strings.Join(parts, ",")+"}").Error
+	return nil
 }
 
 // publishUsageQuota commits publication, optimistic recovery and retest together.

@@ -332,8 +332,8 @@ func verifyStable(ctx context.Context, db *gorm.DB, cands []string, opt ScanOpti
 		// stamped with the share of rounds it held, so nothing downstream can mistake
 		// it for a solid entry.
 		if err := db.WithContext(ctx).Exec(
-			"UPDATE entry_ips SET scan_rtt_ms = ?, success_rate = ?, samples = ?, measured_at = now() WHERE ip = ?",
-			int(rtt), float64(hits)/float64(rounds), rounds, ip).Error; err != nil {
+			"UPDATE entry_ips SET scan_rtt_ms = ?, success_rate = ?, samples = ?, measured_at = ? WHERE ip = ?",
+			int(rtt), float64(hits)/float64(rounds), rounds, time.Now(), ip).Error; err != nil {
 			return fmt.Errorf("entryip: verify update %s: %w", ip, err)
 		}
 	}
