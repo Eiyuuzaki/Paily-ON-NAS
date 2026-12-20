@@ -293,3 +293,54 @@ func TestTemplateOutboundReferences(t *testing.T) {
 		})
 	}
 }
+
+func TestSBTransportHTTPUpgradeHostHeaderOrder(t *testing.T) {
+	transport, ok := sbTransport(map[string]any{
+		"network": "ws",
+		"ws-opts": map[string]any{
+			"v2ray-http-upgrade": true,
+			"headers": map[string]any{
+				"host": "lower.example",
+				"HOST": "upper.example",
+			},
+		},
+	}, false)
+	if !ok {
+		t.Fatal("sbTransport() returned false")
+	}
+	if got, want := transport["host"], "upper.example"; got != want {
+		t.Fatalf("transport host = %#v, want %q", got, want)
+	}
+}
+
+func TestSBHTTPTransportHostHeaderOrder(t *testing.T) {
+	got, ok := sbHTTPTransport(map[string]any{
+		"headers": map[string]any{
+			"Host":   []string{"upper.example"},
+			"host":   []string{"lower.example"},
+			"X-Test": "value",
+		},
+	})
+
+	if !ok {
+		t.Fatal("sbHTTPTransport returned ok=false")
+	}
+
+	host, ok := got["host"].([]string)
+	if !ok {
+		t.Fatalf("got host type %T, want []string", got["host"])
+	}
+	if len(host) != 1 || host[0] != "upper.example" {
+		t.Fatalf("got host %#v, want []string{\"upper.example\"}", host)
+	}
+
+	headers, ok := got["headers"].(map[string]any)
+	if !ok {
+		t.Fatalf("got headers type %T, want map[string]any", got["headers"])
+	}
+
+	value, ok := headers["X-Test"].(string)
+	if !ok || value != "value" {
+		t.Fatalf("got headers[\"X-Test\"] = %#v, want %q", headers["X-Test"], "value")
+	}
+}

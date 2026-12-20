@@ -802,3 +802,40 @@ func TestEmitFieldsHostHeaderShapes(t *testing.T) {
 		}
 	}
 }
+
+func TestLHeaderHostDeterministicCaseVariants(t *testing.T) {
+	tests := []struct {
+		name    string
+		headers map[string]any
+		want    string
+	}{
+		{
+			name:    "sorted case variants",
+			headers: map[string]any{"host": "lower.example", "HOST": "upper.example"},
+			want:    "upper.example",
+		},
+		{
+			name:    "canonical spelling wins",
+			headers: map[string]any{"Host": "canon.example", "HOST": "upper.example"},
+			want:    "canon.example",
+		},
+		{
+			name:    "empty canonical value falls back",
+			headers: map[string]any{"Host": "", "host": "lower.example"},
+			want:    "lower.example",
+		},
+		{
+			name:    "no host variant",
+			headers: map[string]any{"X-Test": "value"},
+			want:    "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := lHeaderHost(tt.headers); got != tt.want {
+				t.Fatalf("lHeaderHost() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

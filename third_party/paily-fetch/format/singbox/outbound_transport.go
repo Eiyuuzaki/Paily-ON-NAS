@@ -65,15 +65,18 @@ func sbHTTPTransport(opts map[string]any) (map[string]any, bool) {
 		t["path"] = paths[0]
 	}
 	headers := map[string]any{}
+	hostKeys := sbHostHeaderKeys(clashMap(opts, "headers"))
+	for _, key := range hostKeys {
+		hosts, ok := transportStrings(clashMap(opts, "headers")[key])
+		if !ok || len(hosts) == 0 {
+			continue
+		}
+		t["host"] = hosts
+		break
+	}
+
 	for key, value := range clashMap(opts, "headers") {
 		if strings.EqualFold(key, "Host") {
-			hosts, ok := transportStrings(value)
-			if !ok {
-				continue
-			}
-			if len(hosts) > 0 {
-				t["host"] = hosts
-			}
 			continue
 		}
 		headers[key] = value

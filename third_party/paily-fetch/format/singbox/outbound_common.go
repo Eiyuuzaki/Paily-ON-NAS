@@ -4,6 +4,7 @@ import (
 	"encoding/pem"
 	"math"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -261,6 +262,22 @@ func sbTLSAlways(clash map[string]any, sniKey string) map[string]any {
 	return tls
 }
 
+// sbHostHeaderKeys returns Host header keys in canonical-first, then byte-sorted order.
+func sbHostHeaderKeys(headers map[string]any) []string {
+	keys := make([]string, 0, len(headers))
+	for key := range headers {
+		if key != "Host" && strings.EqualFold(key, "Host") {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+
+	if _, ok := headers["Host"]; ok {
+		keys = append([]string{"Host"}, keys...)
+	}
+	return keys
+}
+
 // sbTransport builds a sing-box transport object from clash network/opts fields.
 // The bool distinguishes unsupported transports from a plain TCP connection.
 func sbTransport(clash map[string]any, tlsEnabled bool) (map[string]any, bool) {
@@ -292,27 +309,43 @@ func sbTransport(clash map[string]any, tlsEnabled bool) (map[string]any, bool) {
 			}
 			if hdrs := clashMap(wsOpts, "headers"); hdrs != nil {
 				copied := map[string]any{}
+
+				if finalType == "httpupgrade" {
+				hostCandidates:
+					for _, key := range sbHostHeaderKeys(hdrs) {
+						header, ok := normalizedHeaders(hdrs[key])
+						if !ok {
+							continue
+						}
+
+						switch host := header.(type) {
+						case string:
+							if host != "" {
+								t["host"] = host
+								break hostCandidates
+							}
+						case []string:
+							if len(host) > 0 && host[0] != "" {
+								t["host"] = host[0]
+								break hostCandidates
+							}
+						}
+					}
+				}
+
 				for k, v := range hdrs {
+					if finalType == "httpupgrade" && strings.EqualFold(k, "Host") {
+						continue
+					}
+
 					header, ok := normalizedHeaders(v)
 					if !ok {
 						// Drop only this optional header, not the transport.
 						continue
 					}
-					if finalType == "httpupgrade" && strings.EqualFold(k, "Host") {
-						switch host := header.(type) {
-						case string:
-							if host != "" {
-								t["host"] = host
-							}
-						case []string:
-							if len(host) > 0 && host[0] != "" {
-								t["host"] = host[0]
-							}
-						}
-						continue
-					}
 					copied[k] = header
 				}
+
 				if len(copied) > 0 && t["type"] != "httpupgrade" {
 					t["headers"] = copied
 				}

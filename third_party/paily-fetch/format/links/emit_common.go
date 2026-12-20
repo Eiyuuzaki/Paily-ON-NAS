@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/url"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -113,17 +114,23 @@ func lAnyString(m map[string]any, key string) string {
 	return ""
 }
 
-// lHeaderHost accepts string and list values and matches HTTP header names case-insensitively.
+// lHeaderHost accepts string and list values and checks header names in a stable order.
 func lHeaderHost(headers map[string]any) string {
-	// Prefer the canonical spelling when differently cased keys coexist.
 	if host := lAnyString(headers, "Host"); host != "" {
 		return host
 	}
+
+	keys := make([]string, 0, len(headers))
 	for key := range headers {
 		if key != "Host" && strings.EqualFold(key, "Host") {
-			if host := lAnyString(headers, key); host != "" {
-				return host
-			}
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+
+	for _, key := range keys {
+		if host := lAnyString(headers, key); host != "" {
+			return host
 		}
 	}
 	return ""
