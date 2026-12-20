@@ -171,3 +171,104 @@ func TestBuildSourceInfosAndMaxPriority(t *testing.T) {
 		t.Fatalf("priority=%d, want 2", got)
 	}
 }
+
+func TestRewriteIPv6RawServer(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     map[string]any
+		server  string
+		want    any
+		rewrite bool
+	}{
+		{
+			name:    "IPv6 raw server and IPv4 node server",
+			raw:     map[string]any{"server": "2001:db8::1", "port": 443},
+			server:  "192.0.2.1",
+			want:    "192.0.2.1",
+			rewrite: true,
+		},
+		{
+			name:   "IPv4 raw server",
+			raw:    map[string]any{"server": "192.0.2.2"},
+			server: "192.0.2.1",
+			want:   "192.0.2.2",
+		},
+		{
+			name:   "hostname raw server",
+			raw:    map[string]any{"server": "node.example"},
+			server: "192.0.2.1",
+			want:   "node.example",
+		},
+		{
+			name:   "IPv6 node server",
+			raw:    map[string]any{"server": "2001:db8::1"},
+			server: "2001:db8::2",
+			want:   "2001:db8::1",
+		},
+		{
+			name:   "missing raw server",
+			raw:    map[string]any{"port": 443},
+			server: "192.0.2.1",
+		},
+		{
+			name:   "nil raw",
+			server: "192.0.2.1",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			originalServer, originalHasServer := tt.raw["server"]
+			originalLen := len(tt.raw)
+
+			out := RewriteIPv6RawServer(tt.raw, tt.server)
+			if got := out["server"]; got != tt.want {
+				t.Fatalf("server = %v, want %v", got, tt.want)
+			}
+			if len(out) != originalLen {
+				t.Fatalf("output length = %d, want %d", len(out), originalLen)
+			}
+
+			gotServer, gotHasServer := tt.raw["server"]
+			if gotServer != originalServer || gotHasServer != originalHasServer {
+				t.Fatalf("input server changed: got %v, want %v", gotServer, originalServer)
+			}
+			if len(tt.raw) != originalLen {
+				t.Fatalf("input length changed: got %d, want %d", len(tt.raw), originalLen)
+			}
+
+			if tt.raw == nil {
+				if out != nil {
+					t.Fatal("nil input must return nil")
+				}
+				return
+			}
+
+			// F1-2: rewrites copy; unchanged configs retain their original map.
+			const marker = "_f1_2_test_marker"
+			out[marker] = true
+			_, inputHasMarker := tt.raw[marker]
+			if tt.rewrite && inputHasMarker {
+				t.Fatal("rewritten output shares its top-level map with input")
+			}
+			if !tt.rewrite && !inputHasMarker {
+				t.Fatal("unchanged output should retain the input map")
+			}
+		})
+	}
+}
+
+func TestNewNodeEnvRewritesIPv6RawServer(t *testing.T) {
+	raw := map[string]any{"server": "2001:db8::1"}
+	env := NewNodeEnv(NodeEnvInputs{
+		Server:    "192.0.2.1",
+		RawConfig: raw,
+	})
+
+	if got := env.RawConfig["server"]; got != "192.0.2.1" {
+		t.Fatalf("env raw server = %v, want 192.0.2.1", got)
+	}
+	if got := raw["server"]; got != "2001:db8::1" {
+		t.Fatalf("input raw server changed: %v", got)
+	}
+}

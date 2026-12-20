@@ -2,7 +2,10 @@
 // the filtering and naming subsystems.
 package filter
 
-import "strings"
+import (
+	"net"
+	"strings"
+)
 
 // SourceInfo is a condensed view of a source used inside node filter expressions.
 type SourceInfo struct {
@@ -111,6 +114,33 @@ type NodeEnvInputs struct {
 	Streaming      map[string]bool
 }
 
+// RewriteIPv6RawServer returns raw with its "server" replaced by the
+// node's IPv4 server when the raw server is an IPv6 literal and the
+// node server is IPv4 (F1-2): probes already dial the IPv4 entry and
+// clients cannot reach the v6 one, so every path that interprets the
+// raw config must see the same server. The input map is never mutated:
+// a shallow copy is returned only when a rewrite applies.
+func RewriteIPv6RawServer(raw map[string]any, server string) map[string]any {
+	rs, ok := raw["server"].(string)
+	if !ok {
+		return raw
+	}
+	ip := net.ParseIP(strings.TrimSpace(rs))
+	if ip == nil || ip.To4() != nil {
+		return raw
+	}
+	sip := net.ParseIP(strings.TrimSpace(server))
+	if sip == nil || sip.To4() == nil {
+		return raw
+	}
+	out := make(map[string]any, len(raw))
+	for k, v := range raw {
+		out[k] = v
+	}
+	out["server"] = server
+	return out
+}
+
 // NewNodeEnv is the single constructor for node filter environments: preview,
 // search and distribution must interpret the same stored evidence the same
 // way, or an expression tuned in preview silently selects a different set in
@@ -120,6 +150,7 @@ type NodeEnvInputs struct {
 //     documented unreachable sentinel; a stored reading passes through.
 //   - Region: normalized to a two-letter upper-case code, "" otherwise.
 //   - Streaming: copied, then AI-gated (see ApplyAIGate).
+//   - RawConfig: server rewritten IPv6→node IPv4 (see RewriteIPv6RawServer).
 //   - Alive: the node's real alive flag, passed explicitly (rebuild's query
 //     already restricts to alive nodes, so it passes n.Alive like everyone).
 //
@@ -152,7 +183,7 @@ func NewNodeEnv(in NodeEnvInputs) NodeFilterEnv {
 		SourceIDs:      in.SourceIDs,
 		Sources:        in.Sources,
 		SourcePriority: in.SourcePriority,
-		RawConfig:      in.RawConfig,
+		RawConfig:      RewriteIPv6RawServer(in.RawConfig, in.Server),
 		Streaming:      streaming,
 	}
 }
