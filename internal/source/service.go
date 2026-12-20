@@ -271,8 +271,9 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, downloa
 		// keeps counter deltas within the known billing period and avoids booking
 		// the full counters again. A corrupt expiry forces a reset because the
 		// previous billing period is unknown. If another valid counter makes the
-		// report stale, return without persisting; a later report can heal the
-		// stored fields.
+		// report stale, persist the healed baseline before returning; otherwise
+		// the corrupt values would remain stored and every report would trigger
+		// the same warning.
 		baselineWasCorrupt := prev.Upload < 0 || prev.Download < 0 || prev.Total < 0 || prev.Expire < 0
 		expireWasCorrupt := prev.Expire < 0
 		if baselineWasCorrupt {
@@ -297,6 +298,27 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, downloa
 				prev.Expire = 0
 			}
 		}
+
+		persistHealedBaseline := func() error {
+			if !baselineWasCorrupt {
+				return nil
+			}
+
+			healedUpdates := map[string]any{
+				"upload":     prev.Upload,
+				"download":   prev.Download,
+				"total":      prev.Total,
+				"expire":     prev.Expire,
+				"updated_at": time.Now(),
+			}
+			if err := tx.Model(&model.Source{}).
+				Where("id = ?", id).
+				Updates(healedUpdates).Error; err != nil {
+				return fmt.Errorf("persist healed usage baseline: %w", err)
+			}
+			return nil
+		}
+
 		// A report without an expiry does not erase a known billing period.
 		if expire == 0 {
 			expire = prev.Expire
@@ -311,10 +333,16 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, downloa
 		// older period's report and is likewise ignored. prev.Expire == 0
 		// (no period ever recorded) never counts as a reset.
 		if expire < prev.Expire {
+			if err := persistHealedBaseline(); err != nil {
+				return err
+			}
 			return nil
 		}
 		reset := expireWasCorrupt || (prev.Expire > 0 && expire > prev.Expire)
 		if !reset && (upload < prev.Upload || download < prev.Download) {
+			if err := persistHealedBaseline(); err != nil {
+				return err
+			}
 			return nil
 		}
 

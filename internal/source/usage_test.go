@@ -216,6 +216,147 @@ func TestUpdateUsageCorruptBaselineSelfHeals(t *testing.T) {
 	}
 }
 
+// A dropped report (stale counters or an older billing period) must still
+// persist the healed baseline exactly once: without that write the corrupt
+// stored value survives and every later report re-warns. The dropped report
+// itself credits nothing.
+func TestUpdateUsageHealsBaselineOnDroppedReport(t *testing.T) {
+	openDB := func(t *testing.T) *gorm.DB {
+		t.Helper()
+
+		db, err := gorm.Open(
+			sqlite.Open(filepath.Join(t.TempDir(), "usage.db")),
+			&gorm.Config{Logger: logger.Discard},
+		)
+		if err != nil {
+			t.Fatalf("open sqlite database: %v", err)
+		}
+		sqlDB, err := db.DB()
+		if err != nil {
+			t.Fatalf("db.DB: %v", err)
+		}
+		t.Cleanup(func() { _ = sqlDB.Close() })
+		if err := db.AutoMigrate(&model.Source{}, &model.SourceTrafficDaily{}); err != nil {
+			t.Fatalf("auto migrate: %v", err)
+		}
+		return db
+	}
+
+	seedSource := func(t *testing.T, db *gorm.DB) uuid.UUID {
+		t.Helper()
+
+		id := uuid.New()
+		if err := db.Create(&model.Source{
+			ID:       id,
+			Type:     "node",
+			Content:  "x",
+			Status:   "active",
+			Upload:   -1,
+			Download: 50,
+			Total:    1000,
+			Expire:   9999999999,
+		}).Error; err != nil {
+			t.Fatalf("create source: %v", err)
+		}
+		return id
+	}
+
+	assertHealedBaseline := func(t *testing.T, db *gorm.DB, id uuid.UUID) {
+		t.Helper()
+
+		var daily model.SourceTrafficDaily
+		err := db.Where("source_id = ?", id).First(&daily).Error
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			t.Fatalf("expected no daily usage row after dropped report, got %v", err)
+		}
+
+		var got model.Source
+		if err := db.First(&got, "id = ?", id).Error; err != nil {
+			t.Fatalf("read healed source: %v", err)
+		}
+		if got.Upload != 0 || got.Download != 50 || got.Total != 1000 || got.Expire != 9999999999 {
+			t.Fatalf(
+				"unexpected healed baseline: upload=%d download=%d total=%d expire=%d",
+				got.Upload,
+				got.Download,
+				got.Total,
+				got.Expire,
+			)
+		}
+	}
+
+	t.Run("stale", func(t *testing.T) {
+		db := openDB(t)
+		id := seedSource(t, db)
+		service := NewService(db, NoopCleanup{})
+
+		if err := service.UpdateUsage(
+			context.Background(),
+			id,
+			10,
+			40,
+			1000,
+			9999999999,
+		); err != nil {
+			t.Fatalf("update usage with stale report: %v", err)
+		}
+		assertHealedBaseline(t, db, id)
+
+		if err := service.UpdateUsage(
+			context.Background(),
+			id,
+			10,
+			80,
+			1000,
+			9999999999,
+		); err != nil {
+			t.Fatalf("update usage after stale report: %v", err)
+		}
+
+		var daily model.SourceTrafficDaily
+		if err := db.Where("source_id = ?", id).First(&daily).Error; err != nil {
+			t.Fatalf("read daily usage: %v", err)
+		}
+		if daily.Upload != 10 || daily.Download != 30 {
+			t.Fatalf(
+				"unexpected daily usage: upload=%d download=%d",
+				daily.Upload,
+				daily.Download,
+			)
+		}
+
+		var got model.Source
+		if err := db.First(&got, "id = ?", id).Error; err != nil {
+			t.Fatalf("read updated source: %v", err)
+		}
+		if got.Upload != 10 || got.Download != 80 {
+			t.Fatalf(
+				"unexpected updated baseline: upload=%d download=%d",
+				got.Upload,
+				got.Download,
+			)
+		}
+	})
+
+	t.Run("older-period", func(t *testing.T) {
+		db := openDB(t)
+		id := seedSource(t, db)
+		service := NewService(db, NoopCleanup{})
+
+		if err := service.UpdateUsage(
+			context.Background(),
+			id,
+			10,
+			40,
+			1000,
+			8888888888,
+		); err != nil {
+			t.Fatalf("update usage with older-period report: %v", err)
+		}
+		assertHealedBaseline(t, db, id)
+	})
+}
+
 func TestUpdateUsageMissingSourceReturnsSourceDeleted(t *testing.T) {
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
