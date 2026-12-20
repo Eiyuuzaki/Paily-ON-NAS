@@ -271,11 +271,7 @@ func sbTransport(clash map[string]any, tlsEnabled bool) (map[string]any, bool) {
 			edDefault := 0
 			if path := clashStr(wsOpts, "path"); path != "" {
 				if finalType == "ws" {
-					var ok bool
-					path, edDefault, ok = wsPathAndEarlyData(path)
-					if !ok {
-						return nil, false
-					}
+					path, edDefault = wsPathAndEarlyData(path)
 				}
 				t["path"] = path
 			}

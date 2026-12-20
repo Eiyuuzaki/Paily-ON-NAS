@@ -171,6 +171,84 @@ func TestOutboundFields(t *testing.T) {
 				t.Fatal(tr)
 			}
 		}, 1},
+		{"ws-ed-preserves-query-bytes", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws?sig=ab%2Fcd&ed=2048&x=1"}}, func(t *testing.T, ob map[string]any) {
+			tr := clashMap(ob, "transport")
+			if tr["path"] != "/ws?sig=ab%2Fcd&x=1" || tr["max_early_data"] != 2048 || tr["early_data_header_name"] != "Sec-WebSocket-Protocol" {
+				t.Fatal(tr)
+			}
+		}, 1},
+		{"ws-ed-only", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws?ed=2048"}}, func(t *testing.T, ob map[string]any) {
+			tr := clashMap(ob, "transport")
+			if tr["path"] != "/ws" || tr["max_early_data"] != 2048 || tr["early_data_header_name"] != "Sec-WebSocket-Protocol" {
+				t.Fatal(tr)
+			}
+		}, 1},
+		{"ws-ed-nonnumeric-ignored", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws?ed=abc"}}, func(t *testing.T, ob map[string]any) {
+			tr := clashMap(ob, "transport")
+			if tr["path"] != "/ws" {
+				t.Fatal(tr)
+			}
+			if _, ok := tr["max_early_data"]; ok {
+				t.Fatal(tr)
+			}
+		}, 1},
+		{"ws-ed-empty-ignored", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws?ed="}}, func(t *testing.T, ob map[string]any) {
+			tr := clashMap(ob, "transport")
+			if tr["path"] != "/ws" {
+				t.Fatal(tr)
+			}
+			if _, ok := tr["max_early_data"]; ok {
+				t.Fatal(tr)
+			}
+		}, 1},
+		{"ws-ed-zero-ignored", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws?ed=0"}}, func(t *testing.T, ob map[string]any) {
+			tr := clashMap(ob, "transport")
+			if tr["path"] != "/ws" {
+				t.Fatal(tr)
+			}
+			if _, ok := tr["max_early_data"]; ok {
+				t.Fatal(tr)
+			}
+		}, 1},
+		{"ws-ed-negative-ignored", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws?ed=-1"}}, func(t *testing.T, ob map[string]any) {
+			tr := clashMap(ob, "transport")
+			if tr["path"] != "/ws" {
+				t.Fatal(tr)
+			}
+			if _, ok := tr["max_early_data"]; ok {
+				t.Fatal(tr)
+			}
+		}, 1},
+		{"ws-ed-multiple-ignored", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws?ed=2048&ed=1024"}}, func(t *testing.T, ob map[string]any) {
+			tr := clashMap(ob, "transport")
+			if tr["path"] != "/ws" {
+				t.Fatal(tr)
+			}
+			if _, ok := tr["max_early_data"]; ok {
+				t.Fatal(tr)
+			}
+		}, 1},
+		{"ws-ed-invalid-escape-kept", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws%zz?ed=2048"}}, func(t *testing.T, ob map[string]any) {
+			tr := clashMap(ob, "transport")
+			if tr["path"] != "/ws%zz?ed=2048" {
+				t.Fatal(tr)
+			}
+			if _, ok := tr["max_early_data"]; ok {
+				t.Fatal(tr)
+			}
+		}, 1},
+		{"ws-path-without-ed", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws?x=1"}}, func(t *testing.T, ob map[string]any) {
+			tr := clashMap(ob, "transport")
+			if tr["path"] != "/ws?x=1" {
+				t.Fatal(tr)
+			}
+		}, 1},
+		{"ws-ed-before-fragment", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws?ed=2048#frag"}}, func(t *testing.T, ob map[string]any) {
+			tr := clashMap(ob, "transport")
+			if tr["path"] != "/ws#frag" || tr["max_early_data"] != 2048 || tr["early_data_header_name"] != "Sec-WebSocket-Protocol" {
+				t.Fatal(tr)
+			}
+		}, 1},
 		{"trojan-disable-sni", "trojan", map[string]any{"disable-sni": true}, func(t *testing.T, ob map[string]any) {
 			if clashMap(ob, "tls")["disable_sni"] != true {
 				t.Fatal(ob)

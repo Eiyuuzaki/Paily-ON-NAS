@@ -94,30 +94,62 @@ func sbHTTPTransport(opts map[string]any) (map[string]any, bool) {
 	return t, true
 }
 
-// wsPathAndEarlyData strips an xray-style ?ed=N early-data hint from a ws
-// path, returning the cleaned path and the parsed early-data size (0 when
-// the path carries no hint). The clash map is never mutated: callers pass
-// the hint to applyWSEarlyData as a default. Malformed hints report false.
-func wsPathAndEarlyData(path string) (string, int, bool) {
-	parsed, err := url.Parse(path)
+// wsPathAndEarlyData strips xray-style ed query segments from a ws path.
+// It edits the query text directly so other parameters keep their byte
+// spelling and order; query.Encode would reorder keys and rewrite escapes,
+// which can invalidate signed parameters. Invalid paths are kept as-is, and
+// malformed or ambiguous ed hints are ignored because ed is only a client
+// hint with no server-side meaning.
+func wsPathAndEarlyData(path string) (string, int) {
+	_, err := url.Parse(path)
 	if err != nil {
-		return "", 0, false
+		return path, 0
 	}
-	query := parsed.Query()
-	values, hasED := query["ed"]
-	if !hasED {
-		return path, 0, true
+
+	queryStart := strings.IndexByte(path, '?')
+	fragmentStart := strings.IndexByte(path, '#')
+	if queryStart < 0 || (fragmentStart >= 0 && fragmentStart < queryStart) {
+		return path, 0
 	}
-	if len(values) != 1 {
-		return "", 0, false
+	queryEnd := len(path)
+	if fragmentStart > queryStart {
+		queryEnd = fragmentStart
 	}
-	n, err := strconv.Atoi(values[0])
-	if err != nil || n <= 0 {
-		return "", 0, false
+
+	segments := strings.Split(path[queryStart+1:queryEnd], "&")
+	kept := make([]string, 0, len(segments))
+	edCount, edValue := 0, ""
+	for _, segment := range segments {
+		key, value := segment, ""
+		if equal := strings.IndexByte(segment, '='); equal >= 0 {
+			key, value = segment[:equal], segment[equal+1:]
+		}
+		if key == "ed" {
+			edCount++
+			edValue = value
+			continue
+		}
+		kept = append(kept, segment)
 	}
-	query.Del("ed")
-	parsed.RawQuery = query.Encode()
-	return parsed.String(), n, true
+	if edCount == 0 {
+		return path, 0
+	}
+
+	edDefault := 0
+	if edCount == 1 {
+		if decoded, err := url.QueryUnescape(edValue); err == nil {
+			if n, err := strconv.Atoi(decoded); err == nil && n > 0 {
+				edDefault = n
+			}
+		}
+	}
+
+	cleaned := path[:queryStart]
+	if len(kept) > 0 {
+		cleaned += "?" + strings.Join(kept, "&")
+	}
+	cleaned += path[queryEnd:]
+	return cleaned, edDefault
 }
 
 // applyWSEarlyData emits max_early_data / early_data_header_name for a ws
