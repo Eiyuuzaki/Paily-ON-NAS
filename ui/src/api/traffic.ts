@@ -27,8 +27,12 @@ export interface TrafficStatsResponse {
   mihomo_configured: boolean
 }
 
-export function getTrafficStats(
+export async function getTrafficStats(
   range: TrafficRange = 'all',
 ): Promise<AxiosResponse<TrafficStatsResponse>> {
-  return request.get<TrafficStatsResponse>('/api/v1/traffic/stats', { params: { range } })
+  const response = await request.get<TrafficStatsResponse>('/api/v1/traffic/stats', { params: { range } })
+  if (response.data.metric !== 'subscription_usage_delta') {
+    throw new Error(`流量统计口径不匹配（metric=${response.data.metric}），请确认前后端版本一致`)
+  }
+  return response
 }
