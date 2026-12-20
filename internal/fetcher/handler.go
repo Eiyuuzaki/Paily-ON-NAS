@@ -100,10 +100,11 @@ func int64Value(v *int64) int64 {
 //
 // Results are persisted in the inbox before responding; ingestion is
 // asynchronous. "processed" counts newly accepted inbox rows, not completed
-// ingestions, and excludes duplicate pending payloads. When capacity is
-// exhausted, admitted rows are committed and 503 reports "processed" and
-// "deferred" counts. Retry the whole batch; admitted rows that are still
-// pending are discarded as duplicates.
+// ingestions, and excludes duplicate pending or recently processed
+// payloads. When capacity is exhausted, admitted rows are committed and
+// 503 reports "processed" and "deferred" counts. Retry the whole batch;
+// admitted rows that are still pending or were recently processed are
+// discarded as duplicates.
 // maxFetchResults bounds one submission: the body limit alone admits
 // far more rows than a fetch round can legitimately produce, and each
 // becomes an inbox row (verify 9-S05).
@@ -175,21 +176,37 @@ func (h *Handler) PostResults(c *gin.Context) {
 			for i := range rows {
 				row := &rows[i]
 
-				// Dedupe only against pending rows. Processed rows have their
-				// key cleared, allowing a later independent fetch with the
-				// same payload to be accepted. The unique index resolves races
-				// between concurrent requests; DoNothing treats that conflict
-				// as the duplicate pending request.
-				var pending model.FetchInbox
-				err := tx.Select("id").
-					Where("dedupe_key = ? AND processed_at IS NULL", *row.DedupeKey).
-					Take(&pending).Error
+				// F1-10: dedupe against keys in every state. Pending rows
+				// are duplicates, and successful rows keep their key as a
+				// time-bounded tombstone so a whole-batch retry after a
+				// 503 or a lost response cannot ingest the same payload
+				// twice. FetchResult carries no timestamp, so once the
+				// tombstone outlives the retry window it is retired here
+				// and a later legitimate fetch with the same payload is
+				// admitted again. The unique index resolves races between
+				// concurrent requests; DoNothing treats that conflict as
+				// the duplicate pending request.
+				var existing model.FetchInbox
+				err := tx.Select("id", "processed_at").
+					Where("dedupe_key = ?", *row.DedupeKey).
+					Take(&existing).Error
 				if err == nil {
-					log.Info().Str("fetch_inbox_id", pending.ID.String()).
-						Msg("fetcher: duplicate pending payload discarded")
-					continue
-				}
-				if !errors.Is(err, gorm.ErrRecordNotFound) {
+					if existing.ProcessedAt == nil {
+						log.Info().Str("fetch_inbox_id", existing.ID.String()).
+							Msg("fetcher: duplicate pending payload discarded")
+						continue
+					}
+					if existing.ProcessedAt.After(now.Add(-inboxTombstoneWindow)) {
+						log.Info().Str("fetch_inbox_id", existing.ID.String()).
+							Msg("fetcher: duplicate recently processed payload discarded")
+						continue
+					}
+					if err := tx.Model(&model.FetchInbox{}).
+						Where("id = ?", existing.ID).
+						Update("dedupe_key", nil).Error; err != nil {
+						return err
+					}
+				} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 					return err
 				}
 				if pendingCount >= inboxPendingLimit {

@@ -25,7 +25,7 @@ func TestPostResultsPersistsToInbox(t *testing.T) {
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
@@ -53,14 +53,14 @@ func TestPostResultsDoesNotInsertDuplicatePendingPayload(t *testing.T) {
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{{pendingID.String()}}},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{{pendingID.String(), nil}}},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
 	h := NewHandler(nil, nil, nil, nil, db)
@@ -79,27 +79,49 @@ func TestPostResultsDoesNotInsertDuplicatePendingPayload(t *testing.T) {
 	}
 }
 
-// The scripted dbtest driver does not retain row state between statements.
-// The explicit UPDATE models processing the first row and clearing its key;
-// the subsequent empty SELECT represents the dedupe lookup finding no pending
-// match, so the second POST must insert a new row.
-func TestPostResultsAllowsDuplicateAfterDedupeKeyIsCleared(t *testing.T) {
+// F1-10: a whole-batch retry arriving shortly after processing finds the
+// processed row's tombstone and is discarded instead of double-ingesting.
+func TestPostResultsDiscardsRetryOfRecentlyProcessedPayload(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	existingID := uuid.New()
 
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
-		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{{existingID.String(), time.Now()}}},
 		dbtest.Step{SQL: "COMMIT", Write: true},
+	)
+	h := NewHandler(nil, nil, nil, nil, db)
+	r := gin.New()
+	r.POST("/results", h.PostResults)
 
-		dbtest.Step{SQL: "UPDATE fetch_inbox SET dedupe_key = NULL", Write: true},
+	w := postFetchResults(t, r, fetchResultsBody(uuid.New()))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"processed":0`) {
+		t.Fatalf("retry POST: status=%d body=%s; want processed=0", w.Code, w.Body.String())
+	}
+}
 
+// F1-10: once the tombstone outlives the retry window, admission retires
+// it and admits a later legitimate fetch with the identical payload.
+func TestPostResultsAcceptsIdenticalPayloadAfterTombstoneWindow(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	existingID := uuid.New()
+
+	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{{existingID.String(), time.Now().Add(-time.Hour)}}},
+		dbtest.Step{
+			SQL:   `UPDATE "fetch_inbox"`,
+			Write: true,
+			Check: func(sql string) {
+				if !strings.Contains(sql, "dedupe_key") {
+					t.Fatalf("tombstone retirement must update dedupe_key: %q", sql)
+				}
+			},
+		},
 		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
@@ -107,19 +129,9 @@ func TestPostResultsAllowsDuplicateAfterDedupeKeyIsCleared(t *testing.T) {
 	r := gin.New()
 	r.POST("/results", h.PostResults)
 
-	body := fetchResultsBody(uuid.New())
-	first := postFetchResults(t, r, body)
-	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"processed":1`) {
-		t.Fatalf("first POST: status=%d body=%s; want processed=1", first.Code, first.Body.String())
-	}
-
-	if err := db.Exec("UPDATE fetch_inbox SET dedupe_key = NULL").Error; err != nil {
-		t.Fatalf("clear processed row dedupe key: %v", err)
-	}
-
-	second := postFetchResults(t, r, body)
-	if second.Code != http.StatusOK || !strings.Contains(second.Body.String(), `"processed":1`) {
-		t.Fatalf("POST after processing: status=%d body=%s; want processed=1", second.Code, second.Body.String())
+	w := postFetchResults(t, r, fetchResultsBody(uuid.New()))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"processed":1`) {
+		t.Fatalf("POST after tombstone window: status=%d body=%s; want processed=1", w.Code, w.Body.String())
 	}
 }
 
@@ -131,7 +143,7 @@ func TestPostResultsInboxFullReturns503(t *testing.T) {
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(inboxPendingLimit), int64(0)}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
 	h := NewHandler(source.NewService(db, source.NoopCleanup{}), NoopUpsert{}, nil, nil, db)
@@ -156,9 +168,9 @@ func TestPostResultsPartialAdmissionReportsCountsAndSignalsInbox(t *testing.T) {
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(inboxPendingLimit - 1), int64(0)}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
 	h := NewHandler(source.NewService(db, source.NoopCleanup{}), NoopUpsert{}, nil, nil, db)
@@ -331,6 +343,9 @@ func TestProcessedInboxUpdateUsesNonNilEmptyPayload(t *testing.T) {
 	}
 	if len(payload) != 0 {
 		t.Fatalf("processed inbox payload length=%d, want 0", len(payload))
+	}
+	if _, ok := updates["dedupe_key"]; ok {
+		t.Fatal("processed updates must retain dedupe_key as a tombstone (F1-10)")
 	}
 }
 
