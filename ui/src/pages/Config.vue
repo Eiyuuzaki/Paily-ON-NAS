@@ -242,16 +242,22 @@ async function saveConfig() {
     replaceConfig(response.data)
     const retained = Object.keys(inFlightEdits).filter((key) => isEditableKey(key))
     for (const key of retained) localConfig[key] = inFlightEdits[key]
+    const discarded = Object.keys(inFlightEdits).filter((key) => !retained.includes(key))
     const ignored = headerKeys(response.headers['x-paily-ignored-keys'])
     const unrecognized = headerKeys(response.headers['x-paily-unrecognized-keys'])
     const warnings: string[] = []
     if (ignored.length) warnings.push(`系统维护键：${ignored.join('、')}`)
     if (unrecognized.length) warnings.push(`未识别键：${unrecognized.join('、')}`)
     const messages: string[] = []
-    if (warnings.length) messages.push(`以下键未保存（其余配置已保存）：${warnings.join('；')}`)
+    if (warnings.length) {
+      messages.push(retained.length
+        ? `以下键未保存：${warnings.join('；')}`
+        : `以下键未保存（其余配置已保存）：${warnings.join('；')}`)
+    }
+    if (discarded.length) messages.push(`以下键保存期间变为系统维护键，本地修改未保留：${discarded.join('、')}`)
     if (retained.length) messages.push('已提交的配置已保存，仍有新的未保存修改')
     // 单一 snackbar 会覆盖前一条通知，因此合并消息而不是连续通知。
-    notify(messages.length ? messages.join('；') : '配置已保存', warnings.length ? 'warning' : 'success')
+    notify(messages.length ? messages.join('；') : '配置已保存', warnings.length || discarded.length ? 'warning' : 'success')
   } catch (err) {
     console.warn('保存配置失败', err)
     notify('保存失败，请检查配置值', 'error')
