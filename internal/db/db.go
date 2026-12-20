@@ -65,9 +65,10 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 	sqlDB.SetConnMaxLifetime(connMaxLifetime)
 
 	// account_tag was added nullable by the PR3 AutoMigrate, so pre-existing
-	// rows held NULL while the automatic binding's CAS only matched ''. Repair
-	// and give the column its default BEFORE AutoMigrate applies the model's
-	// NOT NULL (which would fail on legacy NULL rows otherwise).
+	// rows held NULL while the automatic binding's CAS only matched ''. The
+	// repair backfills NULL to '', sets DEFAULT '' and enforces NOT NULL on
+	// existing databases; a fresh database skips it and AutoMigrate creates
+	// the column from the model tag (not null;default:'').
 	if err := ensureAccountTagDefault(db); err != nil {
 		return nil, fmt.Errorf("ensure cf account_tag default: %w", err)
 	}
@@ -141,9 +142,14 @@ func ensureAccountTagDefault(db *gorm.DB) error {
 		return err
 	}
 	if db.Dialector.Name() != "postgres" {
-		return nil // SQLite does not support ALTER COLUMN SET DEFAULT; tests use fresh schemas.
+		return nil // SQLite does not support ALTER COLUMN; tests use fresh schemas.
 	}
-	return db.Exec(`ALTER TABLE cf_accounts ALTER COLUMN account_tag SET DEFAULT ''`).Error
+	if err := db.Exec(`ALTER TABLE cf_accounts ALTER COLUMN account_tag SET DEFAULT ''`).Error; err != nil {
+		return err
+	}
+	// AutoMigrate does not tighten an existing column's nullability, so
+	// enforce NOT NULL here after the backfill (idempotent when already set).
+	return db.Exec(`ALTER TABLE cf_accounts ALTER COLUMN account_tag SET NOT NULL`).Error
 }
 
 // ensureNodeSourceCreatedAt gives legacy associations a fresh window (9-S10).
