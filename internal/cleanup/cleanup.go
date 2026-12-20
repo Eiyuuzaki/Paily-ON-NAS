@@ -26,13 +26,13 @@ type RebuildTrigger interface {
 	TriggerRebuild(context.Context)
 }
 
-func Start(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) {
-	go run(ctx, db, rebuild)
+func Start(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger, scorer *scoring.Service) {
+	go run(ctx, db, rebuild, scorer)
 }
 
-func run(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) {
+func run(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger, scorer *scoring.Service) {
 	for ctx.Err() == nil {
-		interval, err := doCleanup(ctx, db, rebuild)
+		interval, err := doCleanup(ctx, db, rebuild, scorer)
 		if err != nil {
 			log.Error().Err(err).Msg("cleanup: settings unavailable; skipping this pass")
 			interval = 30 * time.Minute
@@ -45,7 +45,7 @@ func run(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) {
 	}
 }
 
-func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) (time.Duration, error) {
+func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger, scorer *scoring.Service) (time.Duration, error) {
 	// Read all windows before the first deletion. A partial snapshot could
 	// prune records still required to establish whether a source is dead.
 	limits, err := settings.Limits(ctx, db, map[string]int{
@@ -210,7 +210,9 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) (time.D
 	// records, so rows orphaned by retention pruning above — or left by
 	// the pre-4-3 unconditional upsert — would otherwise press the node
 	// AVG down forever with no path that deletes them (cross-review P2-9).
-	if pruned, err := pruneOrphanTagScores(ctx, db); err != nil {
+	if scorer == nil {
+		log.Warn().Msg("cleanup: scoring service unavailable; skipping orphan tag-score prune")
+	} else if pruned, err := pruneOrphanTagScores(ctx, db, scorer); err != nil {
 		log.Warn().Err(err).Msg("cleanup: prune orphan tag scores failed")
 	} else if pruned > 0 {
 		changed = true
@@ -231,7 +233,7 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) (time.D
 }
 
 // pruneOrphanTagScores removes tag scores that no longer have a direct check.
-func pruneOrphanTagScores(ctx context.Context, db *gorm.DB) (int64, error) {
+func pruneOrphanTagScores(ctx context.Context, db *gorm.DB, scorer *scoring.Service) (int64, error) {
 	var pruned int64
 	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var affectedNodeIDs []uuid.UUID
@@ -328,7 +330,7 @@ func pruneOrphanTagScores(ctx context.Context, db *gorm.DB) (int64, error) {
 				seen[pair.NodeID] = struct{}{}
 				recomputeIDs = append(recomputeIDs, pair.NodeID)
 			}
-			if err := scoring.RecomputeNodeAggregates(ctx, tx, recomputeIDs); err != nil {
+			if err := scorer.RecomputeNodeAggregates(ctx, tx, recomputeIDs); err != nil {
 				return err
 			}
 		}

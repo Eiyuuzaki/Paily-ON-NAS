@@ -218,7 +218,7 @@ func main() {
 	fetchHandler.StartInbox(ctx)
 
 	// Start periodic history cleanup goroutine.
-	cleanup.Start(ctx, database, aliveCache)
+	cleanup.Start(ctx, database, aliveCache, scoringSvc)
 
 	// Start traffic reporter (polls mihomo external-controller for per-source traffic).
 	mihomoURL := os.Getenv("MIHOMO_API_URL")

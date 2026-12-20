@@ -13,7 +13,7 @@ func TestCleanupStopsBeforePruningWhenWindowsUnavailable(t *testing.T) {
 		{SQL: "configs", Columns: "key value", Rows: []dbtest.Row{{"node_dead_window_days", "-1"}}},
 		{SQL: "configs", Columns: "key value", Rows: []dbtest.Row{{"node_exhausted_min_checks", "invalid"}}},
 	} {
-		if _, err := doCleanup(context.Background(), dbtest.Open(t, step), nil); err == nil {
+		if _, err := doCleanup(context.Background(), dbtest.Open(t, step), nil, nil); err == nil {
 			t.Fatal("cleanup accepted unsafe retention settings")
 		}
 	}

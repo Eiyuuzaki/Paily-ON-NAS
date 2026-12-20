@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtest"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/scoring"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
@@ -93,7 +94,7 @@ func TestPruneOrphanTagScoresRecomputesRemainingTag(t *testing.T) {
 		SQL: "COMMIT", Write: true,
 	})
 	got := captureNodeAggregate(t, db)
-	rows, err := pruneOrphanTagScores(context.Background(), db)
+	rows, err := pruneOrphanTagScores(context.Background(), db, scoring.NewService(db))
 	if err != nil {
 		t.Fatalf("pruneOrphanTagScores() error = %v", err)
 	}
@@ -141,7 +142,7 @@ func TestPruneOrphanTagScoresRecomputesEmptyAggregate(t *testing.T) {
 		SQL: "COMMIT", Write: true,
 	})
 	got := captureNodeAggregate(t, db)
-	rows, err := pruneOrphanTagScores(context.Background(), db)
+	rows, err := pruneOrphanTagScores(context.Background(), db, scoring.NewService(db))
 	if err != nil {
 		t.Fatalf("pruneOrphanTagScores() error = %v", err)
 	}
@@ -169,7 +170,7 @@ func TestPruneOrphanTagScoresChunksNodeIDs(t *testing.T) {
 			Check:   checkOrphanAntiJoin(t),
 		},
 	}
-	for _, nodeIDBatch := range [][]uuid.UUID{nodeIDs[:deleteBatchSize], nodeIDs[deleteBatchSize:]} {
+	for batchIdx, nodeIDBatch := range [][]uuid.UUID{nodeIDs[:deleteBatchSize], nodeIDs[deleteBatchSize:]} {
 		lockedRows := make([]dbtest.Row, 0, len(nodeIDBatch))
 		for _, nodeID := range nodeIDBatch {
 			lockedRows = append(lockedRows, dbtest.Row{nodeID.String()})
@@ -192,7 +193,13 @@ func TestPruneOrphanTagScoresChunksNodeIDs(t *testing.T) {
 					deleteCount++
 				},
 			},
-			dbtest.Step{SQL: "configs", Columns: "key value"},
+		)
+		if batchIdx == 0 {
+			// F1-12: aggregate params are cached after the first batch;
+			// only the cold load reads configs.
+			steps = append(steps, dbtest.Step{SQL: "configs", Columns: "key value"})
+		}
+		steps = append(steps,
 			dbtest.Step{SQL: `FROM "node_tag_scores"`, Columns: "coalesce", Rows: []dbtest.Row{{0.9}}},
 			dbtest.Step{SQL: "node_deep_checks", Columns: orphanDeepColumns},
 			dbtest.Step{SQL: `UPDATE "nodes"`, Write: true},
@@ -201,7 +208,7 @@ func TestPruneOrphanTagScoresChunksNodeIDs(t *testing.T) {
 	steps = append(steps, dbtest.Step{SQL: "COMMIT", Write: true})
 
 	db := dbtest.Open(t, steps...)
-	pruned, err := pruneOrphanTagScores(context.Background(), db)
+	pruned, err := pruneOrphanTagScores(context.Background(), db, scoring.NewService(db))
 	if err != nil {
 		t.Fatalf("pruneOrphanTagScores returned an error: %v", err)
 	}

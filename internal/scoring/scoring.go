@@ -285,6 +285,11 @@ type Service struct {
 	nodeLocks      map[uuid.UUID]*sync.Mutex
 	params         scoreParams
 	paramsExpireAt time.Time
+	// aggParams/aggExpireAt mirror the grade subset of params for
+	// RecomputeNodeAggregates, sharing loadParams' TTL and invalidation
+	// (F1-12); guarded by mu.
+	aggParams   scoreParams
+	aggExpireAt time.Time
 	// pendingChanged carries a superseded refresh's changed-key set to the next
 	// generation (P1-A); guarded by refreshMu.
 	pendingChanged map[string]struct{}
@@ -524,6 +529,7 @@ func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[stri
 
 	s.mu.Lock()
 	s.paramsExpireAt = time.Time{}
+	s.aggExpireAt = time.Time{}
 	s.mu.Unlock()
 	if _, err := s.loadParams(ctx); err != nil {
 		return 0, err
@@ -776,17 +782,46 @@ func recomputeNodeAggregate(tx *gorm.DB, nodeID uuid.UUID, params scoreParams) e
 		Updates(map[string]any{"score": avg, "eff_latency_ms": int(eff), "grade": grade}).Error
 }
 
+// loadAggregateParamsCached serves the grade parameters RecomputeNodeAggregates
+// needs through the same TTL cache as loadParams (F1-12): the previous
+// package-level loader read configs on every prune batch and could
+// disagree with the scoring path's thresholds for up to a minute after
+// a config change. A cold cache still reads through the caller's
+// transaction, preserving C-L14 (a settings-read failure rolls back
+// the prune).
+func (s *Service) loadAggregateParamsCached(ctx context.Context, tx *gorm.DB) (scoreParams, error) {
+	s.mu.RLock()
+	if time.Now().Before(s.aggExpireAt) {
+		params := s.aggParams
+		s.mu.RUnlock()
+		return params, nil
+	}
+	s.mu.RUnlock()
+	params, err := loadAggregateParams(ctx, tx)
+	if err != nil {
+		return scoreParams{}, err
+	}
+	s.mu.Lock()
+	s.aggParams = params
+	s.aggExpireAt = time.Now().Add(scoreParamsTTL)
+	s.mu.Unlock()
+	return params, nil
+}
+
 // RecomputeNodeAggregates recomputes materialized aggregates for the supplied
 // nodes using the transaction supplied by the caller.
 //
 // Cleanup calls this after locking nodes and deleting orphan evidence. Loading
-// the grade parameters through the same transaction makes a settings-read
-// failure roll back the prune instead of leaving nodes with stale scores (C-L14).
-func RecomputeNodeAggregates(ctx context.Context, tx *gorm.DB, nodeIDs []uuid.UUID) error {
+// the grade parameters through the same transaction on a cold cache makes a
+// settings-read failure roll back the prune instead of leaving nodes with
+// stale scores (C-L14). Warm loads use the shared TTL cache and
+// config-change invalidation instead of reading settings on every prune
+// batch (F1-12).
+func (s *Service) RecomputeNodeAggregates(ctx context.Context, tx *gorm.DB, nodeIDs []uuid.UUID) error {
 	if len(nodeIDs) == 0 {
 		return nil
 	}
-	params, err := loadAggregateParams(ctx, tx)
+	params, err := s.loadAggregateParamsCached(ctx, tx)
 	if err != nil {
 		return err
 	}
@@ -905,9 +940,10 @@ func speedEvidenceFresh(evidenceAt, newestAt time.Time, maxAge time.Duration) bo
 // be searched inside that window, so twenty latency-only cycles silently
 // turned a measured-unusable node back into an "unmeasured" one. Evidence
 // older than maxAge relative to the newest record expires to the
-// unmeasured path (0). Like loadDirectRecords, all-history fallback requires
-// no post-cutoff direct records, not merely no post-cutoff speed reading,
-// so old measurement methods remain isolated (audit B2-M4).
+// unmeasured path (0). All-history fallback triggers when no post-cutoff
+// speed reading exists (F1-6); a post-cutoff speed reading is always
+// preferred because the first load wins. Pre-cutoff readings still expire
+// through the freshness gate (audit B2-M4).
 func (s *Service) loadSpeedEvidence(ctx context.Context, nodeID uuid.UUID, checkerTag string, since, newestRecordAt time.Time, maxAge time.Duration) (int, error) {
 	var records []model.NodeDeepCheck
 	load := func(cutoff time.Time) error {
@@ -923,16 +959,8 @@ func (s *Service) loadSpeedEvidence(ctx context.Context, nodeID uuid.UUID, check
 		return 0, err
 	}
 	if len(records) == 0 && !since.IsZero() {
-		var directCount int64
-		if err := s.db.WithContext(ctx).Model(&model.NodeDeepCheck{}).
-			Where("node_id = ? AND checker_tag = ? AND source = ? AND checked_at >= ?", nodeID, checkerTag, "direct", since).
-			Count(&directCount).Error; err != nil {
+		if err := load(time.Time{}); err != nil {
 			return 0, err
-		}
-		if directCount == 0 {
-			if err := load(time.Time{}); err != nil {
-				return 0, err
-			}
 		}
 	}
 	if len(records) == 0 || !speedEvidenceFresh(records[0].CheckedAt, newestRecordAt, maxAge) {
@@ -1519,5 +1547,8 @@ func (s *Service) loadParams(ctx context.Context) (scoreParams, error) {
 
 	s.params = params
 	s.paramsExpireAt = time.Now().Add(scoreParamsTTL)
+	// F1-12: publish the same grade parameters and expiry for aggregate loads.
+	s.aggParams = params
+	s.aggExpireAt = s.paramsExpireAt
 	return params, nil
 }
