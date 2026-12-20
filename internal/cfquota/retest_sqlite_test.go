@@ -44,6 +44,7 @@ func newRetestSQLite(t *testing.T) *gorm.DB {
 		)`,
 		`CREATE TABLE cf_accounts (
 			id TEXT PRIMARY KEY,
+			account_tag TEXT NOT NULL DEFAULT '',
 			enabled BOOLEAN
 		)`,
 		`CREATE TABLE nodes (
@@ -100,8 +101,8 @@ func insertRetestAccount(t *testing.T, db *gorm.DB, id uuid.UUID) {
 	t.Helper()
 
 	if err := db.Exec(
-		"INSERT INTO cf_accounts (id, enabled) VALUES (?, 1)",
-		id.String(),
+		"INSERT INTO cf_accounts (id, account_tag, enabled) VALUES (?, ?, 1)",
+		id.String(), "tag-"+id.String(),
 	).Error; err != nil {
 		t.Fatalf("insert account %s: %v", id, err)
 	}
@@ -219,18 +220,19 @@ func TestPublishExhaustedWritesReleasedToRetestQueueSQLite(t *testing.T) {
 	}
 	fetchedAtValue := fetchedAt.Format(time.RFC3339)
 
-	usage := func(totalToday int) string {
+	usage := func(totalToday int, tag string) string {
 		return fmt.Sprintf(
-			`{"fetched_at":%q,"payload":{"total_today":%d,"quota_daily":100}}`,
+			`{"fetched_at":%q,"payload":{"total_today":%d,"quota_daily":100,"account_tag":%q}}`,
 			fetchedAtValue,
 			totalToday,
+			tag,
 		)
 	}
 
 	insertRetestConfig(t, db, IDsKey, formatIDs(map[uuid.UUID]struct{}{x: {}, y: {}}))
 	insertRetestConfig(t, db, DayKey, today)
-	insertRetestConfig(t, db, CacheKey(x), usage(50))
-	insertRetestConfig(t, db, CacheKey(y), usage(100))
+	insertRetestConfig(t, db, CacheKey(x), usage(50, "tag-"+x.String()))
+	insertRetestConfig(t, db, CacheKey(y), usage(100, "tag-"+y.String()))
 	insertRetestConfig(t, db, RetestKey, formatIDs(map[uuid.UUID]struct{}{z: {}}))
 
 	tx := db.Begin()

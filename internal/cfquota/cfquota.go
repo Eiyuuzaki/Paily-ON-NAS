@@ -42,8 +42,9 @@ type entry struct {
 
 // payload is the part of the reading that decides over-quota.
 type payload struct {
-	TotalToday int64 `json:"total_today"`
-	QuotaDaily int64 `json:"quota_daily"`
+	TotalToday int64  `json:"total_today"`
+	QuotaDaily int64  `json:"quota_daily"`
+	AccountTag string `json:"account_tag"`
 }
 
 // utcDayStart is 00:00 UTC of the day now falls in. Workers quota resets at
@@ -87,13 +88,14 @@ func Exhausted(db *gorm.DB) (map[uuid.UUID]struct{}, error) {
 
 func exhaustedAt(db *gorm.DB, now time.Time) (map[uuid.UUID]struct{}, error) {
 	var rows []struct {
-		ID    uuid.UUID
-		Value string
+		ID         uuid.UUID
+		AccountTag string
+		Value      string
 	}
 	// Joined through cf_accounts so a stale cf_usage_ row for a deleted account
 	// cannot keep filtering anything.
 	if err := db.Raw(
-		"SELECT a.id, c.value FROM cf_accounts a" +
+		"SELECT a.id, a.account_tag, c.value FROM cf_accounts a" +
 			" JOIN configs c ON c.key = 'cf_usage_' || CAST(a.id AS TEXT)" +
 			" WHERE a.enabled = true").Scan(&rows).Error; err != nil {
 		return nil, err
@@ -114,6 +116,9 @@ func exhaustedAt(db *gorm.DB, now time.Time) (map[uuid.UUID]struct{}, error) {
 		}
 		var p payload
 		if json.Unmarshal(e.Payload, &p) != nil || p.QuotaDaily <= 0 {
+			continue
+		}
+		if p.AccountTag == "" || p.AccountTag != r.AccountTag {
 			continue
 		}
 		if p.TotalToday >= p.QuotaDaily {
