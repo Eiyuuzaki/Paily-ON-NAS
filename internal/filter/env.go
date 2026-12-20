@@ -197,11 +197,14 @@ var unsupportedAIRegions = map[string]struct{}{
 // ApplyAIGate filters how streaming evidence is read, rather than rewriting
 // historical measurement rows (P1-C). It mutates only the supplied map;
 // NewNodeEnv copies its input first.
+// Unlike quota accounting, this gate grants a capability and must fail closed:
+// unknown regions (normalized to empty or UN) cannot support an access claim.
 func ApplyAIGate(region string, streaming map[string]bool) {
 	if streaming == nil || !streaming["access-chatgpt"] {
 		return
 	}
-	if _, bad := unsupportedAIRegions[normalizeRegion(region)]; bad {
+	normalized := normalizeRegion(region)
+	if _, bad := unsupportedAIRegions[normalized]; bad || normalized == "" || normalized == "UN" {
 		streaming["access-chatgpt"] = false
 	}
 }
