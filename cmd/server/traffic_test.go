@@ -25,20 +25,21 @@ func TestSubscriptionUsageLedger(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	must(db.Create(&model.Source{ID: id, Type: "subscribe", Content: "test", ContentHash: model.ContentHashFor("test"), Priority: 1, Upload: 10, Total: 1000}).Error)
+	must(db.Create(&model.Source{ID: id, Type: "subscribe", Content: "test", ContentHash: model.ContentHashFor("test"), Priority: 1, Upload: 10, Download: 20, Total: 1000}).Error)
 	must(db.Create(&model.SourceTrafficStat{SourceID: id, Upload: 999, RecordedAt: time.Now()}).Error)
 	svc := source.NewService(db, node.NewService(db))
-	read := func(want int, deleted bool) {
+	read := func(wantUp, wantDown int, deleted bool) {
 		t.Helper()
 		for _, period := range []string{"day", "week", "month", "all"} {
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
 			c.Request = httptest.NewRequest("GET", "/?range="+period, nil)
-			trafficStats(db, want == 0)(c)
+			trafficStats(db, wantUp == 0)(c)
 			var r struct {
 				Metric  string
 				Range   string
 				Total   int `json:"total_upload"`
+				Down    int `json:"total_download"`
 				Sources []struct {
 					Priority *int
 					Deleted  bool   `json:"source_deleted"`
@@ -46,10 +47,10 @@ func TestSubscriptionUsageLedger(t *testing.T) {
 				}
 			}
 			must(json.Unmarshal(w.Body.Bytes(), &r))
-			if w.Code != 200 || r.Metric != "subscription_usage_delta" || r.Total != want || r.Range != period {
+			if w.Code != 200 || r.Metric != "subscription_usage_delta" || r.Total != wantUp || r.Down != wantDown || r.Range != period {
 				t.Fatal(w.Body.String())
 			}
-			if want == 0 {
+			if wantUp == 0 {
 				if len(r.Sources) != 0 {
 					t.Fatal(r)
 				}
@@ -64,11 +65,11 @@ func TestSubscriptionUsageLedger(t *testing.T) {
 			}
 		}
 	}
-	read(0, false)
-	must(svc.UpdateUsage(t.Context(), id, 40, 0, 1000, 0))
-	read(30, false)
+	read(0, 0, false)
+	must(svc.UpdateUsage(t.Context(), id, 40, 55, 1000, 0))
+	read(30, 35, false)
 	must(svc.Delete(t.Context(), id))
-	read(30, true)
+	read(30, 35, true)
 }
 
 // SQLite-runnable counterpart: the endpoint reads only the daily ledger,
@@ -132,4 +133,105 @@ func TestTrafficStatsLabelsDeletedSourcesSQLite(t *testing.T) {
 			t.Fatalf("unexpected item %+v", item)
 		}
 	}
+}
+
+func TestSubscriptionUsageLedgerSQLiteDownloadDelta(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open("file:download_delta?mode=memory&cache=shared"), &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// shared-cache in-memory DBs are process-wide; a distinct name keeps each test's ledger isolated.
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	if err := db.AutoMigrate(&model.Source{}, &model.SourceTrafficDaily{}, &model.SourceTrafficStat{}); err != nil {
+		t.Fatal(err)
+	}
+
+	id := uuid.New()
+	if err := db.Create(&model.Source{
+		ID: id, Type: "subscribe", Content: "dl", ContentHash: model.ContentHashFor("dl"),
+		Priority: 1, Upload: 10, Download: 20, Total: 1000,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	svc := source.NewService(db, node.NewService(db))
+
+	read := func(wantUp, wantDown int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", "/?range=all", nil)
+		trafficStats(db, false)(c)
+		var r struct {
+			Range string `json:"range"`
+			Up    int    `json:"total_upload"`
+			Down  int    `json:"total_download"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &r); err != nil {
+			t.Fatal(err)
+		}
+		if w.Code != 200 || r.Range != "all" || r.Up != wantUp || r.Down != wantDown {
+			t.Fatalf("response = %s, want range=all upload=%d download=%d", w.Body.String(), wantUp, wantDown)
+		}
+	}
+
+	if err := svc.UpdateUsage(t.Context(), id, 40, 55, 1000, 0); err != nil {
+		t.Fatal(err)
+	}
+	read(30, 35)
+
+	if err := svc.UpdateUsage(t.Context(), id, 45, 55, 1000, 0); err != nil {
+		t.Fatal(err)
+	}
+	read(35, 35)
+}
+
+func TestTrafficStatsUnknownRangeDefaultsToAllSQLite(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open("file:unknown_range?mode=memory&cache=shared"), &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	if err := db.AutoMigrate(&model.Source{}, &model.SourceTrafficDaily{}, &model.SourceTrafficStat{}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	localNow := now.In(time.Local)
+	today := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, localNow.Location())
+	id := uuid.New()
+	if err := db.Create(&[]model.SourceTrafficDaily{
+		{SourceID: id, Day: today, Upload: 10, UpdatedAt: now},
+		{SourceID: id, Day: today.AddDate(0, 0, -60), Upload: 7, UpdatedAt: now},
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	read := func(period, wantRange string, wantUpload int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest("GET", "/?range="+period, nil)
+		trafficStats(db, false)(c)
+		var r struct {
+			Range string `json:"range"`
+			Up    int    `json:"total_upload"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &r); err != nil {
+			t.Fatal(err)
+		}
+		if w.Code != 200 || r.Range != wantRange || r.Up != wantUpload {
+			t.Fatalf("response = %s, want range=%s upload=%d", w.Body.String(), wantRange, wantUpload)
+		}
+	}
+
+	read("bogus", "all", 17)
+	read("month", "month", 10)
 }
