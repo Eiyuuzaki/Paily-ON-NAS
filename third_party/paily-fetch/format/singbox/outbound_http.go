@@ -2,7 +2,7 @@ package singbox
 
 // toSingboxHTTP converts a clash http proxy map to a sing-box http outbound.
 func toSingboxHTTP(clash map[string]any, tag string) map[string]any {
-	if !outboundUsable(clash) {
+	if !tlsOutboundUsable(clash) || !realityUsable(clash) {
 		return nil
 	}
 	// HTTP proxy outbounds cannot carry a V2Ray transport.
@@ -38,8 +38,10 @@ func toSingboxHTTP(clash map[string]any, tag string) map[string]any {
 		}
 	}
 
-	// sing-box's http schema has no tls field; ignore TLS/Reality input.
-	// Emitting tls would reject the entire configuration.
+	// TLS must be carried by the outbound so the proxy receives TLS instead of plaintext.
+	if tls := sbTLS(clash, "sni"); tls != nil {
+		ob["tls"] = tls
+	}
 
 	return ob
 }

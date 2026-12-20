@@ -144,9 +144,6 @@ func TestOutboundRealityTLS(t *testing.T) {
 			{"empty-key-explicit-true", true, "", 0},
 		} {
 			t.Run(kind+"/"+tc.name, func(t *testing.T) {
-				if kind == "http" {
-					tc.count = 1
-				}
 				raw := outboundFixture(kind)
 				raw["reality-opts"] = map[string]any{"public-key": tc.publicKey}
 				if tc.tls != nil {
@@ -157,12 +154,6 @@ func TestOutboundRealityTLS(t *testing.T) {
 					t.Fatalf("EntryCount() = %d; want %d", g.EntryCount(), tc.count)
 				}
 				if tc.count == 0 {
-					return
-				}
-				if kind == "http" {
-					if _, exists := g.items[0]["tls"]; exists {
-						t.Fatalf("unexpected TLS field: %#v", g.items[0])
-					}
 					return
 				}
 				tls := clashMap(g.items[0], "tls")

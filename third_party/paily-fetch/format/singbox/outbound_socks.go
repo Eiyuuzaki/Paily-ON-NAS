@@ -5,8 +5,11 @@ func toSingboxSOCKS(clash map[string]any, tag string) map[string]any {
 	if !outboundUsable(clash) {
 		return nil
 	}
-	// sing-box's socks schema has no tls field; TLS-over-SOCKS is unsupported.
-	// Ignore TLS/Reality input: emitting tls rejects the entire configuration.
+	// Skipping TLS SOCKS avoids sending credentials in plaintext to a TLS server.
+	if clashBool(clash, "tls") || realityOpts(clash) != nil {
+		return nil
+	}
+
 	ob := map[string]any{
 		"type":        "socks",
 		"tag":         tag,

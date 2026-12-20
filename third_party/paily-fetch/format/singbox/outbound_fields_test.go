@@ -50,7 +50,7 @@ func TestOutboundFields(t *testing.T) {
 		{"vmess-packet-invalid", "vmess", map[string]any{"packet-encoding": "bad"}, checkOutboundFields(nil, "packet_encoding"), 1},
 		{"ss-fingerprint", "ss", map[string]any{"fingerprint": "fixture"}, checkOutboundFields(nil, "tls"), 1},
 		{"socks-fingerprint", "socks5", map[string]any{"fingerprint": "fixture"}, checkOutboundFields(nil, "tls"), 1},
-		{"http-fingerprint", "http", map[string]any{"fingerprint": "fixture"}, checkOutboundFields(nil, "tls"), 1},
+		{"http-fingerprint", "http", map[string]any{"fingerprint": "fixture"}, nil, 0},
 		{"vless-fingerprint", "vless", map[string]any{"tls": true, "fingerprint": "fixture"}, nil, 0},
 		{"vless-empty-reality-no-tls", "vless", map[string]any{"tls": false, "reality-opts": map[string]any{}}, checkOutboundFields(nil, "tls"), 1},
 		{"vless-empty-reality-tls", "vless", map[string]any{"tls": true, "reality-opts": map[string]any{}}, func(t *testing.T, ob map[string]any) {
@@ -264,31 +264,22 @@ func TestOutboundFields(t *testing.T) {
 				t.Fatal(ob)
 			}
 		}, 1},
-		{"socks-tls", "socks5", map[string]any{"tls": true}, func(t *testing.T, ob map[string]any) {
-			if _, exists := ob["tls"]; exists {
-				t.Fatal(ob)
-			}
-		}, 1},
-		{"socks-tls-reality", "socks5", map[string]any{"tls": true, "reality-opts": map[string]any{"public-key": "fixture"}}, func(t *testing.T, ob map[string]any) {
-			if _, exists := ob["tls"]; exists {
-				t.Fatal(ob)
-			}
-		}, 1},
-		{"socks-tls-reality-missing-key", "socks5", map[string]any{"tls": true, "reality-opts": map[string]any{"short-id": "0123"}}, func(t *testing.T, ob map[string]any) {
-			if _, exists := ob["tls"]; exists {
-				t.Fatal(ob)
-			}
-		}, 1},
+		{"socks-tls", "socks5", map[string]any{"tls": true}, nil, 0},
+		{"socks-tls-reality", "socks5", map[string]any{"tls": true, "reality-opts": map[string]any{"public-key": "fixture"}}, nil, 0},
+		{"socks-tls-reality-missing-key", "socks5", map[string]any{"tls": true, "reality-opts": map[string]any{"short-id": "0123"}}, nil, 0},
 		{"http-tls", "http", map[string]any{"tls": true}, func(t *testing.T, ob map[string]any) {
+			tls, ok := ob["tls"].(map[string]any)
+			if !ok || tls["enabled"] != true {
+				t.Fatalf("expected enabled TLS: %#v", ob)
+			}
+		}, 1},
+		{"http-tls-reality-missing-key", "http", map[string]any{"tls": true, "reality-opts": map[string]any{"short-id": "0123"}}, nil, 0},
+		{"http-plain", "http", map[string]any{}, func(t *testing.T, ob map[string]any) {
 			if _, exists := ob["tls"]; exists {
 				t.Fatal(ob)
 			}
 		}, 1},
-		{"http-tls-reality-missing-key", "http", map[string]any{"tls": true, "reality-opts": map[string]any{"short-id": "0123"}}, func(t *testing.T, ob map[string]any) {
-			if _, exists := ob["tls"]; exists {
-				t.Fatal(ob)
-			}
-		}, 1},
+		{"socks-reality-only", "socks5", map[string]any{"reality-opts": map[string]any{"public-key": "fixture"}}, nil, 0},
 		{"anytls-idle", "anytls", map[string]any{"idle-session-check-interval": 10, "idle-session-timeout": "30s", "min-idle-session": 2}, func(t *testing.T, ob map[string]any) {
 			if ob["idle_session_check_interval"] != "10s" || ob["idle_session_timeout"] != "30s" || ob["min_idle_session"] != 2 {
 				t.Fatal(ob)
