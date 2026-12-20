@@ -35,12 +35,14 @@ type Handler struct {
 	adminPassword string // plaintext; compared via bcrypt.CompareHashAndPassword
 	jwtSecret     string
 	throttle      *loginThrottle
+	refreshMu     sync.Mutex
+	usedRefresh   map[string]struct{}
 }
 
 // NewHandler creates an auth handler.
 // adminPassword is the plaintext password from config; it is never stored in DB.
 func NewHandler(adminPassword, jwtSecret string) *Handler {
-	return &Handler{adminPassword: adminPassword, jwtSecret: jwtSecret, throttle: newLoginThrottle()}
+	return &Handler{adminPassword: adminPassword, jwtSecret: jwtSecret, throttle: newLoginThrottle(), usedRefresh: make(map[string]struct{})}
 }
 
 // loginThrottle is the in-process, single-instance brake on password guessing:
@@ -215,12 +217,12 @@ func (h *Handler) Login(c *gin.Context) {
 	}
 	h.throttle.reset(key)
 
-	accessToken, err := IssueAccessToken(h.jwtSecret)
+	accessToken, err := IssueAccessToken(h.jwtSecret, h.adminPassword)
 	if err != nil {
 		response.InternalError(c, "failed to issue token")
 		return
 	}
-	refreshToken, err := IssueRefreshToken(h.jwtSecret)
+	refreshToken, err := IssueRefreshToken(h.jwtSecret, h.adminPassword)
 	if err != nil {
 		response.InternalError(c, "failed to issue refresh token")
 		return
@@ -240,16 +242,30 @@ func (h *Handler) Refresh(c *gin.Context) {
 		return
 	}
 
-	if err := ParseRefreshToken(h.jwtSecret, req.RefreshToken); err != nil {
+	jti, err := refreshTokenID(h.jwtSecret, req.RefreshToken, h.adminPassword)
+	if err != nil {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired refresh token"})
 		return
 	}
+	h.refreshMu.Lock()
+	if _, used := h.usedRefresh[jti]; used {
+		h.refreshMu.Unlock()
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired refresh token"})
+		return
+	}
+	h.usedRefresh[jti] = struct{}{}
+	h.refreshMu.Unlock()
 
-	accessToken, err := IssueAccessToken(h.jwtSecret)
+	accessToken, err := IssueAccessToken(h.jwtSecret, h.adminPassword)
 	if err != nil {
 		response.InternalError(c, "failed to issue token")
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"token": accessToken})
+	refreshToken, err := IssueRefreshToken(h.jwtSecret, h.adminPassword)
+	if err != nil {
+		response.InternalError(c, "failed to issue refresh token")
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"token": accessToken, "refresh_token": refreshToken})
 }
