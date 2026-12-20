@@ -1241,35 +1241,42 @@ func publishUsageQuota(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger)
 	return nil
 }
 
-func StartUsageRefresher(ctx context.Context, db *gorm.DB, interval time.Duration, rebuild RebuildTrigger) {
-	safe.Go("cf-usage-refresher", func() {
-		h := &CFHandler{db: db}
-		refresh := func() {
-			var ids []uuid.UUID
-			if err := db.WithContext(ctx).
-				Raw("SELECT id FROM cf_accounts WHERE enabled = true").Scan(&ids).Error; err != nil {
-				log.Warn().Err(err).Msg("cf: usage refresh skipped")
-				return
-			}
-			for _, id := range ids {
-				if _, err := h.accountUsage(ctx, id, true); err != nil {
-					// A missing token is expected for accounts nobody configured;
-					// anything else is worth a line so a silent quota filter does
-					// not go unnoticed.
-					if !errors.Is(err, errNoToken) {
-						log.Warn().Err(err).Str("account", id.String()).Msg("cf: usage refresh failed")
-					}
-				}
-			}
-			// Publish once, after every reading is refreshed, so SQL readers see a
-			// consistent list rather than a half-updated fleet. Publishing a plain
-			// list is also what keeps the usage JSON out of the queries.
-			if err := publishUsageQuota(ctx, db, rebuild); err != nil {
-				log.Warn().Err(err).Msg("cf: publish exhausted set failed")
-				return
+// usageRefreshTick cleans up token staging on every refresh so leftovers do not
+// require a restart to be discarded. Keep the startup cleanup as well.
+func usageRefreshTick(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) {
+	if err := CleanupTokenStaging(ctx, db); err != nil {
+		log.Warn().Err(err).Msg("cf: token staging cleanup failed")
+	}
+
+	h := &CFHandler{db: db}
+	var ids []uuid.UUID
+	if err := db.WithContext(ctx).
+		Raw("SELECT id FROM cf_accounts WHERE enabled = true").Scan(&ids).Error; err != nil {
+		log.Warn().Err(err).Msg("cf: usage refresh skipped")
+		return
+	}
+	for _, id := range ids {
+		if _, err := h.accountUsage(ctx, id, true); err != nil {
+			// A missing token is expected for accounts nobody configured;
+			// anything else is worth a line so a silent quota filter does
+			// not go unnoticed.
+			if !errors.Is(err, errNoToken) {
+				log.Warn().Err(err).Str("account", id.String()).Msg("cf: usage refresh failed")
 			}
 		}
-		refresh()
+	}
+	// Publish once, after every reading is refreshed, so SQL readers see a
+	// consistent list rather than a half-updated fleet. Publishing a plain
+	// list is also what keeps the usage JSON out of the queries.
+	if err := publishUsageQuota(ctx, db, rebuild); err != nil {
+		log.Warn().Err(err).Msg("cf: publish exhausted set failed")
+		return
+	}
+}
+
+func StartUsageRefresher(ctx context.Context, db *gorm.DB, interval time.Duration, rebuild RebuildTrigger) {
+	safe.Go("cf-usage-refresher", func() {
+		usageRefreshTick(ctx, db, rebuild)
 		tick := time.NewTicker(interval)
 		defer tick.Stop()
 		for {
@@ -1277,7 +1284,7 @@ func StartUsageRefresher(ctx context.Context, db *gorm.DB, interval time.Duratio
 			case <-ctx.Done():
 				return
 			case <-tick.C:
-				refresh()
+				usageRefreshTick(ctx, db, rebuild)
 			}
 		}
 	})
