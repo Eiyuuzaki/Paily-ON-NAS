@@ -54,7 +54,7 @@ Paily 管理界面是 Paily Connect 平台的 Web 控制台。它通过 HTTP API
 
 ## 前置条件
 
-- Node.js 22 或更高版本
+- Node.js 22.5 或更高版本（`package.json` 的 `engines` 要求）
 - 可访问的 Paily 主服务 API
 
 ## 快速开始
@@ -114,6 +114,7 @@ Vercel 部署时，仓库中的 `vercel.json` 已包含重写规则；在项目�
 | `npm run dev` | 启动开发服务器。 |
 | `npm run type-check` | 执行 TypeScript 类型检查。 |
 | `npm run build` | 构建生产产物。 |
+| `npm test` | 运行 UI 回归测试（`node --test tests/audit.mjs`，CI 同样执行）。 |
 | `npm run preview` | 本地预览生产构建。 |
 
 ## 许可证

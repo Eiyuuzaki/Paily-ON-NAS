@@ -21,19 +21,22 @@ Paily 主服务的配置分为两层：
 
 | YAML 键 | 环境变量 | 说明 |
 | --- | --- | --- |
-| `server.port` | `PAILY_SERVER_PORT` | HTTP 监听端口，内置默认值 `21380`。 |
+| `server.port` | `PAILY_SERVER_PORT` | HTTP 监听端口（1–65535），内置默认值 `21380`。 |
 | `server.cors_origins` | `PAILY_SERVER_CORS_ORIGINS` | 精确允许的浏览器 Origin；`*` 会被忽略。 |
+| `server.trusted_proxies` | `PAILY_SERVER_TRUSTED_PROXIES` | 可信反向代理 IP/CIDR 列表；默认空 = 不信任任何代理，ClientIP 取连接地址，登录节流不会被伪造 `X-Forwarded-For` 绕过；非法 IP/CIDR 启动失败。 |
 | `server.verbose` | `PAILY_SERVER_VERBOSE` | 是否记录全部请求。 |
-| `database.type` | `PAILY_DATABASE_TYPE` | 固定为 `postgres`（内置默认值也是 `postgres`；`sqlite` 需要 cgo，静态构建下不可用）。 |
-| `database.dsn` | `PAILY_DATABASE_DSN` | PostgreSQL DSN；内置默认为空，必须通过配置文件或环境变量显式提供。 |
-| `auth.admin_password` | `PAILY_AUTH_ADMIN_PASSWORD` | 管理员密码或 bcrypt 哈希。 |
-| `auth.service_secret` | `PAILY_AUTH_SERVICE_SECRET` | Paily Fetch、Paily 测活后端和源提交器使用的服务密钥。 |
-| `auth.jwt_secret` | `PAILY_AUTH_JWT_SECRET` | JWT HMAC 密钥。 |
-| `auth.subscribe_token` | `PAILY_AUTH_SUBSCRIBE_TOKEN` | `/clash` `/singbox` `/base64` 的订阅 token 初始值；运行期以 `configs.subscribe_token` 为准（可热改）。留空 = 订阅不设防。 |
-| `checkers[].tag` | 配置文件 | 测活后端 tag。 |
-| `checkers[].secret` | 配置文件 | 该测活后端专用密钥。 |
+| `database.type` | `PAILY_DATABASE_TYPE` | `postgres`（默认）或 `sqlite`；sqlite 驱动为纯 Go 实现，`CGO_ENABLED=0` 的发布二进制也可用，生产仍推荐 `postgres`。 |
+| `database.dsn` | `PAILY_DATABASE_DSN` | 数据库 DSN；内置默认为空，必须通过配置文件或环境变量显式提供，为空时启动失败。 |
+| `auth.admin_password` | `PAILY_AUTH_ADMIN_PASSWORD` | 管理员密码或 bcrypt 哈希；必填且不可为占位值。明文至少 8 字符；bcrypt 哈希 cost 至少 10。 |
+| `auth.service_secret` | `PAILY_AUTH_SERVICE_SECRET` | Paily Fetch、Paily 测活后端和源提交器使用的服务密钥；必填，至少 16 字符，不可为占位值。 |
+| `auth.jwt_secret` | `PAILY_AUTH_JWT_SECRET` | JWT HMAC 密钥；必填，至少 32 字符，不可为占位值。 |
+| `auth.subscribe_token` | `PAILY_AUTH_SUBSCRIBE_TOKEN` | `/clash` `/singbox` `/base64` 的订阅 token 初始值；运行期以 `configs.subscribe_token` 为准（可热改）。留空 = 订阅不设防；非空时至少 16 字符，不可为占位值。 |
+| `checkers[].tag` | 配置文件 | 测活后端 tag；必填非空。 |
+| `checkers[].secret` | 配置文件 | 该测活后端专用密钥；必填，至少 16 字符，不可为占位值。 |
 | `checkers[].default_preset` | 配置文件 | 该 tag 订阅未指定 preset 时的默认预设。 |
 | `default_preset` | `PAILY_DEFAULT_PRESET` | 全局默认预设。 |
+
+> 启动校验是 fail-closed 的：`server.port` 越界、`server.trusted_proxies` 含非法 IP/CIDR、`database.dsn` 为空、`checkers[].tag` 为空、密钥为占位值或过短（`jwt_secret` < 32、`service_secret` / `checkers[].secret` / 非空 `subscribe_token` < 16、明文 admin < 8 或 bcrypt cost < 10），以及任一认证值带首尾空白，都会拒绝启动。
 
 ## 动态配置
 

@@ -115,16 +115,17 @@ Release 分发、逐渐与 compose 脱节。因此在 2026-12-12 直接删除（
 
 ---
 
-## 5. 明确只支持 PostgreSQL
+## 5. 数据库驱动：PostgreSQL 为主，SQLite 改用纯 Go 驱动
 
-上游文档写"sqlite 支持尚不完整"，实际是**完全不能用**：
+上游用 `mattn/go-sqlite3`（需要 cgo）；在 NAS 常见的 `CGO_ENABLED=0` 静态构建下，配
+`database.type: sqlite` 只会得到：
 
 ```
 go-sqlite3 requires cgo to work. This is a stub
 ```
 
-用 `CGO_ENABLED=0` 编译（NAS 场景必然如此）后，配 sqlite 直接启动失败。
-本项目如实注明，不做误导。
+本分支把 sqlite 驱动换成纯 Go 的 `glebarez/modernc` 实现，静态发布二进制也能打开 SQLite；
+`database.type` 只接受 `postgres` / `sqlite`，生产部署仍以 PostgreSQL 为准。
 
 ---
 

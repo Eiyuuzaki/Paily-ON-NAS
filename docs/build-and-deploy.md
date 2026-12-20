@@ -36,16 +36,15 @@ cp config.example.yaml config.yaml
 ./paily-core -config ./config.yaml
 ```
 
-> **必须使用 PostgreSQL**
+> **生产以 PostgreSQL 为准**
 >
-> sqlite 驱动（`mattn/go-sqlite3`）需要 cgo。用 `CGO_ENABLED=0` 编译后若配置
-> `database.type: sqlite`，启动会报
-> `go-sqlite3 requires cgo to work. This is a stub`。
->
-> 2026-12-06 起 `database.type` 只接受 `postgres` / `sqlite` 两个值，
-> 其他值（含拼错的 `postgresql`、`pg`、空串）在启动时直接报
+> `database.type` 只接受 `postgres` / `sqlite`（默认 `postgres`）；其他值（含拼错的
+> `postgresql`、`pg`、空串）在启动时直接报
 > `unsupported database.type "...": use "postgres" or "sqlite"`。
-> 在此之前，未知值会静默落到 sqlite 分支，于是报错指向一个生产根本不用的驱动。
+>
+> sqlite 驱动自 PR #3 起改为纯 Go 的 `glebarez/modernc` 实现，`CGO_ENABLED=0` 的发布
+> 二进制也能直接打开 SQLite——本地开发/单机试用可用，但生产仍建议 PostgreSQL。
+> `database.dsn` 为空会拒绝启动。
 >
 > 建议数据库放在 NVMe、至少 2 核 4G 的机器上。
 
@@ -98,7 +97,7 @@ docker compose --profile ui up -d
 
 | 配置项 | 环境变量 | 说明 |
 | --- | --- | --- |
-| `database.type` | `PAILY_DATABASE_TYPE` | 固定为 `postgres` |
+| `database.type` | `PAILY_DATABASE_TYPE` | `postgres`（默认）或 `sqlite`（纯 Go 驱动，`CGO_ENABLED=0` 也可用；生产推荐 `postgres`） |
 | `database.dsn` | `PAILY_DATABASE_DSN` | PostgreSQL 连接串 |
 | `auth.admin_password` | `PAILY_AUTH_ADMIN_PASSWORD` | 管理端登录密码 |
 | `auth.service_secret` | `PAILY_AUTH_SERVICE_SECRET` | fetch / check 上报用的共享密钥 |

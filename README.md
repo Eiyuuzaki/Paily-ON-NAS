@@ -131,11 +131,11 @@ cp .env.example .env
 cp etc/core.yaml.example  etc/core.yaml
 cp etc/check.yaml.example etc/check.yaml
 
-# 2. 生成密钥，填入 .env（替换 CHANGE_ME_*）
-echo "POSTGRES_PASSWORD=$(openssl rand -hex 16)"
-echo "PAILY_ADMIN_PASSWORD=$(openssl rand -hex 16)"
-echo "PAILY_SERVICE_SECRET=$(openssl rand -hex 24)"
-echo "PAILY_JWT_SECRET=$(openssl rand -hex 32)"
+# 2. 生成密钥，填入 .env（替换 CHANGE_ME_*；按行尾注释写入对应键）
+openssl rand -hex 16   # POSTGRES_PASSWORD
+openssl rand -hex 16   # PAILY_ADMIN_PASSWORD
+openssl rand -hex 24   # PAILY_SERVICE_SECRET
+openssl rand -hex 32   # PAILY_JWT_SECRET
 # 测活后端密钥单独生成，并把同一个值写入下面两份 YAML 的对应字段：
 #   etc/core.yaml  -> checkers[0].secret
 #   etc/check.yaml -> secret
@@ -178,7 +178,7 @@ docker compose --profile ui up -d
 # 访问 http://<NAS-IP>:21381
 ```
 
-> 构建产物 `ui/dist/` 不入 git：clone 后必须先跑上面的构建命令，nginx 才有页面可挂。
+> 需要 Node.js ≥ 22.5（见 `ui/package.json` 的 `engines`）。构建产物 `ui/dist/` 不入 git：clone 后必须先跑上面的构建命令，nginx 才有页面可挂。
 
 **常用运维命令**
 
@@ -307,8 +307,8 @@ oapi-codegen -config oapi-codegen.yaml api/openapi/spec.yaml
 - 业务实现在 `internal/api/handler/`，实现 `ServerInterface`
 - 变更接口先改 `spec.yaml`，再生成，最后补齐 handler
 
-**CI**（`.github/workflows/build.yml`）：每次 push/PR 跑 `go build` + `go vet`；
-构建 5 个平台；打 `v*` 标签自动发 Release。
+**CI**（`.github/workflows/build.yml`）：每次 push/PR 跑 `gofmt`、`go build`、`go vet`、`go test ./...`，以及
+`ui/` 下的 UI 回归测试（`npm ci && npm test`，Node 22）；再构建 5 个平台；打 `v*` 标签自动发 Release。
 
 ---
 
