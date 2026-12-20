@@ -153,17 +153,27 @@ const trafficSplit = computed(() => {
   for (const s of list) {
     const total = s.upload + s.download
     if (s.source_deleted || s.priority == null) unknown += total
+    else if (s.priority === 0) free += total
     else if (s.priority >= 1) airport += total
-    else free += total
+    else unknown += total
   }
   const sum = airport + free + unknown
-  // Round cumulative boundaries so the three widths always add up to 100.
-  const airportPct = sum ? Math.round(100 * airport / sum) : 0
-  const knownPct = sum ? Math.round(100 * (airport + free) / sum) : 0
+  const airportShare = sum ? 100 * airport / sum : 0
+  const freeShare = sum ? 100 * free / sum : 0
+  const unknownShare = sum ? 100 - airportShare - freeShare : 0
+  const raw = [airport, free, unknown].map(value => sum ? 100 * value / sum : 0)
+  const rounded = raw.map(Math.floor)
+  const deficit = sum ? 100 - rounded.reduce((total, value) => total + value, 0) : 0
+  const ranked = raw
+    .map((value, index) => ({ index, remainder: value - Math.floor(value) }))
+    .sort((a, b) => b.remainder - a.remainder || a.index - b.index)
+  for (let i = 0; i < deficit; i++) rounded[ranked[i].index]++
   return {
-    airport, free, unknown, airportPct,
-    freePct: knownPct - airportPct,
-    unknownPct: sum ? 100 - knownPct : 0,
+    airport, free, unknown,
+    airportPct: rounded[0],
+    freePct: rounded[1],
+    unknownPct: rounded[2],
+    airportShare, freeShare, unknownShare,
     hasData: sum > 0,
   }
 })
