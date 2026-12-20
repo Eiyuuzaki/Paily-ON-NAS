@@ -137,10 +137,9 @@ func TestUnrelatedConfigDoesNotTriggerRefresh(t *testing.T) {
 	}
 }
 
-// F1-20: an undeclared persisted row is deleted inside the update
-// transaction (and the locking read takes rows in key order, F1-18),
-// instead of legitimizing its key for this and every later save.
-func TestConfigUpdateDiscardsUndeclaredDBRows(t *testing.T) {
+// F1-20: an undeclared persisted row is preserved, but remains outside the
+// merge and configETag (F1-18: the locking read takes rows in key order).
+func TestConfigUpdatePreservesUndeclaredDBRows(t *testing.T) {
 	const body = `{"dist_max_nodes":"40"}`
 	db := dbtest.Open(t, dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "pg_advisory_xact_lock", Write: true},
@@ -149,7 +148,6 @@ func TestConfigUpdateDiscardsUndeclaredDBRows(t *testing.T) {
 				t.Errorf("locking read lacks deterministic key order: %s", query)
 			}
 		}},
-		dbtest.Step{SQL: `DELETE FROM "configs"`, Write: true, Args: dbtest.Row{"legacy_typo_key"}},
 		dbtest.Step{SQL: "COMMIT", Write: true})
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)

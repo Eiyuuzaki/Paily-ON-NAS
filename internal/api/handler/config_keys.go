@@ -34,8 +34,9 @@ func machineConfigKeysHeader() string {
 // that merely exists as a database row no longer legitimizes itself —
 // the previous "existing rows are recognized" rule let one typo'd write
 // (or a key from a removed feature) stay editable forever and re-enter
-// every later merge through `previous`. Rebuilt on every call because
-// tests replace the registries.
+// every later merge through `previous`. Undeclared rows remain stored for
+// rollback compatibility and future subsystems, but stay out of `previous`
+// and configETag. Rebuilt on every call because tests replace the registries.
 func declaredConfigKeys() map[string]bool {
 	recognized := map[string]bool{"ech_checker_tag": true}
 	for key := range model.DefaultConfigs {

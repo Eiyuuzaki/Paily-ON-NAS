@@ -467,7 +467,8 @@ func isMachineConfigKey(k string) bool {
 func configETag(rows []model.Config) string {
 	// F1-20: only declared operator keys describe the editable state.
 	// Machine rows churn constantly (P1-A), and undeclared persisted
-	// rows are discarded by Update — neither may move the ETag.
+	// rows are preserved by Update but remain excluded — neither may
+	// move the ETag.
 	declared := declaredConfigKeys()
 	copyRows := make([]model.Config, 0, len(rows))
 	for _, row := range rows {
@@ -565,27 +566,24 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 		if expected := c.GetHeader("If-Match"); expected != "" && expected != configETag(beforeRows) {
 			return errConfigConflict
 		}
-		// F1-20: `previous` carries only declared and machine rows. An
-		// undeclared persisted row (typo, removed feature) is deleted in
-		// this transaction instead of legitimizing its key forever.
+		// F1-20: Keep undeclared rows in the database so a rollback or a future
+		// subsystem does not lose its settings. They remain outside `previous`
+		// and configETag, so they are not merged into effective config or its ETag.
 		declared := declaredConfigKeys()
 		previous = make(map[string]string, len(beforeRows))
-		var staleKeys []string
+		var undeclaredKeys []string
 		for _, row := range beforeRows {
 			if isMachineConfigKey(row.Key) || declared[row.Key] {
 				previous[row.Key] = row.Value
 				continue
 			}
-			staleKeys = append(staleKeys, row.Key)
+			undeclaredKeys = append(undeclaredKeys, row.Key)
 		}
 		// Astra-19 / A-15: old clients may send machine state or typos. Only
 		// accepted settings participate in validation, writes and refreshes.
 		req, ignored, unrecognized = partitionConfigKeys(req)
-		if len(staleKeys) > 0 {
-			if err := tx.Where("key IN ?", staleKeys).Delete(&model.Config{}).Error; err != nil {
-				return err
-			}
-			log.Warn().Strs("keys", staleKeys).Msg("config update: discarded undeclared persisted keys")
+		if len(undeclaredKeys) > 0 {
+			log.Warn().Strs("keys", undeclaredKeys).Msg("config update: ignored undeclared persisted keys")
 		}
 		if err := validateNumericConfigs(req); err != nil {
 			validationErr = err
