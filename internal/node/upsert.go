@@ -24,6 +24,10 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// errNodeRetired marks an archived tombstone hash (F1-16): the node was
+// deliberately retired and must not be refreshed or re-mapped.
+var errNodeRetired = errors.New("node upsert: node hash is retired (archived tombstone)")
+
 // UpsertService implements fetcher.NodeUpsertPort.
 type UpsertService struct {
 	db *gorm.DB
@@ -38,7 +42,7 @@ func NewUpsertService(db *gorm.DB) *UpsertService {
 // It is only called after a transaction rolled back on the hash unique index,
 // so the winning row already exists and must be re-read in a fresh transaction;
 // without this the loser of the race silently loses its source mapping.
-func (u *UpsertService) ensureMappingAfterConflict(ctx context.Context, sourceID uuid.UUID, hash string) (uuid.UUID, bool) {
+func (u *UpsertService) ensureMappingAfterConflict(ctx context.Context, sourceID uuid.UUID, hash string) (uuid.UUID, error) {
 	var nodeID uuid.UUID
 	err := u.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var existing model.Node
@@ -46,8 +50,11 @@ func (u *UpsertService) ensureMappingAfterConflict(ctx context.Context, sourceID
 		if tx.Dialector.Name() == "postgres" {
 			lock = lock.Clauses(clause.Locking{Strength: "KEY SHARE"})
 		}
-		if err := lock.Select("id").Where("hash = ?", hash).First(&existing).Error; err != nil {
+		if err := lock.Select("id", "archived_at").Where("hash = ?", hash).First(&existing).Error; err != nil {
 			return err
+		}
+		if existing.ArchivedAt != nil {
+			return errNodeRetired
 		}
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).
 			Create(&model.NodeSource{NodeID: existing.ID, SourceID: sourceID, CreatedAt: time.Now()}).Error; err != nil {
@@ -56,7 +63,10 @@ func (u *UpsertService) ensureMappingAfterConflict(ctx context.Context, sourceID
 		nodeID = existing.ID
 		return nil
 	})
-	return nodeID, err == nil
+	if err != nil {
+		return uuid.Nil, err
+	}
+	return nodeID, nil
 }
 
 // UpsertFromFetchResult processes a fetch result:
@@ -254,6 +264,13 @@ func (u *UpsertService) UpsertFromFetchResult(
 	for _, p := range incoming {
 		nodeID, err := u.upsertOne(ctx, sourceID, p)
 		if err != nil {
+			if errors.Is(err, errNodeRetired) {
+				// Archived between the gate and this write (F1-16):
+				// the tombstone must not be refreshed or re-mapped.
+				// Skipping leaves any old mapping to the stale pass.
+				log.Info().Str("hash", p.hash).Msg("node upsert: skipping node retired during ingest")
+				continue
+			}
 			// Two sources can introduce the same new node at the same time. The
 			// loser hits the hash unique index and its whole transaction rolls
 			// back, so adopt the winner in a fresh transaction instead of
@@ -262,11 +279,18 @@ func (u *UpsertService) UpsertFromFetchResult(
 			if !errors.Is(err, gorm.ErrDuplicatedKey) && !(errors.As(err, &state) && state.SQLState() == "23505") {
 				return fmt.Errorf("node upsert: preserving old mappings after write failure: %w", err)
 			}
-			if id, ok := u.ensureMappingAfterConflict(ctx, sourceID, p.hash); ok {
-				newNodeIDs[id] = struct{}{}
+			id, cerr := u.ensureMappingAfterConflict(ctx, sourceID, p.hash)
+			if errors.Is(cerr, errNodeRetired) {
+				// F1-16: the concurrent winner is already an archived
+				// tombstone; do not attach a mapping to it.
+				log.Info().Str("hash", p.hash).Msg("node upsert: skipping node retired during ingest")
 				continue
 			}
-			return fmt.Errorf("node upsert: could not adopt concurrent insert: %w", err)
+			if cerr != nil {
+				return fmt.Errorf("node upsert: could not adopt concurrent insert: %w", cerr)
+			}
+			newNodeIDs[id] = struct{}{}
+			continue
 		}
 		newNodeIDs[nodeID] = struct{}{}
 	}
@@ -377,9 +401,12 @@ func (u *UpsertService) upsertOne(ctx context.Context, sourceID uuid.UUID, p par
 		if tx.Dialector.Name() == "postgres" {
 			lock = lock.Clauses(clause.Locking{Strength: "KEY SHARE"})
 		}
-		err := lock.Select("id").Where("hash = ?", p.hash).First(&existing).Error
+		err := lock.Select("id", "archived_at").Where("hash = ?", p.hash).First(&existing).Error
 		if err == nil {
-			result := tx.Model(&existing).Updates(map[string]interface{}{
+			if existing.ArchivedAt != nil {
+				return errNodeRetired
+			}
+			result := tx.Model(&existing).Where("archived_at IS NULL").Updates(map[string]interface{}{
 				"raw":        string(p.rawJSON),
 				"port":       p.port,
 				"server":     p.server, // identity is stable, address is not: refresh the dial target
