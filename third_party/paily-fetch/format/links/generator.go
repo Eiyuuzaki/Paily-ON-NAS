@@ -16,7 +16,8 @@ const (
 	prefSubconverter = "subconverter"
 )
 
-// ErrNoLinksEmitted means nodes were pushed but none could be encoded.
+// ErrNoLinksEmitted means at least one non-skipped node was pushed,
+// but none could be encoded.
 var ErrNoLinksEmitted = errors.New("no links emitted")
 
 // skipTypes are types that have no standard link format.
@@ -48,7 +49,6 @@ var _ format.FormatGenerator = (*Generator)(nil)
 // Push defers link generation; only stores the clash map + resolved name.
 // Unsupported protocols are logged and skipped.
 func (g *Generator) Push(n *node.ProxyNode, name string) {
-	g.pushed++
 	resolvedName := name
 	if resolvedName == "" {
 		resolvedName = n.Name()
@@ -57,6 +57,9 @@ func (g *Generator) Push(n *node.ProxyNode, name string) {
 		// log.Printf("[SKIP][format/links] %q (%s): no standard link format", resolvedName, n.Type())
 		return
 	}
+	// Only link-capable pushes participate in the all-failed error and its
+	// pushed count; skipped-only selections generate an empty subscription.
+	g.pushed++
 	g.entries = append(g.entries, linksEntry{raw: n.ClashMap(), name: resolvedName})
 }
 

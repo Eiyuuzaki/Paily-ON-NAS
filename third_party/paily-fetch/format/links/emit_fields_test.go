@@ -497,7 +497,7 @@ func TestEmitFieldDropsTCPHTTPOpts(t *testing.T) {
 				"http-opts":   map[string]any{"host": tc.host, "path": tc.path},
 			}
 			got, ok := emitVLESS(clash, "node")
-			want := "vless://id@example.com:443?encryption=none&headerType=http&host=example.com&path=%2Ffirst&type=tcp#node"
+			want := "vless://id@example.com:443?encryption=none&headerType=none&host=2001%3Adb8%3A%3A1&type=tcp#node"
 			if !ok || got != want {
 				t.Fatalf("emitVLESS() = (%q, %v), want (%q, true)", got, ok, want)
 			}
@@ -596,6 +596,153 @@ func TestEmitFieldDropsSNIPrecedence(t *testing.T) {
 	for _, key := range []string{"servername", "sni"} {
 		if got := lSNI(clash, key); got != clash[key] {
 			t.Errorf("lSNI(clash, %q) = %q, want %q", key, got, clash[key])
+		}
+	}
+}
+
+func fieldsWantTransport(t *testing.T, clash map[string]any, headerType, host, path string) {
+	t.Helper()
+	q := fieldsQuery(t, emitVLESS, clash)
+	obj := fieldsVMess(t, clash)
+	for key, want := range map[string]string{
+		"headerType": headerType,
+		"host":       host,
+		"path":       path,
+	} {
+		vmessKey := key
+		if key == "headerType" {
+			vmessKey = "type"
+		}
+		if want == "" {
+			fieldsAbsent(t, q, key)
+			if _, ok := obj[vmessKey]; ok {
+				t.Errorf("unexpected VMess field %q: %#v", vmessKey, obj[vmessKey])
+			}
+			continue
+		}
+		fieldsWantQuery(t, q, map[string]string{key: want})
+		fieldsWantVMess(t, obj, map[string]string{vmessKey: want})
+	}
+}
+
+func TestEmitFieldsTCPHeaderPrecedence(t *testing.T) {
+	tests := []struct {
+		name                   string
+		fields                 map[string]any
+		headerType, host, path  string
+	}{
+		{
+			"options-string",
+			map[string]any{"http-opts": map[string]any{"host": "opts.example", "path": "/opts"}},
+			"http", "opts.example", "/opts",
+		},
+		{
+			"options-strings",
+			map[string]any{"http-opts": map[string]any{"host": []string{"opts.example", "second.example"}, "path": []string{"/opts", "/second"}}},
+			"http", "opts.example", "/opts",
+		},
+		{
+			"options-any",
+			map[string]any{"http-opts": map[string]any{"host": []any{"opts.example", "second.example"}, "path": []any{"/opts", "/second"}}},
+			"http", "opts.example", "/opts",
+		},
+		{
+			"top-level-fallback",
+			map[string]any{"http-opts": map[string]any{"headers": map[string]any{"User-Agent": "test"}}},
+			"http", "top.example", "/top",
+		},
+		{
+			"empty-options-fallback",
+			map[string]any{"http-opts": map[string]any{"headers": map[string]any{"Host": []any{}}, "host": []string{}, "path": []any{}}},
+			"http", "top.example", "/top",
+		},
+		{
+			"explicit-http-header",
+			map[string]any{
+				"header-type": "http",
+				"http-opts": map[string]any{
+					"headers": map[string]any{"Host": []string{"header.example", "second.example"}},
+					"host": "opts.example", "path": "/opts",
+				},
+			},
+			"http", "header.example", "/opts",
+		},
+		{
+			"explicit-http-without-options",
+			map[string]any{"header-type": "http"},
+			"http", "top.example", "/top",
+		},
+		{
+			"explicit-none",
+			map[string]any{
+				"header-type": "none",
+				"http-opts":   map[string]any{"headers": map[string]any{"Host": []string{"header.example"}}, "host": "opts.example", "path": "/opts"},
+			},
+			"none", "top.example", "",
+		},
+		{
+			"explicit-srtp",
+			map[string]any{"header-type": "srtp", "http-opts": map[string]any{"host": "opts.example", "path": "/opts"}},
+			"srtp", "top.example", "",
+		},
+		{
+			"explicit-none-without-options",
+			map[string]any{"header-type": "none"},
+			"none", "top.example", "",
+		},
+		{
+			"no-header-and-no-options",
+			nil,
+			"", "top.example", "",
+		},
+		{
+			"no-host-and-no-options",
+			map[string]any{"host": ""},
+			"", "", "",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clash := fieldsNode()
+			clash["network"] = "tcp"
+			clash["host"] = "top.example"
+			clash["path"] = "/top"
+			for key, value := range tc.fields {
+				clash[key] = value
+			}
+			fieldsWantTransport(t, clash, tc.headerType, tc.host, tc.path)
+		})
+	}
+}
+
+func TestEmitFieldsHostHeaderShapes(t *testing.T) {
+	for _, network := range []string{"tcp", "ws"} {
+		for _, key := range []string{"Host", "host", "hOsT"} {
+			for _, host := range []any{
+				"header.example",
+				[]string{"header.example", "second.example"},
+				[]any{"header.example", "second.example"},
+			} {
+				t.Run(fmt.Sprintf("%s/%s/%T", network, key, host), func(t *testing.T) {
+					clash := fieldsNode()
+					clash["network"] = network
+					clash["host"] = "top.example"
+					clash["path"] = "/top"
+					opts := map[string]any{
+						"headers": map[string]any{key: host},
+						"host":    "opts.example",
+						"path":    "/opts",
+					}
+					headerType := ""
+					if network == "tcp" {
+						clash["http-opts"] = opts
+						headerType = "http"
+					} else {
+						clash["ws-opts"] = opts
+					}
+					fieldsWantTransport(t, clash, headerType, "header.example", "/opts")
+				})
+			}
 		}
 	}
 }

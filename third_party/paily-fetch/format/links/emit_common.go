@@ -113,6 +113,47 @@ func lAnyString(m map[string]any, key string) string {
 	return ""
 }
 
+// lHeaderHost accepts string and list values and matches HTTP header names case-insensitively.
+func lHeaderHost(headers map[string]any) string {
+	// Prefer the canonical spelling when differently cased keys coexist.
+	if host := lAnyString(headers, "Host"); host != "" {
+		return host
+	}
+	for key := range headers {
+		if key != "Host" && strings.EqualFold(key, "Host") {
+			if host := lAnyString(headers, key); host != "" {
+				return host
+			}
+		}
+	}
+	return ""
+}
+
+// lTCPParams shares TCP header precedence between URL queries and VMess JSON.
+func lTCPParams(clash map[string]any) (headerType, host, path string) {
+	httpOpts := lMap(clash, "http-opts")
+	headerType = lStr(clash, "header-type")
+	// Options imply HTTP only when no explicit header type was supplied.
+	if headerType == "" && httpOpts != nil {
+		headerType = "http"
+	}
+	host = lStr(clash, "host")
+	if headerType != "http" {
+		return
+	}
+	// HTTP headers win over legacy option fields; empty values fall back.
+	if h := lHeaderHost(lMap(httpOpts, "headers")); h != "" {
+		host = h
+	} else if h := lAnyString(httpOpts, "host"); h != "" {
+		host = h
+	}
+	path = lAnyString(httpOpts, "path")
+	if path == "" {
+		path = lStr(clash, "path")
+	}
+	return
+}
+
 func lExtraString(m map[string]any, key string) string {
 	v, ok := m[key]
 	if !ok || v == nil {
@@ -232,7 +273,7 @@ func setTransportParams(q url.Values, clash map[string]any) {
 				q.Set("path", path)
 			}
 			if hdrs := lMap(wsOpts, "headers"); hdrs != nil {
-				if host, _ := hdrs["Host"].(string); host != "" {
+				if host := lHeaderHost(hdrs); host != "" {
 					q.Set("host", host)
 				}
 			}
@@ -291,21 +332,15 @@ func setTransportParams(q url.Values, clash map[string]any) {
 			q.Set("key", key)
 		}
 	case "tcp":
-		if httpOpts := lMap(clash, "http-opts"); httpOpts != nil {
-			q.Set("headerType", "http")
-			if host := lAnyString(httpOpts, "host"); host != "" {
-				q.Set("host", host)
-			}
-			if path := lAnyString(httpOpts, "path"); path != "" {
-				q.Set("path", path)
-			}
-		} else {
-			if headerType := lStr(clash, "header-type"); headerType != "" {
-				q.Set("headerType", headerType)
-			}
-			if host := lStr(clash, "host"); host != "" {
-				q.Set("host", host)
-			}
+		headerType, host, path := lTCPParams(clash)
+		if headerType != "" {
+			q.Set("headerType", headerType)
+		}
+		if host != "" {
+			q.Set("host", host)
+		}
+		if path != "" {
+			q.Set("path", path)
 		}
 	}
 }

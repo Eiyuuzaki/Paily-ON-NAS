@@ -78,7 +78,7 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 				obj["path"] = path
 			}
 			if hdrs := lMap(wsOpts, "headers"); hdrs != nil {
-				if host, _ := hdrs["Host"].(string); host != "" {
+				if host := lHeaderHost(hdrs); host != "" {
 					obj["host"] = host
 				}
 			}
@@ -112,14 +112,15 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 			}
 		}
 	case "tcp":
-		if httpOpts := lMap(clash, "http-opts"); httpOpts != nil {
-			obj["type"] = "http"
-			if host := lAnyString(httpOpts, "host"); host != "" {
-				obj["host"] = host
-			}
-			if path := lAnyString(httpOpts, "path"); path != "" {
-				obj["path"] = path
-			}
+		headerType, host, path := lTCPParams(clash)
+		if headerType != "" {
+			obj["type"] = headerType
+		}
+		if host != "" {
+			obj["host"] = host
+		}
+		if path != "" {
+			obj["path"] = path
 		}
 	case "kcp":
 		if headerType := lStr(clash, "header-type"); headerType != "" {
