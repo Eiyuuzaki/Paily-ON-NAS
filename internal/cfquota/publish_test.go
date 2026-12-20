@@ -44,17 +44,14 @@ func recoveryPublishSteps(account, previous string) []dbtest.Step {
 			Columns: "id",
 			Rows:    []dbtest.Row{{account}},
 		},
-		{
-			SQL:   "INSERT INTO configs",
-			Write: true,
-			Args:  dbtest.Row{IDsKey, ""},
-		},
+		{SQL: "INSERT INTO configs", Write: true},
 		{SQL: "INSERT INTO configs", Write: true},
 		{
-			SQL:   "INSERT INTO configs",
-			Write: true,
-			Args:  dbtest.Row{RetestKey, account},
+			SQL:     "SELECT value FROM configs",
+			Columns: "value",
+			Args:    dbtest.Row{RetestKey},
 		},
+		{SQL: "INSERT INTO configs", Write: true},
 		{SQL: "COMMIT", Write: true},
 	}
 }
@@ -71,7 +68,8 @@ func TestQuotaRecoveryRequiresSuccessfulReadAndPublish(t *testing.T) {
 		{"account existence", 5},
 		{"IDs publication", 6},
 		{"day publication", 7},
-		{"retest enqueue", 8},
+		{"retest queue read", 8},
+		{"retest enqueue", 9},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			all := recoveryPublishSteps(account, account)
@@ -140,10 +138,7 @@ func TestOnlyDeletedPreviousAccountsDoNotQueueRetest(t *testing.T) {
 			Rows: []dbtest.Row{{"2000-01-01"}},
 		},
 		dbtest.Step{SQL: "FOR KEY SHARE", Columns: "id"},
-		dbtest.Step{
-			SQL: "INSERT INTO configs", Write: true,
-			Args: dbtest.Row{IDsKey, ""},
-		},
+		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)

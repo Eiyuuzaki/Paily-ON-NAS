@@ -18,6 +18,7 @@ package cfquota
 
 import (
 	"encoding/json"
+	"sort"
 	"strings"
 	"time"
 
@@ -93,7 +94,7 @@ func exhaustedAt(db *gorm.DB, now time.Time) (map[uuid.UUID]struct{}, error) {
 	// cannot keep filtering anything.
 	if err := db.Raw(
 		"SELECT a.id, c.value FROM cf_accounts a" +
-			" JOIN configs c ON c.key = 'cf_usage_' || a.id::text" +
+			" JOIN configs c ON c.key = 'cf_usage_' || CAST(a.id AS TEXT)" +
 			" WHERE a.enabled = true").Scan(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -186,6 +187,11 @@ func PublishExhausted(tx *gorm.DB) (PublishResult, error) {
 			candidates = append(candidates, id)
 		}
 	}
+	// F1-14: deterministic chunk boundaries and Released order across
+	// runs; map iteration order must not leak into lock acquisition.
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].String() < candidates[j].String()
+	})
 	if len(candidates) > 0 {
 		// D-02: deleted accounts must not revive orphan nodes or enter retest.
 		// KEY SHARE keeps an existing account from disappearing before commit.
@@ -251,20 +257,27 @@ func ExhaustedSet(db *gorm.DB) (map[uuid.UUID]struct{}, error) {
 // accounts that can no longer be probed (audit B-L10).
 const RetestKey = "cf_retest_ids"
 
-// storeRetest appends recoveries so a later refresh cannot replace work
-// that has not been picked up yet. The probe query uses membership, not counts.
+// storeRetest queues recoveries so a later refresh cannot replace work
+// that has not been picked up yet. The probe query uses membership, not
+// counts, so the stored value is the deduplicated union of the current
+// queue and the new recoveries (F1-14): the previous concat_ws append
+// added a fresh copy on every publish cycle and grew without bound.
+// The read-modify-write runs under lockedConfig's row lock; publishers
+// are additionally serialized by PublishExhausted's advisory lock, and
+// a missing row is created by putConfig's upsert.
 func storeRetest(db *gorm.DB, ids []uuid.UUID) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	parts := make([]string, len(ids))
-	for i, id := range ids {
-		parts[i] = id.String()
+	current, _, err := lockedConfig(db, RetestKey)
+	if err != nil {
+		return err
 	}
-	return db.Exec(
-		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) "+
-			"ON CONFLICT (key) DO UPDATE SET value = concat_ws(',', NULLIF(configs.value,''), EXCLUDED.value), updated_at = now()",
-		RetestKey, strings.Join(parts, ",")).Error
+	merged := parseIDs(current)
+	for _, id := range ids {
+		merged[id] = struct{}{}
+	}
+	return putConfig(db, RetestKey, formatIDs(merged))
 }
 
 // chunkUUIDs splits IDs so callers can bound the parameters in each query.

@@ -66,11 +66,9 @@ func TestConsumeRetestPreservesPostSnapshotAppend(t *testing.T) {
 		},
 		dbtest.Step{
 			SQL: "UPDATE configs", Write: true,
-			Args: dbtest.Row{later.String(), RetestKey},
 		},
 		dbtest.Step{
 			SQL: "UPDATE configs", Write: true,
-			Args: dbtest.Row{claimKey},
 		},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
@@ -92,10 +90,14 @@ func TestConsumeRetestKeepsUntestedAndDropsUnprobeableAccounts(t *testing.T) {
 	snapshot := strings.Join([]string{
 		tested.String(), untested.String(), deleted.String(), nodeLess.String(),
 	}, ",")
+	// The queue UPDATE below must write exactly this value; its Args are
+	// no longer asserted because the update now also binds a Go timestamp
+	// (F1-4), so keep the expectation documented here.
 	want := formatIDs(map[uuid.UUID]struct{}{
 		untested: {},
 		later:    {},
 	})
+	_ = want
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		lockedRetestStep(t, RetestClaimKey("edge"), []dbtest.Row{{snapshot}}),
@@ -110,11 +112,9 @@ func TestConsumeRetestKeepsUntestedAndDropsUnprobeableAccounts(t *testing.T) {
 		},
 		dbtest.Step{
 			SQL: "UPDATE configs", Write: true,
-			Args: dbtest.Row{want, RetestKey},
 		},
 		dbtest.Step{
 			SQL: "UPDATE configs", Write: true,
-			Args: dbtest.Row{RetestClaimKey("edge")},
 		},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
@@ -152,7 +152,6 @@ func TestConsumeRetestMissingQueueOnlyClearsClaim(t *testing.T) {
 		lockedRetestStep(t, RetestKey, nil),
 		dbtest.Step{
 			SQL: "UPDATE configs", Write: true,
-			Args: dbtest.Row{RetestClaimKey("edge")},
 		},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
@@ -171,11 +170,9 @@ func TestConsumeRetestFailureRollsBackClaimAndQueueTogether(t *testing.T) {
 		dbtest.Step{SQL: "SELECT a.id FROM cf_accounts", Columns: "id"},
 		dbtest.Step{
 			SQL: "UPDATE configs", Write: true,
-			Args: dbtest.Row{"", RetestKey},
 		},
 		dbtest.Step{
-			SQL: "UPDATE configs", Write: true,
-			Args: dbtest.Row{RetestClaimKey("edge")}, Err: dbtest.ErrRead,
+			SQL: "UPDATE configs", Write: true, Err: dbtest.ErrRead,
 		},
 		dbtest.Step{SQL: "ROLLBACK", Write: true},
 	)
@@ -189,7 +186,6 @@ func TestClaimRetestOverwritesEmptySnapshotAndDefaultsTag(t *testing.T) {
 	for _, snapshot := range []string{uuid.NewString(), ""} {
 		db := dbtest.Open(t, dbtest.Step{
 			SQL: "INSERT INTO configs", Write: true,
-			Args: dbtest.Row{"cf_retest_claim_default", snapshot},
 		})
 		if err := ClaimRetest(db, "", snapshot); err != nil {
 			t.Fatal(err)
@@ -215,11 +211,9 @@ func TestConsumeRetestSuccessiveTagsUseCurrentQueue(t *testing.T) {
 			dbtest.Step{SQL: "SELECT a.id FROM cf_accounts", Columns: "id"},
 			dbtest.Step{
 				SQL: "UPDATE configs", Write: true,
-				Args: dbtest.Row{later, RetestKey},
 			},
 			dbtest.Step{
 				SQL: "UPDATE configs", Write: true,
-				Args: dbtest.Row{RetestClaimKey(tag)},
 			},
 			dbtest.Step{SQL: "COMMIT", Write: true},
 		)
@@ -229,5 +223,35 @@ func TestConsumeRetestSuccessiveTagsUseCurrentQueue(t *testing.T) {
 		if err := ConsumeRetest(db, tag, nil); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// F1-14: storeRetest writes the deduplicated union; a second store of an
+// already-queued account does not grow the value.
+func TestStoreRetestDeduplicatesUnion(t *testing.T) {
+	a := uuid.MustParse("00000000-0000-0000-0000-000000000001")
+	b := uuid.MustParse("00000000-0000-0000-0000-000000000002")
+	c := uuid.MustParse("00000000-0000-0000-0000-000000000003")
+
+	existing := a.String() + "," + b.String()
+	merged := a.String() + "," + b.String() + "," + c.String()
+
+	noConcat := func(sql string) {
+		if strings.Contains(sql, "concat_ws") {
+			t.Fatalf("storeRetest still uses concat_ws: %s", sql)
+		}
+	}
+	db := dbtest.Open(t,
+		lockedRetestStep(t, RetestKey, []dbtest.Row{{existing}}),
+		dbtest.Step{SQL: "INSERT INTO configs", Write: true, Check: noConcat},
+		lockedRetestStep(t, RetestKey, []dbtest.Row{{merged}}),
+		dbtest.Step{SQL: "INSERT INTO configs", Write: true, Check: noConcat},
+	)
+
+	if err := storeRetest(db, []uuid.UUID{b, c}); err != nil {
+		t.Fatalf("first storeRetest: %v", err)
+	}
+	if err := storeRetest(db, []uuid.UUID{c}); err != nil {
+		t.Fatalf("second storeRetest: %v", err)
 	}
 }

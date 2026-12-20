@@ -3,6 +3,7 @@ package cfquota
 import (
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -20,10 +21,12 @@ func RetestClaimKey(tag string) string {
 }
 
 func putConfig(db *gorm.DB, key, value string) error {
+	// Bind the timestamp from Go so this statement stays dialect-neutral
+	// (F1-4); now() exists only in PostgreSQL.
 	return db.Exec(
-		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, now()) "+
-			"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-		key, value).Error
+		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) "+
+			"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+		key, value, time.Now()).Error
 }
 
 // ClaimRetest also writes empty snapshots so an older delivery is not reused.
@@ -54,6 +57,9 @@ func lockedConfig(tx *gorm.DB, key string) (string, bool, error) {
 // leave the queue and claim intact so the next round can safely repeat work.
 func ConsumeRetest(db *gorm.DB, tag string, nodeIDs []uuid.UUID) error {
 	return db.Transaction(func(tx *gorm.DB) error {
+		// F1-4: one Go-bound timestamp for both updates below; now()
+		// would fail on SQLite.
+		now := time.Now()
 		// B-L10: lock the claim first so a concurrent delivery cannot have its
 		// replacement claim cleared by this transaction.
 		claimKey := RetestClaimKey(tag)
@@ -111,14 +117,14 @@ func ConsumeRetest(db *gorm.DB, tag string, nodeIDs []uuid.UUID) error {
 			}
 			// The current value, not the claim, is the subtraction baseline.
 			if err := tx.Exec(
-				"UPDATE configs SET value = ?, updated_at = now() WHERE key = ?",
-				withoutRetestIDs(current, snapshot), RetestKey).Error; err != nil {
+				"UPDATE configs SET value = ?, updated_at = ? WHERE key = ?",
+				withoutRetestIDs(current, snapshot), now, RetestKey).Error; err != nil {
 				return err
 			}
 		}
 		return tx.Exec(
-			"UPDATE configs SET value = '', updated_at = now() WHERE key = ?",
-			claimKey).Error
+			"UPDATE configs SET value = '', updated_at = ? WHERE key = ?",
+			now, claimKey).Error
 	})
 }
 
