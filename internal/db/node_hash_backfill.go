@@ -12,11 +12,11 @@ import (
 )
 
 type nodeHashBackfillRow struct {
-	ID        string    `gorm:"column:id"`
-	Hash      string    `gorm:"column:hash"`
-	Raw       string    `gorm:"column:raw"`
+	ID        string     `gorm:"column:id"`
+	Hash      string     `gorm:"column:hash"`
+	Raw       string     `gorm:"column:raw"`
 	Archived  *time.Time `gorm:"column:archived_at"`
-	UpdatedAt time.Time `gorm:"column:updated_at"`
+	UpdatedAt time.Time  `gorm:"column:updated_at"`
 }
 
 // backfillNodeIdentityHashes migrates legacy node hashes to the canonical

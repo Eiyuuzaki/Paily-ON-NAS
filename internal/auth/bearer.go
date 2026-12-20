@@ -9,7 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
- // AdminJWTMiddleware validates the Bearer JWT for admin endpoints.
+// AdminJWTMiddleware validates the Bearer JWT for admin endpoints.
 // Requires the secret and current administrator password to be injected at server startup.
 func AdminJWTMiddleware(jwtSecret, adminPassword string) gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -35,8 +35,8 @@ func ServiceBearerMiddleware(serviceSecret string) gin.HandlerFunc {
 			return
 		}
 		tokenHash := sha256.Sum256([]byte(token))
-	secretHash := sha256.Sum256([]byte(serviceSecret))
-	if subtle.ConstantTimeCompare(tokenHash[:], secretHash[:]) != 1 {
+		secretHash := sha256.Sum256([]byte(serviceSecret))
+		if subtle.ConstantTimeCompare(tokenHash[:], secretHash[:]) != 1 {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid service secret"})
 			return
 		}
