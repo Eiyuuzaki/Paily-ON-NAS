@@ -46,3 +46,86 @@ func TestDedupeSameServerKeepsDifferentBackends(t *testing.T) {
 		t.Fatalf("same backend should collapse to one, got %d", len(got))
 	}
 }
+
+func dedupeH2HTTPBackendEntry(t *testing.T, name, network string, opts map[string]any) *cache.NodeCacheEntry {
+	t.Helper()
+	raw := map[string]any{
+		"name": name, "type": "vless", "server": "192.0.2.9",
+		"port": 443, "uuid": "00000000-0000-0000-0000-000000000001",
+		"tls": true, "network": network,
+	}
+	raw[network+"-opts"] = opts
+	n, err := node.New(raw)
+	if err != nil {
+		t.Fatalf("node.New: %v", err)
+	}
+	return &cache.NodeCacheEntry{ProxyNode: n, Raw: "", Region: "HK", Server: "192.0.2.9", Protocol: "vless"}
+}
+
+// F1-3: h2/http transport identity participates in same-server dedupe.
+func TestDedupeSameServerKeepsDifferentH2HTTPBackends(t *testing.T) {
+	SetSameServerDedup(true)
+	t.Cleanup(func() { SetSameServerDedup(true) })
+
+	tests := []struct {
+		name    string
+		network string
+		first   map[string]any
+		second  map[string]any
+		want    int
+	}{
+		{
+			name:    "different h2 hosts",
+			network: "h2",
+			first:   map[string]any{"host": []any{"a.example"}, "path": "/h2"},
+			second:  map[string]any{"host": []any{"b.example"}, "path": "/h2"},
+			want:    2,
+		},
+		{
+			name:    "same h2 host set with different order and case",
+			network: "h2",
+			first:   map[string]any{"host": []any{"A.example", "b.example"}, "path": "/h2"},
+			second:  map[string]any{"host": []any{"b.example", "a.example"}, "path": "/h2"},
+			want:    1,
+		},
+		{
+			name:    "different http paths",
+			network: "http",
+			first:   map[string]any{"method": "GET", "path": []any{"/a"}},
+			second:  map[string]any{"method": "GET", "path": []any{"/b"}},
+			want:    2,
+		},
+		{
+			name:    "different http methods",
+			network: "http",
+			first:   map[string]any{"method": "GET", "path": []any{"/a"}},
+			second:  map[string]any{"method": "POST", "path": []any{"/a"}},
+			want:    2,
+		},
+		{
+			name:    "identical h2",
+			network: "h2",
+			first:   map[string]any{"host": []any{"a.example"}, "path": "/h2"},
+			second:  map[string]any{"host": []any{"a.example"}, "path": "/h2"},
+			want:    1,
+		},
+		{
+			name:    "http path order remains meaningful",
+			network: "http",
+			first:   map[string]any{"method": "GET", "path": []any{"/a", "/b"}},
+			second:  map[string]any{"method": "GET", "path": []any{"/b", "/a"}},
+			want:    2,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entries := []*cache.NodeCacheEntry{
+				dedupeH2HTTPBackendEntry(t, "first", tt.network, tt.first),
+				dedupeH2HTTPBackendEntry(t, "second", tt.network, tt.second),
+			}
+			if got := dedupeSameServer(currentSelection(), entries); len(got) != tt.want {
+				t.Fatalf("kept %d entries, want %d", len(got), tt.want)
+			}
+		})
+	}
+}

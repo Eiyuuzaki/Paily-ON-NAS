@@ -2,6 +2,7 @@ package distribution
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strings"
 	"sync"
@@ -26,8 +27,14 @@ type familyEntry struct {
 	// space (B1-2): the same lookup that answers the family question also
 	// feeds the rebinding guard, so a host is resolved once per TTL.
 	reserved bool
-	checked  time.Time
+	// failed records a short-lived lookup failure, not a DNS verdict (F1-15).
+	failed  bool
+	checked time.Time
 }
+
+// errFamilyLookupFailed is returned for a fresh negative-cache entry so
+// callers keep their fail-open handling without re-resolving (F1-15).
+var errFamilyLookupFailed = errors.New("distribution: cached DNS lookup failure")
 
 // lookupIP is the resolver seam for the family/reserved checks, mirroring
 // extaccess's lookupProbeHost: production uses the system resolver, tests
@@ -44,6 +51,10 @@ var (
 const (
 	familyTTL     = time.Hour
 	familyTimeout = 3 * time.Second
+	// familyNegativeTTL only rate-limits retries (F1-15). Verdicts stay
+	// fail-open, unlike audit 2-8's hour-long cached "has IPv4" verdict:
+	// a negative entry never asserts a fact, it only defers re-resolution.
+	familyNegativeTTL = 30 * time.Second
 	// familyMaxEntries is the hard cache capacity. Hosts come and go with
 	// the pool; without a bound the map only ever grew, and the old
 	// sweep-on-insert scanned the whole map under the lock on every new
@@ -52,14 +63,26 @@ const (
 	familyEvictBatch = 256
 )
 
+func familyEntryFresh(ent familyEntry, now time.Time) bool {
+	ttl := familyTTL
+	if ent.failed {
+		ttl = familyNegativeTTL
+	}
+	return now.Sub(ent.checked) < ttl
+}
+
 // lookupFamily returns the cached DNS facts for a hostname (A-record
-// presence and reserved-space membership). Lookup errors are returned
-// uncached, and a result obtained for a cancelled parent is not shared.
+// presence and reserved-space membership). Lookup errors are cached
+// briefly without asserting DNS facts (F1-15), and a result obtained
+// for a cancelled parent is not shared.
 func lookupFamily(parent context.Context, host string) (familyEntry, error) {
 	familyMu.Lock()
 	ent, ok := familyCache[host]
 	familyMu.Unlock()
-	if ok && time.Since(ent.checked) < familyTTL {
+	if ok && familyEntryFresh(ent, time.Now()) {
+		if ent.failed {
+			return familyEntry{}, errFamilyLookupFailed
+		}
 		return ent, nil
 	}
 
@@ -70,8 +93,12 @@ func lookupFamily(parent context.Context, host string) (familyEntry, error) {
 	// transient failure and keep the node.
 	ips, err := lookupIP(ctx, "ip", host)
 	if err != nil {
+		if parent.Err() == nil {
+			storeFamilyEntry(host, familyEntry{failed: true})
+		}
 		return familyEntry{}, err
 	}
+
 	ent = familyEntry{}
 	for _, ip := range ips {
 		if ip.To4() != nil {
@@ -86,8 +113,15 @@ func lookupFamily(parent context.Context, host string) (familyEntry, error) {
 		return ent, nil
 	}
 
-	now := time.Now()
+	storeFamilyEntry(host, ent)
+	return ent, nil
+}
+
+func storeFamilyEntry(host string, ent familyEntry) {
 	familyMu.Lock()
+	defer familyMu.Unlock()
+
+	now := time.Now()
 	if _, exists := familyCache[host]; !exists && len(familyCache) >= familyMaxEntries {
 		// Sweep expired entries first; only if the cache is still full of
 		// fresh entries evict the oldest batch. Both passes run at most
@@ -98,7 +132,7 @@ func lookupFamily(parent context.Context, host string) (familyEntry, error) {
 			if !exists {
 				continue
 			}
-			if now.Sub(e.checked) >= familyTTL {
+			if !familyEntryFresh(e, now) {
 				delete(familyCache, h)
 				continue
 			}
@@ -129,8 +163,6 @@ func lookupFamily(parent context.Context, host string) (familyEntry, error) {
 	}
 	ent.checked = now
 	familyCache[host] = ent
-	familyMu.Unlock()
-	return ent, nil
 }
 
 // hasIPv4 reports whether a domain server publishes an A record.

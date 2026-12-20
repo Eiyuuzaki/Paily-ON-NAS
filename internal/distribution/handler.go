@@ -626,7 +626,7 @@ func (h *Handler) Distribute(
 	if h.cache != nil {
 		// This set drives checker speed coverage (B2-S3). Publishing failed
 		// output spends probes on undelivered nodes and starves the last good set.
-		publishRenderedSelection(h.cache, renderedIDs, err)
+		publishRenderedSelection(h.cache, renderedIDs, len(selected), err)
 		if counter, ok := gen.(interface{ EntryCount() int }); ok {
 			h.cache.RecordGeneration(string(formatName), counter.EntryCount())
 		}

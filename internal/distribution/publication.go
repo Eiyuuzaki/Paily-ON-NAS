@@ -3,6 +3,7 @@ package distribution
 import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cache"
 	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
 )
 
 type distributionSelectionRecorder interface {
@@ -31,10 +32,20 @@ func recordEmittedNames(rendered map[uuid.UUID]struct{}, candidates map[string]u
 	}
 }
 
-// publishRenderedSelection leaves the last delivered set intact on generation
-// failure; selection alone does not establish checker coverage (C-L19).
-func publishRenderedSelection(recorder distributionSelectionRecorder, rendered map[uuid.UUID]struct{}, generateErr error) {
+// publishRenderedSelection leaves the last delivered set intact on
+// generation failure; selection alone does not establish checker
+// coverage (C-L19). An empty rendered set with a non-empty selection
+// is a recording failure, not a genuine empty delivery: publishing it
+// would wipe the coverage set the checker schedules speed probes from
+// (F1-9), so the previous set stands. A genuinely empty selection
+// publishes the empty set.
+func publishRenderedSelection(recorder distributionSelectionRecorder, rendered map[uuid.UUID]struct{}, selectedCount int, generateErr error) {
 	if recorder == nil || generateErr != nil {
+		return
+	}
+	if len(rendered) == 0 && selectedCount > 0 {
+		log.Warn().Int("selected", selectedCount).
+			Msg("distribution: rendered selection empty despite selection; keeping previous coverage set")
 		return
 	}
 	recorder.RecordDistributionSelection(rendered)

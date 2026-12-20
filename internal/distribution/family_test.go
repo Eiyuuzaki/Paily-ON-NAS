@@ -72,3 +72,31 @@ func TestReservedDNSClassification(t *testing.T) {
 		t.Fatal("public hostname should pass")
 	}
 }
+
+// F1-15: a failing host is re-resolved at most once per negative TTL;
+// every call still fails open for both wrapper checks.
+func TestLookupFailureIsNegativelyCached(t *testing.T) {
+	original := lookupIP
+	t.Cleanup(func() { lookupIP = original })
+
+	lookupCalls := 0
+	lookupIP = func(_ context.Context, _, _ string) ([]net.IP, error) {
+		lookupCalls++
+		return nil, errors.New("lookup failed")
+	}
+
+	ctx := context.Background()
+	const host = "negcache-failure.example"
+	if resolvesToReserved(ctx, host) || !reachableByFamily(ctx, host) {
+		t.Fatal("DNS failure must fail open")
+	}
+	if resolvesToReserved(ctx, host) || !reachableByFamily(ctx, host) {
+		t.Fatal("cached DNS failure must still fail open")
+	}
+	if lookupCalls != 1 {
+		t.Fatalf("resolver called %d times, want 1 (negative cache)", lookupCalls)
+	}
+	if _, err := lookupFamily(ctx, host); !errors.Is(err, errFamilyLookupFailed) {
+		t.Fatalf("negative-cache error = %v, want errFamilyLookupFailed", err)
+	}
+}

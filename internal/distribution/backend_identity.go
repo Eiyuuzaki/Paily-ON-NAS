@@ -1,6 +1,7 @@
 package distribution
 
 import (
+	"sort"
 	"strings"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cache"
@@ -23,6 +24,12 @@ func entryBackendIdentity(e *cache.NodeCacheEntry) string {
 	xHost, _ := xhttp["host"].(string)
 	path, _ := m["path"].(string)
 
+	// F1-3: h2 and HTTP routes also distinguish backends on a shared host.
+	h2, _ := m["h2-opts"].(map[string]any)
+	h2Path, _ := h2["path"].(string)
+	http, _ := m["http-opts"].(map[string]any)
+	httpMethod, _ := http["method"].(string)
+
 	// Labels and separators keep adjacent transport fields from aliasing.
 	return strings.Join([]string{
 		"network:" + network,
@@ -32,6 +39,11 @@ func entryBackendIdentity(e *cache.NodeCacheEntry) string {
 		"xhttp:" + xPath,
 		"xhost:" + strings.ToLower(xHost),
 		"path:" + path,
+		"h2path:" + h2Path,
+		"h2host:" + backendHostList(h2["host"]),
+		"httpmethod:" + strings.ToUpper(httpMethod),
+		"httppath:" + strings.Join(backendStringList(http["path"]), ","),
+		"httphost:" + backendHTTPHost(http["headers"]),
 	}, "\x00")
 }
 
@@ -61,6 +73,65 @@ func backendHost(headers any) string {
 		for key, value := range h {
 			if strings.EqualFold(key, "host") && value != "" {
 				return value
+			}
+		}
+	}
+	return ""
+}
+
+// backendStringList accepts the string-or-list shapes clash configs use
+// for host/path fields without depending on parser normalization.
+func backendStringList(v any) []string {
+	switch list := v.(type) {
+	case string:
+		if strings.TrimSpace(list) == "" {
+			return nil
+		}
+		return []string{list}
+	case []string:
+		return list
+	case []any:
+		out := make([]string, 0, len(list))
+		for _, item := range list {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func backendHostList(v any) string {
+	// F1-3: normalization must not sort or rewrite a config-owned slice.
+	hosts := append([]string(nil), backendStringList(v)...)
+	for i := range hosts {
+		hosts[i] = strings.ToLower(strings.TrimSpace(hosts[i]))
+	}
+	sort.Strings(hosts)
+	return strings.Join(hosts, ",")
+}
+
+// backendHTTPHost extracts the Host header values from http-opts headers,
+// tolerating both map shapes and string-or-list values.
+func backendHTTPHost(headers any) string {
+	switch h := headers.(type) {
+	case map[string]any:
+		for key, value := range h {
+			if strings.EqualFold(key, "host") {
+				return backendHostList(value)
+			}
+		}
+	case map[string]string:
+		for key, value := range h {
+			if strings.EqualFold(key, "host") {
+				return backendHostList(value)
+			}
+		}
+	case map[string][]string:
+		for key, value := range h {
+			if strings.EqualFold(key, "host") {
+				return backendHostList(value)
 			}
 		}
 	}

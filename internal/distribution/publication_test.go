@@ -81,7 +81,7 @@ func TestGenerationFailurePreservesPublishedSelection(t *testing.T) {
 	}
 	rendered := map[uuid.UUID]struct{}{newID: {}}
 
-	publishRenderedSelection(recorder, rendered, errors.New("generate failed"))
+	publishRenderedSelection(recorder, rendered, 1, errors.New("generate failed"))
 	if recorder.calls != 0 {
 		t.Fatalf("failed generation published %d times", recorder.calls)
 	}
@@ -89,7 +89,7 @@ func TestGenerationFailurePreservesPublishedSelection(t *testing.T) {
 		t.Fatal("failed generation replaced the last good selection")
 	}
 
-	publishRenderedSelection(recorder, rendered, nil)
+	publishRenderedSelection(recorder, rendered, 1, nil)
 	if recorder.calls != 1 {
 		t.Fatalf("successful generation published %d times, want one", recorder.calls)
 	}
@@ -99,8 +99,34 @@ func TestGenerationFailurePreservesPublishedSelection(t *testing.T) {
 }
 
 func TestPublishRenderedSelectionWithoutCache(t *testing.T) {
-	publishRenderedSelection(nil, nil, nil)
+	publishRenderedSelection(nil, nil, 0, nil)
 }
 
 // Keep the collector's entry type tied to the cache row used by the handler.
 var _ = (*cache.NodeCacheEntry)(nil)
+
+// F1-9: an empty rendered set with a non-empty selection must not wipe
+// the coverage set; a genuinely empty selection publishes empty.
+func TestPublishRenderedSelectionEmptyRenderedKeepsPrevious(t *testing.T) {
+	oldID := uuid.MustParse("00000000-0000-0000-0000-000000000031")
+	recorder := &selectionPublicationRecorder{served: map[uuid.UUID]struct{}{oldID: {}}}
+	publishRenderedSelection(recorder, map[uuid.UUID]struct{}{}, 3, nil)
+	if recorder.calls != 0 {
+		t.Fatalf("empty rendered set published %d times", recorder.calls)
+	}
+	if _, exists := recorder.served[oldID]; !exists || len(recorder.served) != 1 {
+		t.Fatal("empty rendered set replaced the last good selection")
+	}
+}
+
+func TestPublishRenderedSelectionEmptySelectionPublishesEmpty(t *testing.T) {
+	oldID := uuid.MustParse("00000000-0000-0000-0000-000000000032")
+	recorder := &selectionPublicationRecorder{served: map[uuid.UUID]struct{}{oldID: {}}}
+	publishRenderedSelection(recorder, map[uuid.UUID]struct{}{}, 0, nil)
+	if recorder.calls != 1 {
+		t.Fatalf("empty selection published %d times, want one", recorder.calls)
+	}
+	if len(recorder.served) != 0 {
+		t.Fatal("empty selection did not publish the empty set")
+	}
+}
