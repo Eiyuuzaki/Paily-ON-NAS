@@ -13,9 +13,9 @@ import (
 	nodePkg "github.com/Eiyuuzaki/paily-on-nas/internal/node"
 	sponsorPkg "github.com/Eiyuuzaki/paily-on-nas/internal/sponsor"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
 	openapi_types "github.com/oapi-codegen/runtime/types"
-	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -218,9 +218,9 @@ func TestG11CFMissingAccountContract(t *testing.T) {
 func TestG11SponsorListOrder(t *testing.T) {
 	db := g11ContractDB(t, &model.Sponsor{})
 	ids := []uuid.UUID{
-		uuid.MustParse("00000000-0000-0000-0000-000000000002"),
-		uuid.MustParse("00000000-0000-0000-0000-000000000003"),
-		uuid.MustParse("00000000-0000-0000-0000-000000000004"),
+		uuid.MustParse("11111111-1111-1111-1111-111111111111"),
+		uuid.MustParse("22222222-2222-2222-2222-222222222222"),
+		uuid.MustParse("33333333-3333-3333-3333-333333333333"),
 		uuid.MustParse("00000000-0000-0000-0000-000000000001"),
 	}
 	for _, i := range []int{2, 1, 0, 3} {
