@@ -566,8 +566,7 @@ func ensureSourceUniqueIndex(db *gorm.DB, concurrently string) error {
 		N           int64  `gorm:"column:n"`
 	}
 	if err := db.Raw("SELECT type, content_hash, count(*) AS n FROM sources WHERE content_hash <> '' GROUP BY type, content_hash HAVING count(*) > 1").Scan(&dups).Error; err != nil {
-		log.Warn().Err(err).Msg("db: could not check source duplicates; skipping unique index")
-		return nil
+		return fmt.Errorf("check duplicate sources before unique index: %w", err)
 	}
 	if len(dups) > 0 {
 		log.Error().Int("duplicate_groups", len(dups)).
@@ -576,10 +575,10 @@ func ensureSourceUniqueIndex(db *gorm.DB, concurrently string) error {
 	}
 	ix := sourceUniqueIndex(concurrently)
 	if err := db.Exec(ix.ddl).Error; err != nil {
-		log.Warn().Err(err).Msg("db: source unique index build failed; dedup stays check-then-insert")
 		if concurrently != "" {
 			dropManagedIndex(db, ix.name)
 		}
+		return fmt.Errorf("build source unique index: %w", err)
 	}
 	return nil
 }
