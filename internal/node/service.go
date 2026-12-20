@@ -258,7 +258,10 @@ func (s *Service) GetLatestDeepCheck(ctx context.Context, nodeID uuid.UUID) (*mo
 // Validation keeps unsupported service names out of JSON paths, while
 // deduplication avoids spending bind parameters on equivalent service names.
 func streamingFilterCondition(dialect string, services []string) (string, []any, bool) {
-	predicate := `(json_valid(streaming_result) AND json_extract(streaming_result, '$."' || ? || '"') IN (1, 'true'))`
+	// Keep SQLite and PostgreSQL truth sets aligned. SQLite needs text '1'
+	// because json_extract returns JSON string "1" as SQL text, which does
+	// not equal integer 1; PostgreSQL's ->> operator converts JSON values to text.
+	predicate := `(json_valid(streaming_result) AND json_extract(streaming_result, '$."' || ? || '"') IN (1, 'true', '1'))`
 	if dialect == "postgres" {
 		predicate = `(paily_safe_jsonb(streaming_result) ->> ?) IN ('true', '1')`
 	}

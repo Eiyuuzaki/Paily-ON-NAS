@@ -27,12 +27,12 @@ func TestStreamingFilterConditionValidServices(t *testing.T) {
 		{
 			name:      "sqlite",
 			dialect:   "sqlite",
-			predicate: `(json_valid(streaming_result) AND json_extract(streaming_result, '$."' || ? || '"') IN (1, 'true'))`,
+			predicate: `(json_valid(streaming_result) AND json_extract(streaming_result, '$."' || ? || '"') IN (1, 'true', '1'))`,
 		},
 		{
 			name:      "default",
 			dialect:   "",
-			predicate: `(json_valid(streaming_result) AND json_extract(streaming_result, '$."' || ? || '"') IN (1, 'true'))`,
+			predicate: `(json_valid(streaming_result) AND json_extract(streaming_result, '$."' || ? || '"') IN (1, 'true', '1'))`,
 		},
 	}
 
@@ -133,6 +133,7 @@ func TestStreamingFilterConditionSQLiteLegacyShapes(t *testing.T) {
 		`{"netflix": true}`,
 		`{"netflix": 1}`,
 		`{"netflix": "true"}`,
+		`{"netflix": "1"}`,
 		`{"netflix": false}`,
 		`{"netflix": "false"}`,
 	}
@@ -152,15 +153,15 @@ func TestStreamingFilterConditionSQLiteLegacyShapes(t *testing.T) {
 	if err := db.Raw(query, args...).Scan(&count).Error; err != nil {
 		t.Fatalf("query matching rows: %v", err)
 	}
-	if count != 3 {
-		t.Errorf("matching row count = %d, want 3", count)
+	if count != 4 {
+		t.Errorf("matching row count = %d, want 4", count)
 	}
 
 	pgCondition, _, ok := streamingFilterCondition("postgres", []string{"netflix"})
 	if !ok {
 		t.Fatal("streamingFilterCondition returned false for postgres")
 	}
-	if !strings.Contains(pgCondition, `IN ('true', '1')`) {
-		t.Errorf("postgres condition %q does not include the shared truth set", pgCondition)
+	if pgCondition != `(paily_safe_jsonb(streaming_result) ->> ?) IN ('true', '1')` {
+		t.Errorf("postgres condition = %q, want %q", pgCondition, `(paily_safe_jsonb(streaming_result) ->> ?) IN ('true', '1')`)
 	}
 }
