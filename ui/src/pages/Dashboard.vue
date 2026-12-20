@@ -160,7 +160,7 @@ const trafficSplit = computed(() => {
   const sum = airport + free + unknown
   const airportShare = sum ? 100 * airport / sum : 0
   const freeShare = sum ? 100 * free / sum : 0
-  const unknownShare = sum ? 100 - airportShare - freeShare : 0
+  const unknownShare = sum ? 100 * unknown / sum : 0
   const raw = [airport, free, unknown].map(value => sum ? 100 * value / sum : 0)
   const rounded = raw.map(Math.floor)
   const deficit = sum ? 100 - rounded.reduce((total, value) => total + value, 0) : 0
