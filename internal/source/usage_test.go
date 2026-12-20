@@ -5,6 +5,7 @@ import (
 	"errors"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtest"
 	"github.com/google/uuid"
+	"strings"
 	"testing"
 )
 
@@ -44,7 +45,7 @@ func TestUpdateUsageNegativeValuesReturnInvalidUsage(t *testing.T) {
 	}
 }
 
-func TestUpdateUsageInvalidBaselineReturnsInvalidUsage(t *testing.T) {
+func TestUpdateUsageCorruptBaselineSelfHeals(t *testing.T) {
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{
@@ -54,14 +55,25 @@ func TestUpdateUsageInvalidBaselineReturnsInvalidUsage(t *testing.T) {
 				int64(-1), int64(0), int64(0), int64(0),
 			}},
 		},
-		dbtest.Step{SQL: "ROLLBACK", Write: true},
+		dbtest.Step{
+			SQL: "source_traffic_daily",
+			Check: func(sql string) {
+				if !strings.Contains(sql, "INSERT") {
+					t.Fatalf("expected ledger INSERT, got %q", sql)
+				}
+			},
+		},
+		dbtest.Step{SQL: `UPDATE "sources"`, Write: true},
+		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
 
+	// F1-8: the corrupt stored baseline is discarded, the report becomes
+	// the new baseline, and today's ledger takes the full cumulative value.
 	err := NewService(db, NoopCleanup{}).UpdateUsage(
 		context.Background(), uuid.New(), 7, 10, 0, 0,
 	)
-	if !errors.Is(err, ErrInvalidUsage) {
-		t.Fatalf("expected ErrInvalidUsage, got %v", err)
+	if err != nil {
+		t.Fatalf("corrupt baseline should self-heal, got %v", err)
 	}
 }
 
