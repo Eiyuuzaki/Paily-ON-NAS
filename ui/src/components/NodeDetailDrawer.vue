@@ -31,12 +31,14 @@ const activeTab = ref('info')
 const initialChecks = ref<InitialCheckRecord[]>([])
 const initialTotal = ref(0)
 const initialPage = ref(1)
+const displayedInitialPage = ref(1)
 const loadingInitial = ref(false)
 const initialTagFilter = ref('')
 
 const deepChecks = ref<DeepCheckRecord[]>([])
 const deepTotal = ref(0)
 const deepPage = ref(1)
+const displayedDeepPage = ref(1)
 const loadingDeep = ref(false)
 const deepTagFilter = ref('')
 
@@ -75,9 +77,11 @@ async function loadInitialChecks(p = 1) {
       initialChecks.value = res.data.data
       initialTotal.value = res.data.pagination.total
       initialPage.value = p
+      displayedInitialPage.value = p
     }
   } catch (e) {
     if (seq === loadInitialChecksSeq && version === requestVersion && nodeId === props.nodeId) {
+      initialPage.value = displayedInitialPage.value
       console.warn('[NodeDetailDrawer] initial checks failed', e)
       notify('加载初筛记录失败：' + errMsg(e), 'error')
     }
@@ -101,9 +105,11 @@ async function loadDeepChecks(p = 1) {
       deepChecks.value = res.data.data
       deepTotal.value = res.data.pagination.total
       deepPage.value = p
+      displayedDeepPage.value = p
     }
   } catch (e) {
     if (seq === loadDeepChecksSeq && version === requestVersion && nodeId === props.nodeId) {
+      deepPage.value = displayedDeepPage.value
       console.warn('[NodeDetailDrawer] deep checks failed', e)
       notify('加载复筛记录失败：' + errMsg(e), 'error')
     }

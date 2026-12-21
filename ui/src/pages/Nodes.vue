@@ -17,9 +17,10 @@ import { notify } from '../utils/notify'
 
 // ── state ──────────────────────────────────────────────────────────────
 const tableData = ref<NodeSummary[]>([])
-const { loading, begin, isCurrent, finish } = useListRequest()
+const { loading, bindPage, begin, isCurrent, commit, fail, finish } = useListRequest()
 const total = ref(0)
 const page = ref(1)
+bindPage(page)
 const pageSize = ref(20)
 
 const filtersOpen = ref(true)
@@ -56,7 +57,7 @@ function openSourceDrawer(id: string) {
 
 // ── fetch ──────────────────────────────────────────────────────────────
 async function fetchNodes() {
-  const token = begin()
+  const token = begin(page.value)
   try {
     let res: { data: NodeListResponse }
     if (advancedMode.value && exprValue.value.trim()) {
@@ -79,6 +80,10 @@ async function fetchNodes() {
     if (!isCurrent(token)) return
     tableData.value = res.data.data
     total.value = res.data.pagination.total
+    commit(token)
+  } catch (e) {
+    fail(token)
+    throw e
   } finally {
     finish(token)
   }

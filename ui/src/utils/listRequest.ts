@@ -1,4 +1,4 @@
-import { ref } from 'vue'
+import { ref, type Ref } from 'vue'
 
 /**
  * Guards list requests against out-of-order responses. Calling `begin()`
@@ -8,9 +8,22 @@ import { ref } from 'vue'
 export function useListRequest() {
   const loading = ref(false)
   let sequence = 0
+  // The page whose rows are on screen. Pagination writes the page ref
+  // before the request resolves, so a failed page turn used to leave
+  // the new page number over the old rows (audit A7).
+  let pageRef: Ref<number> | undefined
+  let displayedPage = 1
+  let requestedPage = 1
 
-  function begin() {
+  function bindPage(ref: Ref<number>) {
+    pageRef = ref
+    displayedPage = ref.value
+    requestedPage = ref.value
+  }
+
+  function begin(page = pageRef?.value) {
     loading.value = true
+    requestedPage = page ?? 1
     return ++sequence
   }
 
@@ -18,9 +31,17 @@ export function useListRequest() {
     return token === sequence
   }
 
+  function commit(token: number) {
+    if (token === sequence) displayedPage = requestedPage
+  }
+
+  function fail(token: number) {
+    if (token === sequence && pageRef) pageRef.value = displayedPage
+  }
+
   function finish(token: number) {
     if (token === sequence) loading.value = false
   }
 
-  return { loading, begin, isCurrent, finish }
+  return { loading, bindPage, begin, isCurrent, commit, fail, finish }
 }

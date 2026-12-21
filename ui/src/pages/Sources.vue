@@ -14,9 +14,10 @@ import { notify } from '../utils/notify'
 
 // ── list state ──────────────────────────────────────────────────────────
 const tableData = ref<SourceSummary[]>([])
-const { loading, begin, isCurrent, finish } = useListRequest()
+const { loading, bindPage, begin, isCurrent, commit, fail, finish } = useListRequest()
 const total = ref(0)
 const page = ref(1)
+bindPage(page)
 const pageSize = ref(20)
 const filtersOpen = ref(true)
 const pageOptions = [20, 50, 100]
@@ -77,7 +78,7 @@ const editForm = reactive({
 
 // ── fetch ───────────────────────────────────────────────────────────────
 async function fetchSources() {
-  const token = begin()
+  const token = begin(page.value)
   try {
     let res: Awaited<ReturnType<typeof getSources>>
     if (advancedMode.value && exprValue.value.trim()) {
@@ -95,6 +96,10 @@ async function fetchSources() {
     if (!isCurrent(token)) return
     tableData.value = res.data.data
     total.value = res.data.pagination.total
+    commit(token)
+  } catch (e) {
+    fail(token)
+    throw e
   } finally {
     finish(token)
   }

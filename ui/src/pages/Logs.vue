@@ -29,6 +29,7 @@ function openNode(id: string) {
 const fetchLogs = ref<FetchLogEntry[]>([])
 const fetchTotal = ref(0)
 const fetchPage = ref(1)
+const displayedFetchPage = ref(1)
 const fetchPageSize = ref(20)
 const fetchLoading = ref(false)
 const fetchFilter = reactive({ source_id: '' })
@@ -50,6 +51,10 @@ async function loadFetchLogs(p = fetchPage.value) {
     if (mySeq !== fetchLogsSeq) return
     fetchLogs.value = res.data.data
     fetchTotal.value = res.data.pagination.total
+    displayedFetchPage.value = p
+  } catch (e) {
+    if (mySeq === fetchLogsSeq) fetchPage.value = displayedFetchPage.value
+    throw e
   } finally {
     if (mySeq === fetchLogsSeq) fetchLoading.value = false
   }
@@ -59,6 +64,7 @@ async function loadFetchLogs(p = fetchPage.value) {
 const checkLogs = ref<CheckLogEntry[]>([])
 const checkTotal = ref(0)
 const checkPage = ref(1)
+const displayedCheckPage = ref(1)
 const checkPageSize = ref(20)
 const checkLoading = ref(false)
 const checkFilter = reactive({ node_id: '' })
@@ -74,6 +80,10 @@ async function loadCheckLogs(p = checkPage.value) {
     if (mySeq !== checkLogsSeq) return
     checkLogs.value = res.data.data
     checkTotal.value = res.data.pagination.total
+    displayedCheckPage.value = p
+  } catch (e) {
+    if (mySeq === checkLogsSeq) checkPage.value = displayedCheckPage.value
+    throw e
   } finally {
     if (mySeq === checkLogsSeq) checkLoading.value = false
   }

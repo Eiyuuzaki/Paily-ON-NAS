@@ -11,9 +11,10 @@ import { notify } from '../utils/notify'
 
 // ── list ─────────────────────────────────────────────────────────────────
 const tableData = ref<SponsorSummary[]>([])
-const { loading, begin, isCurrent, finish } = useListRequest()
+const { loading, bindPage, begin, isCurrent, commit, fail, finish } = useListRequest()
 const total = ref(0)
 const page = ref(1)
+bindPage(page)
 const pageSize = ref(20)
 const pageOptions = [20, 50, 100]
 
@@ -32,12 +33,16 @@ const previewNodes = ref<NodeSummary[]>([])
 let previewSeq = 0
 
 async function fetchSponsors() {
-  const token = begin()
+  const token = begin(page.value)
   try {
     const res = await getSponsors({ page: page.value, limit: pageSize.value })
     if (!isCurrent(token)) return
     tableData.value = res.data.data
     total.value = res.data.pagination.total
+    commit(token)
+  } catch (e) {
+    fail(token)
+    throw e
   } finally {
     finish(token)
   }
