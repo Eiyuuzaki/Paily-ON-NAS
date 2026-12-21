@@ -23,7 +23,7 @@ func (s *Server) PipelineHealth(c *gin.Context) {
 	}
 	// F1-4: bind "now" from Go (now() is PostgreSQL-only); FILTER is
 	// supported by SQLite >= 3.30.
-	now := time.Now()
+	now := time.Now().UTC()
 	err := s.stats.db.WithContext(c.Request.Context()).Raw(`SELECT
   (SELECT max(fetched_at) FROM source_fetch_histories WHERE success) AS last_fetch,
   (SELECT max(completed_at) FROM checker_runs) AS last_check,

@@ -151,8 +151,48 @@ func TestDedupeSources(t *testing.T) {
 	a.ContentHash = model.ContentHashFor(a.Content)
 	dup := model.Source{ID: uuid.New(), Type: "subscribe", Content: a.Content, ContentHash: a.ContentHash}
 	b := model.Source{ID: uuid.New(), Type: "node", Content: a.Content, ContentHash: a.ContentHash}
-	got := dedupeSources([]model.Source{a, dup, b})
-	if len(got) != 2 || got[0].ID != a.ID || got[1].ID != b.ID {
+	got, err := dedupeSources([]model.Source{a, dup, b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Identical duplicates keep the lowest ID deterministically, whatever
+	// order the source read returned.
+	wantKept := a
+	if dup.ID.String() < a.ID.String() {
+		wantKept = dup
+	}
+	if len(got) != 2 {
 		t.Fatalf("deduped = %+v", got)
+	}
+	found := false
+	for _, s := range got {
+		if s.Type == a.Type && s.ID == wantKept.ID {
+			found = true
+		}
+		if s.Type == b.Type && s.ID != b.ID {
+			t.Fatalf("deduped = %+v", got)
+		}
+	}
+	if !found {
+		t.Fatalf("deduped = %+v, want lowest-ID duplicate kept", got)
+	}
+}
+
+func TestDedupeSourcesRejectsConflictingFields(t *testing.T) {
+	a := model.Source{ID: uuid.New(), Type: "subscribe", Content: "https://example.invalid/a", Identifier: "one"}
+	a.ContentHash = model.ContentHashFor(a.Content)
+	b := a
+	b.ID = uuid.New()
+	b.Identifier = "two"
+	b.Priority = 2
+
+	_, err := dedupeSources([]model.Source{a, b})
+	if err == nil {
+		t.Fatal("conflicting duplicates must stop the migration")
+	}
+	for _, want := range []string{a.ID.String(), b.ID.String(), "Identifier", "Priority"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("dedupe error = %v, want it to name %q", err, want)
+		}
 	}
 }

@@ -744,15 +744,23 @@ func (h *CFHandler) SetToken(c *gin.Context) {
 	// 记录 has_token 标记（不写 token 本体）。列级 SQL 一次算好：读 acc.Note 再
 	// 整串写回会覆盖并发写入的 note（P1-F）。
 	if err := h.db.WithContext(c).Model(&model.CFAccount{}).Where("id = ?", id).
-		Update("note", gorm.Expr(
-			// COALESCE: note is nullable, and NULL would propagate
-			// through the CASE and silently drop the marker (RA-13).
-			`CASE WHEN strpos(COALESCE(note, ''), 'has_' || 'token' || chr(61)) > 0 THEN note
-			      WHEN COALESCE(note, '') = '' THEN 'has_' || 'token' || chr(61) || 'true'
-			      ELSE note || ' | has_' || 'token' || chr(61) || 'true' END`)).Error; err != nil {
+		Update("note", gorm.Expr(cfTokenNoteSQL(h.db.Dialector.Name()))).Error; err != nil {
 		log.Warn().Err(err).Str("account", id.String()).Msg("cf: token stored but note marker update failed")
 	}
 	response.OK(c, gin.H{"account_id": id.String(), "has_token": true})
+}
+
+// COALESCE prevents a NULL note from dropping the marker (RA-13).
+func cfTokenNoteSQL(dialect string) string {
+	if dialect == "sqlite" {
+		// Use a literal '=' in place of the PostgreSQL chr(61) obfuscation.
+		return `CASE WHEN instr(COALESCE(note, ''), 'has_token=') > 0 THEN note
+			      WHEN COALESCE(note, '') = '' THEN 'has_token=true'
+			      ELSE note || ' | has_token=true' END`
+	}
+	return `CASE WHEN strpos(COALESCE(note, ''), 'has_' || 'token' || chr(61)) > 0 THEN note
+		      WHEN COALESCE(note, '') = '' THEN 'has_' || 'token' || chr(61) || 'true'
+		      ELSE note || ' | has_' || 'token' || chr(61) || 'true' END`
 }
 
 // TokenStatus handles GET /api/v1/cf/accounts/{id}/token.
@@ -1246,7 +1254,7 @@ func releaseRecoveredNodes(ctx context.Context, db *gorm.DB, ids []uuid.UUID) er
 	// form is PostgreSQL-only, and this update runs inside the quota
 	// publication transaction — on SQLite it rolled back the whole
 	// publication, not just the restore.
-	now := time.Now()
+	now := time.Now().UTC()
 	cutoff := now.Add(-7 * 24 * time.Hour)
 	for start := 0; start < len(ids); start += 5000 {
 		end := start + 5000

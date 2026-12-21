@@ -62,7 +62,7 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger, scorer 
 		log.Warn().Msg("cleanup: non-positive interval in config, falling back to 30m")
 		interval = 30 * time.Minute
 	}
-	now := time.Now()
+	now := time.Now().UTC()
 	// changed accumulates committed archive work across passes: a pass
 	// that archives some batches then fails still changed the pool, and
 	// the rebuild trigger must not be lost with its error (audit 10-4).
@@ -349,6 +349,10 @@ func pruneOrphanTagScores(ctx context.Context, db *gorm.DB, scorer *scoring.Serv
 // initial checks, bucketed by the UTC hour of checked_at. Full refresh:
 // small table (nodes x 24) and correctness beats incrementality here.
 func refreshTimeHealth(ctx context.Context, db *gorm.DB) error {
+	hourExpr := "EXTRACT(hour FROM checked_at AT TIME ZONE 'UTC')::int"
+	if db.Dialector.Name() == "sqlite" {
+		hourExpr = "CAST(strftime('%H', checked_at) AS INTEGER)"
+	}
 	var rows []struct {
 		NodeID     uuid.UUID
 		Hour       int
@@ -356,9 +360,9 @@ func refreshTimeHealth(ctx context.Context, db *gorm.DB) error {
 		TotalCount int64
 	}
 	err := db.WithContext(ctx).Table("node_initial_checks").
-		Select("node_id, EXTRACT(hour FROM checked_at AT TIME ZONE 'UTC')::int AS hour, "+
+		Select("node_id, "+hourExpr+" AS hour, "+
 			"COUNT(*) FILTER (WHERE latency_ms >= 0) AS alive_count, COUNT(*) AS total_count").
-		Where("checked_at > ?", time.Now().AddDate(0, 0, -7)).
+		Where("checked_at > ?", time.Now().UTC().AddDate(0, 0, -7)).
 		Group("node_id, hour").
 		Scan(&rows).Error
 	if err != nil {
@@ -371,7 +375,7 @@ func refreshTimeHealth(ctx context.Context, db *gorm.DB) error {
 		if len(rows) == 0 {
 			return nil
 		}
-		now := time.Now()
+		now := time.Now().UTC()
 		recs := make([]model.NodeTimeHealth, 0, len(rows))
 		for _, r := range rows {
 			recs = append(recs, model.NodeTimeHealth{NodeID: r.NodeID, Hour: r.Hour,
@@ -382,6 +386,7 @@ func refreshTimeHealth(ctx context.Context, db *gorm.DB) error {
 }
 
 func deleteOldUintRows[T any](ctx context.Context, db *gorm.DB, timeColumn string, cutoff time.Time) (int64, error) {
+	cutoff = cutoff.UTC()
 	var total int64
 	for {
 		var ids []uint
@@ -521,7 +526,7 @@ func archiveNeverAliveNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) 
 		" AND c.last_probe > ? LIMIT ?)"
 	var total int64
 	for {
-		now := time.Now()
+		now := time.Now().UTC()
 		freshCutoff := probeCutoff(now)
 		res := db.WithContext(ctx).Exec(query, now, freshCutoff, cutoff, freshCutoff, deleteBatchSize)
 		if res.Error != nil {
@@ -566,7 +571,7 @@ func archiveNeverAliveByChecks(ctx context.Context, db *gorm.DB, minChecks int) 
 		" AND c.last_probe > ? LIMIT ?)"
 	var total int64
 	for {
-		now := time.Now()
+		now := time.Now().UTC()
 		freshCutoff := probeCutoff(now)
 		res := db.WithContext(ctx).Exec(query, now, freshCutoff, minChecks, freshCutoff, deleteBatchSize)
 		if res.Error != nil {
@@ -615,7 +620,7 @@ func archiveExhaustedNodes(ctx context.Context, db *gorm.DB, cutoff time.Time, m
 		" AND e.last_probe > ? LIMIT ?)"
 	var total int64
 	for {
-		now := time.Now()
+		now := time.Now().UTC()
 		freshCutoff := probeCutoff(now)
 		res := db.WithContext(ctx).Exec(query, now, cutoff, freshCutoff, minChecks, cutoff, freshCutoff, deleteBatchSize)
 		if res.Error != nil {
@@ -653,7 +658,7 @@ func archiveStaleDeadNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) (
 		" AND c.last_success <= ? AND c.last_probe > ? LIMIT ?)"
 	var total int64
 	for {
-		now := time.Now()
+		now := time.Now().UTC()
 		freshCutoff := probeCutoff(now)
 		res := db.WithContext(ctx).Exec(query, now, cutoff, freshCutoff, cutoff, freshCutoff, deleteBatchSize)
 		if res.Error != nil {

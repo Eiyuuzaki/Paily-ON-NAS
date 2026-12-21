@@ -55,7 +55,7 @@ func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, 
 		return false, nil // disabled, not an observation window starting now
 	}
 	windowDur := time.Duration(limits["node_dead_window_days"]) * 24 * time.Hour
-	windowStart := time.Now().Add(-windowDur)
+	windowStart := time.Now().UTC().Add(-windowDur)
 
 	// 9-S10: load IDs and association times together so evidence predating
 	// the current mapping set cannot condemn an old source with new mappings.
@@ -92,7 +92,7 @@ func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, 
 	for _, batch := range chunkUUIDs(nodeIDs, batchSize) {
 		var candidate model.NodeInitialCheck
 		err := db.WithContext(ctx).
-			Where("node_id IN ? AND checked_at >= ?", batch, lowerBound).
+			Where("node_id IN ? AND checked_at >= ?", batch, lowerBound.UTC()).
 			Order("checked_at ASC").
 			First(&candidate).Error
 		if err != nil {
@@ -116,7 +116,7 @@ func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, 
 	for _, batch := range chunkUUIDs(nodeIDs, batchSize) {
 		var candidate model.NodeInitialCheck
 		err := db.WithContext(ctx).
-			Where("node_id IN ? AND checked_at >= ?", batch, lowerBound).
+			Where("node_id IN ? AND checked_at >= ?", batch, lowerBound.UTC()).
 			Order("checked_at DESC").
 			First(&candidate).Error
 		if err != nil {
@@ -143,7 +143,7 @@ func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, 
 			var count int64
 			if err := db.WithContext(ctx).
 				Model(&model.NodeInitialCheck{}).
-				Where("node_id IN ? AND checked_at >= ?", batch, windowStart).
+				Where("node_id IN ? AND checked_at >= ?", batch, windowStart.UTC()).
 				Count(&count).Error; err != nil {
 				return false, err
 			}
@@ -155,7 +155,7 @@ func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, 
 			var aliveRow model.NodeInitialCheck
 			err := db.WithContext(ctx).
 				Select("id").
-				Where("node_id IN ? AND checked_at >= ? AND latency_ms != ?", batch, windowStart, -1).
+				Where("node_id IN ? AND checked_at >= ? AND latency_ms != ?", batch, windowStart.UTC(), -1).
 				Take(&aliveRow).Error
 			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 				return false, err

@@ -48,6 +48,21 @@ func TestDistributeSingboxReturnsErrorWhenEverySelectedNodeIsRejected(t *testing
 	}
 }
 
+func TestDistributeSingboxDoesNotPublishRejectedSelection(t *testing.T) {
+	entry := singboxRejectedSSREntry(t)
+	h, fake := newDistributionE2EHandler(t, []*cache.NodeCacheEntry{entry})
+
+	w := distributeE2ERequest(h, "singbox")
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, body = %s; want %d", w.Code, w.Body.String(), http.StatusInternalServerError)
+	}
+	// A failed render must not publish its selection: the served set
+	// drives checker speed coverage (B2-S3).
+	if len(fake.served) != 0 {
+		t.Fatalf("served set = %v, want empty after render failure", fake.served)
+	}
+}
+
 func TestDistributeSingboxWARPDoesNotMaskEmptyOutput(t *testing.T) {
 	resetWARPValidationCache()
 	t.Cleanup(resetWARPValidationCache)

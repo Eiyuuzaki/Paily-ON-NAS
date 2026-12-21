@@ -15,7 +15,7 @@ func encodingTestNode(ptype, server string) map[string]any {
 		"port":        443,
 		"cipher":      "aes-128-gcm",
 		"password":    "password",
-		"uuid":        "test-uuid",
+		"uuid":        "123e4567-e89b-42d3-a456-426614174000",
 		"username":    "user",
 		"private-key": "private",
 		"public-key":  "public",
@@ -86,14 +86,20 @@ func TestEmitUserinfoRoundTrips(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			m := encodingTestNode(tt.ptype, "example.com")
-			m[tt.field] = user
+			wantUser := user
+			if tt.name == "tuic" {
+				// TUIC userinfo is a UUID; malformed UUIDs are rejected
+				// (B08-2), so exercise encoding with a valid one.
+				wantUser = "123E4567-E89B-42D3-A456-426614174000"
+			}
+			m[tt.field] = wantUser
 			if tt.pair {
 				m["password"] = pass
 			}
 			m["tls"] = tt.tls
 			u := encodingTestURL(t, m)
-			if u.User == nil || u.User.Username() != user {
-				t.Fatalf("userinfo = %v, want username %q", u.User, user)
+			if u.User == nil || u.User.Username() != wantUser {
+				t.Fatalf("userinfo = %v, want username %q", u.User, wantUser)
 			}
 			got, has := u.User.Password()
 			if has != tt.pair || (tt.pair && got != pass) {

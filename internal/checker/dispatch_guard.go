@@ -145,7 +145,14 @@ func pinRawServer(rawMap map[string]interface{}, pinnedIP, host string) {
 	rawMap["server"] = pinnedIP
 	name, _ := rawMap["servername"].(string)
 	sni, _ := rawMap["sni"].(string)
-	if strings.TrimSpace(name) == "" && strings.TrimSpace(sni) == "" {
+	nameEmpty := strings.TrimSpace(name) == ""
+	sniEmpty := strings.TrimSpace(sni) == ""
+	switch {
+	case nameEmpty && !sniEmpty:
+		rawMap["servername"] = sni
+	case !nameEmpty && sniEmpty:
+		rawMap["sni"] = name
+	case nameEmpty && sniEmpty:
 		rawMap["servername"] = host
 		rawMap["sni"] = host
 	}

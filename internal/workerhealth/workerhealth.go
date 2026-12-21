@@ -2,8 +2,10 @@ package workerhealth
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
@@ -167,6 +169,31 @@ type Aggregates struct {
 	EntryN    int
 }
 
+func workerSNISQL(dialect, raw string) string {
+	if dialect == "sqlite" {
+		return "coalesce(nullif(CASE WHEN json_valid(" + raw + ") THEN json_extract(" + raw + ", '$.servername') END, ''), nullif(CASE WHEN json_valid(" + raw + ") THEN json_extract(" + raw + ", '$.sni') END, ''))"
+	}
+	return "coalesce(nullif(paily_safe_jsonb(" + raw + ")->>'servername',''), nullif(paily_safe_jsonb(" + raw + ")->>'sni',''))"
+}
+
+func workerIPShapeSQL(dialect, server string) string {
+	if dialect == "sqlite" {
+		return "((" + server + " GLOB '*.*.*.*' AND " + server + " NOT GLOB '*[^0-9.]*') OR " + server + " LIKE '%:%')"
+	}
+	return "(" + server + " ~ '^[0-9]{1,3}([.][0-9]{1,3}){3}$' OR " + server + " LIKE '%:%')"
+}
+
+// discreteMedian mirrors percentile_disc(0.5): the first value whose
+// cumulative distribution reaches 0.5.
+func discreteMedian(values []float64) *float64 {
+	if len(values) == 0 {
+		return nil
+	}
+	sort.Float64s(values)
+	median := values[(len(values)-1)/2]
+	return &median
+}
+
 // EvaluateRun aggregates one run's DIRECT deep checks into a per-Worker
 // breaker verdict and advances worker_health.
 //
@@ -191,6 +218,11 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 		Med   *float64 `gorm:"column:med"`
 	}
 	var cfs []cfRow
+	type cfDetailRow struct {
+		SNI    string   `gorm:"column:sni"`
+		Server string   `gorm:"column:server"`
+		Val    *float64 `gorm:"column:val"`
+	}
 	// Scope: the cohort must be "served by a backend the project operates", not
 	// "named CF-". The name-prefix test split one Worker across aliases: measured
 	// 2026-11-23, one self-built Worker had 456 nodes but only 35 matched
@@ -206,23 +238,117 @@ func EvaluateRun(ctx context.Context, db *gorm.DB, runID string) error {
 	// "self-built" resolves exactly as distribution.originPrefixResolver does it:
 	// a source whose origin is self-built, or the CF apex subscription. The
 	// breaker and the [自建] label must never disagree about who a Worker serves.
-	q1 := "WITH dc AS (SELECT node_id, avg_latency_ms, jitter_ms FROM node_deep_checks WHERE check_run_id = ? AND source = 'direct'), nd AS (SELECT n.id, n.server, coalesce(nullif(paily_safe_jsonb(n.raw)->>'servername',''), nullif(paily_safe_jsonb(n.raw)->>'sni',''), '') AS sni, bool_or(s.origin = 'self-built' OR s.identifier = 'cf-apex-sub') AS is_worker FROM nodes n JOIN dc x ON x.node_id = n.id LEFT JOIN node_sources ns ON ns.node_id = n.id LEFT JOIN sources s ON s.id = ns.source_id WHERE n.archived_at IS NULL GROUP BY n.id, n.server, coalesce(nullif(paily_safe_jsonb(n.raw)->>'servername',''), nullif(paily_safe_jsonb(n.raw)->>'sni',''), '')) SELECT nd.sni AS sni, count(*) AS n, count(CASE WHEN dc.avg_latency_ms > 0 THEN 1 END) AS valid, count(DISTINCT nd.server) AS ents, percentile_disc(0.5) WITHIN GROUP (ORDER BY CASE WHEN dc.avg_latency_ms > 0 THEN dc.avg_latency_ms + 2*dc.jitter_ms END) AS med FROM dc JOIN nd ON nd.id = dc.node_id WHERE nd.is_worker AND nd.sni <> '' AND (nd.server ~ '^[0-9]{1,3}([.][0-9]{1,3}){3}$' OR nd.server LIKE '%:%') GROUP BY nd.sni"
-	if err := db.WithContext(ctx).Raw(q1, runID).Scan(&cfs).Error; err != nil {
+	dialect := db.Dialector.Name()
+	sniExpr := workerSNISQL(dialect, "n.raw")
+	// S05-03: the Worker identity is case-insensitive; distribution
+	// lowercases its side, so the stored identity must too.
+	normalizedSNIExpr := "lower(" + sniExpr + ")"
+	ipShapeExpr := workerIPShapeSQL(dialect, "nd.server")
+	q1 := fmt.Sprintf(`WITH dc AS (
+	SELECT node_id, avg_latency_ms, jitter_ms
+	FROM node_deep_checks
+	WHERE check_run_id = @run_id AND source = 'direct'
+), nd AS (
+	SELECT n.id, n.server, %s AS sni,
+	       max(CASE WHEN s.origin = 'self-built' OR s.identifier = 'cf-apex-sub' THEN 1 ELSE 0 END) AS is_worker
+	FROM nodes n
+	JOIN dc x ON x.node_id = n.id
+	LEFT JOIN node_sources ns ON ns.node_id = n.id
+	LEFT JOIN sources s ON s.id = ns.source_id
+	WHERE n.archived_at IS NULL
+	GROUP BY n.id, n.server, %s
+)
+SELECT nd.sni AS sni,
+       nd.server AS server,
+       CASE WHEN dc.avg_latency_ms >= 0
+            THEN dc.avg_latency_ms + 2*dc.jitter_ms
+       END AS val
+FROM dc
+JOIN nd ON nd.id = dc.node_id
+WHERE nd.is_worker = 1
+  AND nd.sni <> ''
+  AND %s`, normalizedSNIExpr, normalizedSNIExpr, ipShapeExpr)
+	var cfDetails []cfDetailRow
+	if err := db.WithContext(ctx).Raw(q1, sql.Named("run_id", runID)).Scan(&cfDetails).Error; err != nil {
 		return fmt.Errorf("workerhealth: cf aggregate: %w", err)
 	}
-	var air struct {
-		N     int      `gorm:"column:n"`
-		Valid int      `gorm:"column:valid"`
-		Med   *float64 `gorm:"column:med"`
+	type airDetailRow struct {
+		Val *float64 `gorm:"column:val"`
 	}
-	q2 := "WITH dc AS (SELECT node_id, avg_latency_ms, jitter_ms FROM node_deep_checks WHERE check_run_id = ? AND source = 'direct'), nd AS (SELECT n.id, bool_or(s.origin = 'self-built' OR s.identifier = 'cf-apex-sub') AS is_worker, bool_or(s.origin IN ('paid-airport','public-airport')) AS is_airport FROM nodes n JOIN dc x ON x.node_id = n.id LEFT JOIN node_sources ns ON ns.node_id = n.id LEFT JOIN sources s ON s.id = ns.source_id WHERE n.archived_at IS NULL GROUP BY n.id) SELECT count(*) AS n, count(CASE WHEN dc.avg_latency_ms > 0 THEN 1 END) AS valid, percentile_disc(0.5) WITHIN GROUP (ORDER BY CASE WHEN dc.avg_latency_ms > 0 THEN dc.avg_latency_ms + 2*dc.jitter_ms END) AS med FROM dc JOIN nd ON nd.id = dc.node_id WHERE nd.is_airport AND NOT nd.is_worker"
-	if err := db.WithContext(ctx).Raw(q2, runID).Scan(&air).Error; err != nil {
+	q2 := `WITH dc AS (
+	SELECT node_id, avg_latency_ms, jitter_ms
+	FROM node_deep_checks
+	WHERE check_run_id = @run_id AND source = 'direct'
+), nd AS (
+	SELECT n.id,
+	       max(CASE WHEN s.origin = 'self-built' OR s.identifier = 'cf-apex-sub' THEN 1 ELSE 0 END) AS is_worker,
+	       max(CASE WHEN s.origin IN ('paid-airport','public-airport') THEN 1 ELSE 0 END) AS is_airport
+	FROM nodes n
+	JOIN dc x ON x.node_id = n.id
+	LEFT JOIN node_sources ns ON ns.node_id = n.id
+	LEFT JOIN sources s ON s.id = ns.source_id
+	WHERE n.archived_at IS NULL
+	GROUP BY n.id
+)
+SELECT CASE WHEN dc.avg_latency_ms >= 0
+            THEN dc.avg_latency_ms + 2*dc.jitter_ms
+       END AS val
+FROM dc
+JOIN nd ON nd.id = dc.node_id
+WHERE nd.is_airport = 1
+  AND nd.is_worker = 0`
+	var airDetails []airDetailRow
+	if err := db.WithContext(ctx).Raw(q2, sql.Named("run_id", runID)).Scan(&airDetails).Error; err != nil {
 		return fmt.Errorf("workerhealth: airport aggregate: %w", err)
 	}
-	airMed, airN := 0, air.N
-	airValid := air.Valid
-	if air.Med != nil {
-		airMed = int(*air.Med)
+
+	// Aggregate in Go: percentile_disc and bool_or have no SQLite
+	// equivalent, and the detail set is one row per checked node. A
+	// latency of 0 is a real measurement; -1 is the failure sentinel
+	// (B05-01).
+	type cfBucket struct {
+		n       int
+		valid   int
+		servers map[string]struct{}
+		values  []float64
+	}
+	cfBuckets := make(map[string]*cfBucket)
+	for _, row := range cfDetails {
+		bucket := cfBuckets[row.SNI]
+		if bucket == nil {
+			bucket = &cfBucket{servers: make(map[string]struct{})}
+			cfBuckets[row.SNI] = bucket
+		}
+		bucket.n++
+		bucket.servers[row.Server] = struct{}{}
+		if row.Val != nil {
+			bucket.valid++
+			bucket.values = append(bucket.values, *row.Val)
+		}
+	}
+	cfs = make([]cfRow, 0, len(cfBuckets))
+	for sni, bucket := range cfBuckets {
+		cfs = append(cfs, cfRow{
+			SNI:   sni,
+			N:     bucket.n,
+			Valid: bucket.valid,
+			Ents:  len(bucket.servers),
+			Med:   discreteMedian(bucket.values),
+		})
+	}
+
+	airValues := make([]float64, 0, len(airDetails))
+	airValid := 0
+	for _, row := range airDetails {
+		if row.Val != nil {
+			airValid++
+			airValues = append(airValues, *row.Val)
+		}
+	}
+	airN := len(airDetails)
+	airMed := 0
+	if median := discreteMedian(airValues); median != nil {
+		airMed = int(*median)
 	}
 	now := time.Now().UTC()
 	var workerErr error

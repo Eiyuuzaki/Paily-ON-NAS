@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
@@ -344,21 +345,22 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 		return err
 	}
 	if !work.ScoringDone {
+		deepSet := make(map[uuid.UUID]struct{}, len(deep))
 		for _, id := range deep {
-			if err := h.scoring.ComputeAndUpdateTagScore(ctx, id, run.CheckerTag); err != nil {
-				// One node's scoring failure (malformed measurement, transient DB
-				// hiccup) must not wedge the queue head on itself forever: the round
-				// restarts from the top and would fail on the same node every time
-				// (audit: 恢复队首阻塞). Log it, keep going.
-				log.Warn().Err(err).Str("node_id", id.String()).Msg("checker: tag score update failed; node skipped this round")
-				continue
-			}
+			deepSet[id] = struct{}{}
 		}
+		if err := retryPersistedScoringFailures(ctx, db, h.scoring, deepSet); err != nil {
+			log.Warn().Err(err).Msg("checker: persisted scoring retry failed; continuing round")
+		}
+		failedIDs := scoreDeepNodes(ctx, h.scoring, deep, run.CheckerTag)
 		// Checkpoint the completed scoring stage so a later retry does not
 		// recompute scores after dead-source handling fails (audit B2-M2).
 		result := db.Model(&model.CheckWork{}).
 			Where("run_id = ? AND scoring_done = ?", run.ID, false).
-			Update("scoring_done", true)
+			Updates(map[string]any{
+				"scoring_done":       true,
+				"scoring_failed_ids": strings.Join(uuidStrings(failedIDs), ","),
+			})
 		if result.Error != nil {
 			return result.Error
 		}
@@ -388,4 +390,100 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 	}
 	log.Info().Str("tag", run.CheckerTag).Str("run_id", run.ID.String()).Dur("elapsed", time.Since(run.CompletedAt)).Msg("checker: processing done")
 	return nil
+}
+
+type tagScoreUpdater interface {
+	ComputeAndUpdateTagScore(context.Context, uuid.UUID, string) error
+}
+
+// scoreDeepNodes scores every deep-checked node, retrying each failure
+// once immediately. One node's scoring failure (malformed measurement,
+// transient DB hiccup) must not wedge the queue head on itself forever:
+// the round restarts from the top and would fail on the same node every
+// time (audit: 恢复队首阻塞). Nodes that fail twice are returned so the
+// caller can persist them for a later retry (B05-02).
+func scoreDeepNodes(ctx context.Context, scorer tagScoreUpdater, ids []uuid.UUID, checkerTag string) []uuid.UUID {
+	var failed []uuid.UUID
+	for _, id := range ids {
+		if err := scorer.ComputeAndUpdateTagScore(ctx, id, checkerTag); err != nil {
+			log.Warn().Err(err).Str("node_id", id.String()).Msg("checker: tag score update failed; retrying once")
+			if retryErr := scorer.ComputeAndUpdateTagScore(ctx, id, checkerTag); retryErr != nil {
+				log.Warn().Err(retryErr).Str("node_id", id.String()).Msg("checker: tag score update failed after retry")
+				failed = append(failed, id)
+			}
+		}
+	}
+	return failed
+}
+
+type failedScoringWork struct {
+	RunID            uuid.UUID
+	CheckerTag       string
+	ScoringFailedIDs string
+}
+
+// retryPersistedScoringFailures retries node scores that an earlier run
+// recorded as failed, under the tag that measured them, and clears the
+// ones that now succeed (B05-02).
+func retryPersistedScoringFailures(ctx context.Context, db *gorm.DB, scorer tagScoreUpdater, deepIDs map[uuid.UUID]struct{}) error {
+	var works []failedScoringWork
+	if err := db.WithContext(ctx).Raw(`
+		SELECT cw.run_id, cr.checker_tag, cw.scoring_failed_ids
+		FROM check_works AS cw
+		JOIN checker_runs AS cr ON cr.id = cw.run_id
+		WHERE cw.scoring_failed_ids <> ''`).Scan(&works).Error; err != nil {
+		return err
+	}
+	for _, work := range works {
+		remaining := retryFailedScoreIDs(ctx, scorer, work.CheckerTag, work.ScoringFailedIDs, deepIDs)
+		if remaining == work.ScoringFailedIDs {
+			continue
+		}
+		if err := db.Model(&model.CheckWork{}).
+			Where("run_id = ? AND scoring_failed_ids = ?", work.RunID, work.ScoringFailedIDs).
+			Update("scoring_failed_ids", remaining).Error; err != nil {
+			log.Warn().
+				Err(err).
+				Str("run_id", work.RunID.String()).
+				Msg("checker: failed to persist scoring retry result")
+			continue
+		}
+	}
+	return nil
+}
+
+func retryFailedScoreIDs(ctx context.Context, scorer tagScoreUpdater, checkerTag, encoded string, deepIDs map[uuid.UUID]struct{}) string {
+	if encoded == "" {
+		return ""
+	}
+	remaining := make([]string, 0)
+	for _, rawID := range strings.Split(encoded, ",") {
+		rawID = strings.TrimSpace(rawID)
+		if rawID == "" {
+			continue
+		}
+		id, err := uuid.Parse(rawID)
+		if err != nil {
+			remaining = append(remaining, rawID)
+			continue
+		}
+		// The current deep list owns these IDs: the main scoring loop will
+		// score them with this run's tag and record any remaining failures.
+		if _, inDeep := deepIDs[id]; inDeep {
+			continue
+		}
+		if err := scorer.ComputeAndUpdateTagScore(ctx, id, checkerTag); err != nil {
+			log.Warn().Err(err).Str("node_id", id.String()).Msg("checker: persisted tag score retry failed")
+			remaining = append(remaining, id.String())
+		}
+	}
+	return strings.Join(remaining, ",")
+}
+
+func uuidStrings(ids []uuid.UUID) []string {
+	values := make([]string, len(ids))
+	for i, id := range ids {
+		values[i] = id.String()
+	}
+	return values
 }

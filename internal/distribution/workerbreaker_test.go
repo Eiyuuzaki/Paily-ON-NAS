@@ -16,7 +16,9 @@ func workerEntry(server, sni, region string, score float64) *cache.NodeCacheEntr
 	if err != nil {
 		panic(err)
 	}
-	return &cache.NodeCacheEntry{Server: server, Region: region, Score: score, ProxyNode: n}
+	// WorkerEntry marks the cache-verified Worker entries the breaker
+	// attributes by SNI (b07a-02).
+	return &cache.NodeCacheEntry{Server: server, Region: region, Score: score, ProxyNode: n, WorkerEntry: sni != ""}
 }
 
 // An open Worker must lose only its own entries. The bug this guards against

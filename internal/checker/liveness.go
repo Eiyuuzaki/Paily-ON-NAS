@@ -3,6 +3,8 @@ package checker
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/google/uuid"
@@ -13,7 +15,22 @@ import (
 // each node to three recent votes. If the primary window has only one vote,
 // allow the immediate predecessor within a bounded horizon (e.g. a 6h cron
 // and a 4h primary window). A missing observation is never a negative vote.
-const recentVotes = `WITH ranked AS (
+func recentVotesQuery(dialect string) string {
+	if dialect == "sqlite" {
+		return `WITH ranked AS (
+    SELECT node_id, latency_ms, checked_at,
+           row_number() OVER w AS pos, first_value(checked_at) OVER w AS newest
+    FROM node_initial_checks WHERE node_id IN ?
+    WINDOW w AS (PARTITION BY node_id ORDER BY checked_at DESC, id DESC)
+)
+SELECT node_id, count(*) FILTER (WHERE latency_ms >= 0) AS ok_count,
+       count(*) FILTER (WHERE latency_ms < 0) AS bad_count
+FROM ranked WHERE pos <= 3 AND (
+    julianday(checked_at) >= julianday(newest) - ? / 1440.0
+    OR (pos = 2 AND julianday(checked_at) >= julianday(newest) - ? / 24.0))
+GROUP BY node_id`
+	}
+	return `WITH ranked AS (
     SELECT node_id, latency_ms, checked_at,
            row_number() OVER w AS pos, first_value(checked_at) OVER w AS newest
     FROM node_initial_checks WHERE node_id IN ?
@@ -25,6 +42,7 @@ FROM ranked WHERE pos <= 3 AND (
     checked_at >= newest - ? * interval '1 minute'
     OR (pos = 2 AND checked_at >= newest - ? * interval '1 hour'))
 GROUP BY node_id`
+}
 
 const roundVotes = `SELECT node_id, count(*) FILTER (WHERE latency_ms >= 0) AS ok_count,
        count(*) FILTER (WHERE latency_ms < 0) AS bad_count
@@ -37,10 +55,17 @@ func (h *Handler) batchAliveDecision(ctx context.Context, nodeIDs []uuid.UUID, r
 		OkCount, BadCount int
 	}
 	db := h.db.WithContext(ctx)
+	// Global ID order before chunking: every batch locks rows in the same
+	// ascending sequence cleanup uses, so concurrent rounds cannot deadlock
+	// on opposite lock orders (B05-06).
+	nodeIDs = append([]uuid.UUID(nil), nodeIDs...)
+	slices.SortFunc(nodeIDs, func(a, b uuid.UUID) int {
+		return strings.Compare(a.String(), b.String())
+	})
 	var dead []uuid.UUID
 	for _, batch := range chunkUUIDs(nodeIDs, 10000) {
 		var rows []vote
-		query, args := recentVotes, []any{batch, minutes, sparseHours}
+		query, args := recentVotesQuery(db.Dialector.Name()), []any{batch, minutes, sparseHours}
 		if minutes == 0 {
 			query, args = roundVotes, []any{batch, runID}
 		}

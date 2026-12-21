@@ -159,7 +159,7 @@ func (h *PathQualityHandler) Coverage(c *gin.Context) {
 		CheckedLast24h int64 `gorm:"column:checked_last_24h"`
 		Distributable  int64 `gorm:"column:distributable"`
 	}
-	args := pathCoverageArgs(common, minScore, otherFloorPct, requirePathOK, time.Now().Add(-24*time.Hour))
+	args := pathCoverageArgs(common, minScore, otherFloorPct, requirePathOK, time.Now().UTC().Add(-24*time.Hour))
 	if err := h.db.WithContext(c.Request.Context()).Raw(q, args...).Scan(&row).Error; err != nil {
 		response.InternalError(c, "failed to compute path coverage")
 		return
@@ -402,7 +402,7 @@ func (h *PathQualityHandler) Get(c *gin.Context) {
 			hours = value
 		}
 	}
-	cutoff := time.Now().Add(-time.Duration(hours) * time.Hour)
+	cutoff := time.Now().UTC().Add(-time.Duration(hours) * time.Hour)
 	query := pathQualityQuery(h.db.Dialector.Name())
 	var observations []pathQualityObservation
 	if err := h.db.WithContext(c.Request.Context()).Raw(query, cutoff, cutoff, cutoff, cutoff).Scan(&observations).Error; err != nil {

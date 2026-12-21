@@ -5,6 +5,24 @@ export function formatHostForUrl(host: string): string {
   return `[${value.replace(/%/g, '%25')}]`
 }
 
+export function validateShareHost(server: string): string | null {
+  let value = server
+  if (value.startsWith('[') && value.endsWith(']')) {
+    value = value.slice(1, -1)
+    if (!value.includes(':')) return null
+  }
+  if (!value || /[@/?#\\[\]%\s\u0000-\u001f\u007f-\u009f]/u.test(value)) return null
+  if (value.includes(':')) {
+    // URL's IPv6 parser rejects non-address colon forms without accepting a host:port.
+    try {
+      if (new URL(`http://[${value}]/`).hostname === '') return null
+    } catch {
+      return null
+    }
+  }
+  return formatHostForUrl(value)
+}
+
 // Bare IPv6 is a host; an explicit IPv6 port must use [IPv6]:port.
 export function formatPublicHostForUrl(value: string): string {
   const authority = value.trim().replace(/^[a-z][a-z\d+.-]*:\/\//i, '').split('/')[0] ?? ''
@@ -34,8 +52,9 @@ export function rawToShareUri(raw: string | Record<string, unknown>): string {
   const name = encodeURIComponent(String(o.name || ''))
   const frag = (u: URLSearchParams) => u.toString() ? '?' + u.toString() + '#' + name : '#' + name
   const u = new URLSearchParams()
-  const host = formatHostForUrl(String(o.server ?? ''))
+  const host = validateShareHost(String(o.server ?? ''))
   const port = String(o.port ?? '').trim()
+  if (!host || (port && (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535))) return ''
   const authority = host + (port ? `:${port}` : '')
   const network = String(o.network || '')
   const supportedNetworks = new Set(['tcp', 'ws', 'http', 'httpupgrade', 'grpc', 'h2', 'xhttp'])

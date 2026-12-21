@@ -29,54 +29,57 @@ func Go(name string, fn func()) {
 	}()
 }
 
-// Group is Go plus a Wait that shutdown can bound. Tasks are tracked before
-// they start, so a Wait issued after the last Go sees all of them.
+// Group is Go plus a Wait that shutdown can bound. A mutex-protected task
+// count and drained channel keep concurrent Go calls part of the active wait,
+// including when the group transitions from drained to busy.
 type Group struct {
-	wg sync.WaitGroup
-	// mu guards done: the channel of the single active waiter goroutine,
-	// or nil when no waiter is running.
-	mu   sync.Mutex
-	done chan struct{}
+	mu      sync.Mutex
+	count   int
+	drained chan struct{}
 }
 
 // Go runs fn in its own goroutine under the same panic guarantee and counts it
 // until it returns.
 func (g *Group) Go(name string, fn func()) {
-	g.wg.Add(1)
+	g.mu.Lock()
+	if g.count == 0 {
+		g.drained = make(chan struct{})
+	}
+	g.count++
+	g.mu.Unlock()
+
 	Go(name, func() {
-		defer g.wg.Done()
+		defer func() {
+			g.mu.Lock()
+			g.count--
+			if g.count == 0 {
+				close(g.drained)
+			}
+			g.mu.Unlock()
+		}()
 		fn()
 	})
 }
 
 // Wait blocks until every tracked task has returned, or d elapses. It reports
 // whether the group drained; a false result means work was still in flight and
-// the caller is about to exit with it unfinished.
+// the caller is about to exit with it unfinished. Tasks added while waiting
+// share the same drain cycle and must also finish before the channel closes.
 func (g *Group) Wait(d time.Duration) bool {
-	// One shared waiter per drain cycle: repeated timed-out Waits used to
-	// stack a fresh goroutine on the WaitGroup every call (audit 10-5).
-	// The waiter clears itself before signalling, so a later Wait after
-	// new work was added starts a fresh cycle.
 	g.mu.Lock()
-	if g.done == nil {
-		done := make(chan struct{})
-		g.done = done
-		go func() {
-			g.wg.Wait()
-			g.mu.Lock()
-			if g.done == done {
-				g.done = nil
-			}
-			g.mu.Unlock()
-			close(done)
-		}()
-	}
-	done := g.done
-	g.mu.Unlock()
-	select {
-	case <-done:
+	if g.count == 0 {
+		g.mu.Unlock()
 		return true
-	case <-time.After(d):
+	}
+	drained := g.drained
+	g.mu.Unlock()
+
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-drained:
+		return true
+	case <-timer.C:
 		return false
 	}
 }

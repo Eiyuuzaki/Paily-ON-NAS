@@ -68,59 +68,91 @@ func RefreshPassive(ctx context.Context, db *gorm.DB, window time.Duration) (int
 		window = 6 * time.Hour
 	}
 	type row struct {
-		Server string
-		// RTTMs is NULL when every latest check for the server failed
-		// (lat <= 0): the median only counts successful probes, matching
-		// the success expression below.
-		RTTMs   sql.NullFloat64
-		Samples int
-		Success float64
+		Server  string
+		Lat     float64
+		Verdict int
 	}
 	var rows []row
-	err := db.WithContext(ctx).Raw(`
-WITH latest AS (
-    SELECT DISTINCT ON (n.id) n.server AS server,
+	// Only JSON booleans are verdicts; other metadata stays unchecked
+	// rather than aborting the refresh (audit2 Astra-06).
+	verdict := `CASE WHEN COALESCE(CASE
+                WHEN jsonb_typeof(paily_safe_jsonb(metadata) -> 'path_ok') = 'boolean'
+                THEN (paily_safe_jsonb(metadata) ->> 'path_ok')::boolean
+                END, true) THEN 1 ELSE 0 END`
+	latest := `SELECT DISTINCT ON (n.id) n.server AS server,
            d.avg_latency_ms AS lat, d.metadata AS metadata
     FROM nodes n
     JOIN node_deep_checks d ON d.node_id = n.id
-    WHERE n.archived_at IS NULL AND d.checked_at > now() - (? * interval '1 second')
-    ORDER BY n.id, d.checked_at DESC, d.id DESC
+    WHERE n.archived_at IS NULL AND d.checked_at > ?
+    ORDER BY n.id, d.checked_at DESC, d.id DESC`
+	if db.Dialector.Name() == "sqlite" {
+		verdict = `CASE WHEN COALESCE(CASE
+                WHEN json_valid(metadata) AND json_type(metadata, '$.path_ok') IN ('true','false')
+                THEN json_extract(metadata, '$.path_ok')
+                END, 1) = 1 THEN 1 ELSE 0 END`
+		latest = `SELECT server, lat, metadata FROM (
+        SELECT n.server AS server, d.avg_latency_ms AS lat, d.metadata AS metadata,
+               ROW_NUMBER() OVER (PARTITION BY n.id ORDER BY julianday(d.checked_at) DESC, d.id DESC) AS rn
+        FROM nodes n
+        JOIN node_deep_checks d ON d.node_id = n.id
+        WHERE n.archived_at IS NULL AND julianday(d.checked_at) > julianday(?)
+    ) WHERE rn = 1`
+	}
+	cutoff := time.Now().UTC().Add(-window)
+	err := db.WithContext(ctx).Raw(`
+WITH latest AS (
+    `+latest+`
 )
-SELECT server,
-       percentile_disc(0.5) WITHIN GROUP (ORDER BY lat)
-           FILTER (WHERE lat > 0) AS rtt_ms,
-       count(*) AS samples,
-       avg(CASE
-           -- Only JSON booleans are verdicts; other metadata stays unchecked
-           -- rather than aborting the refresh (audit2 Astra-06).
-           WHEN lat > 0
-            AND COALESCE(CASE
-                WHEN jsonb_typeof(paily_safe_jsonb(metadata) -> 'path_ok') = 'boolean'
-                THEN (paily_safe_jsonb(metadata) ->> 'path_ok')::boolean
-                END, true)
-           THEN 1.0 ELSE 0.0 END) AS success
-FROM latest
-GROUP BY server`, int(window.Seconds())).Scan(&rows).Error
+SELECT server, lat, `+verdict+` AS verdict FROM latest`, cutoff).Scan(&rows).Error
 	if err != nil {
 		return 0, fmt.Errorf("entryip: aggregate: %w", err)
 	}
 
+	// Aggregate in Go: percentile_disc has no SQLite equivalent, and the
+	// latest-row set is one row per node, so the Go pass is cheap. A
+	// latency of 0 is a real measurement; -1 is the failure sentinel
+	// (B05-01).
+	type aggregate struct {
+		lats    []float64
+		success int
+		samples int
+	}
+	byServer := make(map[string]*aggregate)
+	for _, r := range rows {
+		a := byServer[r.Server]
+		if a == nil {
+			a = &aggregate{}
+			byServer[r.Server] = a
+		}
+		a.samples++
+		if r.Lat >= 0 && r.Verdict != 0 {
+			a.success++
+		}
+		if r.Lat >= 0 {
+			a.lats = append(a.lats, r.Lat)
+		}
+	}
+
 	now := time.Now()
 	n := 0
-	for _, r := range rows {
+	for server, a := range byServer {
 		// entry_ips.ip is varchar(64) and keyed by address: a hostname
 		// server is not an entry IP, and an over-long one would fail
 		// the upsert and abort the whole refresh (audit 5-9).
-		parsed := net.ParseIP(strings.TrimSpace(r.Server))
+		parsed := net.ParseIP(strings.TrimSpace(server))
 		if parsed == nil {
 			continue
 		}
 		ip := parsed.String()
 		rttMs := sql.NullInt64{}
-		if r.RTTMs.Valid {
-			rttMs = sql.NullInt64{Int64: int64(r.RTTMs.Float64), Valid: true}
+		if len(a.lats) > 0 {
+			sort.Float64s(a.lats)
+			// percentile_disc(0.5): first value whose cumulative
+			// distribution reaches 0.5.
+			rttMs = sql.NullInt64{Int64: int64(a.lats[(len(a.lats)-1)/2]), Valid: true}
 		}
-		if err := upsertPassiveEntry(ctx, db, ip, rttMs, r.Success, r.Samples, now); err != nil {
+		success := float64(a.success) / float64(a.samples)
+		if err := upsertPassiveEntry(ctx, db, ip, rttMs, success, a.samples, now); err != nil {
 			return n, fmt.Errorf("entryip: upsert %s: %w", ip, err)
 		}
 		n++
@@ -129,14 +161,12 @@ GROUP BY server`, int(window.Seconds())).Scan(&rows).Error
 }
 
 // upsertPassiveEntry writes one passive aggregate row for ip. The median is
-// NULL when every latest check in the window failed, but rtt_ms is a NOT NULL
-// column, so the statement binds 0 for that case — binding NULL fails the
-// insert on new rows and, on SQLite, even the conflict branch — and the
-// conflict clause keeps the stored latency: a measured median (>0) updates
-// rtt_ms, an all-failed window (0) preserves the previous measurement instead
-// of ranking a dead entry fastest. Medians are strictly positive by the
-// lat > 0 filter, so 0 is unambiguous as "no measurement this round". The
-// CASE form is valid on both SQLite and PostgreSQL.
+// absent when every latest check in the window failed, but rtt_ms is a NOT
+// NULL column, so the statement binds 0 as a placeholder and the conflict
+// clause consults the explicit validity flag: a measured median (0 is a
+// real sub-millisecond measurement, B05-01) updates rtt_ms, an all-failed
+// window preserves the previous measurement instead of ranking a dead entry
+// fastest. The CASE form is valid on both SQLite and PostgreSQL.
 func upsertPassiveEntry(ctx context.Context, db *gorm.DB, ip string, rttMs sql.NullInt64, success float64, samples int, now time.Time) error {
 	boundRTT := int64(0)
 	if rttMs.Valid {
@@ -146,12 +176,12 @@ func upsertPassiveEntry(ctx context.Context, db *gorm.DB, ip string, rttMs sql.N
 INSERT INTO entry_ips (ip, colo, rtt_ms, success_rate, samples, source, measured_at)
 VALUES (?, '', ?, ?, ?, 'passive', ?)
 ON CONFLICT (ip) DO UPDATE
-SET rtt_ms = CASE WHEN EXCLUDED.rtt_ms > 0 THEN EXCLUDED.rtt_ms ELSE entry_ips.rtt_ms END,
+SET rtt_ms = CASE WHEN ? THEN EXCLUDED.rtt_ms ELSE entry_ips.rtt_ms END,
     success_rate = EXCLUDED.success_rate,
     samples = EXCLUDED.samples,
     measured_at = EXCLUDED.measured_at,
     source = CASE WHEN entry_ips.source = 'scan' THEN 'scan' ELSE 'passive' END`,
-		ip, boundRTT, success, samples, now).Error
+		ip, boundRTT, success, samples, now, rttMs.Valid).Error
 }
 
 // ScanOptions configures a discovery sweep.

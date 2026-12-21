@@ -50,7 +50,7 @@ var orphanPairs = []orphanPair{
 	{"urgent_checks.node_id", `SELECT count(*) FROM urgent_checks c LEFT JOIN nodes p ON p.id = c.node_id WHERE p.id IS NULL`, nil},
 	// A leased urgent row's run lands only at submission time, so only
 	// expired leases with a run id can be orphans.
-	{"urgent_checks.run_id", `SELECT count(*) FROM urgent_checks c LEFT JOIN checker_runs p ON p.id = c.run_id WHERE p.id IS NULL AND c.run_id IS NOT NULL AND (c.lease_until IS NULL OR c.lease_until < ?)`, func() []any { return []any{time.Now()} }},
+	{"urgent_checks.run_id", `SELECT count(*) FROM urgent_checks c LEFT JOIN checker_runs p ON p.id = c.run_id WHERE p.id IS NULL AND c.run_id IS NOT NULL AND (c.lease_until IS NULL OR c.lease_until < ?)`, func() []any { return []any{time.Now().UTC()} }},
 	{"check_works.run_id", `SELECT count(*) FROM check_works c LEFT JOIN checker_runs p ON p.id = c.run_id WHERE p.id IS NULL`, nil},
 	{"node_tag_scores.node_id", `SELECT count(*) FROM node_tag_scores c LEFT JOIN nodes p ON p.id = c.node_id WHERE p.id IS NULL`, nil},
 	{"node_time_health.node_id", `SELECT count(*) FROM node_time_health c LEFT JOIN nodes p ON p.id = c.node_id WHERE p.id IS NULL`, nil},

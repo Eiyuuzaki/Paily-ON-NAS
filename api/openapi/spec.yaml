@@ -4,17 +4,20 @@ info:
   version: "1.0.0"
   description: >
     Proxy node aggregation, filtering and distribution service.
-    Fetcher and Checker authenticate using the service credential (Bearer scheme).
-    Admin endpoints accept either a Bearer JWT (obtained via /api/v1/auth/login)
-    or the shared service-secret Bearer token.
+    Admin endpoints require a Bearer <redacted> (obtained via /api/v1/auth/login).
+    Fetcher and Checker use the service credential (Bearer <redacted>) for the
+    /api/v1/fetch/* and /api/v1/check/* endpoints; POST /api/v1/sources and
+    POST /api/v1/check/urgent accept either credential. Subscription
+    downloads (GET /{format}) use the SubscribeToken scheme, and the urgent
+    endpoints are served outside this generated interface; the runtime
+    middleware enforces the same matrix this spec declares.
 
 servers:
   - url: /
-  # Default security: admin endpoints accept AdminJWT OR ServiceBearer (OR = separate list entries).
+  # Default security: admin endpoints require AdminJWT.
   # Public endpoints and ServiceBearer-only endpoints override this with their own security field.
 security:
   - AdminJWT: []
-  - ServiceBearer: []
 
 components:
   securitySchemes:
@@ -25,6 +28,14 @@ components:
     ServiceBearer:
       type: http
       scheme: bearer
+    SubscribeToken:
+      type: apiKey
+      in: query
+      name: token
+      description: >-
+        Subscription token for GET /{format}; may also be supplied as a
+        Bearer <redacted> When no token is configured, subscriptions are
+        open unless auth.subscribe_require_token is enabled. The runtime middleware enforces this scheme on GET /{format} (query token or Bearer); the generated wrapper only records the scope.
 
   schemas:
     # ── Pagination ──────────────────────────────────────────────────────────
@@ -637,7 +648,7 @@ paths:
         Groups Checker observations by path_key (protocol, dial target, port, SNI,
         transport, path and gateway). This is an ingress/configuration fingerprint,
         not a proven egress route or failure domain. No routing decisions are changed.
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       parameters:
         - { name: hours, in: query, schema: { type: integer, minimum: 24, maximum: 720, default: 168 } }
       responses:
@@ -655,6 +666,7 @@ paths:
       operationId: AuthLogin
       tags: [auth]
       summary: Admin login
+      security: []
       requestBody:
         required: true
         content:
@@ -677,6 +689,7 @@ paths:
       operationId: AuthRefresh
       tags: [auth]
       summary: Refresh access token
+      security: []
       requestBody:
         required: true
         content:
@@ -804,7 +817,7 @@ paths:
       operationId: SourceCreate
       tags: [sources]
       summary: Catcher submits a new source (deduped by type+content)
-      security: [{ ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
       requestBody:
         required: true
         content:
@@ -827,7 +840,7 @@ paths:
       operationId: SourceList
       tags: [sources]
       summary: List sources with optional filters
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       parameters:
         - {
             name: type,
@@ -868,7 +881,7 @@ paths:
       operationId: SourceSearch
       tags: [sources]
       summary: Search sources using an expr expression
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       requestBody:
         required: true
         content:
@@ -899,7 +912,7 @@ paths:
       operationId: SourceGet
       tags: [sources]
       summary: Get source detail
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       responses:
         "200":
           description: OK
@@ -916,7 +929,7 @@ paths:
       operationId: SourceUpdate
       tags: [sources]
       summary: Update source identifier/info
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       requestBody:
         required: true
         content:
@@ -938,7 +951,7 @@ paths:
       operationId: SourceDelete
       tags: [sources]
       summary: Delete a source and cascade-remove orphaned nodes
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       responses:
         "204": { description: Deleted }
         "401": { description: Unauthorized }
@@ -953,7 +966,7 @@ paths:
       operationId: SourceGetNodes
       tags: [sources]
       summary: List nodes contributed by this source (traceability)
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       parameters:
         - {
             name: id,
@@ -981,7 +994,7 @@ paths:
       operationId: SourceIgnoreDead
       tags: [sources]
       summary: Toggle ignore_dead flag for a source
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       parameters:
         - {
             name: id,
@@ -1013,7 +1026,7 @@ paths:
       operationId: CheckerList
       tags: [checkers]
       summary: List configured checker tags
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       responses:
         "200":
           description: OK
@@ -1027,7 +1040,7 @@ paths:
       operationId: NodeList
       tags: [nodes]
       summary: List nodes with optional filters
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       parameters:
         - { name: alive, in: query, schema: { type: boolean } }
         - {
@@ -1090,7 +1103,7 @@ paths:
       operationId: NodeSearch
       tags: [nodes]
       summary: Search nodes using an expr expression
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       requestBody:
         required: true
         content:
@@ -1121,7 +1134,7 @@ paths:
       operationId: NodeGet
       tags: [nodes]
       summary: Get node detail with latest deep check and source list
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       responses:
         "200":
           description: OK
@@ -1138,7 +1151,7 @@ paths:
       operationId: NodeDelete
       tags: [nodes]
       summary: Manually delete a node
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       responses:
         "204": { description: Deleted }
         "401": { description: Unauthorized }
@@ -1153,7 +1166,7 @@ paths:
       operationId: NodeGetInitialChecks
       tags: [nodes]
       summary: Get initial check history for a node (paginated, newest first)
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       parameters:
         - {
             name: id,
@@ -1187,7 +1200,7 @@ paths:
       operationId: NodeGetDeepChecks
       tags: [nodes]
       summary: Get deep check history for a node (paginated, newest first)
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       parameters:
         - {
             name: id,
@@ -1222,7 +1235,7 @@ paths:
       operationId: FilterPreview
       tags: [filter]
       summary: Preview expr expression against nodes or sources (max 100, no pagination)
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       requestBody:
         required: true
         content:
@@ -1247,7 +1260,7 @@ paths:
       operationId: SponsorList
       tags: [sponsors]
       summary: List sponsors
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       parameters:
         - { name: page, in: query, schema: { type: integer, default: 1 } }
         - { name: limit, in: query, schema: { type: integer, default: 20 } }
@@ -1262,7 +1275,7 @@ paths:
       operationId: SponsorCreate
       tags: [sponsors]
       summary: Create a sponsor
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       requestBody:
         required: true
         content:
@@ -1293,7 +1306,7 @@ paths:
       operationId: SponsorGet
       tags: [sponsors]
       summary: Get sponsor detail
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       responses:
         "200":
           description: OK
@@ -1310,7 +1323,7 @@ paths:
       operationId: SponsorUpdate
       tags: [sponsors]
       summary: Update a sponsor
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       requestBody:
         required: true
         content:
@@ -1337,7 +1350,7 @@ paths:
       operationId: SponsorDelete
       tags: [sponsors]
       summary: Delete a sponsor
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       responses:
         "204": { description: Deleted }
         "401": { description: Unauthorized }
@@ -1353,7 +1366,7 @@ paths:
       operationId: StatsGet
       tags: [admin]
       summary: Get aggregate statistics (node counts, source counts)
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       responses:
         "200":
           description: OK
@@ -1367,7 +1380,7 @@ paths:
       operationId: ConfigGet
       tags: [config]
       summary: Get all runtime config key-value pairs
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       responses:
         "200":
           description: OK
@@ -1384,7 +1397,7 @@ paths:
       operationId: ConfigUpdate
       tags: [config]
       summary: Bulk-update config key-value pairs
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       requestBody:
         required: true
         content:
@@ -1424,7 +1437,7 @@ paths:
       operationId: LogFetchList
       tags: [logs]
       summary: List fetch history logs (newest first)
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       parameters:
         - { name: source_id, in: query, schema: { type: string, format: uuid } }
         - { name: page, in: query, schema: { type: integer, default: 1 } }
@@ -1442,7 +1455,7 @@ paths:
       operationId: LogCheckList
       tags: [logs]
       summary: List initial check logs (newest first)
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       parameters:
         - { name: node_id, in: query, schema: { type: string, format: uuid } }
         - { name: page, in: query, schema: { type: integer, default: 1 } }
@@ -1461,7 +1474,7 @@ paths:
       operationId: FormatConfigList
       tags: [format-configs]
       summary: List all registered format configurations
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       responses:
         "200":
           description: OK
@@ -1484,7 +1497,7 @@ paths:
       operationId: FormatConfigGet
       tags: [format-configs]
       summary: Get configuration for a specific format
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       responses:
         "200":
           description: OK
@@ -1501,7 +1514,7 @@ paths:
       operationId: FormatConfigUpdate
       tags: [format-configs]
       summary: Update configuration for a specific format
-      security: [{ AdminJWT: [] }, { ServiceBearer: [] }]
+      security: [{ AdminJWT: [] }]
       requestBody:
         required: true
         content:
@@ -1531,6 +1544,8 @@ paths:
       operationId: Distribute
       tags: [distribution]
       summary: Get subscription file in the requested format
+      security:
+        - SubscribeToken: []
       parameters:
         - {
             name: format,

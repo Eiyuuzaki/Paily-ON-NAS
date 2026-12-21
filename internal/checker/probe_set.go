@@ -1,5 +1,7 @@
 package checker
 
+import "fmt"
+
 // probeSetQuery selects the nodes one check round should probe.
 //
 // The placeholder order must match the argument list in GetNodes.
@@ -9,7 +11,31 @@ package checker
 // literal question mark into a placeholder, which shifted the arguments and
 // made /api/v1/check/nodes return 500 (2026-12-05). Use jsonb_exists()
 // instead of the containment operator.
-const probeSetQuery = `
+func probeSetQuery(dialect string) string {
+	cutoffPredicate := "created_at > ?"
+	if dialect == "sqlite" {
+		cutoffPredicate = "julianday(created_at) > julianday(?)"
+	}
+
+	rotationOrder := rotationOrderExpr(dialect)
+	retestContains := idListContainsExpr("?", "dead_stats.cf_account_id", dialect)
+	exhaustedContains := idListContainsExpr("q.value", "n.cf_account_id", dialect)
+	intervalPredicate := `last_checked <= now() - CASE
+		            WHEN last_ok IS NULL OR last_checked - last_ok > interval '24 hours' THEN interval '24 hours'
+		            WHEN last_checked - last_ok > interval '6 hours' THEN interval '8 hours'
+		            WHEN last_checked - last_ok > interval '2 hours' THEN interval '4 hours'
+		            ELSE interval '2 hours'
+		          END`
+	if dialect == "sqlite" {
+		intervalPredicate = `last_checked <= datetime('now', CASE
+		            WHEN last_ok IS NULL OR (julianday(last_checked) - julianday(last_ok)) > 1.0 THEN '-24 hours'
+		            WHEN (julianday(last_checked) - julianday(last_ok)) > 0.25 THEN '-8 hours'
+		            WHEN (julianday(last_checked) - julianday(last_ok)) > (1.0/12) THEN '-4 hours'
+		            ELSE '-2 hours'
+		          END)`
+	}
+
+	return fmt.Sprintf(`
 		WITH eg AS (
 		    -- Egress identity groups nodes that share one Cloudflare Worker.
 		    -- A CF entry pool publishes hundreds of entry IPs that all dial the
@@ -25,27 +51,20 @@ const probeSetQuery = `
 		           CASE
 		               -- Judge by "has a real SNI and the dial target is an IP", never by
 		               -- the node's name prefix: one Worker is published under several
-		               -- naming schemes (CF-US-58, HKG-013, ...), and keying on 'CF-%'
+		               -- naming schemes (CF-US-58, HKG-013, ...), and keying on 'CF-%%'
 		               -- left 149 of 439 entries as their own egress key, so all of them
 		               -- were probed every round. Measured 2026-11-22: all 439 carry
 		               -- servername=relay.example.com across distinct entry IPs, i.e. one
 		               -- Worker and one quota. Matches distribution.egressIdentity(),
 		               -- which has always used the SNI+IP test.
-		               WHEN coalesce(nullif(paily_safe_jsonb(raw)->>'servername',''),
-		                             nullif(paily_safe_jsonb(raw)->>'sni',''), '') <> ''
-		                    AND (server ~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' OR server LIKE '%:%')
-		               THEN coalesce(nullif(paily_safe_jsonb(raw)->>'servername',''),
-		                             nullif(paily_safe_jsonb(raw)->>'sni',''),
-		                             server) || '|' || coalesce(region,'')
-		               ELSE server
-		           END AS egress_key
+		               %s AS egress_key
 		    FROM nodes
 		    WHERE archived_at IS NULL AND alive = true
 		), ranked AS (
 		    SELECT id, egress_key, last_probe_at, last_direct_check_at,
 		           row_number() OVER (PARTITION BY egress_key
 		               ORDER BY coalesce(last_probe_at, last_direct_check_at) NULLS FIRST,
-		                        hashtext(id::text || floor(extract(epoch from now()) / 7200)::text)) AS rn,
+		                        %s) AS rn,
 		           count(*) OVER (PARTITION BY egress_key) AS total
 		    FROM eg
 		), reps AS (
@@ -61,13 +80,13 @@ const probeSetQuery = `
 		        FROM ranked
 		        WHERE rn > ? AND total > ?
 		        ORDER BY coalesce(last_probe_at, last_direct_check_at) NULLS FIRST,
-		                 hashtext(id::text || floor(extract(epoch from now()) / 7200)::text)
+		                 %s
 		        LIMIT ?
 		    ) explored
 		    UNION
 		    SELECT id FROM (
 		        SELECT id,
-		            row_number() OVER (PARTITION BY region ORDER BY score DESC, hashtext(id::text || floor(extract(epoch from now()) / 7200)::text)) AS rgn,
+		            row_number() OVER (PARTITION BY region ORDER BY score DESC, %s) AS rgn,
 		            count(*) OVER (PARTITION BY region) AS rtotal
 		        FROM nodes
 		        WHERE archived_at IS NULL AND alive = true AND coalesce(region, '') <> ''
@@ -93,14 +112,14 @@ const probeSetQuery = `
 		          WHERE d.node_id = n.id AND d.source = 'direct'
 		            -- Dirty legacy metadata carries no verdict, not a query
 		            -- failure that stops fleet probing (audit2 Astra-06).
-		            AND jsonb_typeof(paily_safe_jsonb(d.metadata)->'path_ok') = 'boolean'
+		            AND %s
 		      )
 		      AND n.score * 100 >= ?
 		), dead_stats AS (
 		    SELECT n.id,
 		           n.cf_account_id,
 		           n.created_at,
-		           count(c.*) AS checks,
+		           count(c.id) AS checks,
 		           max(c.checked_at) AS last_checked,
 		           max(c.checked_at) FILTER (WHERE c.latency_ms >= 0) AS last_ok
 		    FROM nodes n
@@ -114,20 +133,14 @@ const probeSetQuery = `
 		    -- Probation only for entries that are actually new. Without the age
 		    -- bound the clause below never expires and every long-dead node with
 		    -- few samples is probed every round forever.
-		    WHERE (checks < ? AND created_at > now() - make_interval(hours => ?))
+		    WHERE (checks < ? AND %s)
 		       -- An account whose quota just reset is retested in full, once.
 		       -- Recovery must not depend on the rotation tier: a fleet that sat
 		       -- out an outage has no recent success to schedule on, so waiting
 		       -- for its turn would stretch recovery across many hours.
-		       OR dead_stats.cf_account_id::text =
-		                  ANY(string_to_array(?::text, ','))
+		       OR %s
 		       OR last_checked IS NULL
-		       OR last_checked <= now() - CASE
-		            WHEN last_ok IS NULL OR last_checked - last_ok > interval '24 hours' THEN interval '24 hours'
-		            WHEN last_checked - last_ok > interval '6 hours' THEN interval '8 hours'
-		            WHEN last_checked - last_ok > interval '2 hours' THEN interval '4 hours'
-		            ELSE interval '2 hours'
-		          END
+		       OR %s
 		)
 		SELECT * FROM nodes n
 		WHERE n.archived_at IS NULL
@@ -145,11 +158,10 @@ const probeSetQuery = `
 		      -- config into a failed node query on 2026-11-21.
 		      SELECT 1 FROM configs q
 		      WHERE q.key = 'cf_exhausted_ids'
-		        AND strpos(',' || q.value || ',', ',' || n.cf_account_id::text || ',') > 0
+		        AND %s
 		      -- The published list is only valid for its UTC day (cfquota.DayKey):
 		      -- after the midnight reset a stale list must not keep filtering.
-		      AND EXISTS (SELECT 1 FROM configs d WHERE d.key = 'cf_exhausted_day'
-		        AND d.value = to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD'))
+		      AND %s
 		  ))
 		  AND (
 		       -- One rule for dead nodes, in dead_due. A second "fewer than
@@ -159,4 +171,16 @@ const probeSetQuery = `
 		       -- initial phase. Two rules for one decision is how that happened.
 		       (n.alive = false AND n.id IN (SELECT id FROM dead_due))
 		       OR (n.alive = true AND n.id IN (SELECT id FROM reps))
-		  )`
+		  )`,
+		egressKeyExpr(dialect),
+		rotationOrder,
+		rotationOrder,
+		rotationOrder,
+		verdictBooleanExpr("d.metadata", dialect),
+		cutoffPredicate,
+		retestContains,
+		intervalPredicate,
+		exhaustedContains,
+		exhaustedDayPredicate(dialect),
+	)
+}

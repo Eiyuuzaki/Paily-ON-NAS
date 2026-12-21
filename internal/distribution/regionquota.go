@@ -174,6 +174,7 @@ func rankDisplay(xs []*cache.NodeCacheEntry) {
 // the floor cuts its sub-floor entries with no keep-one and the region ships
 // nothing although a usable exit exists.
 func regionAlreadyServed(sel *selectionConfig, skipOther []*cache.NodeCacheEntry, selfSignedFallback string, otherMax int) bool {
+	selfSignedFallback = normalizeSelfSignedFallback(selfSignedFallback)
 	if len(skipOther) == 0 || selfSignedFallback == "none" || otherMax <= 0 {
 		return false
 	}
@@ -190,6 +191,35 @@ func regionAlreadyServed(sel *selectionConfig, skipOther []*cache.NodeCacheEntry
 		}
 	}
 	return false
+}
+
+// normalizeSelfSignedFallback maps any unrecognized fallback mode to
+// "none" (b07a-04): a typo in configuration must fail closed, never
+// silently enable self-signed topup.
+func normalizeSelfSignedFallback(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "short", "empty", "none":
+		return strings.ToLower(strings.TrimSpace(mode))
+	default:
+		return "none"
+	}
+}
+
+// selfSignedTopup computes how many self-signed entries may fill the
+// region quota. It never returns a negative or wrapping count
+// (b07a-05): a non-positive quota or a quota already met means no topup.
+func selfSignedTopup(fallback string, otherMax, secureOther, picked int) int {
+	switch normalizeSelfSignedFallback(fallback) {
+	case "short":
+		if otherMax > secureOther {
+			return otherMax - secureOther
+		}
+	case "empty":
+		if picked == 0 && otherMax > 0 {
+			return otherMax
+		}
+	}
+	return 0
 }
 
 // withRegionEgressCap intersects two limits on the same identity; zero means unlimited.
@@ -297,6 +327,7 @@ type regionBlock struct {
 // the total cap keeps them; "all" (and unknown values) keeps quality order.
 // sel is the request's single selection-config generation (audit 3-2).
 func SelectRegionQuota(candidates []*cache.NodeCacheEntry, sel *selectionConfig, preset string, cfPerWorker, otherMax, pathMax int, allowPaidSelfSigned, allowPlaintext bool, selfSignedFallback string) []SelectedNode {
+	selfSignedFallback = normalizeSelfSignedFallback(selfSignedFallback)
 	common := commonRegionSet()
 	byRegion := make(map[string][]*cache.NodeCacheEntry, 32)
 	for _, e := range renderableEntries(candidates) {
@@ -364,17 +395,7 @@ func SelectRegionQuota(candidates []*cache.NodeCacheEntry, sel *selectionConfig,
 		regionHasSurvivor = regionHasSurvivor || len(secureOther) > 0
 		picked := append(append([]*cache.NodeCacheEntry{}, cf...), secureOther...)
 
-		topup := 0
-		switch selfSignedFallback {
-		case "short":
-			topup = otherMax - len(secureOther)
-		case "empty":
-			if len(picked) == 0 {
-				topup = otherMax
-			}
-		default: // "none" / unknown
-			topup = 0
-		}
+		topup := selfSignedTopup(selfSignedFallback, otherMax, len(secureOther), len(picked))
 		if topup > 0 && len(skipOther) > 0 {
 			rankPick(skipOther)
 			// Self-signed entries are the last resort (skip-cert-verify is the

@@ -310,16 +310,22 @@ func TestEmitFieldsHysteria(t *testing.T) {
 		fieldsAbsent(t, q, "auth_str")
 	}
 
+	// An auth that cannot be represented as printable text rejects
+	// the node (b11e-01); it must not degrade to an unauthenticated link.
+	clash["auth"] = ""
+	q = fieldsQuery(t, emitHysteria, clash)
+	fieldsAbsent(t, q, "auth", "auth_str")
 	for _, auth := range []string{
-		"",
 		"not-base64!",
 		base64.StdEncoding.EncodeToString([]byte("line\nbreak")),
 		base64.StdEncoding.EncodeToString([]byte{0xff}),
 	} {
 		clash["auth"] = auth
-		q = fieldsQuery(t, emitHysteria, clash)
-		fieldsAbsent(t, q, "auth", "auth_str")
+		if _, ok := emitHysteria(clash, "node"); ok {
+			t.Fatalf("emitHysteria accepted unrepresentable auth %q", auth)
+		}
 	}
+	delete(clash, "auth")
 
 	clash["protocol"] = "udp"
 	q = fieldsQuery(t, emitHysteria, clash)
@@ -617,13 +623,13 @@ func TestEmitFieldDropsSNIAliases(t *testing.T) {
 		want       string
 	}{
 		{"vless", emitVLESS, "sni", false,
-			"vless://id@example.com:443?encryption=none&sni=example.com#node"},
+			"vless://123e4567-e89b-42d3-a456-426614174000@example.com:443?encryption=none&sni=example.com#node"},
 		{"trojan", emitTrojan, "servername", false,
 			"trojan://pass@example.com:443?security=tls&sni=example.com#node"},
 		{"tuic", emitTUIC, "servername", false,
-			"tuic://id:pass@example.com:443?sni=example.com#node"},
+			"tuic://123e4567-e89b-42d3-a456-426614174000:pass@example.com:443?sni=example.com#node"},
 		{"tuic disabled", emitTUIC, "servername", true,
-			"tuic://id:pass@example.com:443?disable_sni=1#node"},
+			"tuic://123e4567-e89b-42d3-a456-426614174000:pass@example.com:443?disable_sni=1#node"},
 		{"anytls", emitAnyTLS, "servername", false,
 			"anytls://pass@example.com:443/?sni=example.com#node"},
 	} {
@@ -631,7 +637,7 @@ func TestEmitFieldDropsSNIAliases(t *testing.T) {
 			clash := map[string]any{
 				"server":      "example.com",
 				"port":        443,
-				"uuid":        "id",
+				"uuid":        "123e4567-e89b-42d3-a456-426614174000",
 				"password":    "pass",
 				tc.key:        "example.com",
 				"disable-sni": tc.disableSNI,

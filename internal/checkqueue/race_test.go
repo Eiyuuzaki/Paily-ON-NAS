@@ -31,7 +31,9 @@ func TestEnqueueKeepsOutstandingClaims(t *testing.T) {
 func TestSameClaimAfterDroppedResponse(t *testing.T) {
 	node, run := id(1), id(2)
 	db := dbtest.Open(t, append(startQueue(),
-		dbtest.Step{SQL: "lease_until >", Args: dbtest.Row{run.String(), "one"}, Columns: "node_id", Rows: []dbtest.Row{{node.String()}}},
+		// The lease comparison binds a Go time (R3-01), so Args is left
+		// unchecked: its value is the wall clock at call time.
+		dbtest.Step{SQL: "lease_until >", Columns: "node_id", Rows: []dbtest.Row{{node.String()}}},
 		// Retry drops held rows whose node died after the claim (audit 1-11).
 		dbtest.Step{SQL: "DELETE FROM urgent_checks", Write: true},
 		dbtest.Step{SQL: "nodes", Columns: "id", Rows: []dbtest.Row{{node.String()}}}, dbtest.Step{SQL: "COMMIT", Write: true})...)
@@ -44,7 +46,7 @@ func TestSameClaimAfterDroppedResponse(t *testing.T) {
 func TestExpiredOrReplacedLeaseCannotAcknowledge(t *testing.T) {
 	node, run := id(1), id(2)
 	db := dbtest.Open(t, append(startQueue(),
-		dbtest.Step{SQL: "lease_until >", Args: dbtest.Row{run.String(), "one", node.String()}, Write: true, NoMatch: true},
+		dbtest.Step{SQL: "lease_until >", Write: true, NoMatch: true},
 		// The version-aware delete matched nothing; the lease check counts rows
 		// still held by this run before refusing.
 		dbtest.Step{SQL: "count(*)", Columns: "count", Rows: []dbtest.Row{{int64(0)}}},

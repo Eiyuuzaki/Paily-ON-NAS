@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	AdminJWTScopes      = "AdminJWT.Scopes"
-	ServiceBearerScopes = "ServiceBearer.Scopes"
+	AdminJWTScopes       = "AdminJWT.Scopes"
+	ServiceBearerScopes  = "ServiceBearer.Scopes"
+	SubscribeTokenScopes = "SubscribeToken.Scopes"
 )
 
 // Defines values for FilterPreviewRequestTarget.
@@ -1216,10 +1217,6 @@ type MiddlewareFunc func(c *gin.Context)
 // AuthLogin operation middleware
 func (siw *ServerInterfaceWrapper) AuthLogin(c *gin.Context) {
 
-	c.Set(AdminJWTScopes, []string{})
-
-	c.Set(ServiceBearerScopes, []string{})
-
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
 		if c.IsAborted() {
@@ -1232,10 +1229,6 @@ func (siw *ServerInterfaceWrapper) AuthLogin(c *gin.Context) {
 
 // AuthRefresh operation middleware
 func (siw *ServerInterfaceWrapper) AuthRefresh(c *gin.Context) {
-
-	c.Set(AdminJWTScopes, []string{})
-
-	c.Set(ServiceBearerScopes, []string{})
 
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
@@ -1380,8 +1373,6 @@ func (siw *ServerInterfaceWrapper) CheckerList(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
 
-	c.Set(ServiceBearerScopes, []string{})
-
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
 		if c.IsAborted() {
@@ -1397,8 +1388,6 @@ func (siw *ServerInterfaceWrapper) ConfigGet(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
 
-	c.Set(ServiceBearerScopes, []string{})
-
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
 		if c.IsAborted() {
@@ -1413,8 +1402,6 @@ func (siw *ServerInterfaceWrapper) ConfigGet(c *gin.Context) {
 func (siw *ServerInterfaceWrapper) ConfigUpdate(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
-
-	c.Set(ServiceBearerScopes, []string{})
 
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
@@ -1461,8 +1448,6 @@ func (siw *ServerInterfaceWrapper) FilterPreview(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
 
-	c.Set(ServiceBearerScopes, []string{})
-
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
 		if c.IsAborted() {
@@ -1477,8 +1462,6 @@ func (siw *ServerInterfaceWrapper) FilterPreview(c *gin.Context) {
 func (siw *ServerInterfaceWrapper) FormatConfigList(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
-
-	c.Set(ServiceBearerScopes, []string{})
 
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
@@ -1506,8 +1489,6 @@ func (siw *ServerInterfaceWrapper) FormatConfigGet(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
 
-	c.Set(ServiceBearerScopes, []string{})
-
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
 		if c.IsAborted() {
@@ -1534,8 +1515,6 @@ func (siw *ServerInterfaceWrapper) FormatConfigUpdate(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
 
-	c.Set(ServiceBearerScopes, []string{})
-
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
 		if c.IsAborted() {
@@ -1552,8 +1531,6 @@ func (siw *ServerInterfaceWrapper) LogCheckList(c *gin.Context) {
 	var err error
 
 	c.Set(AdminJWTScopes, []string{})
-
-	c.Set(ServiceBearerScopes, []string{})
 
 	// Parameter object where we will unmarshal all parameters from the context
 	var params LogCheckListParams
@@ -1599,8 +1576,6 @@ func (siw *ServerInterfaceWrapper) LogFetchList(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
 
-	c.Set(ServiceBearerScopes, []string{})
-
 	// Parameter object where we will unmarshal all parameters from the context
 	var params LogFetchListParams
 
@@ -1644,8 +1619,6 @@ func (siw *ServerInterfaceWrapper) NodeList(c *gin.Context) {
 	var err error
 
 	c.Set(AdminJWTScopes, []string{})
-
-	c.Set(ServiceBearerScopes, []string{})
 
 	// Parameter object where we will unmarshal all parameters from the context
 	var params NodeListParams
@@ -1769,8 +1742,6 @@ func (siw *ServerInterfaceWrapper) NodeSearch(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
 
-	c.Set(ServiceBearerScopes, []string{})
-
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
 		if c.IsAborted() {
@@ -1796,8 +1767,6 @@ func (siw *ServerInterfaceWrapper) NodeDelete(c *gin.Context) {
 	}
 
 	c.Set(AdminJWTScopes, []string{})
-
-	c.Set(ServiceBearerScopes, []string{})
 
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
@@ -1825,8 +1794,6 @@ func (siw *ServerInterfaceWrapper) NodeGet(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
 
-	c.Set(ServiceBearerScopes, []string{})
-
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
 		if c.IsAborted() {
@@ -1852,8 +1819,6 @@ func (siw *ServerInterfaceWrapper) NodeGetDeepChecks(c *gin.Context) {
 	}
 
 	c.Set(AdminJWTScopes, []string{})
-
-	c.Set(ServiceBearerScopes, []string{})
 
 	// Parameter object where we will unmarshal all parameters from the context
 	var params NodeGetDeepChecksParams
@@ -1908,8 +1873,6 @@ func (siw *ServerInterfaceWrapper) NodeGetInitialChecks(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
 
-	c.Set(ServiceBearerScopes, []string{})
-
 	// Parameter object where we will unmarshal all parameters from the context
 	var params NodeGetInitialChecksParams
 
@@ -1954,8 +1917,6 @@ func (siw *ServerInterfaceWrapper) ObservabilityPathQuality(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
 
-	c.Set(ServiceBearerScopes, []string{})
-
 	// Parameter object where we will unmarshal all parameters from the context
 	var params ObservabilityPathQualityParams
 
@@ -1998,8 +1959,6 @@ func (siw *ServerInterfaceWrapper) SourceList(c *gin.Context) {
 	var err error
 
 	c.Set(AdminJWTScopes, []string{})
-
-	c.Set(ServiceBearerScopes, []string{})
 
 	// Parameter object where we will unmarshal all parameters from the context
 	var params SourceListParams
@@ -2081,6 +2040,8 @@ func (siw *ServerInterfaceWrapper) SourceList(c *gin.Context) {
 // SourceCreate operation middleware
 func (siw *ServerInterfaceWrapper) SourceCreate(c *gin.Context) {
 
+	c.Set(AdminJWTScopes, []string{})
+
 	c.Set(ServiceBearerScopes, []string{})
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -2097,8 +2058,6 @@ func (siw *ServerInterfaceWrapper) SourceCreate(c *gin.Context) {
 func (siw *ServerInterfaceWrapper) SourceSearch(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
-
-	c.Set(ServiceBearerScopes, []string{})
 
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
@@ -2126,8 +2085,6 @@ func (siw *ServerInterfaceWrapper) SourceDelete(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
 
-	c.Set(ServiceBearerScopes, []string{})
-
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
 		if c.IsAborted() {
@@ -2153,8 +2110,6 @@ func (siw *ServerInterfaceWrapper) SourceGet(c *gin.Context) {
 	}
 
 	c.Set(AdminJWTScopes, []string{})
-
-	c.Set(ServiceBearerScopes, []string{})
 
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
@@ -2182,8 +2137,6 @@ func (siw *ServerInterfaceWrapper) SourceUpdate(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
 
-	c.Set(ServiceBearerScopes, []string{})
-
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
 		if c.IsAborted() {
@@ -2210,8 +2163,6 @@ func (siw *ServerInterfaceWrapper) SourceIgnoreDead(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
 
-	c.Set(ServiceBearerScopes, []string{})
-
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
 		if c.IsAborted() {
@@ -2237,8 +2188,6 @@ func (siw *ServerInterfaceWrapper) SourceGetNodes(c *gin.Context) {
 	}
 
 	c.Set(AdminJWTScopes, []string{})
-
-	c.Set(ServiceBearerScopes, []string{})
 
 	// Parameter object where we will unmarshal all parameters from the context
 	var params SourceGetNodesParams
@@ -2276,8 +2225,6 @@ func (siw *ServerInterfaceWrapper) SponsorList(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
 
-	c.Set(ServiceBearerScopes, []string{})
-
 	// Parameter object where we will unmarshal all parameters from the context
 	var params SponsorListParams
 
@@ -2312,8 +2259,6 @@ func (siw *ServerInterfaceWrapper) SponsorCreate(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
 
-	c.Set(ServiceBearerScopes, []string{})
-
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
 		if c.IsAborted() {
@@ -2339,8 +2284,6 @@ func (siw *ServerInterfaceWrapper) SponsorDelete(c *gin.Context) {
 	}
 
 	c.Set(AdminJWTScopes, []string{})
-
-	c.Set(ServiceBearerScopes, []string{})
 
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
@@ -2368,8 +2311,6 @@ func (siw *ServerInterfaceWrapper) SponsorGet(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
 
-	c.Set(ServiceBearerScopes, []string{})
-
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
 		if c.IsAborted() {
@@ -2396,8 +2337,6 @@ func (siw *ServerInterfaceWrapper) SponsorUpdate(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
 
-	c.Set(ServiceBearerScopes, []string{})
-
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
 		if c.IsAborted() {
@@ -2412,8 +2351,6 @@ func (siw *ServerInterfaceWrapper) SponsorUpdate(c *gin.Context) {
 func (siw *ServerInterfaceWrapper) StatsGet(c *gin.Context) {
 
 	c.Set(AdminJWTScopes, []string{})
-
-	c.Set(ServiceBearerScopes, []string{})
 
 	for _, middleware := range siw.HandlerMiddlewares {
 		middleware(c)
@@ -2439,9 +2376,7 @@ func (siw *ServerInterfaceWrapper) Distribute(c *gin.Context) {
 		return
 	}
 
-	c.Set(AdminJWTScopes, []string{})
-
-	c.Set(ServiceBearerScopes, []string{})
+	c.Set(SubscribeTokenScopes, []string{})
 
 	// Parameter object where we will unmarshal all parameters from the context
 	var params DistributeParams

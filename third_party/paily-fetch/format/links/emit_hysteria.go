@@ -24,15 +24,33 @@ func emitHysteria(clash map[string]any, name string) (string, bool) {
 	}
 
 	q := url.Values{}
-	authStr := lStr(clash, "auth-str")
-	if authStr == "" {
+	// A hysteria:// link carries auth as a query string, so the
+	// credential must be printable text. An auth that decodes to
+	// non-UTF-8 or non-printable bytes, or a non-printable auth-str,
+	// cannot be represented: reject the node instead of silently
+	// emitting a link with no (or mangled) credentials (b11e-01).
+	authStr, _ := clash["auth-str"].(string)
+	isPrintable := func(s string) bool {
+		return utf8.ValidString(s) &&
+			strings.IndexFunc(s, func(r rune) bool { return !unicode.IsPrint(r) }) < 0
+	}
+	if !isPrintable(authStr) {
+		return "", false
+	}
+	if auth, _ := clash["auth"].(string); auth != "" {
+		var decodedAuth string
 		for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
-			decoded, err := encoding.DecodeString(lStr(clash, "auth"))
-			if err == nil && len(decoded) > 0 && utf8.Valid(decoded) &&
-				strings.IndexFunc(string(decoded), func(r rune) bool { return !unicode.IsPrint(r) }) < 0 {
-				authStr = string(decoded)
+			decoded, err := encoding.DecodeString(auth)
+			if text := string(decoded); err == nil && text != "" && isPrintable(text) {
+				decodedAuth = text
 				break
 			}
+		}
+		if decodedAuth == "" {
+			return "", false
+		}
+		if authStr == "" {
+			authStr = decodedAuth
 		}
 	}
 	if authStr != "" {
@@ -83,7 +101,10 @@ func emitHysteria2(clash map[string]any, name, pref string) (string, bool) {
 	server := lStr(clash, "server")
 	port := lInt(clash, "port")
 	password := lStr(clash, "password")
-	if server == "" || port == 0 {
+	// Hysteria2 has no anonymous mode: a link without a password
+	// cannot authenticate, so reject instead of emitting hy2://@...
+	// (B08-1).
+	if server == "" || port == 0 || password == "" {
 		return "", false
 	}
 	authority, ok := hostPort(server, port)
@@ -140,7 +161,9 @@ func emitTUIC(clash map[string]any, name string) (string, bool) {
 	port := lInt(clash, "port")
 	uuid := lStr(clash, "uuid")
 	password := lStr(clash, "password")
-	if server == "" || port == 0 || uuid == "" {
+	// TUIC requires both a UUID and a password; a malformed UUID
+	// cannot authenticate either (B08-2).
+	if server == "" || port == 0 || password == "" || !validTUICUUID(uuid) {
 		return "", false
 	}
 	authority, ok := hostPort(server, port)
@@ -182,6 +205,27 @@ func emitTUIC(clash map[string]any, name string) (string, bool) {
 		fragment(name),
 	)
 	return link, true
+}
+
+// validTUICUUID reports whether s is a canonical 8-4-4-4-12 UUID.
+func validTUICUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // emitWireGuard generates a wg:// link.

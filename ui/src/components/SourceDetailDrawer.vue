@@ -69,6 +69,7 @@ const hasQuota = computed(() => (detail.value?.total || 0) > 0)
 // the last successfully saved value, never over a newer success (A19).
 const priorityQueues = new Map<string, Promise<void>>()
 const prioritySequences = new Map<string, number>()
+const ignoreDeadSequences = new Map<string, number>()
 const lastSavedPriorities = new Map<string, number>()
 let requestVersion = 0
 
@@ -207,14 +208,26 @@ async function handleIgnoreDead(val: boolean) {
   if (!detail.value) return
   const sourceId = props.sourceId
   const version = requestVersion
+  const currentDetail = detail.value
+  // Sequence guard (mirrors changePriority): rapid toggles must settle
+  // on the last request's result, not whichever response lands last.
+  const sequence = (ignoreDeadSequences.get(sourceId) ?? 0) + 1
+  ignoreDeadSequences.set(sourceId, sequence)
   try {
     await ignoreDeadSource(sourceId, val)
-    emit('updated', sourceId)
-    if (version === requestVersion && sourceId === props.sourceId && detail.value) {
-      detail.value.ignore_dead = val
+    if (
+      ignoreDeadSequences.get(sourceId) === sequence &&
+      version === requestVersion &&
+      sourceId === props.sourceId &&
+      detail.value === currentDetail
+    ) {
+      currentDetail.ignore_dead = val
+      emit('updated', sourceId)
     }
   } catch (e: unknown) {
-    notify('保存失败：' + errMsg(e), 'error')
+    if (ignoreDeadSequences.get(sourceId) === sequence) {
+      notify('保存失败：' + errMsg(e), 'error')
+    }
   }
 }
 

@@ -7,14 +7,39 @@ import (
 
 func TestProbeSetQueryUsesSafeMetadataJSON(t *testing.T) {
 	const verdictPredicate = "jsonb_typeof(paily_safe_jsonb(d.metadata)->'path_ok') = 'boolean'"
-	if !strings.Contains(probeSetQuery, verdictPredicate) {
+	pgQuery := probeSetQuery("postgres")
+	if !strings.Contains(pgQuery, verdictPredicate) {
 		t.Error("probeSetQuery must check verdict types through paily_safe_jsonb")
 	}
-	if strings.Contains(probeSetQuery, "metadata::jsonb") {
+	if strings.Contains(pgQuery, "metadata::jsonb") {
 		t.Error("probeSetQuery must not cast metadata directly to jsonb")
 	}
 
-	query := strings.Join(strings.Fields(probeSetQuery), " ")
+	// Placeholder count must match the GetNodes argument list:
+	// repMinGroup, repPerServer, repPerServer, repMinGroup, exploreSlots,
+	// unverified on, unverified pct, proofRounds, probation cutoff,
+	// retestSnapshot, UTC day.
+	for _, dialect := range []string{"postgres", "sqlite"} {
+		q := probeSetQuery(dialect)
+		if count := strings.Count(q, "?"); count != 11 {
+			t.Errorf("probeSetQuery(%q) placeholder count = %d, want 11", dialect, count)
+		}
+		if strings.Contains(q, "%!") {
+			t.Errorf("probeSetQuery(%q) contains a Sprintf formatting error", dialect)
+		}
+	}
+
+	sqliteQuery := probeSetQuery("sqlite")
+	if !strings.Contains(sqliteQuery, "json_type(d.metadata, '$.path_ok')") {
+		t.Error("sqlite probeSetQuery must check verdict types through json_type")
+	}
+	for _, pgOnly := range []string{"paily_safe_jsonb", "hashtext", "interval '", "make_interval", "string_to_array", "jsonb_typeof", "strpos", "to_char", "::text"} {
+		if strings.Contains(sqliteQuery, pgOnly) {
+			t.Errorf("sqlite probeSetQuery must not contain %q", pgOnly)
+		}
+	}
+
+	query := strings.Join(strings.Fields(pgQuery), " ")
 	if count := strings.Count(query, verdictPredicate); count != 1 {
 		t.Errorf("probeSetQuery must contain exactly one verdict predicate, got %d", count)
 	}

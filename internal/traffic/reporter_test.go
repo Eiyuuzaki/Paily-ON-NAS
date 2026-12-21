@@ -1,9 +1,15 @@
 package traffic
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 // mihomo reports bytes since its own start, so a stored period is the
@@ -164,5 +170,63 @@ func TestAdvanceBaselinesExpiresAbsentKeys(t *testing.T) {
 	baseline, ok = r.lastCounters["key"]
 	if !ok || baseline.absent != 0 || baseline.counters != [2]int64{30, 40} {
 		t.Fatalf("baseline after sighting = (%+v, %v), want refreshed", baseline, ok)
+	}
+}
+
+// A matched proxy whose node has no source row this poll keeps its old
+// baseline, so the pending bytes are re-derived (not lost) once a source
+// mapping exists again.
+func TestUnattributedDeltaKeepsBaselineForNextPoll(t *testing.T) {
+	key := "proxy"
+	r := &Reporter{lastCounters: map[string]counterBaseline{
+		key: {counters: [2]int64{100, 200}},
+	}}
+	next := map[string][2]int64{key: {150, 260}}
+	restoreUnattributedBaselines(next, r.lastCounters, map[string]struct{}{key: {}})
+	r.advanceBaselines(next)
+	if got := r.lastCounters[key].counters; got != [2]int64{100, 200} {
+		t.Fatalf("baseline advanced without a source: got %v", got)
+	}
+
+	up, down, ok := periodBytes(true, r.lastCounters[key].counters, mihomoProxy{Upload: 150, Download: 260})
+	if !ok || up != 50 || down != 60 {
+		t.Fatalf("restored-source period = (%d, %d, %v), want (50, 60, true)", up, down, ok)
+	}
+}
+
+// An empty 200 from mihomo while baselines exist is an unavailable sample:
+// the stats snapshot and baselines must survive it untouched.
+func TestEmptyProxySampleKeepsBaselineAndStats(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"proxies":{}}`))
+	}))
+	defer srv.Close()
+
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AutoMigrate(&model.SourceTrafficStat{}); err != nil {
+		t.Fatal(err)
+	}
+	seeded := model.SourceTrafficStat{SourceID: uuid.New(), Upload: 10, Download: 20}
+	if err := db.Create(&seeded).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	r := New(srv.URL, "", db)
+	r.lastCounters["proxy"] = counterBaseline{counters: [2]int64{100, 200}}
+	r.fetchAndStore(context.Background())
+
+	var stats []model.SourceTrafficStat
+	if err := db.Find(&stats).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(stats) != 1 || stats[0].Upload != 10 || stats[0].Download != 20 {
+		t.Fatalf("stats after empty sample = %+v, want seeded row kept", stats)
+	}
+	if got := r.lastCounters["proxy"]; got.counters != [2]int64{100, 200} || got.absent != 0 {
+		t.Fatalf("baseline after empty sample = %+v, want untouched", got)
 	}
 }

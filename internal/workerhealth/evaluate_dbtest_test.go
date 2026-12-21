@@ -8,6 +8,25 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtest"
 )
 
+// The aggregates are computed in Go from detail rows (R3-01): 30 checked
+// nodes with no successful probe for the Worker, 10 airport nodes at
+// 100ms effective latency.
+func cfDetailRows() []dbtest.Row {
+	rows := make([]dbtest.Row, 30)
+	for i := range rows {
+		rows[i] = dbtest.Row{"w.test", "192.0.2.1", nil}
+	}
+	return rows
+}
+
+func airDetailRows() []dbtest.Row {
+	rows := make([]dbtest.Row, 10)
+	for i := range rows {
+		rows[i] = dbtest.Row{100.0}
+	}
+	return rows
+}
+
 // Round 4 4-10: the state row and its history are one decision — a failed
 // history insert must roll the state change back instead of leaving a state
 // change with no audit trail (and vice versa). The read-decide-write now runs
@@ -17,8 +36,8 @@ func TestEvaluateRunHistoryFailureRollsBackState(t *testing.T) {
 	now := time.Now()
 	since := now.Add(-13 * time.Hour)
 	steps := []dbtest.Step{
-		{SQL: "WITH dc AS", Columns: "sni n valid ents med", Rows: []dbtest.Row{{"w.test", 30, 0, 1, nil}}},
-		{SQL: "WITH dc AS", Columns: "n valid med", Rows: []dbtest.Row{{10, 10, 100.0}}},
+		{SQL: "WITH dc AS", Columns: "sni server val", Rows: cfDetailRows()},
+		{SQL: "WITH dc AS", Columns: "val", Rows: airDetailRows()},
 		{SQL: "BEGIN", Write: true},
 		{SQL: `INSERT INTO "worker_health"`, Write: true},
 		{SQL: `FROM "worker_health"`, Columns: "worker_id state cons_bad cons_good inconclusive_streak state_since baseline_eff opened_at last_evaluated_run_id updated_at",
@@ -39,8 +58,8 @@ func TestEvaluateRunStateFailureRollsBack(t *testing.T) {
 	now := time.Now()
 	since := now.Add(-13 * time.Hour)
 	steps := []dbtest.Step{
-		{SQL: "WITH dc AS", Columns: "sni n valid ents med", Rows: []dbtest.Row{{"w.test", 30, 0, 1, nil}}},
-		{SQL: "WITH dc AS", Columns: "n valid med", Rows: []dbtest.Row{{10, 10, 100.0}}},
+		{SQL: "WITH dc AS", Columns: "sni server val", Rows: cfDetailRows()},
+		{SQL: "WITH dc AS", Columns: "val", Rows: airDetailRows()},
 		{SQL: "BEGIN", Write: true},
 		{SQL: `INSERT INTO "worker_health"`, Write: true},
 		{SQL: `FROM "worker_health"`, Columns: "worker_id state cons_bad cons_good inconclusive_streak state_since baseline_eff opened_at last_evaluated_run_id updated_at",
@@ -60,8 +79,8 @@ func TestEvaluateRunReplayIsNoOp(t *testing.T) {
 	now := time.Now()
 	since := now.Add(-13 * time.Hour)
 	steps := []dbtest.Step{
-		{SQL: "WITH dc AS", Columns: "sni n valid ents med", Rows: []dbtest.Row{{"w.test", 30, 0, 1, nil}}},
-		{SQL: "WITH dc AS", Columns: "n valid med", Rows: []dbtest.Row{{10, 10, 100.0}}},
+		{SQL: "WITH dc AS", Columns: "sni server val", Rows: cfDetailRows()},
+		{SQL: "WITH dc AS", Columns: "val", Rows: airDetailRows()},
 		{SQL: "BEGIN", Write: true},
 		{SQL: `INSERT INTO "worker_health"`, Write: true},
 		{SQL: `FROM "worker_health"`, Columns: "worker_id state cons_bad cons_good inconclusive_streak state_since baseline_eff opened_at last_evaluated_run_id updated_at",
