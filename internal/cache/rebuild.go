@@ -144,12 +144,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	var latencyRows []latencyRow
 	for _, batch := range chunkUUIDs(nodeIDs, batchSize) {
 		var batchRows []latencyRow
-		if err := db.WithContext(ctx).Raw(`
-			SELECT DISTINCT ON (node_id, checker_tag) node_id, checker_tag, latency_ms
-			FROM node_initial_checks
-			WHERE node_id IN ?
-			ORDER BY node_id, checker_tag, checked_at DESC, id DESC
-		`, batch).Scan(&batchRows).Error; err != nil {
+		if err := db.WithContext(ctx).Raw(rebuildLatencySQL(db.Dialector.Name()), batch).Scan(&batchRows).Error; err != nil {
 			return fmt.Errorf("cache rebuild: query latest initial checks: %w", err)
 		}
 		latencyRows = append(latencyRows, batchRows...)
@@ -192,27 +187,8 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 		// round is a latency-only one — and the speed tag vanished from every name.
 		// Measured 2026-12-05: 478 alive nodes carried a reading, but only 5 of the
 		// 120 distributed nodes showed one in their name.
-		if err := db.WithContext(ctx).Raw(`
-			WITH latest AS (
-				SELECT DISTINCT ON (node_id, checker_tag)
-				       node_id, checker_tag, streaming_result, metadata, checked_at
-				FROM node_deep_checks
-				WHERE node_id IN ? AND source = 'direct'
-				ORDER BY node_id, checker_tag, checked_at DESC, id DESC
-			), latest_speed AS (
-				SELECT DISTINCT ON (node_id, checker_tag)
-				       node_id, checker_tag, speed_kbps
-				FROM node_deep_checks
-				WHERE node_id IN ? AND source = 'direct' AND speed_kbps > 0 AND checked_at > ?
-				ORDER BY node_id, checker_tag, checked_at DESC, id DESC
-			)
-			SELECT l.node_id, l.checker_tag, l.streaming_result, l.checked_at,
-			       COALESCE(l.metadata, '{}') AS metadata,
-			       COALESCE(s.speed_kbps, 0) AS speed_kbps
-			FROM latest l
-			LEFT JOIN latest_speed s
-			       ON s.node_id = l.node_id AND s.checker_tag = l.checker_tag
-		`, batch, batch, speedCutoff).Scan(&batchRows).Error; err != nil {
+		if err := db.WithContext(ctx).
+			Raw(rebuildDeepSQL(db.Dialector.Name()), batch, batch, speedCutoff).Scan(&batchRows).Error; err != nil {
 			return fmt.Errorf("cache rebuild: query latest deep checks: %w", err)
 		}
 		deepRows = append(deepRows, batchRows...)

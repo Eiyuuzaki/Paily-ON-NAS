@@ -54,8 +54,82 @@ import (
 
 // ipscanInUseQuery skips unreadable names rather than aborting discovery on
 // legacy malformed raw JSON (audit2 Astra-06).
-const ipscanInUseQuery = `SELECT DISTINCT server FROM nodes
+func ipscanInUseQuery(dialect string) string {
+	if dialect == "sqlite" {
+		return `SELECT DISTINCT server FROM nodes
+	WHERE archived_at IS NULL AND (CASE WHEN json_valid(raw) THEN json_extract(raw, '$.name') END) LIKE 'CF-%'`
+	}
+	return `SELECT DISTINCT server FROM nodes
 	WHERE archived_at IS NULL AND (paily_safe_jsonb(raw)->>'name') LIKE 'CF-%'`
+}
+
+const healthTrendRecentSQL = `
+WITH recent AS (
+    SELECT id, completed_at
+    FROM checker_runs
+    WHERE completed_at >= ?
+    ORDER BY completed_at DESC, id DESC
+    LIMIT 200
+)
+`
+
+func healthTrendSQL(dialect string) string {
+	p50 := `PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY nic.latency_ms)
+           FILTER (WHERE nic.latency_ms <> -1)`
+	if dialect == "sqlite" {
+		p50 = "NULL"
+	}
+	return healthTrendRecentSQL + `SELECT r.id AS run_id,
+       r.completed_at,
+       COUNT(nic.id) AS node_count,
+       COUNT(nic.id) FILTER (WHERE nic.latency_ms <> -1) AS alive,
+       ` + p50 + ` AS p50_latency
+FROM recent r
+JOIN node_initial_checks nic ON nic.check_run_id = r.id
+GROUP BY r.id, r.completed_at
+ORDER BY r.completed_at ASC`
+}
+
+// Sort by latency within each run so medianCont can interpolate directly.
+const healthTrendLatenciesSQL = healthTrendRecentSQL + `SELECT nic.check_run_id, nic.latency_ms
+FROM recent r
+JOIN node_initial_checks nic ON nic.check_run_id = r.id
+WHERE nic.latency_ms <> -1
+ORDER BY nic.check_run_id, nic.latency_ms`
+
+type healthTrendRunRow struct {
+	RunID       uuid.UUID `gorm:"column:run_id"`
+	CompletedAt time.Time `gorm:"column:completed_at"`
+	NodeCount   int64     `gorm:"column:node_count"`
+	Alive       int64     `gorm:"column:alive"`
+	P50Latency  *float64  `gorm:"column:p50_latency"`
+}
+
+type healthTrendLatencyRow struct {
+	CheckRunID uuid.UUID `gorm:"column:check_run_id"`
+	LatencyMs  float64   `gorm:"column:latency_ms"`
+}
+
+func fillHealthTrendP50(rows []healthTrendRunRow, latencies []healthTrendLatencyRow) {
+	byRun := make(map[uuid.UUID][]float64, len(rows))
+	for _, sample := range latencies {
+		byRun[sample.CheckRunID] = append(byRun[sample.CheckRunID], sample.LatencyMs)
+	}
+	for i := range rows {
+		if p50 := medianCont(byRun[rows[i].RunID]); !math.IsNaN(p50) {
+			rows[i].P50Latency = &p50
+		}
+	}
+}
+
+func medianCont(sorted []float64) float64 {
+	if len(sorted) == 0 {
+		return math.NaN()
+	}
+	rank := 0.5 * float64(len(sorted)-1)
+	lo, hi := int(math.Floor(rank)), int(math.Ceil(rank))
+	return sorted[lo] + (rank-float64(lo))*(sorted[hi]-sorted[lo])
+}
 
 // splitList parses a comma-separated environment value, dropping blanks.
 func splitList(v string) []string {
@@ -150,7 +224,7 @@ func main() {
 		// entry that actually lands on HKG at 41ms. After this change the same
 		// scan wrote 227 v6 colos, HKG entries included.
 		var inUse []string
-		if err := database.Raw(ipscanInUseQuery).Scan(&inUse).Error; err != nil {
+		if err := database.Raw(ipscanInUseQuery(database.Dialector.Name())).Scan(&inUse).Error; err != nil {
 			// Scanning without the pinned in-use entries would silently
 			// drop the addresses that must always be re-probed (9-12).
 			log.Fatal().Err(err).Msg("ipscan: failed to query in-use nodes")
@@ -518,41 +592,26 @@ func main() {
 	// GET /api/v1/observability/health-trend?hours=48
 	engine.GET("/api/v1/observability/health-trend", func(c *gin.Context) {
 		hours := parseObsHours(c)
-		type runRow struct {
-			RunID       uuid.UUID `gorm:"column:run_id"`
-			CompletedAt time.Time `gorm:"column:completed_at"`
-			NodeCount   int64     `gorm:"column:node_count"`
-			Alive       int64     `gorm:"column:alive"`
-			P50Latency  *float64  `gorm:"column:p50_latency"`
-		}
 		// 先取窗口内最新的 200 轮，再按时间正序输出。若直接 ORDER BY ASC + LIMIT，
 		// 长窗口（如 30 天 ≈360 轮）会截掉最新的轮次、只留下最旧的——与本接口
 		// "看最近健康度"的语义相反。total 也用 COUNT(nic.id) 与 alive 同口径，
 		// 避免 node_count 与实际写入行数不一致时算出 >100% 的存活率。
-		const trendSQL = `
-WITH recent AS (
-    SELECT id, completed_at
-    FROM checker_runs
-    WHERE completed_at >= ?
-    ORDER BY completed_at DESC
-    LIMIT 200
-)
-SELECT r.id AS run_id,
-       r.completed_at,
-       COUNT(nic.id) AS node_count,
-       COUNT(nic.id) FILTER (WHERE nic.latency_ms <> -1) AS alive,
-       PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY nic.latency_ms)
-           FILTER (WHERE nic.latency_ms <> -1) AS p50_latency
-FROM recent r
-JOIN node_initial_checks nic ON nic.check_run_id = r.id
-GROUP BY r.id, r.completed_at
-ORDER BY r.completed_at ASC`
-		var rows []runRow
-		if err := database.WithContext(c.Request.Context()).
-			Raw(trendSQL, time.Now().Add(-time.Duration(hours)*time.Hour)).
+		cutoff := time.Now().Add(-time.Duration(hours) * time.Hour)
+		db := database.WithContext(c.Request.Context())
+		dialect := db.Dialector.Name()
+		var rows []healthTrendRunRow
+		if err := db.Raw(healthTrendSQL(dialect), cutoff).
 			Scan(&rows).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "query failed"})
 			return
+		}
+		if dialect == "sqlite" && len(rows) > 0 {
+			var latencies []healthTrendLatencyRow
+			if err := db.Raw(healthTrendLatenciesSQL, cutoff).Scan(&latencies).Error; err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "query failed"})
+				return
+			}
+			fillHealthTrendP50(rows, latencies)
 		}
 		type runItem struct {
 			CompletedAt string   `json:"completed_at"`

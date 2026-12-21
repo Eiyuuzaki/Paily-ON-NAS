@@ -349,6 +349,10 @@ func pruneOrphanTagScores(ctx context.Context, db *gorm.DB, scorer *scoring.Serv
 // initial checks, bucketed by the UTC hour of checked_at. Full refresh:
 // small table (nodes x 24) and correctness beats incrementality here.
 func refreshTimeHealth(ctx context.Context, db *gorm.DB) error {
+	hourExpr := "EXTRACT(hour FROM checked_at AT TIME ZONE 'UTC')::int"
+	if db.Dialector.Name() == "sqlite" {
+		hourExpr = "CAST(strftime('%H', checked_at) AS INTEGER)"
+	}
 	var rows []struct {
 		NodeID     uuid.UUID
 		Hour       int
@@ -356,7 +360,7 @@ func refreshTimeHealth(ctx context.Context, db *gorm.DB) error {
 		TotalCount int64
 	}
 	err := db.WithContext(ctx).Table("node_initial_checks").
-		Select("node_id, EXTRACT(hour FROM checked_at AT TIME ZONE 'UTC')::int AS hour, "+
+		Select("node_id, "+hourExpr+" AS hour, "+
 			"COUNT(*) FILTER (WHERE latency_ms >= 0) AS alive_count, COUNT(*) AS total_count").
 		Where("checked_at > ?", time.Now().AddDate(0, 0, -7)).
 		Group("node_id, hour").

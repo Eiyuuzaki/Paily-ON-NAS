@@ -120,6 +120,13 @@ func countAliveTotal(db *gorm.DB, where string, args ...any) (alive, total int64
 	return row.Alive, row.Total, err
 }
 
+func jsonText(col, field, dialect string) string {
+	if dialect == "sqlite" {
+		return "CASE WHEN json_valid(" + col + ") THEN json_extract(" + col + ", '$." + field + "') END"
+	}
+	return "paily_safe_jsonb(" + col + ")->>'" + field + "'"
+}
+
 // ComputeAccount derives health from the node pool of one account, plus
 // the account-level facts that the pool alone
 // cannot express. accountID may be uuid.Nil when the caller only has a URL.
@@ -154,11 +161,13 @@ func ComputeAccount(db *gorm.DB, accountID uuid.UUID, workerURL string) (health 
 		// substring LIKE over the whole raw JSON counted nodes whose name
 		// or remark merely contained the host string.
 		suffix := suffixPattern(host)
+		dialect := db.Dialector.Name()
+		rawServer := "lower(coalesce(nullif(" + jsonText("raw", "server", dialect) + ",''), ''))"
+		sni := "lower(coalesce(nullif(" + jsonText("raw", "servername", dialect) + ",''), nullif(" +
+			jsonText("raw", "sni", dialect) + ",''), ''))"
 		where := `lower(server) = ? OR lower(server) LIKE ? ESCAPE '\'
-			OR lower(coalesce(nullif(paily_safe_jsonb(raw)->>'server',''), '')) = ?
-			OR lower(coalesce(nullif(paily_safe_jsonb(raw)->>'server',''), '')) LIKE ? ESCAPE '\'
-			OR lower(coalesce(nullif(paily_safe_jsonb(raw)->>'servername',''), nullif(paily_safe_jsonb(raw)->>'sni',''), '')) = ?
-			OR lower(coalesce(nullif(paily_safe_jsonb(raw)->>'servername',''), nullif(paily_safe_jsonb(raw)->>'sni',''), '')) LIKE ? ESCAPE '\'`
+			OR ` + rawServer + ` = ? OR ` + rawServer + ` LIKE ? ESCAPE '\'
+			OR ` + sni + ` = ? OR ` + sni + ` LIKE ? ESCAPE '\'`
 		if alive, total, err = countAliveTotal(db, where, host, suffix, host, suffix, host, suffix); err != nil {
 			return "", 0, 0, err
 		}

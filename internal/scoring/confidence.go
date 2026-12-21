@@ -3,6 +3,7 @@ package scoring
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"gorm.io/gorm"
 )
@@ -43,19 +44,23 @@ const (
 // than only successful ones. (Deep-check rows with latency -1 are filtered out
 // upstream by filter_dead_deep, so in practice this means "attempted" rounds.)
 func RecomputeConfidence(ctx context.Context, db *gorm.DB) error {
+	now := time.Now()
+	cutoff6 := now.Add(-confHighWindowH * time.Hour)
+	cutoff24 := now.Add(-confLowWindowH * time.Hour)
+	freshCutoff := now.Add(-confHighFreshH * time.Hour)
 	q := fmt.Sprintf(`
 WITH rounds AS (
   SELECT node_id,
-         count(DISTINCT check_run_id) FILTER (WHERE checked_at > now() - interval '%dhours') AS r6,
-         count(DISTINCT check_run_id) FILTER (WHERE checked_at > now() - interval '%dhours') AS r24
+         count(DISTINCT check_run_id) FILTER (WHERE checked_at > ?) AS r6,
+         count(DISTINCT check_run_id) FILTER (WHERE checked_at > ?) AS r24
   FROM node_deep_checks
-  WHERE source = 'direct' AND checked_at > now() - interval '%dhours'
+  WHERE source = 'direct' AND checked_at > ?
   GROUP BY node_id
 ), tiered AS (
   SELECT n.id,
     CASE
       WHEN n.last_direct_check_at IS NULL THEN '%s'
-      WHEN coalesce(r.r6,0) >= %d AND n.last_direct_check_at > now() - interval '%dhours' THEN '%s'
+      WHEN coalesce(r.r6,0) >= %d AND n.last_direct_check_at > ? THEN '%s'
       WHEN coalesce(r.r6,0) >= 1 THEN '%s'
       WHEN coalesce(r.r24,0) >= 1 THEN '%s'
       ELSE '%s'
@@ -63,15 +68,14 @@ WITH rounds AS (
   FROM nodes n LEFT JOIN rounds r ON r.node_id = n.id
   WHERE n.archived_at IS NULL
 )
-UPDATE nodes n SET confidence = t.tier
+UPDATE nodes AS n SET confidence = t.tier
 FROM tiered t
 WHERE n.id = t.id AND n.confidence IS DISTINCT FROM t.tier`,
-		confHighWindowH, confLowWindowH, confLowWindowH,
 		ConfidenceUnknown,
-		confHighRounds, confHighFreshH, ConfidenceHigh,
+		confHighRounds, ConfidenceHigh,
 		ConfidenceMedium,
 		ConfidenceLow,
 		ConfidenceUnknown,
 	)
-	return db.WithContext(ctx).Exec(q).Error
+	return db.WithContext(ctx).Exec(q, cutoff6, cutoff24, cutoff24, freshCutoff).Error
 }
