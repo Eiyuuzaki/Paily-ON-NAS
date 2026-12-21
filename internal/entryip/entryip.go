@@ -17,6 +17,7 @@ package entryip
 import (
 	"context"
 	"crypto/tls"
+	"database/sql"
 	"fmt"
 	"io"
 	"net"
@@ -67,8 +68,11 @@ func RefreshPassive(ctx context.Context, db *gorm.DB, window time.Duration) (int
 		window = 6 * time.Hour
 	}
 	type row struct {
-		Server  string
-		RTTMs   float64
+		Server string
+		// RTTMs is NULL when every latest check for the server failed
+		// (lat <= 0): the median only counts successful probes, matching
+		// the success expression below.
+		RTTMs   sql.NullFloat64
 		Samples int
 		Success float64
 	}
@@ -83,7 +87,8 @@ WITH latest AS (
     ORDER BY n.id, d.checked_at DESC, d.id DESC
 )
 SELECT server,
-       percentile_disc(0.5) WITHIN GROUP (ORDER BY lat) AS rtt_ms,
+       percentile_disc(0.5) WITHIN GROUP (ORDER BY lat)
+           FILTER (WHERE lat > 0) AS rtt_ms,
        count(*) AS samples,
        avg(CASE
            -- Only JSON booleans are verdicts; other metadata stays unchecked
@@ -111,21 +116,42 @@ GROUP BY server`, int(window.Seconds())).Scan(&rows).Error
 			continue
 		}
 		ip := parsed.String()
-		if err := db.WithContext(ctx).Exec(`
-INSERT INTO entry_ips (ip, colo, rtt_ms, success_rate, samples, source, measured_at)
-VALUES (?, '', ?, ?, ?, 'passive', ?)
-ON CONFLICT (ip) DO UPDATE
-SET rtt_ms = EXCLUDED.rtt_ms,
-    success_rate = EXCLUDED.success_rate,
-    samples = EXCLUDED.samples,
-    measured_at = EXCLUDED.measured_at,
-    source = CASE WHEN entry_ips.source = 'scan' THEN 'scan' ELSE 'passive' END`,
-			ip, int(r.RTTMs), r.Success, r.Samples, now).Error; err != nil {
+		rttMs := sql.NullInt64{}
+		if r.RTTMs.Valid {
+			rttMs = sql.NullInt64{Int64: int64(r.RTTMs.Float64), Valid: true}
+		}
+		if err := upsertPassiveEntry(ctx, db, ip, rttMs, r.Success, r.Samples, now); err != nil {
 			return n, fmt.Errorf("entryip: upsert %s: %w", ip, err)
 		}
 		n++
 	}
 	return n, nil
+}
+
+// upsertPassiveEntry writes one passive aggregate row for ip. The median is
+// NULL when every latest check in the window failed, but rtt_ms is a NOT NULL
+// column, so the statement binds 0 for that case — binding NULL fails the
+// insert on new rows and, on SQLite, even the conflict branch — and the
+// conflict clause keeps the stored latency: a measured median (>0) updates
+// rtt_ms, an all-failed window (0) preserves the previous measurement instead
+// of ranking a dead entry fastest. Medians are strictly positive by the
+// lat > 0 filter, so 0 is unambiguous as "no measurement this round". The
+// CASE form is valid on both SQLite and PostgreSQL.
+func upsertPassiveEntry(ctx context.Context, db *gorm.DB, ip string, rttMs sql.NullInt64, success float64, samples int, now time.Time) error {
+	boundRTT := int64(0)
+	if rttMs.Valid {
+		boundRTT = rttMs.Int64
+	}
+	return db.WithContext(ctx).Exec(`
+INSERT INTO entry_ips (ip, colo, rtt_ms, success_rate, samples, source, measured_at)
+VALUES (?, '', ?, ?, ?, 'passive', ?)
+ON CONFLICT (ip) DO UPDATE
+SET rtt_ms = CASE WHEN EXCLUDED.rtt_ms > 0 THEN EXCLUDED.rtt_ms ELSE entry_ips.rtt_ms END,
+    success_rate = EXCLUDED.success_rate,
+    samples = EXCLUDED.samples,
+    measured_at = EXCLUDED.measured_at,
+    source = CASE WHEN entry_ips.source = 'scan' THEN 'scan' ELSE 'passive' END`,
+		ip, boundRTT, success, samples, now).Error
 }
 
 // ScanOptions configures a discovery sweep.

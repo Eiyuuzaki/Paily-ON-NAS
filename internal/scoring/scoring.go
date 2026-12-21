@@ -290,8 +290,8 @@ type Service struct {
 	// (F1-12); guarded by mu.
 	aggParams   scoreParams
 	aggExpireAt time.Time
-	// pendingChanged carries a superseded refresh's changed-key set to the next
-	// generation (P1-A); guarded by refreshMu.
+	// pendingChanged carries changed keys from an unsuccessful refresh to the
+	// next generation (P1-A); guarded by refreshMu.
 	pendingChanged map[string]struct{}
 }
 
@@ -496,16 +496,13 @@ func AffectsStoredScores(changed map[string]struct{}) bool {
 // existing scores when a scoring threshold changes. It only reads stored direct
 // checks; no network probe or synthetic checker tag is created.
 func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[string]struct{}) (int, error) {
-	generation := s.refreshGeneration.Add(1)
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
-	if generation != s.refreshGeneration.Load() {
-		// A newer request superseded this one before it ran: its changed-key
-		// set must not be lost — the newer run inherits it (P1-A).
-		s.recordPendingChanged(changed)
-		return 0, nil
-	}
-	// Merge any change sets inherited from superseded generations.
+	// Allocate the generation inside the lock: refreshes then run in the
+	// order they acquire refreshMu, so no request can be superseded before
+	// it runs and strand its changed set in pendingChanged with no consumer.
+	generation := s.refreshGeneration.Add(1)
+	// Merge any change sets retained from unsuccessful generations.
 	if len(s.pendingChanged) > 0 {
 		merged := make(map[string]struct{}, len(changed)+len(s.pendingChanged))
 		for k := range changed {

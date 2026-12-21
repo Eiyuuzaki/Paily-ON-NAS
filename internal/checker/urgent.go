@@ -57,6 +57,7 @@ func (h *Handler) getUrgentNodes(c *gin.Context) {
 		if n.Raw != "" {
 			var rawMap map[string]interface{}
 			if err := json.Unmarshal([]byte(n.Raw), &rawMap); err == nil {
+				pinRawServer(rawMap, n.Server, n.DispatchHost)
 				e["raw"] = rawMap
 			}
 		}

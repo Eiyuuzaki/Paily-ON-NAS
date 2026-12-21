@@ -34,15 +34,19 @@ type NodeTagScore struct {
 
 // Node represents a single proxy node in the pool.
 type Node struct {
-	ID           uuid.UUID `gorm:"type:uuid;primaryKey"`
-	Hash         string    `gorm:"uniqueIndex;not null"` // sha256(protocol|server:port|auth)
-	Server       string    `gorm:"index;not null"`
-	Port         int       `gorm:"not null;default:0"`
-	Password     string    // primary auth field (uuid/password/psk)
-	Protocol     string    `gorm:"not null"`
-	Raw          string    `gorm:"not null"` // JSON compact of full clash proxy fields
-	Region       string    // latest region from checker
-	RegionSource string    `gorm:"not null;default:unknown"` // native_egress, legacy_egress, inbound_mmdb, checker_unspecified, unknown
+	ID     uuid.UUID `gorm:"type:uuid;primaryKey"`
+	Hash   string    `gorm:"uniqueIndex;not null"` // sha256(protocol|server:port|auth)
+	Server string    `gorm:"index;not null"`
+	// DispatchHost is set only on the dispatch path: after the DNS guard
+	// pins Server to a validated IP, it preserves the original hostname
+	// for TLS SNI / Host. Never persisted.
+	DispatchHost string `gorm:"-"`
+	Port         int    `gorm:"not null;default:0"`
+	Password     string // primary auth field (uuid/password/psk)
+	Protocol     string `gorm:"not null"`
+	Raw          string `gorm:"not null"` // JSON compact of full clash proxy fields
+	Region       string // latest region from checker
+	RegionSource string `gorm:"not null;default:unknown"` // native_egress, legacy_egress, inbound_mmdb, checker_unspecified, unknown
 	// RegionCheckedAt records when the measurement that produced the current
 	// region was taken. It resolves freshness when evidence has the same rank:
 	// a late result must not overwrite a newer observation (audit 2-2).

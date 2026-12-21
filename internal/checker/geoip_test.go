@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -144,5 +145,33 @@ func TestLookupGeoIPCountriesDeduplicatesAndSkipsInvalidIPs(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&requests); got != 1 {
 		t.Fatalf("request count = %d, want 1", got)
+	}
+}
+
+// The per-call sub-budget bounds a slow endpoint: with a short timeout the
+// lookup returns promptly with whatever partial results it gathered instead
+// of consuming the checker round.
+func TestLookupGeoIPCountriesSubBudget(t *testing.T) {
+	useGeoIPTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/1.1.1.1" {
+			fmt.Fprint(w, `{"ip":"1.1.1.1","location":{"country_code":"AU"}}`)
+			return
+		}
+		<-r.Context().Done()
+	})
+	old := geoIPLookupTimeout
+	geoIPLookupTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { geoIPLookupTimeout = old })
+
+	start := time.Now()
+	got := lookupGeoIPCountries(context.Background(), []string{"1.1.1.1", "2.2.2.2"})
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("lookup took %v, sub-budget not enforced", elapsed)
+	}
+	if got["1.1.1.1"] != "AU" {
+		t.Fatalf("partial result lost: %v", got)
+	}
+	if _, ok := got["2.2.2.2"]; ok {
+		t.Fatalf("timed-out lookup recorded a country: %v", got)
 	}
 }

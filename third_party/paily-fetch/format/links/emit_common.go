@@ -285,6 +285,19 @@ func setTransportParams(q url.Values, clash map[string]any) {
 				}
 			}
 		}
+	case "httpupgrade":
+		// Native httpupgrade carries its path/Host in ws-opts, same as the
+		// v2ray-http-upgrade flag on a ws node (sing-box reads it there too).
+		if wsOpts := lMap(clash, "ws-opts"); wsOpts != nil {
+			if path := lStr(wsOpts, "path"); path != "" {
+				q.Set("path", path)
+			}
+			if hdrs := lMap(wsOpts, "headers"); hdrs != nil {
+				if host := lHeaderHost(hdrs); host != "" {
+					q.Set("host", host)
+				}
+			}
+		}
 	case "grpc":
 		if grpcOpts := lMap(clash, "grpc-opts"); grpcOpts != nil {
 			if svc := lStr(grpcOpts, "grpc-service-name"); svc != "" {

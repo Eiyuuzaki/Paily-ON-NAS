@@ -59,9 +59,10 @@ components:
 
     RefreshResponse:
       type: object
-      required: [token]
+      required: [token, refresh_token]
       properties:
         token: { type: string }
+        refresh_token: { type: string }
 
     # ── Source ───────────────────────────────────────────────────────────────
     SourceSummary:

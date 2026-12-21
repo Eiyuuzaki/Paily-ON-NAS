@@ -133,6 +133,29 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 				if i == winner {
 					continue
 				}
+
+				// Merge the loser's source mappings into the winner before
+				// tombstoning it: node_sources is the only attribution
+				// record, and archived rows fall out of source views, so
+				// without this the winner silently loses the loser's
+				// sources. Earliest association time wins on conflict.
+				if err := tx.Exec(
+					`INSERT INTO node_sources (source_id, node_id, created_at)
+					SELECT source_id, ?, created_at
+					FROM node_sources
+					WHERE node_id = ?
+					ON CONFLICT (source_id, node_id) DO UPDATE SET
+						created_at = CASE
+							WHEN excluded.created_at IS NULL THEN node_sources.created_at
+							WHEN node_sources.created_at IS NULL THEN excluded.created_at
+							WHEN excluded.created_at < node_sources.created_at THEN excluded.created_at
+							ELSE node_sources.created_at
+						END`,
+					group[winner].ID, row.ID,
+				).Error; err != nil {
+					return err
+				}
+
 				archived := row.Archived
 				if archived == nil {
 					archived = &now
