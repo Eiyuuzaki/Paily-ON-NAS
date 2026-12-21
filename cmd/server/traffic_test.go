@@ -25,7 +25,7 @@ func TestSubscriptionUsageLedger(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	must(db.Create(&model.Source{ID: id, Type: "subscribe", Content: "test", ContentHash: model.ContentHashFor("test"), Priority: 1, Upload: 10, Download: 20, Total: 1000}).Error)
+	must(db.Create(&model.Source{ID: id, Type: "subscribe", Content: "test", ContentHash: model.ContentHashFor("test"), UsageEpoch: model.ContentHashFor("test"), Priority: 1, Upload: 10, Download: 20, Total: 1000}).Error)
 	must(db.Create(&model.SourceTrafficStat{SourceID: id, Upload: 999, RecordedAt: time.Now()}).Error)
 	svc := source.NewService(db, node.NewService(db))
 	read := func(wantUp, wantDown int, deleted bool) {
@@ -66,7 +66,7 @@ func TestSubscriptionUsageLedger(t *testing.T) {
 		}
 	}
 	read(0, 0, false)
-	must(svc.UpdateUsage(t.Context(), id, 40, 55, 1000, 0))
+	must(svc.UpdateUsage(t.Context(), id, "", 40, 55, 1000, 0))
 	read(30, 35, false)
 	must(svc.Delete(t.Context(), id))
 	read(30, 35, true)
@@ -153,6 +153,9 @@ func TestSubscriptionUsageLedgerSQLiteDownloadDelta(t *testing.T) {
 	id := uuid.New()
 	if err := db.Create(&model.Source{
 		ID: id, Type: "subscribe", Content: "dl", ContentHash: model.ContentHashFor("dl"),
+		// Established usage epoch: the seeded counters are this
+		// content version's baseline, so deltas book normally (A5).
+		UsageEpoch: model.ContentHashFor("dl"),
 		Priority: 1, Upload: 10, Download: 20, Total: 1000,
 	}).Error; err != nil {
 		t.Fatal(err)
@@ -178,12 +181,12 @@ func TestSubscriptionUsageLedgerSQLiteDownloadDelta(t *testing.T) {
 		}
 	}
 
-	if err := svc.UpdateUsage(t.Context(), id, 40, 55, 1000, 0); err != nil {
+	if err := svc.UpdateUsage(t.Context(), id, "", 40, 55, 1000, 0); err != nil {
 		t.Fatal(err)
 	}
 	read(30, 35)
 
-	if err := svc.UpdateUsage(t.Context(), id, 45, 55, 1000, 0); err != nil {
+	if err := svc.UpdateUsage(t.Context(), id, "", 45, 55, 1000, 0); err != nil {
 		t.Fatal(err)
 	}
 	read(35, 35)
