@@ -12,9 +12,9 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
-	"github.com/google/uuid"
 )
 
 // P2-2: the canonical hash is order-insensitive but content-sensitive.

@@ -48,57 +48,57 @@ func TestSelectRegionQuotaSharedLimits(t *testing.T) {
 	}{
 		{
 			name: "egress cap beats path cap with dedup disabled",
-			in: nodes{spare, secure}, want: nodes{secure},
+			in:   nodes{spare, secure}, want: nodes{secure},
 			egress: 1, path: 2, otherMax: 2, fallback: "short",
 		},
 		{
 			name: "secure spends the only path slot",
-			in: nodes{secure, twin}, want: nodes{secure},
+			in:   nodes{secure, twin}, want: nodes{secure},
 			dedup: true, path: 1, otherMax: 2, fallback: "short",
 		},
 		{
 			name: "full path skipped before topup cutoff without dedup",
-			in: nodes{secure, twin, other}, want: nodes{secure, other},
+			in:   nodes{secure, twin, other}, want: nodes{secure, other},
 			path: 1, otherMax: 2, fallback: "short",
 		},
 		{
 			name: "secure server dedup applies to topup without count caps",
-			in: nodes{secure, twin, other}, want: nodes{secure, other},
+			in:   nodes{secure, twin, other}, want: nodes{secure, other},
 			dedup: true, otherMax: 2, fallback: "short",
 		},
 		{
 			name: "server dedup includes worker picks",
-			in: nodes{worker, twin, other}, want: nodes{worker, other},
+			in:   nodes{worker, twin, other}, want: nodes{worker, other},
 			dedup: true, otherMax: 1, fallback: "short",
 		},
 		{
 			name: "none never tops up",
-			in: nodes{secure, other}, want: nodes{secure},
+			in:   nodes{secure, other}, want: nodes{secure},
 			dedup: true, otherMax: 2, fallback: "none",
 		},
 		{
 			name: "zero limits do not truncate either bucket",
-			in: nodes{secure, spare, twin}, want: nodes{secure, spare, twin},
+			in:   nodes{secure, spare, twin}, want: nodes{secure, spare, twin},
 			otherMax: 3, fallback: "short",
 		},
 		{
 			name: "worker spends one path slot before secure and topup",
-			in: nodes{worker, spare, secure, twin, other}, want: nodes{worker, secure, other},
+			in:   nodes{worker, spare, secure, twin, other}, want: nodes{worker, secure, other},
 			path: 2, otherMax: 2, fallback: "short",
 		},
 		{
 			name: "worker and secure exhaust shared egress before topup",
-			in: nodes{worker, secure, twin, other}, want: nodes{worker, secure, other},
+			in:   nodes{worker, secure, twin, other}, want: nodes{worker, secure, other},
 			egress: 2, otherMax: 2, fallback: "short",
 		},
 		{
 			name: "egress cap includes workers and resets per region",
-			in: nodes{worker2, worker, secure, twin, jp}, want: nodes{worker, jp},
+			in:   nodes{worker2, worker, secure, twin, jp}, want: nodes{worker, jp},
 			egress: 1, path: 3, otherMax: 2, fallback: "short",
 		},
 		{
 			name: "round robin precedes regional cutoff",
-			in: nodes{spare, secure, alternate}, want: nodes{secure, alternate},
+			in:   nodes{spare, secure, alternate}, want: nodes{secure, alternate},
 			path: 2, otherMax: 2, fallback: "short",
 		},
 	} {

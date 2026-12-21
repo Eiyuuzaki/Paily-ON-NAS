@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	sourcePkg "github.com/Eiyuuzaki/paily-on-nas/internal/source"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	sourcePkg "github.com/Eiyuuzaki/paily-on-nas/internal/source"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"

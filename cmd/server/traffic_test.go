@@ -156,7 +156,7 @@ func TestSubscriptionUsageLedgerSQLiteDownloadDelta(t *testing.T) {
 		// Established usage epoch: the seeded counters are this
 		// content version's baseline, so deltas book normally (A5).
 		UsageEpoch: model.ContentHashFor("dl"),
-		Priority: 1, Upload: 10, Download: 20, Total: 1000,
+		Priority:   1, Upload: 10, Download: 20, Total: 1000,
 	}).Error; err != nil {
 		t.Fatal(err)
 	}

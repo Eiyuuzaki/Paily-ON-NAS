@@ -228,7 +228,7 @@ func breakdownToAPI(b scoring.Breakdown, checkerTag string) *api.ScoreBreakdown 
 	capApplied, stale := b.CapApplied, b.Stale
 	tag := checkerTag
 	return &api.ScoreBreakdown{
-		CheckerTag: &tag,
+		CheckerTag:        &tag,
 		Quality:           &q,
 		LatencyScore:      &ls,
 		StabilityScore:    &ss,

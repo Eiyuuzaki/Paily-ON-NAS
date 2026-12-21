@@ -49,12 +49,12 @@ func newA17NamingEntry(t *testing.T, raw string, server string) *cache.NodeCache
 	t.Helper()
 
 	n, err := node.New(map[string]any{
-		"name": "sample",
-		"type": "vless",
+		"name":   "sample",
+		"type":   "vless",
 		"server": server,
-		"port": 443,
-		"uuid": "00000000-0000-0000-0000-000000000001",
-		"tls": true,
+		"port":   443,
+		"uuid":   "00000000-0000-0000-0000-000000000001",
+		"tls":    true,
 	})
 	if err != nil {
 		t.Fatalf("node.New: %v", err)
@@ -73,10 +73,10 @@ func newA17NamingEntry(t *testing.T, raw string, server string) *cache.NodeCache
 
 func newA17NameConfig() *NameConfig {
 	return &NameConfig{
-		GradeS:  0.85,
-		GradeA:  0.78,
-		GradeB:  0.60,
-		GradeC:  0.35,
+		GradeS:   0.85,
+		GradeA:   0.78,
+		GradeB:   0.60,
+		GradeC:   0.35,
 		Template: defaultTemplate,
 	}
 }

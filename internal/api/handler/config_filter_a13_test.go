@@ -4,10 +4,10 @@ import "testing"
 
 func TestValidateDistributeFilterA13(t *testing.T) {
 	tests := []struct {
-		name       string
-		value      string
-		wantValue  string
-		wantError  bool
+		name      string
+		value     string
+		wantValue string
+		wantError bool
 	}{
 		{name: "spaces are cleared", value: "   ", wantValue: ""},
 		{name: "tab is cleared", value: "\t", wantValue: ""},
