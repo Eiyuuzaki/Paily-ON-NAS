@@ -34,10 +34,12 @@ func effLatency(latencyMs, jitterMs int, success, total int, jitterWeight, failC
 	if latencyMs <= 0 {
 		return 0
 	}
-	if jitterWeight <= 0 {
+	// Explicit zero disables the penalty (config contract allows 0);
+	// only negative dirty values fall back to the defaults.
+	if jitterWeight < 0 {
 		jitterWeight = defaultJitterWeight
 	}
-	if failCostMs <= 0 {
+	if failCostMs < 0 {
 		failCostMs = defaultFailCostMs
 	}
 	if jitterMs < 0 {

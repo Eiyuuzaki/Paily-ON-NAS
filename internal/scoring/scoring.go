@@ -180,27 +180,40 @@ func (snap *scoringSnapshot) neutral() float64 {
 	return defaultSpeedNeutralKbps
 }
 
+// multMin honors an explicit zero (config contract allows 0); only a
+// negative dirty value falls back to the default.
 func (snap *scoringSnapshot) multMin() float64 {
-	if v := snap.SpeedMultMin; v > 0 {
-		return v
+	if snap.SpeedMultMin < 0 {
+		return defaultSpeedMultMin
 	}
-	return defaultSpeedMultMin
+	return snap.SpeedMultMin
 }
 
 func (snap *scoringSnapshot) multMax() float64 {
-	if v := snap.SpeedMultMax; v > 0 {
-		return v
+	if snap.SpeedMultMax < 0 {
+		return defaultSpeedMultMax
 	}
-	return defaultSpeedMultMax
+	return snap.SpeedMultMax
 }
 
 // unusable is the reading below which a node scores as unusable regardless of
 // its latency. See speedMultiplier.
+// unusable honors an explicit zero: 0 disables the unusable line.
 func (snap *scoringSnapshot) unusable() float64 {
-	if v := snap.SpeedUnusableKbps; v > 0 {
-		return v
+	if snap.SpeedUnusableKbps < 0 {
+		return defaultSpeedUnusableKbps
 	}
-	return defaultSpeedUnusableKbps
+	return snap.SpeedUnusableKbps
+}
+
+// scoreLatencyCurve computes the logarithmic latency score. Log1p keeps
+// precision for very small k, where 1+k rounds to 1 and Log(1+k)=0 would
+// turn the ratio into NaN.
+func scoreLatencyCurve(k, latencyX float64) float64 {
+	if k <= 0 {
+		k = 0.3
+	}
+	return 1.0 - math.Log1p(k*latencyX)/math.Log1p(k)
 }
 
 // gate is the throughput below which the gate penalty applies. Zero disables
@@ -790,6 +803,15 @@ func recomputeNodeAggregate(tx *gorm.DB, nodeID uuid.UUID, params scoreParams) e
 	}
 	grade := gradeForScore(avg, params.gradeSMin, params.gradeAMin, params.gradeBMin, params.gradeCMin)
 
+	// Never persist a non-finite score: a NaN would poison ordering and
+	// aggregates downstream. Keep the previous stored score instead.
+	if math.IsNaN(avg) || math.IsInf(avg, 0) {
+		return tx.
+			Model(&model.Node{}).
+			Where("id = ?", nodeID).
+			Updates(map[string]any{"eff_latency_ms": int(eff)}).Error
+	}
+
 	return tx.
 		Model(&model.Node{}).
 		Where("id = ?", nodeID).
@@ -1054,10 +1076,7 @@ func computeScore(
 		scoreStability = math.Exp(-jitterX)
 	} else {
 		latencyX = clamp01(latencyX)
-		if latencyCurveK <= 0 {
-			latencyCurveK = 0.3
-		}
-		scoreLatency = 1.0 - math.Log(1.0+latencyCurveK*latencyX)/math.Log(1.0+latencyCurveK)
+		scoreLatency = scoreLatencyCurve(latencyCurveK, latencyX)
 
 		jitterX = clamp01(jitterX)
 		t := clamp01(jitterLinearThresholdMs / jitterAnchorMs)
@@ -1317,11 +1336,7 @@ func ExplainScore(records []model.NodeDeepCheck, params BreakdownParams, snap *s
 		scoreStability = math.Exp(-jitterX)
 	} else {
 		latencyX = clamp01(latencyX)
-		k := params.LatencyCurveK
-		if k <= 0 {
-			k = 0.3
-		}
-		scoreLatency = 1.0 - math.Log(1.0+k*latencyX)/math.Log(1.0+k)
+		scoreLatency = scoreLatencyCurve(params.LatencyCurveK, latencyX)
 		jitterX = clamp01(jitterX)
 		t := clamp01(params.JitterLinearThresholdMs / jitterAnchorMs)
 		if t <= 0 || t >= 1 {
