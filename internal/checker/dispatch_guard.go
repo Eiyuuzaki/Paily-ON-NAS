@@ -18,7 +18,7 @@ import (
 // Re-running the guard here compresses that window from hours to the
 // seconds between dispatch and dial; pinning the guard-approved name to a
 // validated address (DispatchHost keeps the name for SNI/Host) removes the
-// dial-time re-resolution entirely.
+// dial-time re-resolution on the checker dispatch paths that apply it.
 //
 // Literal IPs are judged directly (defense in depth for legacy rows).
 // Hostnames fail closed on both guard classes, mirroring ingest: a
@@ -144,5 +144,29 @@ func pinRawServer(rawMap map[string]interface{}, pinnedIP, host string) {
 	sni, _ := rawMap["sni"].(string)
 	if strings.TrimSpace(name) == "" && strings.TrimSpace(sni) == "" {
 		rawMap["servername"] = host
+	}
+	// WS/HTTP transports without an explicit Host header fall back to the
+	// dialed server as Host; after pinning that would send the IP to the
+	// CDN edge and get the node rejected.
+	for _, key := range []string{"ws-opts", "http-opts"} {
+		opts, _ := rawMap[key].(map[string]interface{})
+		if opts == nil {
+			continue
+		}
+		headers, _ := opts["headers"].(map[string]interface{})
+		if headers == nil {
+			headers = map[string]interface{}{}
+			opts["headers"] = headers
+		}
+		hasHost := false
+		for hk := range headers {
+			if strings.EqualFold(hk, "host") {
+				hasHost = true
+				break
+			}
+		}
+		if !hasHost {
+			headers["Host"] = host
+		}
 	}
 }

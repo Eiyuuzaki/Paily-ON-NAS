@@ -116,15 +116,17 @@ GROUP BY server`, int(window.Seconds())).Scan(&rows).Error
 			continue
 		}
 		ip := parsed.String()
-		rttMs := 0
+		// No successful probe in the window: keep the previous RTT
+		// instead of writing 0, which would rank a dead entry fastest.
+		rttMs := sql.NullInt64{}
 		if r.RTTMs.Valid {
-			rttMs = int(r.RTTMs.Float64)
+			rttMs = sql.NullInt64{Int64: int64(r.RTTMs.Float64), Valid: true}
 		}
 		if err := db.WithContext(ctx).Exec(`
 INSERT INTO entry_ips (ip, colo, rtt_ms, success_rate, samples, source, measured_at)
 VALUES (?, '', ?, ?, ?, 'passive', ?)
 ON CONFLICT (ip) DO UPDATE
-SET rtt_ms = EXCLUDED.rtt_ms,
+SET rtt_ms = COALESCE(EXCLUDED.rtt_ms, entry_ips.rtt_ms),
     success_rate = EXCLUDED.success_rate,
     samples = EXCLUDED.samples,
     measured_at = EXCLUDED.measured_at,

@@ -106,4 +106,22 @@ func TestPinRawServer(t *testing.T) {
 	if raw["server"] != "8.8.8.8" {
 		t.Fatalf("unpinned node rewritten: %v", raw)
 	}
+	raw = map[string]interface{}{
+		"server":  "public.example",
+		"ws-opts": map[string]interface{}{"path": "/ws"},
+	}
+	pinRawServer(raw, "93.184.216.34", "public.example")
+	wsHeaders, _ := raw["ws-opts"].(map[string]interface{})["headers"].(map[string]interface{})
+	if wsHeaders["Host"] != "public.example" {
+		t.Fatalf("ws Host not pinned to hostname: %v", raw)
+	}
+	raw = map[string]interface{}{
+		"server":    "public.example",
+		"http-opts": map[string]interface{}{"headers": map[string]interface{}{"host": "cdn.example"}},
+	}
+	pinRawServer(raw, "93.184.216.34", "public.example")
+	httpHeaders, _ := raw["http-opts"].(map[string]interface{})["headers"].(map[string]interface{})
+	if _, ok := httpHeaders["Host"]; ok {
+		t.Fatalf("existing Host header overwritten: %v", raw)
+	}
 }

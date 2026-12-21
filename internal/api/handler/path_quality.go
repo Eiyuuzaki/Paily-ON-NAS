@@ -239,18 +239,18 @@ latest AS (
 )
 SELECT
 	COUNT(*) AS alive,
-	SUM(CASE WHEN %s THEN 1 ELSE 0 END) AS passed,
-	SUM(CASE WHEN %s THEN 1 ELSE 0 END) AS has_verdict,
-	SUM(CASE WHEN %s THEN 1 ELSE 0 END) AS failed,
-	SUM(CASE WHEN %s THEN 1 ELSE 0 END) AS unverified,
-	SUM(CASE WHEN %s AND ? AND n.score * 100 >= ? THEN 1 ELSE 0 END) AS unverified_high,
-	SUM(CASE WHEN l.checked_at > ? THEN 1 ELSE 0 END) AS checked_last_24h,
-	SUM(CASE
+	COALESCE(SUM(CASE WHEN %s THEN 1 ELSE 0 END), 0) AS passed,
+	COALESCE(SUM(CASE WHEN %s THEN 1 ELSE 0 END), 0) AS has_verdict,
+	COALESCE(SUM(CASE WHEN %s THEN 1 ELSE 0 END), 0) AS failed,
+	COALESCE(SUM(CASE WHEN %s THEN 1 ELSE 0 END), 0) AS unverified,
+	COALESCE(SUM(CASE WHEN %s AND ? AND n.score * 100 >= ? THEN 1 ELSE 0 END), 0) AS unverified_high,
+	COALESCE(SUM(CASE WHEN l.checked_at > ? THEN 1 ELSE 0 END), 0) AS checked_last_24h,
+	COALESCE(SUM(CASE
 		WHEN COALESCE(n.region, '') <> ''
 			AND (upper(n.region) IN (%s) OR n.score * 100 >= ?)
 			AND (NOT ? OR %s)
 		THEN 1 ELSE 0
-	END) AS distributable
+	END), 0) AS distributable
 FROM nodes n
 LEFT JOIN latest l ON l.node_id = n.id
 WHERE n.alive AND n.archived_at IS NULL`,
@@ -285,23 +285,22 @@ func pathQualityQuery(dialect string) string {
 WITH run_counts AS (
     SELECT json_extract(metadata, '$.path_key') AS path_key, COUNT(DISTINCT check_run_id) AS observed_runs
     FROM node_deep_checks
-    WHERE checked_at >= ? AND json_valid(metadata) AND json_type(metadata, '$.path_key') IS NOT NULL
+    WHERE checked_at >= ? AND CASE WHEN json_valid(metadata) THEN json_type(metadata, '$.path_key') IS NOT NULL END
     GROUP BY json_extract(metadata, '$.path_key')
 ), egress_counts AS (
     SELECT json_extract(metadata, '$.path_key') AS path_key, COUNT(DISTINCT check_run_id) AS egress_observed_runs
     FROM node_deep_checks
     WHERE checked_at >= ?
-      AND json_valid(metadata)
-      AND json_extract(metadata, '$.region_source') = 'native_egress'
-      AND json_type(metadata, '$.egress_ip') IS NOT NULL
-      AND NULLIF(json_extract(metadata, '$.egress_ip'), '') IS NOT NULL
+      AND CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.region_source') = 'native_egress'
+           AND json_type(metadata, '$.egress_ip') IS NOT NULL
+           AND NULLIF(json_extract(metadata, '$.egress_ip'), '') IS NOT NULL END
     GROUP BY json_extract(metadata, '$.path_key')
 ), ranked AS (
     SELECT node_id, avg_latency_ms, jitter_ms, checked_at,
            streaming_result, metadata, json_extract(metadata, '$.path_key') AS path_key,
            ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY checked_at DESC, id DESC) AS rn
     FROM node_deep_checks
-    WHERE checked_at >= ? AND json_valid(metadata) AND json_type(metadata, '$.path_key') IS NOT NULL
+    WHERE checked_at >= ? AND CASE WHEN json_valid(metadata) THEN json_type(metadata, '$.path_key') IS NOT NULL END
 ), latest AS (
     SELECT node_id, avg_latency_ms, jitter_ms, checked_at, streaming_result, metadata, path_key
     FROM ranked WHERE rn = 1
