@@ -16,6 +16,13 @@ import { useOneShot } from '../utils/oneShot'
 
 const oneShot = useOneShot()
 
+// The parent page builds its own subscription links from the token;
+// without this sync a rotation here left the page copying the old,
+// now-401 token (audit A25). null = config not ready.
+const emit = defineEmits<{
+  (event: 'updated', info: ExtAccessInfo | null): void
+}>()
+
 const info = ref<ExtAccessInfo | null>(null)
 const showToken = ref(false)
 const tokenDraft = ref('')
@@ -43,6 +50,7 @@ const testError = ref('')
 const lanBase = computed(() => `http://${window.location.hostname || 'localhost'}:${info.value?.lan_port ?? 21380}`)
 
 const linkRows = computed(() => {
+  if (!info.value || loadError.value) return []
   const tok = info.value?.token ?? ''
   const q = tok ? `?token=${encodeURIComponent(tok)}` : ''
   // || not ??: an emptied public_host is '', which ?? passes through and turns
@@ -58,16 +66,21 @@ const linkRows = computed(() => {
 })
 
 async function load() {
+  // Invalidate the parent's links until the fresh config lands, so a
+  // rotation never leaves the old token copyable in between (A25).
+  info.value = null
+  emit('updated', null)
   try {
     info.value = (await getExtAccess()).data
     tokenDraft.value = info.value?.token ?? ''
     hostDraft.value = info.value?.public_host ?? ''
     loadError.value = ''
+    emit('updated', info.value)
   } catch (e) {
     // Without this the card rendered empty inputs, which reads as "never
     // configured" rather than "the read failed".
     loadError.value = errMsg(e)
-    console.warn('[ExtAccessCard] load failed', e)
+    console.warn('[ExtAccessCard] load failed')
   }
 }
 
@@ -84,7 +97,7 @@ async function saveToken() {
   } catch (e) {
     // Saving used to fail silently: the input kept the old value and nothing
     // said why, which reads as "saved but not applied".
-    console.warn('[ExtAccessCard] saveToken', e)
+    console.warn('[ExtAccessCard] saveToken failed')
     window.dispatchEvent(new CustomEvent('paily-notify', { detail: { text: '保存令牌失败：' + errMsg(e), color: 'error' } }))
   } finally {
     saving.value = false
@@ -98,7 +111,7 @@ async function doRotate() {
     await load()
     tokenDraft.value = info.value?.token ?? ''
   } catch (e) {
-    console.warn('[ExtAccessCard] rotate', e)
+    console.warn('[ExtAccessCard] rotate failed')
     window.dispatchEvent(new CustomEvent('paily-notify', { detail: { text: '生成令牌失败：' + errMsg(e), color: 'error' } }))
   } finally {
     saving.value = false

@@ -11,6 +11,9 @@ defineProps<{
   subscriptions: SubscriptionLink[]
   mode: 'lan' | 'public'
   copiedKey: string | null
+  // False while the ext-access config (token/port) is loading or
+  // failed: the links would be token-less 401s (audit A25).
+  exportReady?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -59,6 +62,7 @@ const emit = defineEmits<{
               color="primary"
               size="small"
               :prepend-icon="copiedKey === sub.key ? 'mdi-check' : 'mdi-content-copy'"
+              :disabled="exportReady === false"
               class="mt-3"
               @click="emit('copy', sub.key, sub.url)"
             >

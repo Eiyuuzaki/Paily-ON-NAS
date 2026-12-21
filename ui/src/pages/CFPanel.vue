@@ -274,6 +274,8 @@ const qrDataUrl = ref('')
 // subscription link (Dashboard, FormatConfigs, ExtAccessCard) append it; this
 // one did not, which made the QR code a dead link.
 const extToken = ref('')
+const extAccessReady = ref(false)
+let qrSession = 0
 // The core reports the port it listens on. A literal here was wrong as soon
 // as a deployment moved the port.
 const lanPort = ref(21380)
@@ -287,6 +289,7 @@ function safeHref(value: string): string {
 }
 
 const subUrl = computed(() => {
+  if (!extAccessReady.value) return ''
   const host = window.location.hostname
   const proto = window.location.protocol
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''
@@ -294,25 +297,39 @@ const subUrl = computed(() => {
 })
 
 async function loadExtToken() {
+  extAccessReady.value = false
+  qrSession++
+  qrDataUrl.value = ''
   try {
     const info = (await getExtAccess()).data
     extToken.value = info.token ?? ''
     lanPort.value = info.lan_port ?? lanPort.value
+    extAccessReady.value = true
   } catch (e) {
-    console.warn('[CFPanel] extaccess token', e)
+    console.warn('[CFPanel] extaccess token failed')
   }
 }
 
 async function openQr() {
+  if (!extAccessReady.value) return
+  // A QR rendered for a superseded link must never land after a newer
+  // one (audit A25): capture the session and the URL it encodes.
+  const session = ++qrSession
+  const url = subUrl.value
+  if (!url) return
   qrDialog.value = true
+  qrDataUrl.value = ''
   try {
     const QR = (await import('qrcode')).default
-    qrDataUrl.value = await QR.toDataURL(subUrl.value, { width: 260, margin: 2 })
+    const dataUrl = await QR.toDataURL(url, { width: 260, margin: 2 })
+    if (session === qrSession && url === subUrl.value) qrDataUrl.value = dataUrl
   } catch (e) {
-    qrDataUrl.value = ''
-    // A client-side failure the global interceptor never sees.
-    console.warn('[CFPanel] qr failed', e)
-    notify('二维码生成失败，请改用下方链接', 'error')
+    if (session === qrSession) {
+      qrDataUrl.value = ''
+      // A client-side failure the global interceptor never sees.
+      console.warn('[CFPanel] qr failed')
+      notify('二维码生成失败，请改用下方链接', 'error')
+    }
   }
 }
 
@@ -461,7 +478,7 @@ onMounted(bootstrap)
       <div class="d-flex ga-2 align-center flex-wrap">
         <v-tooltip text="订阅二维码" location="bottom">
           <template #activator="{ props }">
-            <v-btn v-bind="props" size="small" variant="text" icon="mdi-qrcode" aria-label="订阅二维码" @click="openQr"></v-btn>
+            <v-btn v-bind="props" size="small" variant="text" icon="mdi-qrcode" aria-label="订阅二维码" :disabled="!extAccessReady" @click="openQr"></v-btn>
           </template>
         </v-tooltip>
         <v-chip v-if="activated === true" size="small" color="success" variant="tonal" prepend-icon="mdi-check-circle-outline">已启用</v-chip>

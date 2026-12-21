@@ -67,6 +67,7 @@ const obsError = ref('')
 const copiedKey = ref<string | null>(null)
 
 const extToken = ref('')
+const extAccessReady = ref(false)
 const linkMode = ref<'lan' | 'public'>('lan')
 // 公网域名来自 extaccess 配置（界面「公网域名」输入框），不再写死：
 // 写死的那一份在域名被封后就成了死链，而界面上明明可以改。
@@ -91,6 +92,7 @@ const subscriptions = computed(() => {
 })
 
 async function loadExtToken() {
+  extAccessReady.value = false
   try {
     const info = (await getExtAccess()).data
     extToken.value = info?.token ?? ''
@@ -98,8 +100,9 @@ async function loadExtToken() {
     // 用硬编码域名——界面上改了「公网域名」这里也不会变。
     publicHost.value = info?.public_host ?? ''
     lanPort.value = info?.lan_port ?? lanPort.value
+    extAccessReady.value = true
   } catch (e) {
-    console.warn('[Dashboard] extaccess token', e)
+    console.warn('[Dashboard] extaccess token failed')
   }
 }
 
@@ -359,6 +362,7 @@ onMounted(() => {
       :subscriptions="subscriptions"
       :mode="linkMode"
       :copied-key="copiedKey"
+      :export-ready="extAccessReady"
       @update:mode="(v: 'lan' | 'public') => { linkMode = v }"
       @copy="copyUrl"
     />

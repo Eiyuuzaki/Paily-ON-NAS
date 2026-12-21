@@ -23,8 +23,10 @@ const BASE = computed(
 
 const formats: FormatName[] = ['clash', 'singbox', 'base64']
 const extToken = ref('')
+const extAccessReady = ref(false)
 
 const subUrls = computed<Record<FormatName, string>>(() => {
+  if (!extAccessReady.value) return { clash: '', singbox: '', base64: '' }
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''
   return {
     clash: `${BASE.value}/clash${q}`,
@@ -34,13 +36,23 @@ const subUrls = computed<Record<FormatName, string>>(() => {
 })
 
 async function loadExtToken() {
+  extAccessReady.value = false
   try {
     const info = (await getExtAccess()).data
     extToken.value = info.token ?? ''
     lanPort.value = info.lan_port ?? lanPort.value
+    extAccessReady.value = true
   } catch (e) {
-    console.warn('[FormatConfigs] extaccess token', e)
+    console.warn('[FormatConfigs] extaccess token failed')
   }
+}
+
+// The card below owns token rotation; keep this page's links on the
+// confirmed config it emits instead of the mount-time snapshot (A25).
+function updateExtAccess(info: { token?: string; lan_port?: number } | null) {
+  extAccessReady.value = !!info
+  extToken.value = info?.token ?? ''
+  if (info?.lan_port) lanPort.value = info.lan_port
 }
 const formatLabels: Record<FormatName, string> = {
   clash: 'Clash',
@@ -206,6 +218,7 @@ onMounted(() => { loadTab('clash'); loadExtToken() })
                 size="small"
                 variant="tonal"
                 :prepend-icon="copied === fmt ? 'mdi-check' : 'mdi-content-copy'"
+                :disabled="!extAccessReady"
                 @click="copyUrl(fmt, subUrls[fmt])"
               >
                 {{ copied === fmt ? '已复制' : '复制' }}
@@ -221,7 +234,7 @@ onMounted(() => { loadTab('clash'); loadExtToken() })
       </v-window>
     </v-card>
 
-<ExtAccessCard class="mt-4" />
+<ExtAccessCard class="mt-4" @updated="updateExtAccess" />
   </div>
 </template>
 
