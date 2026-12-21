@@ -519,6 +519,17 @@ func Render(ctx context.Context, entry *cache.NodeCacheEntry, seqNo int, unlockF
 	if preset != "common" && preset != "" {
 		regionDisplay = RegionName(region)
 	}
+	// Compare region codes before rendering display names: the
+	// template's same-region test compares entry_region to region, and
+	// a code ("HK") never equals a display name ("Hong Kong"), which
+	// marked same-region nodes as cross-region (audit A17).
+	entryRegionDisplay := entryRegion
+	if preset != "common" && preset != "" {
+		entryRegionDisplay = RegionName(entryRegion)
+	}
+	if strings.EqualFold(entryRegion, region) {
+		entryRegionDisplay = regionDisplay
+	}
 
 	env := namingEnv{
 		Node: nodeFields{
@@ -536,7 +547,7 @@ func Render(ctx context.Context, entry *cache.NodeCacheEntry, seqNo int, unlockF
 			Streaming:      entry.StreamingResult,
 			Sponsor:        entry.SponsorText,
 			SourcePriority: entry.SourcePriority,
-			EntryRegion:    entryRegion,
+			EntryRegion:    entryRegionDisplay,
 			EntryFlag:      flagFor(entryRegion),
 		},
 		UnlockFlags: unlockFlags,
