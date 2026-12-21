@@ -263,6 +263,11 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	// the previous snapshot (with its working filter) instead of
 	// failing open per node (audit 5-5).
 	distributeFilterExpr := values["node_distribute_filter"]
+	// Legacy rows may hold a whitespace-only filter written before the
+	// handler normalised it; treat that as "no filter" (audit A13).
+	if strings.TrimSpace(distributeFilterExpr) == "" {
+		distributeFilterExpr = ""
+	}
 	if distributeFilterExpr != "" {
 		if err := filter.ValidateBool(distributeFilterExpr, filter.NodeFilterEnv{}); err != nil {
 			log.Warn().Err(err).Msg("cache rebuild: distribute filter does not compile; keeping previous snapshot")
@@ -529,30 +534,25 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 // replacement silently dropped whichever fields the winning copy lacked.
 // The winner's fields take priority; the loser fills only the gaps.
 func mergeGlobal(newTags map[string]*tagSubCache, tagSet map[string]struct{}, nodeByID map[uuid.UUID]*model.Node) *tagSubCache {
-	globalEntries := make(map[uuid.UUID]*NodeCacheEntry)
+	sources := make(map[uuid.UUID]globalEntrySources)
 	tags := make([]string, 0, len(tagSet))
 	for tag := range tagSet {
 		tags = append(tags, tag)
 	}
+	// On equal timestamps globalEntryWins keeps the first tag.
 	sort.Strings(tags)
 	for _, tag := range tags {
 		for id, e := range newTags[tag].entries {
-			cur, exists := globalEntries[id]
-			if !exists {
-				globalEntries[id] = copyGlobalEntry(e, nodeByID[id])
-				continue
-			}
-			winner, loser := cur, e
-			if globalEntryWins(cur, e) {
-				winner, loser = e, cur
-			}
-			merged := copyGlobalEntry(winner, nodeByID[id])
-			fillEvidenceGaps(merged, loser)
-			globalEntries[id] = merged
+			pick := sources[id]
+			pick.consider(e)
+			sources[id] = pick
 		}
 	}
+	globalEntries := make(map[uuid.UUID]*NodeCacheEntry, len(sources))
 	byRegion := make(map[string][]*NodeCacheEntry)
-	for _, e := range globalEntries {
+	for id, pick := range sources {
+		e := pick.entry(nodeByID[id])
+		globalEntries[id] = e
 		region := e.Region
 		if region == "" {
 			region = "unknown"
@@ -579,28 +579,53 @@ func copyGlobalEntry(e *NodeCacheEntry, n *model.Node) *NodeCacheEntry {
 	return &cp
 }
 
-// fillEvidenceGaps copies evidence fields dst lacks from src (F1-13).
-// The streaming map is deep-copied so the global entry never aliases a
-// per-tag map.
-func fillEvidenceGaps(dst, src *NodeCacheEntry) {
-	if len(dst.StreamingResult) == 0 && len(src.StreamingResult) > 0 {
-		dst.StreamingResult = make(map[string]bool, len(src.StreamingResult))
-		for k, v := range src.StreamingResult {
-			dst.StreamingResult[k] = v
-		}
+// Keep original per-tag rows as comparison sources. A merged entry's
+// timestamp cannot date evidence borrowed from another row (audit A12).
+type globalEntrySources struct {
+	base, path, speed, streaming *NodeCacheEntry
+}
+
+func (s *globalEntrySources) consider(e *NodeCacheEntry) {
+	if globalEntryWins(s.base, e) {
+		s.base = e
 	}
-	if dst.SpeedKbps == 0 && src.SpeedKbps > 0 {
-		dst.SpeedKbps = src.SpeedKbps
+	if e.PathChecked && globalEntryWins(s.path, e) {
+		s.path = e
 	}
-	if !dst.PathChecked && src.PathChecked {
-		dst.PathChecked = src.PathChecked
-		dst.PathVerified = src.PathVerified
+	if e.SpeedKbps > 0 && globalEntryWins(s.speed, e) {
+		s.speed = e
 	}
+	if len(e.StreamingResult) > 0 && globalEntryWins(s.streaming, e) {
+		s.streaming = e
+	}
+}
+
+func (s globalEntrySources) entry(n *model.Node) *NodeCacheEntry {
+	merged := *s.base
+	// The base contributes the newest selected evidence, if any.
+	// A row without evidence must not supply a check timestamp.
+	if !hasDeepEvidence(s.base) {
+		merged.EvidenceCheckedAt = NodeCacheEntry{}.EvidenceCheckedAt
+	}
+	merged.PathChecked = s.path != nil
+	merged.PathVerified = s.path != nil && s.path.PathVerified
+	merged.SpeedKbps = 0
+	if s.speed != nil {
+		merged.SpeedKbps = s.speed.SpeedKbps
+	}
+	if s.streaming != nil {
+		merged.StreamingResult = s.streaming.StreamingResult
+	}
+	// Clone the selected map and apply the global score only once.
+	return copyGlobalEntry(&merged, n)
 }
 
 // globalEntryWins preserves the deep-evidence priority, then selects the
 // freshest copy so an older tag cannot hide a newer recovery verdict (audit A-09).
 func globalEntryWins(cur, candidate *NodeCacheEntry) bool {
+	if cur == nil {
+		return true
+	}
 	curHasEvidence := hasDeepEvidence(cur)
 	candidateHasEvidence := hasDeepEvidence(candidate)
 	if curHasEvidence != candidateHasEvidence {
