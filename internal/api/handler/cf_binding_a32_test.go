@@ -2,6 +2,9 @@ package handler
 
 import (
 	"context"
+	"crypto/sha256"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -89,8 +92,15 @@ func TestResolveAccountTagA32(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			// A11: binding re-reads the token file under tokenFileMu.
+			dir := t.TempDir()
+			t.Setenv("CF_TOKEN_DIR", dir)
+			token := []byte("test-token")
+			if err := os.WriteFile(filepath.Join(dir, id.String()+".token"), token, 0600); err != nil {
+				t.Fatal(err)
+			}
 			h := NewCFHandler(dbtest.Open(t, tt.steps...))
-			got, err := h.resolveAccountTag(context.Background(), id, tt.current, tt.visible)
+			got, err := h.resolveAccountTag(context.Background(), id, tt.current, tt.visible, sha256.Sum256(token))
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("got (%q, %v), want error containing %q", got, err, tt.wantErr)
