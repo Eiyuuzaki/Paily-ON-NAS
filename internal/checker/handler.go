@@ -466,6 +466,8 @@ func (h *Handler) GetNodes(c *gin.Context) {
 		}
 	}
 
+	retestAccounts := cfquota.RetestAccounts(retestSnapshot)
+	retestTargets := make(map[uuid.UUID][]uuid.UUID)
 	entries := make([]nodeEntry, 0, len(nodes))
 	for _, n := range nodes {
 		_, recentlyMeasured := speedFresh[n.ID]
@@ -488,11 +490,16 @@ func (h *Handler) GetNodes(c *gin.Context) {
 			}
 		}
 		entries = append(entries, e)
+		if n.CFAccountID != nil {
+			accountID := *n.CFAccountID
+			if _, ok := retestAccounts[accountID]; ok {
+				retestTargets[accountID] = append(retestTargets[accountID], e.Id)
+			}
+		}
 	}
 
-	// B-L10: persist exactly the snapshot used by the query, including an empty
-	// snapshot. A failed claim only defers consumption; it must not fail delivery.
-	h.claimRoundRetest(ctx, middleware.CheckerTagFromCtx(c), retestSnapshot)
+	retestRunID, _ := checkRunIDFromHeader(c)
+	h.claimRoundRetest(ctx, middleware.CheckerTagFromCtx(c), retestRunID, retestTargets)
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, gin.H{"nodes": entries})
 }
@@ -542,6 +549,8 @@ func (h *Handler) PostResults(c *gin.Context) {
 
 	tag := middleware.CheckerTagFromCtx(c)
 	runID, hasID := checkRunIDFromHeader(c)
+	// A locally generated persistence ID cannot acknowledge a delivery.
+	retestRunID := runID
 	if c.GetHeader("X-Check-Run-Id") != "" && (!hasID || runID == uuid.Nil) {
 		response.BadRequest(c, "invalid check run id")
 		return
@@ -654,7 +663,7 @@ func (h *Handler) PostResults(c *gin.Context) {
 	if !hasID {
 		h.dedupe.SeenRecently(key, time.Now())
 	}
-	h.consumeRoundRetest(ctx, tag, urgent == "1", persistNodeIDs(initial, deep))
+	h.consumeRoundRetest(ctx, tag, urgent == "1", retestRunID, persistNodeIDs(initial, deep))
 	h.signalWork()
 
 	c.Status(http.StatusNoContent)

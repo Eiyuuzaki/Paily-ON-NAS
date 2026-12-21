@@ -1,6 +1,7 @@
 package cfquota
 
 import (
+	"encoding/json"
 	"sort"
 	"strings"
 	"time"
@@ -29,10 +30,34 @@ func putConfig(db *gorm.DB, key, value string) error {
 		key, value, time.Now()).Error
 }
 
-// ClaimRetest also writes empty snapshots so an older delivery is not reused.
+// RetestAccounts parses the queue snapshot used to select a delivery.
+func RetestAccounts(snapshot string) map[uuid.UUID]struct{} {
+	return parseIDs(snapshot)
+}
+
+const retestClaimVersion = 2
+
+type retestClaim struct {
+	Version int                       `json:"v"`
+	Run     uuid.UUID                 `json:"run"`
+	Targets map[uuid.UUID][]uuid.UUID `json:"targets"`
+}
+
+// ClaimRetest also writes empty deliveries so an older claim is not reused.
 // B-L10: claiming never removes queue entries before results have landed.
-func ClaimRetest(db *gorm.DB, tag, snapshot string) error {
-	return putConfig(db, RetestClaimKey(tag), snapshot)
+func ClaimRetest(db *gorm.DB, tag string, runID uuid.UUID, targets map[uuid.UUID][]uuid.UUID) error {
+	if targets == nil {
+		targets = make(map[uuid.UUID][]uuid.UUID)
+	}
+	raw, err := json.Marshal(retestClaim{
+		Version: retestClaimVersion,
+		Run:     runID,
+		Targets: targets,
+	})
+	if err != nil {
+		return err
+	}
+	return putConfig(db, RetestClaimKey(tag), string(raw))
 }
 
 // B-L10: PostgreSQL row locks serialize appends, claims and consumption.
@@ -55,7 +80,7 @@ func lockedConfig(tx *gorm.DB, key string) (string, bool, error) {
 // ConsumeRetest subtracts only delivered work from the current queue.
 // B-L10: observation persistence has already committed; a failure here must
 // leave the queue and claim intact so the next round can safely repeat work.
-func ConsumeRetest(db *gorm.DB, tag string, nodeIDs []uuid.UUID) error {
+func ConsumeRetest(db *gorm.DB, tag string, runID uuid.UUID, nodeIDs []uuid.UUID) error {
 	return db.Transaction(func(tx *gorm.DB) error {
 		// F1-4: one Go-bound timestamp for both updates below; now()
 		// would fail on SQLite.
@@ -63,38 +88,51 @@ func ConsumeRetest(db *gorm.DB, tag string, nodeIDs []uuid.UUID) error {
 		// B-L10: lock the claim first so a concurrent delivery cannot have its
 		// replacement claim cleared by this transaction.
 		claimKey := RetestClaimKey(tag)
-		claim, found, err := lockedConfig(tx, claimKey)
+		raw, found, err := lockedConfig(tx, claimKey)
 		if err != nil {
 			return err
 		}
-		snapshot := parseIDs(claim)
-		if !found || len(snapshot) == 0 {
+		if !found || raw == "" {
 			return nil
 		}
+		clearClaim := func() error {
+			return tx.Exec(
+				"UPDATE configs SET value = '', updated_at = ? WHERE key = ?",
+				now, claimKey).Error
+		}
+
+		var claim retestClaim
+		if err := json.Unmarshal([]byte(raw), &claim); err != nil {
+			// Legacy CSV claims identify neither a run nor delivered nodes.
+			if len(parseIDs(raw)) != 0 {
+				return clearClaim()
+			}
+			return err
+		}
+		// A stale POST must not clear a newer delivery for the same tag.
+		if claim.Version != retestClaimVersion || runID == uuid.Nil || claim.Run != runID {
+			return nil
+		}
+		if len(claim.Targets) == 0 {
+			return clearClaim()
+		}
+
 		current, queued, err := lockedConfig(tx, RetestKey)
 		if err != nil {
 			return err
 		}
 		if queued {
-			involved := make(map[uuid.UUID]struct{})
-			if len(nodeIDs) > 0 {
-				var rows []struct{ ID uuid.UUID }
-				for _, chunk := range chunkUUIDs(nodeIDs, 5000) {
-					var batch []struct{ ID uuid.UUID }
-					if err := tx.Raw(
-						"SELECT DISTINCT cf_account_id AS id FROM nodes"+
-							" WHERE id IN ? AND cf_account_id IS NOT NULL",
-						chunk).Scan(&batch).Error; err != nil {
-						return err
-					}
-					rows = append(rows, batch...)
-				}
-				for _, row := range rows {
-					involved[row.ID] = struct{}{}
-				}
+			persisted := make(map[uuid.UUID]struct{}, len(nodeIDs))
+			for _, id := range nodeIDs {
+				persisted[id] = struct{}{}
 			}
-			ids := make([]uuid.UUID, 0, len(snapshot))
-			for id := range snapshot {
+
+			// Only claimed accounts are candidates for removal, including
+			// when checking for accounts that have since become inactive.
+			consumed := make(map[uuid.UUID]struct{}, len(claim.Targets))
+			ids := make([]uuid.UUID, 0, len(claim.Targets))
+			for id := range claim.Targets {
+				consumed[id] = struct{}{}
 				ids = append(ids, id)
 			}
 			var active []struct{ ID uuid.UUID }
@@ -111,21 +149,28 @@ func ConsumeRetest(db *gorm.DB, tag string, nodeIDs []uuid.UUID) error {
 				active = append(active, batch...)
 			}
 			for _, row := range active {
-				if _, tested := involved[row.ID]; !tested {
-					delete(snapshot, row.ID)
+				if !allRetestTargetsPersisted(claim.Targets[row.ID], persisted) {
+					delete(consumed, row.ID)
 				}
 			}
 			// The current value, not the claim, is the subtraction baseline.
 			if err := tx.Exec(
 				"UPDATE configs SET value = ?, updated_at = ? WHERE key = ?",
-				withoutRetestIDs(current, snapshot), now, RetestKey).Error; err != nil {
+				withoutRetestIDs(current, consumed), now, RetestKey).Error; err != nil {
 				return err
 			}
 		}
-		return tx.Exec(
-			"UPDATE configs SET value = '', updated_at = ? WHERE key = ?",
-			now, claimKey).Error
+		return clearClaim()
 	})
+}
+
+func allRetestTargetsPersisted(targets []uuid.UUID, persisted map[uuid.UUID]struct{}) bool {
+	for _, id := range targets {
+		if _, ok := persisted[id]; !ok {
+			return false
+		}
+	}
+	return len(targets) != 0
 }
 
 func parseIDs(value string) map[uuid.UUID]struct{} {
