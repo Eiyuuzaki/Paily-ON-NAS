@@ -358,7 +358,14 @@ var cacheRefreshKeys = map[string]struct{}{
 // be stored and silently disable filtering at rebuild time (audit 5-5).
 func validateDistributeFilter(incoming map[string]string) error {
 	expr, ok := incoming["node_distribute_filter"]
-	if !ok || strings.TrimSpace(expr) == "" {
+	if !ok {
+		return nil
+	}
+	// A whitespace-only filter means "clear the filter": normalise it
+	// to "" so the stored value can never freeze cache rebuilds
+	// (audit A13).
+	if strings.TrimSpace(expr) == "" {
+		incoming["node_distribute_filter"] = ""
 		return nil
 	}
 	if err := filter.ValidateBool(expr, filter.NodeFilterEnv{}); err != nil {

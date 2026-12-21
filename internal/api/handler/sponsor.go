@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"time"
@@ -18,6 +19,20 @@ import (
 // SponsorHandler handles admin sponsor CRUD endpoints.
 type SponsorHandler struct {
 	svc *sponsorPkg.Service
+	// rebuild notifies the cache after a successful rule change:
+	// sponsor matching is baked into cache entries at rebuild time,
+	// so without this the subscription kept the old text and Clash
+	// fallback marker until an unrelated rebuild (audit A14).
+	rebuild func(context.Context)
+}
+
+// SetRebuildTrigger wires the cache rebuild trigger (audit A14).
+func (h *SponsorHandler) SetRebuildTrigger(fn func(context.Context)) { h.rebuild = fn }
+
+func (h *SponsorHandler) triggerRebuild(ctx context.Context) {
+	if h.rebuild != nil {
+		h.rebuild(ctx)
+	}
 }
 
 // List handles GET /api/v1/sponsors.
@@ -71,6 +86,7 @@ func (h *SponsorHandler) Create(c *gin.Context) {
 		return
 	}
 
+	h.triggerRebuild(c.Request.Context())
 	response.Created(c, sponsorToSummary(sp.ID, sp.Name, sp.Text, sp.FilterExpr, sp.Priority, sp.CreatedAt, sp.UpdatedAt))
 }
 
@@ -107,6 +123,7 @@ func (h *SponsorHandler) Update(c *gin.Context, id openapi_types.UUID) {
 		}
 		return
 	}
+	h.triggerRebuild(c.Request.Context())
 	response.OK(c, sponsorToSummary(sp.ID, sp.Name, sp.Text, sp.FilterExpr, sp.Priority, sp.CreatedAt, sp.UpdatedAt))
 }
 
@@ -121,6 +138,7 @@ func (h *SponsorHandler) Delete(c *gin.Context, id openapi_types.UUID) {
 		}
 		return
 	}
+	h.triggerRebuild(c.Request.Context())
 	response.NoContent(c)
 }
 
