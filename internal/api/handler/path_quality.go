@@ -126,7 +126,7 @@ func (h *PathQualityHandler) Coverage(c *gin.Context) {
 	var resp coverageResponse
 
 	common := distribution.CommonRegions()
-	q := pathCoverageQuery(common)
+	q := pathCoverageQuery(common, h.db.Dialector.Name())
 
 	values, err := settings.Load(c.Request.Context(), h.db,
 		"check_unverified_min_score_pct", "dist_other_min_score", "dist_require_path_ok")
@@ -159,7 +159,7 @@ func (h *PathQualityHandler) Coverage(c *gin.Context) {
 		CheckedLast24h int64 `gorm:"column:checked_last_24h"`
 		Distributable  int64 `gorm:"column:distributable"`
 	}
-	args := pathCoverageArgs(common, minScore, otherFloorPct, requirePathOK)
+	args := pathCoverageArgs(common, minScore, otherFloorPct, requirePathOK, time.Now().Add(-24*time.Hour))
 	if err := h.db.WithContext(c.Request.Context()).Raw(q, args...).Scan(&row).Error; err != nil {
 		response.InternalError(c, "failed to compute path coverage")
 		return
@@ -177,7 +177,7 @@ func (h *PathQualityHandler) Coverage(c *gin.Context) {
 
 	resp.RecentRounds = []coverageRound{}
 	if err := h.db.WithContext(c.Request.Context()).Raw(`
-SELECT id::text AS run_id, node_count AS nodes, completed_at::text AS completed_at
+SELECT CAST(id AS TEXT) AS run_id, node_count AS nodes, CAST(completed_at AS TEXT) AS completed_at
 FROM checker_runs WHERE completed_at IS NOT NULL ORDER BY completed_at DESC LIMIT 6`).Scan(&resp.RecentRounds).Error; err != nil {
 		log.Error().Err(err).Msg("path coverage: recent rounds query failed")
 		response.InternalError(c, "failed to read recent rounds")
@@ -187,42 +187,82 @@ FROM checker_runs WHERE completed_at IS NOT NULL ORDER BY completed_at DESC LIMI
 	c.JSON(http.StatusOK, resp)
 }
 
+// pathQualityJSONExpressions returns dialect-specific JSON fragments for the
+// path_ok verdict stored in node_deep_checks.metadata. SQLite keeps metadata
+// as TEXT, so json_valid guards every json_extract/json_type call against
+// malformed rows; PostgreSQL keeps the existing paily_safe_jsonb helper.
+func pathQualityJSONExpressions(dialect string) (verdict, hasVerdict, passed, failed string) {
+	if dialect == "sqlite" {
+		safe := `CASE WHEN json_valid(dc.metadata) THEN dc.metadata ELSE '{}' END`
+		verdict = `CASE WHEN json_valid(dc.metadata) THEN json_extract(dc.metadata, '$.path_ok') END`
+		hasVerdict = `json_type(` + safe + `, '$.path_ok') IN ('true', 'false')`
+		passed = `json_extract(` + safe + `, '$.path_ok') = 1`
+		failed = `json_extract(` + safe + `, '$.path_ok') = 0`
+		return
+	}
+	verdict = `paily_safe_jsonb(dc.metadata)->'path_ok'`
+	hasVerdict = `jsonb_typeof(paily_safe_jsonb(dc.metadata)->'path_ok') = 'boolean'`
+	passed = `paily_safe_jsonb(dc.metadata)->'path_ok' = 'true'::jsonb`
+	failed = `paily_safe_jsonb(dc.metadata)->'path_ok' = 'false'::jsonb`
+	return
+}
+
 // pathCoverageQuery keeps verdict absence distinct from measured failure:
 // has_verdict counts every boolean verdict, passed only path_ok=true, and
 // distributable drops path_ok=false while the path gate is on.
-func pathCoverageQuery(common []string) string {
+func pathCoverageQuery(common []string, dialect string) string {
 	placeholders := make([]string, len(common))
 	for i := range common {
 		placeholders[i] = "?"
 	}
+	verdict, hasVerdict, passed, failed := pathQualityJSONExpressions(dialect)
+	unverified := `NOT COALESCE((` + hasVerdict + `), 0)`
+	notFailed := `NOT COALESCE((` + failed + `), 0)`
+	if dialect != "sqlite" {
+		unverified = `jsonb_typeof(l.verdict) IS DISTINCT FROM 'boolean'`
+		notFailed = `l.verdict IS DISTINCT FROM 'false'::jsonb`
+	}
 	return fmt.Sprintf(`
-WITH latest AS (
-    SELECT DISTINCT ON (node_id) node_id, paily_safe_jsonb(metadata)->'path_ok' AS verdict, checked_at
-    FROM node_deep_checks WHERE source = 'direct'
-    ORDER BY node_id, checked_at DESC, id DESC
+WITH ranked AS (
+	SELECT dc.node_id, dc.checked_at, %s AS verdict,
+		ROW_NUMBER() OVER (
+			PARTITION BY dc.node_id
+			ORDER BY dc.checked_at DESC, dc.id DESC
+		) AS rn
+	FROM node_deep_checks dc
+	WHERE dc.source = 'direct'
+),
+latest AS (
+	SELECT node_id, checked_at, verdict
+	FROM ranked
+	WHERE rn = 1
 )
 SELECT
-    count(*) AS alive,
-    count(*) FILTER (WHERE l.verdict = 'true'::jsonb) AS passed,
-    count(*) FILTER (WHERE jsonb_typeof(l.verdict) = 'boolean') AS has_verdict,
-    count(*) FILTER (WHERE l.verdict = 'false'::jsonb) AS failed,
-    count(*) FILTER (WHERE jsonb_typeof(l.verdict) IS DISTINCT FROM 'boolean') AS unverified,
-    count(*) FILTER (WHERE jsonb_typeof(l.verdict) IS DISTINCT FROM 'boolean'
-        AND ? AND n.score * 100 >= ?) AS unverified_high,
-    count(*) FILTER (WHERE l.checked_at > now() - interval '24 hours') AS checked_last_24h,
-    count(*) FILTER (WHERE coalesce(n.region, '') <> ''
-        AND (upper(n.region) IN (%s) OR n.score * 100 >= ?)
-        AND (NOT ? OR l.verdict IS DISTINCT FROM 'false'::jsonb)) AS distributable
+	COUNT(*) AS alive,
+	SUM(CASE WHEN %s THEN 1 ELSE 0 END) AS passed,
+	SUM(CASE WHEN %s THEN 1 ELSE 0 END) AS has_verdict,
+	SUM(CASE WHEN %s THEN 1 ELSE 0 END) AS failed,
+	SUM(CASE WHEN %s THEN 1 ELSE 0 END) AS unverified,
+	SUM(CASE WHEN %s AND ? AND n.score * 100 >= ? THEN 1 ELSE 0 END) AS unverified_high,
+	SUM(CASE WHEN l.checked_at > ? THEN 1 ELSE 0 END) AS checked_last_24h,
+	SUM(CASE
+		WHEN COALESCE(n.region, '') <> ''
+			AND (upper(n.region) IN (%s) OR n.score * 100 >= ?)
+			AND (NOT ? OR %s)
+		THEN 1 ELSE 0
+	END) AS distributable
 FROM nodes n
 LEFT JOIN latest l ON l.node_id = n.id
-WHERE n.alive AND n.archived_at IS NULL`, strings.Join(placeholders, ","))
+WHERE n.alive AND n.archived_at IS NULL`,
+		verdict, passed, hasVerdict, failed, unverified, unverified,
+		strings.Join(placeholders, ","), notFailed)
 }
 
-func pathCoverageArgs(common []string, minScore int, otherFloorPct float64, requirePathOK bool) []any {
-	args := make([]any, 0, 4+len(common))
-	args = append(args, minScore > 0, minScore)
-	for _, r := range common {
-		args = append(args, r)
+func pathCoverageArgs(common []string, minScore int, otherFloorPct float64, requirePathOK bool, cutoff24h time.Time) []any {
+	args := make([]any, 0, 5+len(common))
+	args = append(args, minScore > 0, minScore, cutoff24h)
+	for _, region := range common {
+		args = append(args, region)
 	}
 	return append(args, otherFloorPct, requirePathOK)
 }
@@ -233,15 +273,65 @@ type PathQualityHandler struct{ db *gorm.DB }
 
 func NewPathQualityHandler(db *gorm.DB) *PathQualityHandler { return &PathQualityHandler{db: db} }
 
-func (h *PathQualityHandler) Get(c *gin.Context) {
-	hours := 168
-	if raw := c.Query("hours"); raw != "" {
-		if value, err := strconv.Atoi(raw); err == nil && value >= 24 && value <= 720 {
-			hours = value
-		}
+// pathQualityQuery returns the PathQuality observation query for the active
+// dialect. Both forms keep the same output columns, the same four cutoff
+// parameters (run_counts, egress_counts, latest, failure_counts) and the
+// same "latest" definition (checked_at DESC, id DESC). SQLite reads metadata
+// as TEXT via json_extract guarded by json_valid; PostgreSQL keeps
+// paily_safe_jsonb.
+func pathQualityQuery(dialect string) string {
+	if dialect == "sqlite" {
+		return `
+WITH run_counts AS (
+    SELECT json_extract(metadata, '$.path_key') AS path_key, COUNT(DISTINCT check_run_id) AS observed_runs
+    FROM node_deep_checks
+    WHERE checked_at >= ? AND json_valid(metadata) AND json_type(metadata, '$.path_key') IS NOT NULL
+    GROUP BY json_extract(metadata, '$.path_key')
+), egress_counts AS (
+    SELECT json_extract(metadata, '$.path_key') AS path_key, COUNT(DISTINCT check_run_id) AS egress_observed_runs
+    FROM node_deep_checks
+    WHERE checked_at >= ?
+      AND json_valid(metadata)
+      AND json_extract(metadata, '$.region_source') = 'native_egress'
+      AND json_type(metadata, '$.egress_ip') IS NOT NULL
+      AND NULLIF(json_extract(metadata, '$.egress_ip'), '') IS NOT NULL
+    GROUP BY json_extract(metadata, '$.path_key')
+), ranked AS (
+    SELECT node_id, avg_latency_ms, jitter_ms, checked_at,
+           streaming_result, metadata, json_extract(metadata, '$.path_key') AS path_key,
+           ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY checked_at DESC, id DESC) AS rn
+    FROM node_deep_checks
+    WHERE checked_at >= ? AND json_valid(metadata) AND json_type(metadata, '$.path_key') IS NOT NULL
+), latest AS (
+    SELECT node_id, avg_latency_ms, jitter_ms, checked_at, streaming_result, metadata, path_key
+    FROM ranked WHERE rn = 1
+), failure_counts AS (
+    SELECT nic.node_id, json_group_object(nic.reason, nic.reason_count) AS fail_reasons_json
+    FROM (
+        SELECT node_id, COALESCE(NULLIF(fail_reason, ''), 'unknown') AS reason, COUNT(*) AS reason_count
+        FROM node_initial_checks WHERE checked_at >= ? AND latency_ms = -1
+        GROUP BY node_id, COALESCE(NULLIF(fail_reason, ''), 'unknown')
+    ) nic GROUP BY nic.node_id
+)
+SELECT latest.path_key, COALESCE(run_counts.observed_runs, 0) AS observed_runs, COALESCE(egress_counts.egress_observed_runs, 0) AS egress_observed_runs, latest.avg_latency_ms, latest.jitter_ms, latest.checked_at,
+       latest.streaming_result, COALESCE(failure_counts.fail_reasons_json, '{}') AS fail_reasons_json, n.protocol,
+       COALESCE(NULLIF(json_extract(latest.metadata, '$.region'), ''), '') AS region,
+       COALESCE(NULLIF(json_extract(latest.metadata, '$.region_source'), ''), 'unknown') AS region_source,
+       COALESCE(json_extract(latest.metadata, '$.egress_ip'), '') AS egress_ip,
+       COALESCE(json_extract(latest.metadata, '$.egress_probe_provider'), '') AS egress_provider,
+       CASE WHEN json_extract(latest.metadata, '$.egress_asn') NOT GLOB '*[^0-9]*'
+                 AND length(json_extract(latest.metadata, '$.egress_asn')) BETWEEN 1 AND 10
+            THEN CAST(json_extract(latest.metadata, '$.egress_asn') AS INTEGER) ELSE 0 END AS egress_asn,
+       COALESCE(json_extract(latest.metadata, '$.egress_asn_org'), '') AS egress_asn_org, n.alive
+FROM latest JOIN nodes n ON n.id = latest.node_id
+LEFT JOIN run_counts ON run_counts.path_key = latest.path_key
+LEFT JOIN egress_counts ON egress_counts.path_key = latest.path_key
+LEFT JOIN failure_counts ON failure_counts.node_id = latest.node_id
+WHERE n.archived_at IS NULL AND latest.path_key <> ''
+ORDER BY latest.checked_at DESC
+`
 	}
-	cutoff := time.Now().Add(-time.Duration(hours) * time.Hour)
-	const query = `
+	return `
 WITH run_counts AS (
     SELECT paily_safe_jsonb(metadata)->>'path_key' AS path_key, COUNT(DISTINCT check_run_id) AS observed_runs
     FROM node_deep_checks WHERE checked_at >= ? AND jsonb_exists(paily_safe_jsonb(metadata), 'path_key')
@@ -254,12 +344,15 @@ WITH run_counts AS (
       AND jsonb_exists(paily_safe_jsonb(metadata), 'egress_ip')
       AND NULLIF(paily_safe_jsonb(metadata)->>'egress_ip', '') IS NOT NULL
     GROUP BY paily_safe_jsonb(metadata)->>'path_key'
-), latest AS (
-    SELECT DISTINCT ON (node_id) node_id, avg_latency_ms, jitter_ms, checked_at,
-           streaming_result, paily_safe_jsonb(metadata) AS metadata, paily_safe_jsonb(metadata)->>'path_key' AS path_key
+), ranked AS (
+    SELECT node_id, avg_latency_ms, jitter_ms, checked_at,
+           streaming_result, paily_safe_jsonb(metadata) AS metadata, paily_safe_jsonb(metadata)->>'path_key' AS path_key,
+           ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY checked_at DESC, id DESC) AS rn
     FROM node_deep_checks
     WHERE checked_at >= ? AND jsonb_exists(paily_safe_jsonb(metadata), 'path_key')
-    ORDER BY node_id, checked_at DESC, id DESC
+), latest AS (
+    SELECT node_id, avg_latency_ms, jitter_ms, checked_at, streaming_result, metadata, path_key
+    FROM ranked WHERE rn = 1
 ), failure_counts AS (
     SELECT nic.node_id, jsonb_object_agg(nic.reason, nic.reason_count) AS fail_reasons_json
     FROM (
@@ -283,6 +376,17 @@ LEFT JOIN failure_counts ON failure_counts.node_id = latest.node_id
 WHERE n.archived_at IS NULL AND latest.path_key <> ''
 ORDER BY latest.checked_at DESC
 `
+}
+
+func (h *PathQualityHandler) Get(c *gin.Context) {
+	hours := 168
+	if raw := c.Query("hours"); raw != "" {
+		if value, err := strconv.Atoi(raw); err == nil && value >= 24 && value <= 720 {
+			hours = value
+		}
+	}
+	cutoff := time.Now().Add(-time.Duration(hours) * time.Hour)
+	query := pathQualityQuery(h.db.Dialector.Name())
 	var observations []pathQualityObservation
 	if err := h.db.WithContext(c.Request.Context()).Raw(query, cutoff, cutoff, cutoff, cutoff).Scan(&observations).Error; err != nil {
 		log.Error().Err(err).Msg("path quality query failed")

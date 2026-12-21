@@ -135,10 +135,17 @@ func previewNodes(ctx context.Context, db *gorm.DB, expression string, max int) 
 		if err := db.WithContext(ctx).Model(&model.NodeDeepCheck{}).
 			Select("dc.node_id, dc.streaming_result").
 			Joins(`INNER JOIN (
-				SELECT node_id, (ARRAY_AGG(id ORDER BY checked_at DESC, id DESC))[1] AS mid
-				FROM node_deep_checks
-				GROUP BY node_id
-			) t ON dc.id = t.mid`).
+				SELECT id
+				FROM (
+					SELECT id,
+						ROW_NUMBER() OVER (
+							PARTITION BY node_id
+							ORDER BY checked_at DESC, id DESC
+						) AS rn
+					FROM node_deep_checks
+				) ranked
+				WHERE rn = 1
+			) t ON dc.id = t.id`).
 			Table("node_deep_checks dc").
 			Scan(&rows).Error; err != nil {
 			// A silently emptied map is worse than a failure: every node then
@@ -190,10 +197,17 @@ func previewNodes(ctx context.Context, db *gorm.DB, expression string, max int) 
 		if err := db.WithContext(ctx).Model(&model.NodeInitialCheck{}).
 			Select("ic.node_id, ic.latency_ms").
 			Joins(`INNER JOIN (
-				SELECT node_id, (ARRAY_AGG(id ORDER BY checked_at DESC, id DESC))[1] AS mid
-				FROM node_initial_checks
-				GROUP BY node_id
-			) t ON ic.id = t.mid`).
+				SELECT id
+				FROM (
+					SELECT id,
+						ROW_NUMBER() OVER (
+							PARTITION BY node_id
+							ORDER BY checked_at DESC, id DESC
+						) AS rn
+					FROM node_initial_checks
+				) ranked
+				WHERE rn = 1
+			) t ON ic.id = t.id`).
 			Table("node_initial_checks ic").
 			Scan(&rows).Error; err != nil {
 			// An empty latency map makes every node evaluate with Latency = -1

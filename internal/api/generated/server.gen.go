@@ -694,7 +694,8 @@ type RefreshRequest struct {
 
 // RefreshResponse defines model for RefreshResponse.
 type RefreshResponse struct {
-	Token string `json:"token"`
+	Token        string `json:"token"`
+	RefreshToken string `json:"refresh_token"`
 }
 
 // ScoreBreakdown How the stored score was formed. A score alone cannot distinguish a fast distant node from a slow nearby one, and those deserve different treatment.

@@ -56,13 +56,13 @@ func TestAggregatePathQualityTreatsNullCapabilityAsUnknown(t *testing.T) {
 }
 
 func TestPathCoverageQuerySplitsVerdictCoverageFromPassed(t *testing.T) {
-	q := pathCoverageQuery([]string{"HK", "JP"})
+	q := pathCoverageQuery([]string{"HK", "JP"}, "postgres")
 	for _, want := range []string{
-		"WHERE source = 'direct'",
-		"ORDER BY node_id, checked_at DESC, id DESC",
-		"count(*) FILTER (WHERE l.verdict = 'true'::jsonb) AS passed",
-		"count(*) FILTER (WHERE jsonb_typeof(l.verdict) = 'boolean') AS has_verdict",
-		"count(*) FILTER (WHERE l.verdict = 'false'::jsonb) AS failed",
+		"WHERE dc.source = 'direct'",
+		"ORDER BY dc.checked_at DESC, dc.id DESC",
+		"AS passed",
+		"AS has_verdict",
+		"AS failed",
 		"jsonb_typeof(l.verdict) IS DISTINCT FROM 'boolean'",
 		"WHERE n.alive AND n.archived_at IS NULL",
 	} {
@@ -73,12 +73,26 @@ func TestPathCoverageQuerySplitsVerdictCoverageFromPassed(t *testing.T) {
 	if strings.Contains(q, "AS verified") {
 		t.Fatalf("verified should be a response alias for has_verdict:\n%s", q)
 	}
+	if strings.Contains(q, "DISTINCT ON") || strings.Contains(q, "now() - interval") {
+		t.Fatalf("postgres query should use portable latest-row form:\n%s", q)
+	}
+	sq := pathCoverageQuery([]string{"HK", "JP"}, "sqlite")
+	for _, want := range []string{"json_extract", "json_valid", "AS passed", "AS distributable"} {
+		if !strings.Contains(sq, want) {
+			t.Fatalf("sqlite coverage query missing %q:\n%s", want, sq)
+		}
+	}
+	for _, banned := range []string{"jsonb", "DISTINCT ON", "::"} {
+		if strings.Contains(sq, banned) {
+			t.Fatalf("sqlite coverage query contains postgres-only %q:\n%s", banned, sq)
+		}
+	}
 }
 
 func TestPathCoverageDistributablePathGate(t *testing.T) {
 	common := []string{"HK", "JP"}
-	q := pathCoverageQuery(common)
-	want := "AND (NOT ? OR l.verdict IS DISTINCT FROM 'false'::jsonb)) AS distributable"
+	q := pathCoverageQuery(common, "postgres")
+	want := "AND (NOT ? OR l.verdict IS DISTINCT FROM 'false'::jsonb)"
 	if !strings.Contains(q, want) {
 		t.Fatalf("coverage query missing path gate %q:\n%s", want, q)
 	}
@@ -86,14 +100,16 @@ func TestPathCoverageDistributablePathGate(t *testing.T) {
 		t.Fatalf("coverage query lost region/score gate:\n%s", q)
 	}
 
+	cutoff := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
 	for _, requirePathOK := range []bool{true, false} {
-		args := pathCoverageArgs(common, 70, 70, requirePathOK)
-		if len(args) != 6 {
-			t.Fatalf("args=%v, want 6 arguments", args)
+		args := pathCoverageArgs(common, 70, 70, requirePathOK, cutoff)
+		if len(args) != 7 {
+			t.Fatalf("args=%v, want 7 arguments", args)
 		}
 		if args[0] != true || args[1] != 70 ||
-			args[2] != "HK" || args[3] != "JP" ||
-			args[4] != float64(70) || args[5] != requirePathOK {
+			args[2] != cutoff ||
+			args[3] != "HK" || args[4] != "JP" ||
+			args[5] != float64(70) || args[6] != requirePathOK {
 			t.Fatalf("require_path_ok=%v: args=%v", requirePathOK, args)
 		}
 
@@ -112,7 +128,7 @@ func TestPathCoverageDistributablePathGate(t *testing.T) {
 }
 
 func TestPathCoverageArgsDisabledUnverifiedAdmission(t *testing.T) {
-	args := pathCoverageArgs([]string{"JP"}, 0, 55, true)
+	args := pathCoverageArgs([]string{"JP"}, 0, 55, true, time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC))
 	if args[0] != false || args[1] != 0 {
 		t.Fatalf("disabled unverified admission args=%v", args)
 	}
