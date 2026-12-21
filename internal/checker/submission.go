@@ -163,12 +163,14 @@ func persistRound(db *gorm.DB, run model.CheckerRun, initial []model.NodeInitial
 			// discovery and the inserts. KEY SHARE conflicts with node
 			// Delete's FOR UPDATE, so deleted nodes are absent from known or
 			// deletion waits for this transaction to finish.
-			lock := tx
-			if tx.Dialector.Name() == "postgres" {
-				lock = lock.Clauses(clause.Locking{Strength: "KEY SHARE"})
-			}
 			for _, batch := range chunkUUIDs(ids, 5000) {
 				var found []uuid.UUID
+				// Start each batch with a fresh statement. Reusing a derived
+				// GORM query can accumulate WHERE clauses across batches.
+				lock := tx.Session(&gorm.Session{NewDB: true})
+				if tx.Dialector.Name() == "postgres" {
+					lock = lock.Clauses(clause.Locking{Strength: "KEY SHARE"})
+				}
 				if err := lock.Model(&model.Node{}).
 					Select("id").
 					Where("id IN ?", batch).
