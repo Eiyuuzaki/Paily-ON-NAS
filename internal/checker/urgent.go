@@ -164,19 +164,23 @@ func (h *Handler) UrgentEnqueue(c *gin.Context) {
 	// that the round is going to discard: a node whose CF account has spent its
 	// quota is not probed at all (see getUrgentNodes).
 	var exhausted int64
+	dialect := h.db.Dialector.Name()
 	for _, batch := range chunkUUIDs(ids, maxUrgentNodeIDs) {
 		var count int64
-		if err := h.db.WithContext(c.Request.Context()).Raw(`
+		query := `
 		SELECT count(*) FROM nodes n
 		WHERE n.id IN ?
 		  AND n.cf_account_id IS NOT NULL
 		  AND EXISTS (
 		      SELECT 1 FROM configs q
 		      WHERE q.key = 'cf_exhausted_ids'
-		        AND strpos(',' || q.value || ',', ',' || n.cf_account_id::text || ',') > 0
+		        AND ` + idListContainsExpr("q.value", "n.cf_account_id", dialect) + `
 		        AND EXISTS (SELECT 1 FROM configs d WHERE d.key = 'cf_exhausted_day'
-		          AND d.value = to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD'))
-		  )`, batch).Scan(&count).Error; err != nil {
+		          AND d.value = ?)
+		  )`
+		if err := h.db.WithContext(c.Request.Context()).Raw(
+			query, batch, time.Now().UTC().Format("2006-01-02"),
+		).Scan(&count).Error; err != nil {
 			checkDBError(c, "failed to read exhausted accounts", err)
 			return
 		}

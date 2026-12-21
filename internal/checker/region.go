@@ -238,14 +238,15 @@ func (h *Handler) overrideCFRegionFromEntryColo(
 
 	var rows []row
 	// Separate statements keep each query below the bind-parameter limit.
+	dialect := h.db.Dialector.Name()
 	for _, chunk := range chunkUUIDs(ids, 5000) {
 		var batch []row
 		if err := h.db.WithContext(ctx).Raw(`
 SELECT n.id,
-       coalesce(nullif(paily_safe_jsonb(n.raw)->>'servername',''), nullif(paily_safe_jsonb(n.raw)->>'sni',''), '') AS sni,
+       `+sniExpr("n.raw", dialect)+` AS sni,
        coalesce(e.colo,'') AS colo
 FROM nodes n
-LEFT JOIN entry_ips e ON e.ip = COALESCE(paily_safe_jsonb(n.raw)->>'server', n.server)
+LEFT JOIN entry_ips e ON e.ip = `+rawServerExpr("n.raw", "n.server", dialect)+`
 WHERE n.id IN ?`, chunk).Scan(&batch).Error; err != nil {
 			return err
 		}
@@ -372,12 +373,12 @@ func (h *Handler) siblingSNIs(ctx context.Context, rawServer string) ([]siblingS
 	var rows []siblingSNI
 	err := h.db.WithContext(ctx).Model(&model.Node{}).
 		Select(`id,
-		        COALESCE(NULLIF(paily_safe_jsonb(raw)->>'servername',''), NULLIF(paily_safe_jsonb(raw)->>'sni',''), '') AS sni,
+		        `+sniExpr("raw", h.db.Dialector.Name())+` AS sni,
 		        port,
 		        protocol,
 		        COALESCE(region_source, '') AS region_source,
 		        region_checked_at`).
-		Where("archived_at IS NULL AND COALESCE(paily_safe_jsonb(raw)->>'server', server) = ?", rawServer).
+		Where("archived_at IS NULL AND "+rawServerExpr("raw", "server", h.db.Dialector.Name())+" = ?", rawServer).
 		Scan(&rows).Error
 	return rows, err
 }
@@ -434,12 +435,13 @@ func (h *Handler) applyRegionUpdates(
 	// need it: an entry_colo label on a node whose SNI names none of our Workers
 	// predates the tightened gate and must not block a native correction.
 	var probes []regionProbeRow
+	dialect := h.db.Dialector.Name()
 	for _, chunk := range chunkUUIDs(ids, 5000) {
 		var batch []regionProbeRow
 		if err := h.db.WithContext(ctx).Model(&model.Node{}).
 			Select(`id,
-		        COALESCE(paily_safe_jsonb(raw)->>'server', server) AS raw_server,
-		        COALESCE(NULLIF(paily_safe_jsonb(raw)->>'servername',''), NULLIF(paily_safe_jsonb(raw)->>'sni',''), '') AS sni,
+		        `+rawServerExpr("raw", "server", dialect)+` AS raw_server,
+		        `+sniExpr("raw", dialect)+` AS sni,
 		        port,
 		        protocol`).
 			Where("id IN ?", chunk).Scan(&batch).Error; err != nil {
@@ -506,7 +508,7 @@ func (h *Handler) applyRegionUpdates(
 		// group cannot write an empty region_source (round 3 finding C2').
 		if err := h.db.WithContext(ctx).Exec(`
 			UPDATE nodes
-			SET region = ?, region_source = ?, region_checked_at = ?, updated_at = NOW()
+			SET region = ?, region_source = ?, region_checked_at = ?, updated_at = ?
 			WHERE id = ?
 			  AND (
 				region IS DISTINCT FROM ?
@@ -516,6 +518,7 @@ func (h *Handler) applyRegionUpdates(
 			next,
 			observation.source,
 			observation.checkedAt,
+			time.Now().UTC(),
 			id,
 			next,
 			observation.source,
@@ -553,9 +556,9 @@ func (h *Handler) applyRegionUpdates(
 
 		query := `
 			UPDATE nodes
-			SET region = ?, region_source = ?, region_checked_at = ?, updated_at = NOW()
+			SET region = ?, region_source = ?, region_checked_at = ?, updated_at = ?
 			WHERE archived_at IS NULL
-			  AND COALESCE(paily_safe_jsonb(raw)->>'server', server) = ?
+			  AND ` + rawServerExpr("raw", "server", dialect) + ` = ?
 			  AND id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(keep)), ",") + `)
 			  AND (
 				region IS DISTINCT FROM ?
@@ -567,6 +570,7 @@ func (h *Handler) applyRegionUpdates(
 			value.region,
 			value.source,
 			value.checkedAt,
+			time.Now().UTC(),
 			backend.RawServer,
 		}
 		for _, id := range keep {
