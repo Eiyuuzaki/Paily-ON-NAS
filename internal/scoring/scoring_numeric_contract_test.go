@@ -1,9 +1,78 @@
 package scoring
 
 import (
+	"context"
 	"math"
 	"testing"
+
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtest"
 )
+
+// Absent config keys load as defaults; a stored "0" loads as an explicit
+// zero. The loader, not the accessors, distinguishes the two.
+func TestLoadParamsAbsentVsStoredZero(t *testing.T) {
+	t.Cleanup(func() {
+		scoringSnap.Store(&scoringSnapshot{
+			SpeedAnchorKbps:   defaultSpeedAnchorKbps,
+			SpeedNeutralKbps:  defaultSpeedNeutralKbps,
+			SpeedMultMin:      defaultSpeedMultMin,
+			SpeedMultMax:      defaultSpeedMultMax,
+			SpeedUnusableKbps: defaultSpeedUnusableKbps,
+			SpeedGateKbps:     defaultSpeedGateKbps,
+			SpeedGatePenalty:  defaultSpeedGatePenalty,
+			UnmeasuredCap:     defaultUnmeasuredScoreCap,
+			JitterMedian:      true,
+		})
+	})
+
+	check := func(rows []dbtest.Row, want [4]float64) {
+		t.Helper()
+		db := dbtest.Open(t, dbtest.Step{SQL: "configs", Columns: "key value", Rows: rows})
+		params, err := NewService(db).loadParams(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := [4]float64{
+			params.speedMultMin, params.speedMultMax,
+			params.speedUnusableKbps, params.jitterWeight,
+		}
+		if got != want {
+			t.Fatalf("loaded params = %v, want %v", got, want)
+		}
+	}
+
+	check(nil, [4]float64{
+		defaultSpeedMultMin, defaultSpeedMultMax,
+		defaultSpeedUnusableKbps, defaultJitterWeight,
+	})
+	check([]dbtest.Row{
+		{"score_speed_mult_min", "0"},
+		{"score_speed_mult_max", "0"},
+		{"score_speed_unusable_kbps", "0"},
+		{"grade_jitter_weight", "0"},
+	}, [4]float64{})
+}
+
+func TestFiniteOrZero(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		value float64
+		want  float64
+	}{
+		{"NaN", math.NaN(), 0},
+		{"+Inf", math.Inf(1), 0},
+		{"-Inf", math.Inf(-1), 0},
+		{"zero", 0, 0},
+		{"positive", 12.5, 12.5},
+		{"negative", -12.5, -12.5},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := finiteOrZero(tt.value); got != tt.want {
+				t.Fatalf("finiteOrZero(%v) = %v, want %v", tt.value, got, tt.want)
+			}
+		})
+	}
+}
 
 // A18: explicit zero config values must take effect instead of falling
 // back to defaults (the config contract allows 0 for these keys).

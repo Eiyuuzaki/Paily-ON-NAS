@@ -2,6 +2,7 @@ package cfquota
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -158,16 +159,19 @@ func TestRetestV2RequiresAllTargetsSQLite(t *testing.T) {
 	checkRetestV2Config(t, db, RetestClaimKey("edge"), "")
 }
 
-func TestRetestV2RejectsUnrelatedRunsSQLite(t *testing.T) {
+func TestRetestV2RunBindingSQLite(t *testing.T) {
 	run := uuid.New()
 	for _, tc := range []struct {
 		name      string
 		get, post uuid.UUID
+		consumes  bool
 	}{
-		{"different run", run, uuid.New()},
-		{"missing GET id", uuid.Nil, run},
-		{"missing POST id", run, uuid.Nil},
-		{"both missing", uuid.Nil, uuid.Nil},
+		{"different run", run, uuid.New(), false},
+		// Legacy checkers send no run id on the ordinary GET; the claim
+		// they leave is unbound and the POST consumes it by targets.
+		{"missing GET id consumes (legacy checker)", uuid.Nil, run, true},
+		{"missing POST id", run, uuid.Nil, false},
+		{"both missing", uuid.Nil, uuid.Nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := newRetestSQLite(t)
@@ -185,10 +189,40 @@ func TestRetestV2RejectsUnrelatedRunsSQLite(t *testing.T) {
 			if err := ConsumeRetest(db, "edge", tc.post, []uuid.UUID{node}); err != nil {
 				t.Fatal(err)
 			}
-			checkRetestV2Config(t, db, RetestKey, account.String())
-			checkRetestV2Config(t, db, RetestClaimKey("edge"), claim)
+			if tc.consumes {
+				checkRetestV2Config(t, db, RetestKey, "")
+				checkRetestV2Config(t, db, RetestClaimKey("edge"), "")
+			} else {
+				checkRetestV2Config(t, db, RetestKey, account.String())
+				checkRetestV2Config(t, db, RetestClaimKey("edge"), claim)
+			}
 		})
 	}
+}
+
+// Seeded empty targets: a nodeless account leaves the queue, an active
+// account whose nodes were not delivered stays queued.
+func TestRetestV2EmptyTargetsSQLite(t *testing.T) {
+	db := newRetestSQLite(t)
+	deliveredAcct, nodelessAcct, activeUndeliveredAcct := uuid.New(), uuid.New(), uuid.New()
+	nodeA, nodeB, run := uuid.New(), uuid.New(), uuid.New()
+	seedRetestV2Account(t, db, deliveredAcct, nodeA)
+	seedRetestV2Account(t, db, activeUndeliveredAcct, nodeB)
+	snapshot := strings.Join([]string{
+		deliveredAcct.String(), nodelessAcct.String(), activeUndeliveredAcct.String(),
+	}, ",")
+	insertRetestConfig(t, db, RetestKey, snapshot)
+
+	targets := RetestTargets(snapshot, map[uuid.UUID][]uuid.UUID{deliveredAcct: {nodeA}})
+	if err := ClaimRetest(db, "edge", run, targets); err != nil {
+		t.Fatal(err)
+	}
+	if err := ConsumeRetest(db, "edge", run, []uuid.UUID{nodeA}); err != nil {
+		t.Fatal(err)
+	}
+
+	checkRetestV2Config(t, db, RetestKey, activeUndeliveredAcct.String())
+	checkRetestV2Config(t, db, RetestClaimKey("edge"), "")
 }
 
 func TestRetestLegacyClaimOnlyClearsClaimSQLite(t *testing.T) {

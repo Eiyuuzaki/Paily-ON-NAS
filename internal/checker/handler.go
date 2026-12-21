@@ -498,7 +498,11 @@ func (h *Handler) GetNodes(c *gin.Context) {
 		}
 	}
 
-	retestRunID, _ := checkRunIDFromHeader(c)
+	retestTargets = cfquota.RetestTargets(retestSnapshot, retestTargets)
+	retestRunID, hasID := checkRunIDFromHeader(c)
+	if !hasID && len(retestAccounts) > 0 {
+		log.Warn().Str("tag", middleware.CheckerTagFromCtx(c)).Msg("checker: retest delivery without X-Check-Run-Id; consumption will use the legacy unbound path")
+	}
 	h.claimRoundRetest(ctx, middleware.CheckerTagFromCtx(c), retestRunID, retestTargets)
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, gin.H{"nodes": entries})
@@ -550,7 +554,10 @@ func (h *Handler) PostResults(c *gin.Context) {
 	tag := middleware.CheckerTagFromCtx(c)
 	runID, hasID := checkRunIDFromHeader(c)
 	// A locally generated persistence ID cannot acknowledge a delivery.
-	retestRunID := runID
+	retestRunID := uuid.Nil
+	if hasID {
+		retestRunID = runID
+	}
 	if c.GetHeader("X-Check-Run-Id") != "" && (!hasID || runID == uuid.Nil) {
 		response.BadRequest(c, "invalid check run id")
 		return

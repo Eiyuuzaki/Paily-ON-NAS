@@ -766,6 +766,15 @@ func (s *Service) computeAndUpdateTagScore(ctx context.Context, nodeID uuid.UUID
 	})
 }
 
+// finiteOrZero keeps a non-finite intermediate from reaching int
+// conversions or persisted display fields.
+func finiteOrZero(f float64) float64 {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return 0
+	}
+	return f
+}
+
 // recomputeNodeAggregate writes the materialized node aggregate from all
 // evidence-bearing tag scores and the newest direct observation.
 //
@@ -801,11 +810,13 @@ func recomputeNodeAggregate(tx *gorm.DB, nodeID uuid.UUID, params scoreParams) e
 		ok, tot := parsePingMeta(latest.Metadata)
 		eff = effLatency(latest.AvgLatencyMs, latest.JitterMs, ok, tot, params.jitterWeight, params.failCostMs)
 	}
+	eff = finiteOrZero(eff)
 	grade := gradeForScore(avg, params.gradeSMin, params.gradeAMin, params.gradeBMin, params.gradeCMin)
 
 	// Never persist a non-finite score: a NaN would poison ordering and
 	// aggregates downstream. Keep the previous stored score instead.
 	if math.IsNaN(avg) || math.IsInf(avg, 0) {
+		log.Warn().Str("node", nodeID.String()).Float64("avg", avg).Msg("scoring: non-finite aggregate score; keeping previous score")
 		return tx.
 			Model(&model.Node{}).
 			Where("id = ?", nodeID).

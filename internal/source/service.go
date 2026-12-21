@@ -286,7 +286,14 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, contentHash str
 		// A5: the first report of a content epoch only establishes the
 		// baseline; its cumulative counters belong to the new
 		// subscription's past and are not booked into today's ledger.
-		if prev.UsageEpoch != prev.ContentHash {
+		// Legacy rows predate usage_epoch: an empty epoch with non-zero
+		// counters means the counters accumulated under the current
+		// content hash, so their delta books normally below. A content
+		// switch zeroes the counters (see Update), so switched rows
+		// still re-baseline here.
+		legacyEpoch := prev.UsageEpoch == "" &&
+			(prev.Upload > 0 || prev.Download > 0 || prev.Total > 0 || prev.Expire > 0)
+		if prev.UsageEpoch != prev.ContentHash && !legacyEpoch {
 			updates := map[string]any{
 				"upload":      upload,
 				"download":    download,
@@ -385,7 +392,7 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, contentHash str
 		}
 
 		updates := map[string]any{
-			"upload":     upload,
+			"upload":      upload,
 			"download":    download,
 			"total":       total,
 			"expire":      expire,

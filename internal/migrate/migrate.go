@@ -11,6 +11,7 @@ import (
 	"os"
 	"reflect"
 	"strconv"
+	"strings"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/glebarez/sqlite"
@@ -247,6 +248,11 @@ func defaultFieldValue(fieldType reflect.Type, value string) (reflect.Value, boo
 	result := reflect.New(fieldType).Elem()
 	switch fieldType.Kind() {
 	case reflect.String:
+		// An SQL-expression default (now(), gen_random_uuid()) is not a
+		// literal value; storing its text would corrupt the row.
+		if strings.Contains(value, "(") {
+			return reflect.Value{}, false
+		}
 		result.SetString(value)
 	case reflect.Bool:
 		parsed, err := strconv.ParseBool(value)

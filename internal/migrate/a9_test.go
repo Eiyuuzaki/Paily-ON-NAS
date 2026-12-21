@@ -2,6 +2,7 @@ package migrate
 
 import (
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
@@ -93,4 +94,16 @@ func openA9TestSQLite(t *testing.T) *gorm.DB {
 		t.Fatal(err)
 	}
 	return db
+}
+
+func TestDefaultFieldValueStringExpressionDefault(t *testing.T) {
+	for _, value := range []string{"now()", "gen_random_uuid()"} {
+		if got, ok := defaultFieldValue(reflect.TypeOf(""), value); ok {
+			t.Errorf("defaultFieldValue(%q) = (%v, true), want ok=false", value, got)
+		}
+	}
+	got, ok := defaultFieldValue(reflect.TypeOf(""), "free-list")
+	if !ok || got.String() != "free-list" {
+		t.Errorf("defaultFieldValue(%q) = (%v, %v), want (%q, true)", "free-list", got, ok, "free-list")
+	}
 }

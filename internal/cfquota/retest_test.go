@@ -55,6 +55,35 @@ func TestRetestSetDifferencePreservesLaterAccountsAndDeduplicates(t *testing.T) 
 
 // B-L10: the old round claimed first, while later was appended before submit.
 // Only first may be removed, even though later is visible at consumption time.
+func TestRetestTargetsSeedsUndeliveredAccounts(t *testing.T) {
+	deliveredAccount := uuid.New()
+	undeliveredA := uuid.New()
+	undeliveredB := uuid.New()
+	outsideAccount := uuid.New()
+	nodeID := uuid.New()
+
+	snapshot := deliveredAccount.String() + "," + undeliveredA.String() + "," + undeliveredB.String()
+	targets := RetestTargets(snapshot, map[uuid.UUID][]uuid.UUID{
+		deliveredAccount: {nodeID},
+		outsideAccount:   {uuid.New()},
+	})
+	if len(targets) != 3 {
+		t.Fatalf("RetestTargets returned %d accounts, want 3", len(targets))
+	}
+	if nodes := targets[deliveredAccount]; len(nodes) != 1 || nodes[0] != nodeID {
+		t.Fatalf("delivered targets = %v, want [%s]", nodes, nodeID)
+	}
+	for _, accountID := range []uuid.UUID{undeliveredA, undeliveredB} {
+		nodes, ok := targets[accountID]
+		if !ok || nodes == nil || len(nodes) != 0 {
+			t.Fatalf("targets[%s] = %v (present %t), want a non-nil empty slice", accountID, nodes, ok)
+		}
+	}
+	if _, ok := targets[outsideAccount]; ok {
+		t.Fatal("RetestTargets included an account outside the snapshot")
+	}
+}
+
 func TestConsumeRetestPreservesPostSnapshotAppend(t *testing.T) {
 	first := uuid.New()
 	later := uuid.New()

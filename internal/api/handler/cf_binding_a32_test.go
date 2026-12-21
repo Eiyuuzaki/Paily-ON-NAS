@@ -113,3 +113,28 @@ func TestResolveAccountTagA32(t *testing.T) {
 		})
 	}
 }
+
+// A token file with a trailing newline must still bind: the hash compares
+// raw file bytes on both sides.
+func TestResolveAccountTagTrailingNewlineToken(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CF_TOKEN_DIR", dir)
+	id := uuid.New()
+	token := []byte("test-token\n")
+	if err := os.WriteFile(filepath.Join(dir, id.String()+".token"), token, 0600); err != nil {
+		t.Fatal(err)
+	}
+	h := NewCFHandler(dbtest.Open(t, dbtest.Step{
+		SQL: `UPDATE "cf_accounts"`, Write: true,
+		Check: func(query string) {
+			if !strings.Contains(query, "WHERE id = ") ||
+				!strings.Contains(query, "AND COALESCE(account_tag, '') = ''") {
+				t.Fatalf("automatic binding lacks its CAS predicate: %s", query)
+			}
+		},
+	}))
+	got, err := h.resolveAccountTag(context.Background(), id, "", []string{"A"}, sha256.Sum256(token))
+	if err != nil || got != "A" {
+		t.Fatalf("got (%q, %v), want (%q, nil)", got, err, "A")
+	}
+}

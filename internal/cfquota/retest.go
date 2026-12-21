@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 )
 
@@ -28,6 +29,21 @@ func putConfig(db *gorm.DB, key, value string) error {
 		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) "+
 			"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
 		key, value, time.Now()).Error
+}
+
+// RetestTargets seeds one entry per snapshot account so accounts with no
+// delivered nodes still reach ConsumeRetest (which drops inactive ones and
+// keeps active ones). Without the seed they never leave the queue.
+func RetestTargets(snapshot string, delivered map[uuid.UUID][]uuid.UUID) map[uuid.UUID][]uuid.UUID {
+	targets := make(map[uuid.UUID][]uuid.UUID)
+	for accountID := range parseIDs(snapshot) {
+		if nodeIDs, ok := delivered[accountID]; ok {
+			targets[accountID] = nodeIDs
+		} else {
+			targets[accountID] = []uuid.UUID{}
+		}
+	}
+	return targets
 }
 
 // RetestAccounts parses the queue snapshot used to select a delivery.
@@ -110,7 +126,19 @@ func ConsumeRetest(db *gorm.DB, tag string, runID uuid.UUID, nodeIDs []uuid.UUID
 			return err
 		}
 		// A stale POST must not clear a newer delivery for the same tag.
-		if claim.Version != retestClaimVersion || runID == uuid.Nil || claim.Run != runID {
+		if claim.Version != retestClaimVersion {
+			return nil
+		}
+		if runID == uuid.Nil {
+			return nil
+		}
+		if claim.Run == uuid.Nil {
+			// Legacy checkers send no run id on the ordinary GET, so the
+			// delivery cannot be bound to this POST by run. The claimed
+			// targets still bound what may be removed.
+			log.Warn().Str("tag", tag).Msg("cfquota: consuming retest claim recorded without a run id (legacy checker); upgrade paily-check to bind deliveries")
+		} else if claim.Run != runID {
+			log.Debug().Str("tag", tag).Msg("cfquota: retest claim run mismatch; leaving queue for the claiming round")
 			return nil
 		}
 		if len(claim.Targets) == 0 {
@@ -149,6 +177,10 @@ func ConsumeRetest(db *gorm.DB, tag string, runID uuid.UUID, nodeIDs []uuid.UUID
 				active = append(active, batch...)
 			}
 			for _, row := range active {
+				// Empty-target accounts stay queued while active:
+				// allRetestTargetsPersisted is false for an empty list.
+				// Inactive empty-target accounts remain in consumed and
+				// are dropped below.
 				if !allRetestTargetsPersisted(claim.Targets[row.ID], persisted) {
 					delete(consumed, row.ID)
 				}

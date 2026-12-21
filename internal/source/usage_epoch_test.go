@@ -111,3 +111,77 @@ func TestUsageEpochSwitchRebaselinesWithoutBooking(t *testing.T) {
 		t.Fatalf("info-only edit reset baseline: %+v", got)
 	}
 }
+
+// Rows predating usage_epoch carry an empty epoch with counters already
+// accumulated under the current content hash: their first post-upgrade
+// report books its delta. A row whose counters were all zeroed by a
+// content switch still re-baselines without booking.
+func TestUsageEpochLegacyRowBooksDelta(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "legacy-epoch.db")), &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := db.AutoMigrate(&model.Source{}, &model.SourceTrafficDaily{}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	service := NewService(db, NoopCleanup{})
+	hashA := model.ContentHashFor("https://a.example.com/sub")
+
+	legacy := model.Source{
+		ID: uuid.New(), Type: "subscribe", Content: "https://a.example.com/sub", ContentHash: hashA,
+		Status: "active", Upload: 100, Download: 0, Total: 1000, Expire: 2000000000,
+		UsageEpoch: "",
+	}
+	if err := db.Create(&legacy).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := service.UpdateUsage(ctx, legacy.ID, hashA, 110, 0, 1000, 2000000000); err != nil {
+		t.Fatal(err)
+	}
+	var daily model.SourceTrafficDaily
+	if err := db.Where("source_id = ?", legacy.ID).First(&daily).Error; err != nil {
+		t.Fatal(err)
+	}
+	if daily.Upload != 10 {
+		t.Fatalf("legacy ledger upload = %d, want delta 10", daily.Upload)
+	}
+	var got model.Source
+	if err := db.First(&got, "id = ?", legacy.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if got.Upload != 110 || got.UsageEpoch != hashA {
+		t.Fatalf("legacy row after report: %+v", got)
+	}
+
+	switched := model.Source{
+		ID: uuid.New(), Type: "subscribe", Content: "https://a.example.com/sub", ContentHash: hashA,
+		Status: "active", Upload: 0, Download: 0, Total: 0, Expire: 0,
+		UsageEpoch: "",
+	}
+	if err := db.Create(&switched).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := service.UpdateUsage(ctx, switched.ID, hashA, 50, 0, 1000, 2000000000); err != nil {
+		t.Fatal(err)
+	}
+	var dailyCount int64
+	if err := db.Model(&model.SourceTrafficDaily{}).Where("source_id = ?", switched.ID).Count(&dailyCount).Error; err != nil {
+		t.Fatal(err)
+	}
+	if dailyCount != 0 {
+		t.Fatalf("switched row booked %d ledger rows, want 0", dailyCount)
+	}
+	var gotSwitched model.Source
+	if err := db.First(&gotSwitched, "id = ?", switched.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if gotSwitched.Upload != 50 || gotSwitched.UsageEpoch != hashA {
+		t.Fatalf("switched row after report: %+v", gotSwitched)
+	}
+}
