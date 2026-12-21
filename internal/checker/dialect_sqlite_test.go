@@ -63,8 +63,8 @@ func TestSQLiteDialectQueries(t *testing.T) {
 		t.Fatal(err)
 	}
 	var votes []struct {
-		NodeID  string
-		OkCount int
+		NodeID   string
+		OkCount  int
 		BadCount int
 	}
 	if err := db.Raw(recentVotesQuery("sqlite"), []string{nodeID.String()}, 60, 24).

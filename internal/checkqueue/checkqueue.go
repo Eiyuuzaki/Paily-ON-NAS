@@ -142,11 +142,20 @@ func merge(existing, incoming []uuid.UUID, max int) ([]uuid.UUID, int) {
 	return out, len(out) - start
 }
 
-const available = "(lease_until IS NULL OR lease_until <= CURRENT_TIMESTAMP)"
+const available = "(lease_until IS NULL OR lease_until <= ?)"
+
+// containsIDExpr tests membership of a cf account id in the comma-joined
+// exhausted list. SQLite has instr but no strpos, and no ::text cast.
+func containsIDExpr(dialect string) string {
+	if dialect == "sqlite" {
+		return "instr(',' || q.value || ',', ',' || n.cf_account_id || ',') > 0"
+	}
+	return "strpos(',' || q.value || ',', ',' || n.cf_account_id::text || ',') > 0"
+}
 
 func Count(db *gorm.DB) (int, error) {
 	var n int64
-	err := db.Model(&model.UrgentCheck{}).Where(available).Count(&n).Error
+	err := db.Model(&model.UrgentCheck{}).Where(available, time.Now().UTC()).Count(&n).Error
 	return int(n), err
 }
 
@@ -160,11 +169,12 @@ func Claim(db *gorm.DB, tag string, run uuid.UUID, duration time.Duration) ([]mo
 	}
 	var nodes []model.Node
 	err := db.Transaction(func(tx *gorm.DB) error {
+		now := time.Now().UTC()
 		if err := lock(tx); err != nil {
 			return err
 		}
 		var held []uuid.UUID
-		if err := tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ? AND lease_until > CURRENT_TIMESTAMP AND version = claimed_version", run, tag).Pluck("node_id", &held).Error; err != nil {
+		if err := tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ? AND lease_until > ? AND version = claimed_version", run, tag, now).Pluck("node_id", &held).Error; err != nil {
 			return err
 		}
 		if len(held) > 0 {
@@ -186,25 +196,26 @@ func Claim(db *gorm.DB, tag string, run uuid.UUID, duration time.Duration) ([]mo
 		}
 		// Retired/deleted IDs are terminal. Quota-limited nodes wait for reset
 		// without consuming a measurement or making the pending poll spin.
-		if err := tx.Exec(`DELETE FROM urgent_checks u WHERE ` + available + ` AND NOT EXISTS
-   (SELECT 1 FROM nodes n WHERE n.id=u.node_id AND n.archived_at IS NULL)`).Error; err != nil {
+		if err := tx.Exec(`DELETE FROM urgent_checks WHERE `+available+` AND NOT EXISTS
+   (SELECT 1 FROM nodes n WHERE n.id=urgent_checks.node_id AND n.archived_at IS NULL)`, now).Error; err != nil {
 			return err
 		}
-		if err := tx.Exec(`UPDATE urgent_checks SET lease_until=CURRENT_TIMESTAMP + interval '5 minutes', run_id=NULL, checker_tag=''
-    WHERE ` + available + ` AND node_id IN (SELECT n.id FROM nodes n JOIN configs q ON q.key='cf_exhausted_ids'
-      JOIN configs d ON d.key='cf_exhausted_day' AND d.value = to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD')
-      WHERE strpos(',' || q.value || ',', ',' || n.cf_account_id::text || ',') > 0)`).Error; err != nil {
+		if err := tx.Exec(`UPDATE urgent_checks SET lease_until=?, run_id=NULL, checker_tag=''
+    WHERE `+available+` AND node_id IN (SELECT n.id FROM nodes n JOIN configs q ON q.key='cf_exhausted_ids'
+      JOIN configs d ON d.key='cf_exhausted_day' AND d.value = ?
+      WHERE `+containsIDExpr(tx.Dialector.Name())+`)`,
+			now.Add(5*time.Minute), now, now.Format("2006-01-02")).Error; err != nil {
 			return err
 		}
 		var ids []uuid.UUID
-		if err := tx.Model(&model.UrgentCheck{}).Where(available).Order("created_at, node_id").Limit(MaxQueue).Pluck("node_id", &ids).Error; err != nil {
+		if err := tx.Model(&model.UrgentCheck{}).Where(available, now).Order("created_at, node_id").Limit(MaxQueue).Pluck("node_id", &ids).Error; err != nil {
 			return err
 		}
 		if len(ids) == 0 {
 			return nil
 		}
 		if err := tx.Model(&model.UrgentCheck{}).Where("node_id IN ?", ids).Updates(map[string]any{
-			"run_id": run, "checker_tag": tag, "lease_until": gorm.Expr("CURRENT_TIMESTAMP + ? * interval '1 second'", int64(duration/time.Second)),
+			"run_id": run, "checker_tag": tag, "lease_until": now.Add(duration),
 			// The lease stamps the request version it saw: an Enqueue during the
 			// lease bumps the version, and the acknowledgement spares those rows.
 			"claimed_version": gorm.Expr("version"),
@@ -228,17 +239,18 @@ func Claim(db *gorm.DB, tag string, run uuid.UUID, duration time.Duration) ([]mo
 // the ids remain ours — a full miss means the lease expired or moved on and the
 // results are refused as before.
 func Acknowledge(tx *gorm.DB, tag string, run uuid.UUID, ids []uuid.UUID) error {
+	now := time.Now().UTC()
 	if err := lock(tx); err != nil {
 		return err
 	}
-	res := tx.Where(`run_id = ? AND checker_tag = ? AND lease_until > CURRENT_TIMESTAMP
-	  AND node_id IN ? AND version = claimed_version`, run, tag, ids).Delete(&model.UrgentCheck{})
+	res := tx.Where(`run_id = ? AND checker_tag = ? AND lease_until > ?
+	  AND node_id IN ? AND version = claimed_version`, run, tag, now, ids).Delete(&model.UrgentCheck{})
 	if res.Error != nil {
 		return res.Error
 	}
 	var ours int64
 	if err := tx.Model(&model.UrgentCheck{}).
-		Where("run_id = ? AND checker_tag = ? AND lease_until > CURRENT_TIMESTAMP AND node_id IN ?", run, tag, ids).
+		Where("run_id = ? AND checker_tag = ? AND lease_until > ? AND node_id IN ?", run, tag, now, ids).
 		Count(&ours).Error; err != nil {
 		return err
 	}
@@ -246,6 +258,6 @@ func Acknowledge(tx *gorm.DB, tag string, run uuid.UUID, ids []uuid.UUID) error 
 		return ErrLease
 	}
 	return tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ?", run, tag).Updates(map[string]any{
-		"run_id": nil, "checker_tag": "", "lease_until": gorm.Expr("CURRENT_TIMESTAMP + interval '1 minute'"),
+		"run_id": nil, "checker_tag": "", "lease_until": now.Add(time.Minute),
 	}).Error
 }
