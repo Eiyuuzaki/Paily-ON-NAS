@@ -33,6 +33,10 @@ const hostError = ref('')
 const saving = ref(false)
 const testing = ref(false)
 const testResult = ref<ExtTestResult | null>(null)
+// The reachability verdict belongs to the config it tested; a config
+// change or a newer test must not leave the old verdict standing (A27).
+const testResultConfigKey = ref<string | null>(null)
+let testSequence = 0
 const copiedKey = ref('')
 const mode = ref<'public' | 'lan'>('public')
 // loadError and testError exist because the previous catch blocks only called
@@ -65,6 +69,17 @@ const linkRows = computed(() => {
   ]
 })
 
+function configKey(config: ExtAccessInfo | null = info.value) {
+  return JSON.stringify([config?.public_host ?? '', config?.token ?? ''])
+}
+
+function clearTestResult() {
+  testSequence++
+  testResult.value = null
+  testResultConfigKey.value = null
+  testError.value = ''
+}
+
 async function load() {
   // Invalidate the parent's links until the fresh config lands, so a
   // rotation never leaves the old token copyable in between (A25).
@@ -72,6 +87,9 @@ async function load() {
   emit('updated', null)
   try {
     info.value = (await getExtAccess()).data
+    if (testResultConfigKey.value !== null && testResultConfigKey.value !== configKey()) {
+      clearTestResult()
+    }
     tokenDraft.value = info.value?.token ?? ''
     hostDraft.value = info.value?.public_host ?? ''
     loadError.value = ''
@@ -93,6 +111,7 @@ async function saveToken() {
   saving.value = true
   try {
     await setExtToken(tok)
+    clearTestResult()
     await load()
   } catch (e) {
     // Saving used to fail silently: the input kept the old value and nothing
@@ -108,6 +127,7 @@ async function doRotate() {
   saving.value = true
   try {
     await rotateExtToken()
+    clearTestResult()
     await load()
     tokenDraft.value = info.value?.token ?? ''
   } catch (e) {
@@ -123,6 +143,7 @@ async function saveHost() {
   hostError.value = ''
   try {
     await setExtHost(hostDraft.value.trim())
+    clearTestResult()
     await load()
   } catch (e: any) {
     // 后端会说明到底哪里不对（缺少点号、带了端口、是 IP 等），
@@ -136,15 +157,25 @@ async function saveHost() {
 }
 
 async function runTest() {
+  const sequence = ++testSequence
+  const snapshotKey = configKey()
+  testResult.value = null
+  testResultConfigKey.value = null
   testing.value = true
   testError.value = ''
   try {
-    testResult.value = (await testExtAccess()).data
+    const result = (await testExtAccess()).data
+    if (sequence === testSequence && snapshotKey === configKey()) {
+      testResult.value = result
+      testResultConfigKey.value = snapshotKey
+    }
   } catch (e) {
-    testError.value = errMsg(e)
-    console.warn('[ExtAccessCard] test', e)
+    if (sequence === testSequence && snapshotKey === configKey()) {
+      testError.value = errMsg(e)
+    }
+    console.warn('[ExtAccessCard] test failed')
   } finally {
-    testing.value = false
+    if (sequence === testSequence) testing.value = false
   }
 }
 
