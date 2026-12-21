@@ -93,7 +93,7 @@ func (h *Handler) batchAliveDecision(ctx context.Context, nodeIDs []uuid.UUID, r
 				// including a crash after persistRound but before this update;
 				// no extra revival scan is needed.
 				result = result.Where(
-					"id IN ? AND (archived_at IS NULL OR EXISTS (SELECT 1 FROM node_sources WHERE node_id = nodes.id))",
+					"id IN ? AND hash NOT LIKE '%#m%' AND (archived_at IS NULL OR EXISTS (SELECT 1 FROM node_sources WHERE node_id = nodes.id))",
 					ids,
 				).Updates(map[string]any{"alive": true, "archived_at": nil})
 			} else {
