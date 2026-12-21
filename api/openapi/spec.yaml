@@ -156,7 +156,7 @@ components:
         region: { type: string }
         region_source: { type: string, description: "Evidence source for region: native_egress, legacy_egress, inbound_mmdb, checker_unspecified, unknown" }
         alive: { type: boolean }
-        score: { type: number, format: double }
+        score: { type: number, format: double, description: "Cross-tag mean score" }
         latest_latency_ms: { type: integer }
         latest_avg_latency_ms: { type: integer }
         latest_jitter_ms: { type: integer }
@@ -184,6 +184,7 @@ components:
         distant node from a slow nearby one, and those deserve different
         treatment.
       properties:
+        checker_tag: { type: string, description: "The single checker tag this breakdown explains; the node score is the mean across tags" }
         quality: { type: number, format: double, description: "Latency+stability part, before throughput scales it" }
         latency_score: { type: number, format: double }
         stability_score: { type: number, format: double }
@@ -197,7 +198,7 @@ components:
         score_cap: { type: number, format: double, description: "Applied final-score ceiling, when present" }
         cap_applied: { type: boolean, description: "True when score_cap limited the final score" }
         stale: { type: boolean, description: "True when stored score used older scoring parameters" }
-        score: { type: number, format: double }
+        score: { type: number, format: double, description: "Score of the explained checker_tag alone, not the cross-tag mean" }
 
     DeepCheckRecord:
       type: object

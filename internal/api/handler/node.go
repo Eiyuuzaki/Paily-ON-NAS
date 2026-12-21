@@ -188,7 +188,7 @@ func (h *NodeHandler) Get(c *gin.Context, id openapi_types.UUID) {
 	}
 	if h.scorer != nil && checkerTag != "" {
 		if b, err := h.scorer.ExplainNode(c.Request.Context(), nodeID, checkerTag); err == nil {
-			detail.ScoreBreakdown = breakdownToAPI(b)
+			detail.ScoreBreakdown = breakdownToAPI(b, checkerTag)
 		} else {
 			// The detail still serves without the breakdown, but a
 			// silent gap is indistinguishable from "no breakdown
@@ -221,12 +221,14 @@ func (h *NodeHandler) Delete(c *gin.Context, id openapi_types.UUID) {
 // Pointer fields mirror the generated schema, which marks every member optional
 // so a partial explanation degrades to "field absent" instead of a zero that
 // reads like a real measurement.
-func breakdownToAPI(b scoring.Breakdown) *api.ScoreBreakdown {
+func breakdownToAPI(b scoring.Breakdown, checkerTag string) *api.ScoreBreakdown {
 	q, ls, ss := b.Quality, b.LatencyScore, b.StabilityScore
 	wl, wj := b.WeightedLatencyMs, b.WeightedJitterMs
 	sp, mult, cap, sc := b.SpeedKbps, b.SpeedMultiplier, b.ScoreCap, b.Score
 	capApplied, stale := b.CapApplied, b.Stale
+	tag := checkerTag
 	return &api.ScoreBreakdown{
+		CheckerTag: &tag,
 		Quality:           &q,
 		LatencyScore:      &ls,
 		StabilityScore:    &ss,

@@ -570,7 +570,9 @@ type NodeDetail struct {
 
 	// RegionSource Evidence source for region: native_egress, legacy_egress, inbound_mmdb, checker_unspecified, unknown
 	RegionSource *string `json:"region_source,omitempty"`
-	Score        float64 `json:"score"`
+
+	// Score Cross-tag mean score
+	Score float64 `json:"score"`
 
 	// ScoreBreakdown How the stored score was formed. A score alone cannot distinguish a fast distant node from a slow nearby one, and those deserve different treatment.
 	ScoreBreakdown *ScoreBreakdown     `json:"score_breakdown,omitempty"`
@@ -611,10 +613,12 @@ type NodeSummary struct {
 	Region       string `json:"region"`
 
 	// RegionSource Evidence source for region: native_egress, legacy_egress, inbound_mmdb, checker_unspecified, unknown
-	RegionSource *string          `json:"region_source,omitempty"`
-	Score        float64          `json:"score"`
-	Server       string           `json:"server"`
-	Sources      *[]SourceSummary `json:"sources,omitempty"`
+	RegionSource *string `json:"region_source,omitempty"`
+
+	// Score Cross-tag mean score
+	Score   float64          `json:"score"`
+	Server  string           `json:"server"`
+	Sources *[]SourceSummary `json:"sources,omitempty"`
 }
 
 // PaginationInfo defines model for PaginationInfo.
@@ -694,19 +698,24 @@ type RefreshRequest struct {
 
 // RefreshResponse defines model for RefreshResponse.
 type RefreshResponse struct {
-	Token        string `json:"token"`
 	RefreshToken string `json:"refresh_token"`
+	Token        string `json:"token"`
 }
 
 // ScoreBreakdown How the stored score was formed. A score alone cannot distinguish a fast distant node from a slow nearby one, and those deserve different treatment.
 type ScoreBreakdown struct {
 	// CapApplied True when score_cap limited the final score
-	CapApplied   *bool    `json:"cap_applied,omitempty"`
+	CapApplied *bool `json:"cap_applied,omitempty"`
+
+	// CheckerTag The single checker tag this breakdown explains; the node score is the mean across tags
+	CheckerTag   *string  `json:"checker_tag,omitempty"`
 	LatencyScore *float64 `json:"latency_score,omitempty"`
 
 	// Quality Latency+stability part, before throughput scales it
 	Quality *float64 `json:"quality,omitempty"`
-	Score   *float64 `json:"score,omitempty"`
+
+	// Score Score of the explained checker_tag alone, not the cross-tag mean
+	Score *float64 `json:"score,omitempty"`
 
 	// ScoreCap Applied final-score ceiling, when present
 	ScoreCap *float64 `json:"score_cap,omitempty"`
@@ -1015,7 +1024,7 @@ type DistributeParams struct {
 	// Preset Node selection preset: common (HK/TW/SG/US/JP priority), all (all regions, UN last), other (non-common regions only)
 	Preset *DistributeParamsPreset `form:"preset,omitempty" json:"preset,omitempty"`
 
-	// FilterUnlock Vertical bar-separated streaming service names
+	// FilterUnlock Vertical bar-separated streaming service names; at most 64 distinct non-empty values
 	FilterUnlock *string                     `form:"filter_unlock,omitempty" json:"filter_unlock,omitempty"`
 	FilterMode   *DistributeParamsFilterMode `form:"filter_mode,omitempty" json:"filter_mode,omitempty"`
 

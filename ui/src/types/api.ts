@@ -92,6 +92,8 @@ export interface NodeSummary {
 
 /** 分数构成：分数 = quality × speed_multiplier */
 export interface ScoreBreakdown {
+  /** 被解释的单标签；节点总分是各标签得分的均值 */
+  checker_tag?: string
   quality?: number
   latency_score?: number
   stability_score?: number
