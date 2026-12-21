@@ -192,33 +192,53 @@ func regionAlreadyServed(sel *selectionConfig, skipOther []*cache.NodeCacheEntry
 	return false
 }
 
+// withRegionEgressCap intersects two limits on the same identity; zero means unlimited.
+func withRegionEgressCap(limit, perEgress int) int {
+	if perEgress > 0 && (limit <= 0 || perEgress < limit) {
+		return perEgress
+	}
+	return limit
+}
+
 func capPerEgressLimit(entries []*cache.NodeCacheEntry, limit int) []*cache.NodeCacheEntry {
+	return capPerEgressAfter(entries, limit, nil)
+}
+
+// capPerEgressAfter charges only entries actually selected by earlier buckets
+// in this region. Each eligible group still starts at its best candidate.
+func capPerEgressAfter(entries []*cache.NodeCacheEntry, limit int, picked []*cache.NodeCacheEntry) []*cache.NodeCacheEntry {
 	if limit <= 0 || len(entries) == 0 {
 		return entries
+	}
+	used := make(map[string]int, len(picked))
+	for _, e := range picked {
+		used[egressIdentity(e)]++
 	}
 	groups := make(map[string][]*cache.NodeCacheEntry, 8)
 	order := make([]string, 0, 8)
 	for _, e := range entries {
 		k := egressIdentity(e)
+		if used[k] >= limit {
+			continue
+		}
 		if _, ok := groups[k]; !ok {
 			order = append(order, k)
 		}
 		groups[k] = append(groups[k], e)
 	}
-	for _, k := range order {
-		rankPick(groups[k])
-	}
 	// Rounds beyond the longest group append nothing; bound the loop by
 	// the data, not by a config value that may be huge (audit 3-8).
-	roundLimit := limit
-	maxGroupLen := 0
+	roundLimit := 0
 	for _, k := range order {
-		if len(groups[k]) > maxGroupLen {
-			maxGroupLen = len(groups[k])
+		g := groups[k]
+		rankPick(g)
+		if remaining := limit - used[k]; remaining < len(g) {
+			g = g[:remaining]
+			groups[k] = g
 		}
-	}
-	if maxGroupLen < roundLimit {
-		roundLimit = maxGroupLen
+		if len(g) > roundLimit {
+			roundLimit = len(g)
+		}
 	}
 	// Round-robin the ranked groups instead of concatenating them (round 3
 	// finding 分发 N3): the caller truncates the combined list to the region
@@ -231,6 +251,28 @@ func capPerEgressLimit(entries []*cache.NodeCacheEntry, limit int) []*cache.Node
 			if round < len(g) {
 				out = append(out, g[round])
 			}
+		}
+	}
+	return out
+}
+
+// dedupeTopup never lets a preferred port in the fallback bucket replace
+// an already selected CF or secure node. Empty keys never participate.
+func dedupeTopup(sel *selectionConfig, entries, picked []*cache.NodeCacheEntry) []*cache.NodeCacheEntry {
+	entries = dedupeSameServer(sel, entries)
+	if !sel.SameServerDedup || len(entries) == 0 || len(picked) == 0 {
+		return entries
+	}
+	seen := make(map[string]struct{}, len(picked))
+	for _, e := range picked {
+		if key := dedupeKey(e); key != "" {
+			seen[key] = struct{}{}
+		}
+	}
+	out := entries[:0]
+	for _, e := range entries {
+		if _, ok := seen[dedupeKey(e)]; !ok {
+			out = append(out, e)
 		}
 	}
 	return out
@@ -283,7 +325,11 @@ func SelectRegionQuota(candidates []*cache.NodeCacheEntry, sel *selectionConfig,
 				secureOther = append(secureOther, e)
 			}
 		}
-		cf = capPerEgressLimit(cf, cfPerWorker)
+		// Both limits use egressIdentity. CF keeps its Worker limit instead
+		// of pathMax, but its picks spend the later buckets' path budget.
+		cfLimit := withRegionEgressCap(cfPerWorker, int(sel.PerEgressCap))
+		otherLimit := withRegionEgressCap(pathMax, int(sel.PerEgressCap))
+		cf = capPerEgressLimit(cf, cfLimit)
 		rankPick(secureOther)
 		// Quality floor before the count caps, so the slots that survive are the
 		// good ones rather than "the best N of whatever exists" (see
@@ -309,7 +355,7 @@ func SelectRegionQuota(candidates []*cache.NodeCacheEntry, sel *selectionConfig,
 		// many ports or uuids of the same machine. Capping per path to 2 yields
 		// 105 entries over 57 paths — fewer entries, MORE real redundancy, same
 		// median latency.
-		secureOther = capPerEgressLimit(secureOther, pathMax)
+		secureOther = capPerEgressAfter(secureOther, otherLimit, cf)
 		if otherMax > 0 && len(secureOther) > otherMax {
 			secureOther = secureOther[:otherMax]
 		}
@@ -344,8 +390,8 @@ func SelectRegionQuota(candidates []*cache.NodeCacheEntry, sel *selectionConfig,
 			// the secure one: nearly all airport twins carry skip-cert-verify,
 			// so without this the 443/8443 duplicate survived every filter
 			// (2026-12-01: 14.225.71.128 shipped twice).
-			skipOther = dedupeSameServer(sel, skipOther)
-			skipOther = capPerEgressLimit(skipOther, pathMax)
+			skipOther = dedupeTopup(sel, skipOther, picked)
+			skipOther = capPerEgressAfter(skipOther, otherLimit, picked)
 			n := topup
 			if len(skipOther) < n {
 				n = len(skipOther)
