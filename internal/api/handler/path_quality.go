@@ -187,23 +187,46 @@ FROM checker_runs WHERE completed_at IS NOT NULL ORDER BY completed_at DESC LIMI
 	c.JSON(http.StatusOK, resp)
 }
 
-// pathQualityJSONExpressions returns dialect-specific JSON fragments for the
-// path_ok verdict stored in node_deep_checks.metadata. SQLite keeps metadata
-// as TEXT, so json_valid guards every json_extract/json_type call against
-// malformed rows; PostgreSQL keeps the existing paily_safe_jsonb helper.
-func pathQualityJSONExpressions(dialect string) (verdict, hasVerdict, passed, failed string) {
+// pathCoverageVerdictExpressions returns dialect-specific fragments that read
+// the path_ok verdict from node_deep_checks.metadata inside the ranked CTE,
+// where dc.metadata is in scope. verdict is the raw JSON value; verdict_type
+// distinguishes real JSON booleans (SQLite json_type 'true'/'false',
+// PostgreSQL jsonb_typeof 'boolean') from strings, numbers, JSON null and
+// missing keys, so no non-boolean value can ever count as a verdict.
+func pathCoverageVerdictExpressions(dialect string) (verdict, verdictType string) {
 	if dialect == "sqlite" {
 		safe := `CASE WHEN json_valid(dc.metadata) THEN dc.metadata ELSE '{}' END`
 		verdict = `CASE WHEN json_valid(dc.metadata) THEN json_extract(dc.metadata, '$.path_ok') END`
-		hasVerdict = `json_type(` + safe + `, '$.path_ok') IN ('true', 'false')`
-		passed = `json_extract(` + safe + `, '$.path_ok') = 1`
-		failed = `json_extract(` + safe + `, '$.path_ok') = 0`
+		verdictType = `json_type(` + safe + `, '$.path_ok')`
 		return
 	}
 	verdict = `paily_safe_jsonb(dc.metadata)->'path_ok'`
-	hasVerdict = `jsonb_typeof(paily_safe_jsonb(dc.metadata)->'path_ok') = 'boolean'`
-	passed = `paily_safe_jsonb(dc.metadata)->'path_ok' = 'true'::jsonb`
-	failed = `paily_safe_jsonb(dc.metadata)->'path_ok' = 'false'::jsonb`
+	verdictType = `jsonb_typeof(paily_safe_jsonb(dc.metadata)->'path_ok')`
+	return
+}
+
+// pathCoverageVerdictPredicates returns the outer-query predicates for the
+// same five verdict facts. They read only the l.* columns projected by the
+// latest CTE — the outer FROM joins nodes n to latest l, where dc.metadata
+// no longer exists, so any dc reference here fails on both dialects — and
+// the SQLite and PostgreSQL branches agree on every row: only booleans in
+// has_verdict / passed / failed, everything else unverified, only a measured
+// false fails the path gate, and a node without a verdict stays unverified
+// and not_failed.
+func pathCoverageVerdictPredicates(dialect string) (hasVerdict, passed, failed, unverified, notFailed string) {
+	if dialect == "sqlite" {
+		hasVerdict = `l.verdict_type IN ('true', 'false')`
+		passed = `l.verdict_type = 'true'`
+		failed = `l.verdict_type = 'false'`
+		unverified = `(l.verdict_type IS NULL OR l.verdict_type NOT IN ('true', 'false'))`
+		notFailed = `(l.verdict_type IS NULL OR l.verdict_type <> 'false')`
+		return
+	}
+	hasVerdict = `jsonb_typeof(l.verdict) = 'boolean'`
+	passed = `l.verdict = 'true'::jsonb`
+	failed = `l.verdict = 'false'::jsonb`
+	unverified = `jsonb_typeof(l.verdict) IS DISTINCT FROM 'boolean'`
+	notFailed = `l.verdict IS DISTINCT FROM 'false'::jsonb`
 	return
 }
 
@@ -215,16 +238,11 @@ func pathCoverageQuery(common []string, dialect string) string {
 	for i := range common {
 		placeholders[i] = "?"
 	}
-	verdict, hasVerdict, passed, failed := pathQualityJSONExpressions(dialect)
-	unverified := `NOT COALESCE((` + hasVerdict + `), 0)`
-	notFailed := `NOT COALESCE((` + failed + `), 0)`
-	if dialect != "sqlite" {
-		unverified = `jsonb_typeof(l.verdict) IS DISTINCT FROM 'boolean'`
-		notFailed = `l.verdict IS DISTINCT FROM 'false'::jsonb`
-	}
+	verdict, verdictType := pathCoverageVerdictExpressions(dialect)
+	hasVerdict, passed, failed, unverified, notFailed := pathCoverageVerdictPredicates(dialect)
 	return fmt.Sprintf(`
 WITH ranked AS (
-	SELECT dc.node_id, dc.checked_at, %s AS verdict,
+	SELECT dc.node_id, dc.checked_at, %s AS verdict, %s AS verdict_type,
 		ROW_NUMBER() OVER (
 			PARTITION BY dc.node_id
 			ORDER BY dc.checked_at DESC, dc.id DESC
@@ -233,7 +251,7 @@ WITH ranked AS (
 	WHERE dc.source = 'direct'
 ),
 latest AS (
-	SELECT node_id, checked_at, verdict
+	SELECT node_id, checked_at, verdict, verdict_type
 	FROM ranked
 	WHERE rn = 1
 )
@@ -254,7 +272,7 @@ SELECT
 FROM nodes n
 LEFT JOIN latest l ON l.node_id = n.id
 WHERE n.alive AND n.archived_at IS NULL`,
-		verdict, passed, hasVerdict, failed, unverified, unverified,
+		verdict, verdictType, passed, hasVerdict, failed, unverified, unverified,
 		strings.Join(placeholders, ","), notFailed)
 }
 

@@ -133,8 +133,11 @@ func pinDispatchHost(ctx context.Context, host string) (ip string, reserved, fai
 // pinRawServer rewrites a dispatched node's raw proxy map to dial the pinned
 // address. Without this the external checker builds its mihomo proxy from
 // raw's hostname "server" and re-resolves at dial time, bypassing the pin.
-// The original hostname is preserved as servername when the raw map carries
-// neither servername nor sni, so TLS verification keeps its name.
+// The original hostname is backfilled into both servername and sni when the
+// raw map carries neither, so TLS verification keeps its name on every
+// mihomo protocol: vless/vmess read servername, while trojan/http/hysteria/
+// hysteria2/tuic/anytls read only sni and would otherwise fall back to the
+// pinned IP and fail certificate verification for domain nodes.
 func pinRawServer(rawMap map[string]interface{}, pinnedIP, host string) {
 	if rawMap == nil || host == "" {
 		return
@@ -144,6 +147,7 @@ func pinRawServer(rawMap map[string]interface{}, pinnedIP, host string) {
 	sni, _ := rawMap["sni"].(string)
 	if strings.TrimSpace(name) == "" && strings.TrimSpace(sni) == "" {
 		rawMap["servername"] = host
+		rawMap["sni"] = host
 	}
 	// WS/HTTP transports without an explicit Host header fall back to the
 	// dialed server as Host; after pinning that would send the IP to the

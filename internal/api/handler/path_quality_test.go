@@ -1,9 +1,16 @@
 package handler
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/glebarez/sqlite"
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 func TestAggregatePathQualityUsesTriStateCapabilities(t *testing.T) {
@@ -134,5 +141,104 @@ func TestPathCoverageArgsDisabledUnverifiedAdmission(t *testing.T) {
 	}
 	if args[len(args)-2] != float64(55) || args[len(args)-1] != true {
 		t.Fatalf("score/path arguments=%v", args)
+	}
+}
+
+// B2 regression: pathCoverageQuery must actually execute on SQLite. The
+// outer SELECT used to reference dc.metadata, which only exists inside the
+// ranked CTE, so the query died with "no such column: dc.metadata" before
+// returning a row. Seeding every verdict shape and asserting the exact
+// counts keeps the SQLite semantics honest: only JSON booleans count as
+// verdicts, and only a measured false is excluded by the path gate.
+func TestPathCoverageQueryRunsOnSQLite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "coverage.sqlite")
+	db, err := gorm.Open(sqlite.Open(path), &gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pool.Close() })
+	if err := db.AutoMigrate(&model.Node{}, &model.NodeDeepCheck{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	now := time.Now()
+	type checkSpec struct {
+		age      time.Duration
+		source   string
+		metadata string
+	}
+	type nodeSpec struct {
+		region string
+		score  float64
+		alive  bool
+		checks []checkSpec
+	}
+	// A passed, B failed, C no path_ok key, D JSON null, E dead (excluded by
+	// alive), F failed behind the path gate, G never checked, H malformed
+	// metadata, I latest direct beats an older direct and a newer proxy row,
+	// J a "true" string is not a verdict.
+	specs := []nodeSpec{
+		{region: "HK", score: 0.90, alive: true, checks: []checkSpec{{age: -time.Hour, source: "direct", metadata: `{"path_ok":true}`}}},
+		{region: "US", score: 0.20, alive: true, checks: []checkSpec{{age: -time.Hour, source: "direct", metadata: `{"path_ok":false}`}}},
+		{region: "JP", score: 0.50, alive: true, checks: []checkSpec{{age: -time.Hour, source: "direct", metadata: `{"path_key":"p"}`}}},
+		{region: "US", score: 0.80, alive: true, checks: []checkSpec{{age: -time.Hour, source: "direct", metadata: `{"path_ok":null}`}}},
+		{region: "HK", score: 0.90, alive: false, checks: []checkSpec{{age: -time.Hour, source: "direct", metadata: `{"path_ok":true}`}}},
+		{region: "HK", score: 0.10, alive: true, checks: []checkSpec{{age: -time.Hour, source: "direct", metadata: `{"path_ok":false}`}}},
+		{region: "", score: 0.95, alive: true},
+		{region: "HK", score: 0.60, alive: true, checks: []checkSpec{{age: -time.Hour, source: "direct", metadata: `not-json`}}},
+		{region: "HK", score: 0.90, alive: true, checks: []checkSpec{
+			{age: -3 * time.Hour, source: "direct", metadata: `{"path_ok":false}`},
+			{age: -2 * time.Hour, source: "direct", metadata: `{"path_ok":true}`},
+			{age: -time.Hour, source: "proxy", metadata: `{"path_ok":false}`},
+		}},
+		{region: "HK", score: 0.55, alive: true, checks: []checkSpec{{age: -time.Hour, source: "direct", metadata: `{"path_ok":"true"}`}}},
+	}
+	for _, s := range specs {
+		id := uuid.New()
+		n := model.Node{ID: id, Hash: id.String(), Server: id.String() + ".example", Protocol: "vless", Raw: "{}", Region: s.region, Score: s.score, Alive: s.alive}
+		if err := db.Create(&n).Error; err != nil {
+			t.Fatalf("seed node: %v", err)
+		}
+		for _, c := range s.checks {
+			dc := model.NodeDeepCheck{NodeID: id, Source: c.source, Metadata: c.metadata, AvgLatencyMs: 100, JitterMs: 5, CheckedAt: now.Add(c.age)}
+			if err := db.Create(&dc).Error; err != nil {
+				t.Fatalf("seed deep check: %v", err)
+			}
+		}
+	}
+
+	common := []string{"HK"}
+	query := pathCoverageQuery(common, "sqlite")
+	args := pathCoverageArgs(common, 70, 70, true, now.Add(-24*time.Hour))
+	var row struct {
+		Alive          int64 `gorm:"column:alive"`
+		Passed         int64 `gorm:"column:passed"`
+		HasVerdict     int64 `gorm:"column:has_verdict"`
+		Failed         int64 `gorm:"column:failed"`
+		Unverified     int64 `gorm:"column:unverified"`
+		UnverifiedHigh int64 `gorm:"column:unverified_high"`
+		CheckedLast24h int64 `gorm:"column:checked_last_24h"`
+		Distributable  int64 `gorm:"column:distributable"`
+	}
+	if err := db.Raw(query, args...).Scan(&row).Error; err != nil {
+		t.Fatalf("pathCoverageQuery failed on sqlite: %v\n%s", err, query)
+	}
+	got := map[string]int64{
+		"alive": row.Alive, "passed": row.Passed, "has_verdict": row.HasVerdict,
+		"failed": row.Failed, "unverified": row.Unverified, "unverified_high": row.UnverifiedHigh,
+		"checked_last_24h": row.CheckedLast24h, "distributable": row.Distributable,
+	}
+	want := map[string]int64{
+		"alive": 9, "passed": 2, "has_verdict": 4, "failed": 2,
+		"unverified": 5, "unverified_high": 2, "checked_last_24h": 8, "distributable": 5,
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Errorf("%s = %d, want %d", k, got[k], v)
+		}
 	}
 }

@@ -124,4 +124,23 @@ func TestPinRawServer(t *testing.T) {
 	if _, ok := httpHeaders["Host"]; ok {
 		t.Fatalf("existing Host header overwritten: %v", raw)
 	}
+	// B4: mihomo v1.19.22 trojan/http/hysteria/hysteria2/tuic/anytls read
+	// only sni and fall back to the dialed server — the pinned IP — when it
+	// is empty, so a domain node without an explicit SNI needs the hostname
+	// backfilled into both fields, and an explicit sni must stay untouched.
+	raw = map[string]interface{}{"server": "public.example", "type": "trojan"}
+	pinRawServer(raw, "93.184.216.34", "public.example")
+	if raw["server"] != "93.184.216.34" || raw["servername"] != "public.example" || raw["sni"] != "public.example" {
+		t.Fatalf("trojan domain node lost SNI backfill: %v", raw)
+	}
+	raw = map[string]interface{}{"server": "public.example", "type": "hysteria2"}
+	pinRawServer(raw, "93.184.216.34", "public.example")
+	if raw["server"] != "93.184.216.34" || raw["servername"] != "public.example" || raw["sni"] != "public.example" {
+		t.Fatalf("hysteria2 domain node lost SNI backfill: %v", raw)
+	}
+	raw = map[string]interface{}{"server": "public.example", "type": "trojan", "sni": "cdn.example"}
+	pinRawServer(raw, "93.184.216.34", "public.example")
+	if raw["sni"] != "cdn.example" {
+		t.Fatalf("explicit sni overwritten: %v", raw)
+	}
 }
