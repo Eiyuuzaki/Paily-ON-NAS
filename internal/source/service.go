@@ -209,6 +209,17 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, identifier, info, co
 		}
 		updates["content"] = *content
 		updates["content_hash"] = hash
+		if hash != current.ContentHash {
+			// A5: a content change is a subscription switch. Reset the
+			// usage baseline in the same UPDATE so the new
+			// subscription's counters are never booked against the old
+			// one's ledger; settled daily history is untouched.
+			updates["upload"] = 0
+			updates["download"] = 0
+			updates["total"] = 0
+			updates["expire"] = 0
+			updates["usage_epoch"] = ""
+		}
 	}
 	if priority != nil {
 		p := *priority
@@ -244,7 +255,7 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, identifier, info, co
 //
 // 这个判定很保守 —— 不带额度头的机场不会被识别，需要导入后在前端手动切换
 // 优先级。这是有意的：误判的代价比漏判高（机场被当公益会稀释订阅质量）。
-func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, download, total, expire int64) error {
+func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, contentHash string, upload, download, total, expire int64) error {
 	if upload < 0 || download < 0 || total < 0 || expire < 0 {
 		return fmt.Errorf("usage values must be non-negative: %w", ErrInvalidUsage)
 	}
@@ -257,7 +268,7 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, downloa
 			lock = tx.Clauses(clause.Locking{Strength: "UPDATE"})
 		}
 		var prev model.Source
-		if err := lock.Select("upload", "download", "total", "expire").
+		if err := lock.Select("content_hash", "usage_epoch", "upload", "download", "total", "expire").
 			Where("id = ?", id).First(&prev).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrSourceDeleted
@@ -265,6 +276,33 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, downloa
 			// Inside a transaction a failed read cannot be logged and skipped:
 			// on PostgreSQL every later statement would be refused.
 			return err
+		}
+
+		// A5: a report captured under a superseded subscription content
+		// version must not touch the new baseline.
+		if contentHash != "" && contentHash != prev.ContentHash {
+			return nil
+		}
+		// A5: the first report of a content epoch only establishes the
+		// baseline; its cumulative counters belong to the new
+		// subscription's past and are not booked into today's ledger.
+		if prev.UsageEpoch != prev.ContentHash {
+			updates := map[string]any{
+				"upload":      upload,
+				"download":    download,
+				"total":       total,
+				"expire":      expire,
+				"usage_epoch": prev.ContentHash,
+				"updated_at":  time.Now(),
+			}
+			if total > 0 || expire > 0 {
+				if err := tx.Model(&model.Source{}).
+					Where("id = ? AND priority = ?", id, 0).
+					Update("priority", 1).Error; err != nil {
+					return fmt.Errorf("auto priority bump: %w", err)
+				}
+			}
+			return tx.Model(&model.Source{}).Where("id = ?", id).Updates(updates).Error
 		}
 
 		// F1-8: Heal corrupt usage fields independently. Preserving a valid expiry
@@ -348,10 +386,11 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, upload, downloa
 
 		updates := map[string]any{
 			"upload":     upload,
-			"download":   download,
-			"total":      total,
-			"expire":     expire,
-			"updated_at": time.Now(),
+			"download":    download,
+			"total":       total,
+			"expire":      expire,
+			"usage_epoch": prev.ContentHash,
+			"updated_at":  time.Now(),
 		}
 
 		// 只影响 priority = 0 的源，避免覆盖用户手动设过的值（包括手动设为 2 的最高优先级）。

@@ -19,6 +19,9 @@ type FetchInbox struct {
 	SourceID      *uuid.UUID `gorm:"type:uuid;index"`
 	QueuePosition int64      `gorm:"not null;default:0;index"`
 	Payload       []byte     `gorm:"not null"`
+	// ContentHash is the source content version captured at admission;
+	// usage reports from a superseded subscription are discarded (A5).
+	ContentHash   string     `gorm:"not null;default:''"`
 	// DedupeKey is unique. It is kept after successful processing as a
 	// time-bounded tombstone so whole-batch retries do not double-ingest;
 	// it is cleared on terminal failure or invalid payload, and retired

@@ -176,6 +176,21 @@ func (h *Handler) PostResults(c *gin.Context) {
 			for i := range rows {
 				row := &rows[i]
 
+				// A5: capture the source content version at admission so
+				// a queued usage report from a superseded subscription
+				// can be discarded at consumption time.
+				if row.SourceID != nil {
+					var sourceVersion model.Source
+					if err := tx.Select("content_hash").
+						Where("id = ?", *row.SourceID).Take(&sourceVersion).Error; err != nil {
+						if !errors.Is(err, gorm.ErrRecordNotFound) {
+							return err
+						}
+					} else {
+						row.ContentHash = sourceVersion.ContentHash
+					}
+				}
+
 				// F1-10: dedupe against keys in every state. Pending rows
 				// are duplicates, and successful rows keep their key as a
 				// time-bounded tombstone so a whole-batch retry after a
@@ -287,7 +302,13 @@ func (h *Handler) processOne(ctx context.Context, inboxID uuid.UUID, r api.Fetch
 
 	// 2b. Store quota info from subscription-userinfo header.
 	if r.UsageInfo != nil {
-		if err := h.sourceSvc.UpdateUsage(ctx, sourceID, r.UsageInfo.Upload, r.UsageInfo.Download, r.UsageInfo.Total, r.UsageInfo.Expire); err != nil {
+		// A5: pass the content version captured at admission; legacy
+		// rows carry "" and are treated as the current version.
+		var inbox model.FetchInbox
+		if err := h.db.WithContext(ctx).Select("content_hash").Where("id = ?", inboxID).Take(&inbox).Error; err != nil {
+			return fmt.Errorf("load fetch inbox content hash: %w", err)
+		}
+		if err := h.sourceSvc.UpdateUsage(ctx, sourceID, inbox.ContentHash, r.UsageInfo.Upload, r.UsageInfo.Download, r.UsageInfo.Total, r.UsageInfo.Expire); err != nil {
 			if !errors.Is(err, source.ErrInvalidUsage) && !errors.Is(err, source.ErrSourceDeleted) {
 				return fmt.Errorf("update usage: %w", err)
 			}

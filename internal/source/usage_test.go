@@ -16,7 +16,7 @@ import (
 
 func TestFailedDailyUsagePreservesCumulativeBaseline(t *testing.T) {
 	db := dbtest.Open(t, dbtest.Step{SQL: "BEGIN", Write: true}, dbtest.Step{SQL: "sources", Columns: "upload download total", Rows: []dbtest.Row{{int64(3), int64(1), int64(0)}}}, dbtest.Step{SQL: "source_traffic_daily", Err: dbtest.ErrRead}, dbtest.Step{SQL: "ROLLBACK", Write: true})
-	err := NewService(db, NoopCleanup{}).UpdateUsage(context.Background(), uuid.New(), 7, 10, 0, 0)
+	err := NewService(db, NoopCleanup{}).UpdateUsage(context.Background(), uuid.New(), "", 7, 10, 0, 0)
 	if !errors.Is(err, dbtest.ErrRead) {
 		t.Fatalf("ledger failure was lost: %v", err)
 	}
@@ -40,7 +40,7 @@ func TestUpdateUsageNegativeValuesReturnInvalidUsage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			db := dbtest.Open(t)
 			err := NewService(db, NoopCleanup{}).UpdateUsage(
-				context.Background(), uuid.New(),
+				context.Background(), uuid.New(), "",
 				tt.upload, tt.download, tt.total, tt.expire,
 			)
 			if !errors.Is(err, ErrInvalidUsage) {
@@ -176,7 +176,7 @@ func TestUpdateUsageCorruptBaselineSelfHeals(t *testing.T) {
 			service := NewService(db, NoopCleanup{})
 			if err := service.UpdateUsage(
 				context.Background(),
-				id,
+				id, "",
 				tt.reportUpload,
 				tt.reportDownload,
 				tt.reportTotal,
@@ -292,7 +292,7 @@ func TestUpdateUsageHealsBaselineOnDroppedReport(t *testing.T) {
 
 		if err := service.UpdateUsage(
 			context.Background(),
-			id,
+			id, "",
 			10,
 			40,
 			1000,
@@ -304,7 +304,7 @@ func TestUpdateUsageHealsBaselineOnDroppedReport(t *testing.T) {
 
 		if err := service.UpdateUsage(
 			context.Background(),
-			id,
+			id, "",
 			10,
 			80,
 			1000,
@@ -345,7 +345,7 @@ func TestUpdateUsageHealsBaselineOnDroppedReport(t *testing.T) {
 
 		if err := service.UpdateUsage(
 			context.Background(),
-			id,
+			id, "",
 			10,
 			40,
 			1000,
@@ -369,7 +369,7 @@ func TestUpdateUsageMissingSourceReturnsSourceDeleted(t *testing.T) {
 	)
 
 	err := NewService(db, NoopCleanup{}).UpdateUsage(
-		context.Background(), uuid.New(), 7, 10, 0, 0,
+		context.Background(), uuid.New(), "", 7, 10, 0, 0,
 	)
 	if !errors.Is(err, ErrSourceDeleted) {
 		t.Fatalf("expected ErrSourceDeleted, got %v", err)
