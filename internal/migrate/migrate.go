@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -95,7 +96,10 @@ func Run(srcPath, dstDSN string) error {
 	for i := range sources {
 		sources[i].ContentHash = model.ContentHashFor(sources[i].Content)
 	}
-	sources = dedupeSources(sources)
+	sources, err = dedupeSources(sources)
+	if err != nil {
+		return err
+	}
 
 	dstDB, err := gorm.Open(postgres.Open(dstDSN), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
@@ -303,23 +307,59 @@ func insertRows[T any](dst *gorm.DB, rows []T) (int64, error) {
 	return result.RowsAffected, result.Error
 }
 
-// dedupeSources drops later rows sharing a (type, content_hash) identity:
-// importing both would strand the duplicate-merge problem in the new
-// database and block its unique index (verify V-sources).
-func dedupeSources(sources []model.Source) []model.Source {
-	seen := make(map[string]struct{}, len(sources))
-	kept := sources[:0]
+// dedupeSources drops rows that share a (type, content_hash) identity AND
+// every non-identity field: importing both would strand the
+// duplicate-merge problem in the new database and block its unique index
+// (verify V-sources). Rows whose configuration differs cannot be merged
+// by guessing — keeping whichever the read order returned first silently
+// discarded the other's priority/ignore-dead/origin settings — so the
+// migration stops and names the conflict for the operator to resolve.
+func dedupeSources(sources []model.Source) ([]model.Source, error) {
+	groups := make(map[string][]model.Source, len(sources))
 	for _, s := range sources {
 		key := s.Type + "\x00" + s.ContentHash
-		if _, dup := seen[key]; dup {
-			log.Warn().Str("type", s.Type).Str("source_id", s.ID.String()).
-				Msg("migrate: dropping duplicate source with identical type+content")
-			continue
-		}
-		seen[key] = struct{}{}
-		kept = append(kept, s)
+		groups[key] = append(groups[key], s)
 	}
-	return kept
+
+	kept := make([]model.Source, 0, len(groups))
+	for _, group := range groups {
+		slices.SortFunc(group, func(a, b model.Source) int {
+			return strings.Compare(a.ID.String(), b.ID.String())
+		})
+		first := group[0]
+		for _, duplicate := range group[1:] {
+			var fields []string
+			if first.Identifier != duplicate.Identifier {
+				fields = append(fields, "Identifier")
+			}
+			if first.Info != duplicate.Info {
+				fields = append(fields, "Info")
+			}
+			if first.Status != duplicate.Status {
+				fields = append(fields, "Status")
+			}
+			if first.IgnoreDead != duplicate.IgnoreDead {
+				fields = append(fields, "IgnoreDead")
+			}
+			if first.Origin != duplicate.Origin {
+				fields = append(fields, "Origin")
+			}
+			if first.Priority != duplicate.Priority {
+				fields = append(fields, "Priority")
+			}
+			if len(fields) > 0 {
+				return nil, fmt.Errorf("migrate: duplicate sources %s and %s share type+content but conflict in fields: %s",
+					first.ID, duplicate.ID, strings.Join(fields, ", "))
+			}
+			log.Warn().Str("type", first.Type).Str("source_id", duplicate.ID.String()).
+				Msg("migrate: dropping duplicate source with identical type+content")
+		}
+		kept = append(kept, first)
+	}
+	slices.SortFunc(kept, func(a, b model.Source) int {
+		return strings.Compare(a.ID.String(), b.ID.String())
+	})
+	return kept, nil
 }
 
 func checkConflicts(dst *gorm.DB, sources []model.Source, configs []model.Config, sponsors []model.Sponsor,

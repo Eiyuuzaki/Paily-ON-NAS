@@ -142,6 +142,14 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 		log.Warn().Err(err).Msg("traffic reporter: failed to fetch proxies")
 		return
 	}
+	// A 200 with no proxies at all, while baselines exist, is mihomo
+	// mid-restart or mid-reload, not a successful zero-traffic sample:
+	// treating it as empty would clear the stats snapshot and age every
+	// baseline out, losing the bytes the proxies moved meanwhile.
+	if len(proxies) == 0 && len(r.lastCounters) > 0 {
+		log.Warn().Msg("traffic reporter: empty proxies response; keeping previous stats and baselines")
+		return
+	}
 
 	// Build a map of server:port:protocol:fingerprint → node ID for alive nodes,
 	// plus the per-endpoint node lists the credential-less fallback needs.
@@ -157,6 +165,7 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 	next := make(map[string][2]int64, len(proxies))
 	type nodeDelta struct {
 		nodeID   uuid.UUID
+		key      string
 		up, down int64
 	}
 	var deltas []nodeDelta
@@ -195,7 +204,7 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 			unmatched++
 			continue
 		}
-		deltas = append(deltas, nodeDelta{nodeID: nodeID, up: up, down: down})
+		deltas = append(deltas, nodeDelta{nodeID: nodeID, key: key, up: up, down: down})
 		if _, dup := seenNode[nodeID]; !dup {
 			seenNode[nodeID] = struct{}{}
 			nodeIDs = append(nodeIDs, nodeID)
@@ -237,11 +246,17 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 		}
 	}
 
-	// Aggregate traffic by source.
+	// Aggregate traffic by source. A matched node with no source row this
+	// poll (its mappings were pruned between buildNodeMap and the
+	// attribution query, or it is temporarily orphaned) must not consume
+	// its delta: the baseline stays put so the next poll re-derives the
+	// full pending period once attribution is possible again.
 	trafficBySource := make(map[uuid.UUID]*model.SourceTrafficStat)
+	unattributedKeys := make(map[string]struct{})
 	for _, d := range deltas {
 		srcs, ok := sourceByNode[d.nodeID]
 		if !ok || len(srcs) == 0 {
+			unattributedKeys[d.key] = struct{}{}
 			continue
 		}
 		sid := srcs[0]
@@ -255,6 +270,11 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 		// Period value: delta between polls, not mihomo's cumulative counter.
 		trafficBySource[sid].Upload += d.up
 		trafficBySource[sid].Download += d.down
+	}
+	if len(unattributedKeys) > 0 {
+		log.Warn().Int("proxies", len(unattributedKeys)).
+			Msg("traffic reporter: matched proxies have no source this poll; keeping their baselines")
+		restoreUnattributedBaselines(next, r.lastCounters, unattributedKeys)
 	}
 
 	if len(trafficBySource) == 0 {
@@ -308,6 +328,17 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 	log.Info().
 		Int("sources", len(trafficBySource)).
 		Msg("traffic reporter: stats stored")
+}
+
+// restoreUnattributedBaselines rolls next back to the previous counters
+// for proxies whose delta could not be attributed this poll, so the bytes
+// are re-derived (not lost) once a source mapping exists again.
+func restoreUnattributedBaselines(next map[string][2]int64, last map[string]counterBaseline, keys map[string]struct{}) {
+	for key := range keys {
+		if baseline, ok := last[key]; ok {
+			next[key] = baseline.counters
+		}
+	}
 }
 
 // periodBytes returns how much a proxy moved since the previous poll.

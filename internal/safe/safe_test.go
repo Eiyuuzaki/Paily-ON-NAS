@@ -60,6 +60,37 @@ func TestGroupWaitTimesOut(t *testing.T) {
 	}
 }
 
+func TestGroupWaitIncludesTasksAddedWhileWaiting(t *testing.T) {
+	g := &Group{}
+	firstRelease := make(chan struct{})
+	secondRelease := make(chan struct{})
+	g.Go("first", func() { <-firstRelease })
+
+	waitStarted := make(chan struct{})
+	waitResult := make(chan bool, 1)
+	go func() {
+		close(waitStarted)
+		waitResult <- g.Wait(2 * time.Second)
+	}()
+	<-waitStarted
+
+	g.Go("second", func() { <-secondRelease })
+	close(firstRelease)
+
+	select {
+	case drained := <-waitResult:
+		if drained {
+			t.Fatal("Wait returned true while a task added during the wait was blocked")
+		}
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(secondRelease)
+	if !g.Wait(2 * time.Second) {
+		t.Fatal("Wait did not observe the added task finishing")
+	}
+}
+
 // A panic must still release the group's accounting, otherwise a shutdown wait
 // would hang on work that is already gone.
 func TestGroupWaitSurvivesPanickingTask(t *testing.T) {
