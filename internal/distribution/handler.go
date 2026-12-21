@@ -670,15 +670,28 @@ func (h *Handler) Distribute(
 		c.Header("Profile-Update-Interval",
 			strconv.Itoa(cfgInt(values, "dist_profile_update_interval", 24)))
 	}
-	if h.cache != nil {
-		// This set drives checker speed coverage (B2-S3). Publishing failed
-		// output spends probes on undelivered nodes and starves the last good set.
-		publishRenderedSelection(h.cache, renderedIDs, len(selected), err)
-		if counter, ok := gen.(interface{ EntryCount() int }); ok {
-			h.cache.RecordGeneration(string(formatName), counter.EntryCount())
-		}
-	}
 	c.Data(http.StatusOK, contentType, output)
+	// Publish only after the response is written (b07a-03): the served
+	// set must describe output the client actually received, and a
+	// request whose context already ended must not move it.
+	publishRenderedSelectionAfterResponse(c.Request.Context().Err(), func() {
+		if h.cache != nil {
+			// This set drives checker speed coverage (B2-S3). Publishing failed
+			// output spends probes on undelivered nodes and starves the last good set.
+			publishRenderedSelection(h.cache, renderedIDs, len(selected), err)
+			if counter, ok := gen.(interface{ EntryCount() int }); ok {
+				h.cache.RecordGeneration(string(formatName), counter.EntryCount())
+			}
+		}
+	})
+}
+
+func publishRenderedSelectionAfterResponse(ctxErr error, publish func()) {
+	if ctxErr != nil {
+		log.Debug().Err(ctxErr).Msg("skipping rendered selection publish after request context ended")
+		return
+	}
+	publish()
 }
 
 // subscriptionUserinfo aggregates airport quota data into the
@@ -913,29 +926,52 @@ func assembleUnlockFlags(e *cache.NodeCacheEntry, requested []string, filterMode
 	if filterMode == "select" && len(requested) <= 1 {
 		return ""
 	}
-	// Collect services actually unlocked by this node.
-	var flags []string
+	flags := unlockFlagsFor(e.StreamingResult, requested)
+	return strings.Join(flags, " | ")
+}
+
+// unlockFlagsFor collects the services a node actually unlocked. Map
+// iteration order is random and the same service may appear under
+// several casings; the flag set must be deterministic and deduplicated
+// or nodes rename themselves between polls (audit 3-11).
+func unlockFlagsFor(streamingResult map[string]bool, requested []string) []string {
+	selected := make(map[string]string)
+	choose := func(svc string) {
+		lower := strings.ToLower(svc)
+		if current, ok := selected[lower]; !ok || svc < current {
+			selected[lower] = svc
+		}
+	}
 	if len(requested) == 0 {
 		// mark mode with no specific filter: show all unlocked services.
-		for svc, ok := range e.StreamingResult {
+		for svc, ok := range streamingResult {
 			if ok {
-				flags = append(flags, capitalizeFirst(svc))
+				choose(svc)
 			}
 		}
 	} else {
 		for _, u := range requested {
-			for svc, ok := range e.StreamingResult {
+			var match string
+			found := false
+			for svc, ok := range streamingResult {
 				if ok && strings.EqualFold(svc, u) {
-					flags = append(flags, capitalizeFirst(svc))
-					break
+					if !found || svc < match {
+						match = svc
+						found = true
+					}
 				}
+			}
+			if found {
+				choose(match)
 			}
 		}
 	}
-	// Map iteration order is random; an unstable flag order renames nodes
-	// between polls for no reason (audit 3-11).
+	flags := make([]string, 0, len(selected))
+	for _, svc := range selected {
+		flags = append(flags, capitalizeFirst(svc))
+	}
 	sort.Strings(flags)
-	return strings.Join(flags, " | ")
+	return flags
 }
 
 func capitalizeFirst(s string) string {

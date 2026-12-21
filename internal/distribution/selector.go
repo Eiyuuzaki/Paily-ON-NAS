@@ -231,6 +231,30 @@ func entrySNI(e *cache.NodeCacheEntry) string {
 	return ""
 }
 
+func workerAttributionFor(server string, workerEntry bool, sni string) (string, bool) {
+	if sni == "" {
+		return "", false
+	}
+	if workerEntry || net.ParseIP(server) == nil {
+		return sni, true
+	}
+	return "", false
+}
+
+// workerAttribution returns the SNI and whether the entry has sufficient
+// evidence to be attributed to the Worker named by that SNI (b07a-02). A
+// cache-verified WorkerEntry is always attributable. Domain-dialled
+// entries retain the historical SNI attribution. Bare-IP entries are not
+// attributable unless the cache verified them as Worker entries: a
+// shared or forged SNI is not evidence the node used that Worker, and
+// attributing it lets one open Worker drop unrelated nodes.
+func workerAttribution(e *cache.NodeCacheEntry) (string, bool) {
+	if e == nil {
+		return "", false
+	}
+	return workerAttributionFor(e.Server, e.WorkerEntry, entrySNI(e))
+}
+
 func workerSNIInSet(sni string, workers map[string]struct{}) bool {
 	_, ok := workers[normalizeSNI(sni)]
 	return ok
@@ -250,7 +274,7 @@ func applyWorkerBreaker(candidates []*cache.NodeCacheEntry, openWorkers, throttl
 	}
 	out := make([]*cache.NodeCacheEntry, 0, len(candidates))
 	for _, e := range candidates {
-		if workerSNIInSet(entrySNI(e), openWorkers) {
+		if sni, attributed := workerAttribution(e); attributed && workerSNIInSet(sni, openWorkers) {
 			continue
 		}
 		out = append(out, e)
@@ -260,8 +284,8 @@ func applyWorkerBreaker(candidates []*cache.NodeCacheEntry, openWorkers, throttl
 	}
 	best := make(map[string]*cache.NodeCacheEntry)
 	for _, e := range out {
-		sni := entrySNI(e)
-		if !workerSNIInSet(sni, throttledWorkers) {
+		sni, attributed := workerAttribution(e)
+		if !attributed || !workerSNIInSet(sni, throttledWorkers) {
 			continue
 		}
 		key := sni + "|" + e.Region
@@ -271,8 +295,8 @@ func applyWorkerBreaker(candidates []*cache.NodeCacheEntry, openWorkers, throttl
 	}
 	kept := make([]*cache.NodeCacheEntry, 0, len(out))
 	for _, e := range out {
-		sni := entrySNI(e)
-		if !workerSNIInSet(sni, throttledWorkers) {
+		sni, attributed := workerAttribution(e)
+		if !attributed || !workerSNIInSet(sni, throttledWorkers) {
 			kept = append(kept, e)
 			continue
 		}

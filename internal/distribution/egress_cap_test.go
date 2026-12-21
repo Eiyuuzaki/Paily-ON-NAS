@@ -114,6 +114,11 @@ func TestApplyWorkerBreakerIsPerWorker(t *testing.T) {
 	broken := mkEntry(t, "104.18.1.1", "HK", map[string]any{"servername": "broken.example"})
 	broken2 := mkEntry(t, "104.18.1.2", "HK", map[string]any{"servername": "broken.example"})
 	healthy := mkEntry(t, "104.18.2.1", "HK", map[string]any{"servername": "healthy.example"})
+	// Cache-verified Worker entries: the breaker attributes these by
+	// SNI (b07a-02).
+	broken.WorkerEntry = true
+	broken2.WorkerEntry = true
+	healthy.WorkerEntry = true
 
 	got := applyWorkerBreaker(
 		[]*cache.NodeCacheEntry{broken, broken2, healthy},

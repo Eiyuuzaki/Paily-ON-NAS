@@ -29,7 +29,7 @@ func TestRefreshTimeHealthSQLite(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	day := time.Now().UTC().Truncate(24 * time.Hour).AddDate(0, 0, -1)
+	day := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -1)
 	nodeID := uuid.New()
 	checks := []timeHealthInitialCheckFixture{
 		{NodeID: nodeID, CheckedAt: day.Add(3 * time.Hour), LatencyMs: 15},
