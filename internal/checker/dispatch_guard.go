@@ -16,7 +16,9 @@ import (
 // window: a name that answered public at ingest can answer reserved space
 // at dial time and turn the probe into an SSRF against the NAS LAN.
 // Re-running the guard here compresses that window from hours to the
-// seconds between dispatch and dial.
+// seconds between dispatch and dial; pinning the guard-approved name to a
+// validated address (DispatchHost keeps the name for SNI/Host) removes the
+// dial-time re-resolution entirely.
 //
 // Literal IPs are judged directly (defense in depth for legacy rows).
 // Hostnames fail closed on both guard classes, mirroring ingest: a
@@ -73,6 +75,17 @@ func dispatchableNodes(
 		case "failed":
 			failedHost++
 		default:
+			ip, reserved, failed := pinDispatchHost(ctx, server)
+			if reserved {
+				reservedHost++
+				continue
+			}
+			if failed {
+				failedHost++
+				continue
+			}
+			n.DispatchHost = server
+			n.Server = ip
 			out = append(out, n)
 		}
 	}
@@ -85,4 +98,51 @@ func dispatchableNodes(
 			Msg("checker dispatch: skipped nodes by DNS guard")
 	}
 	return out
+}
+
+// dispatchHostLookup is swappable so dispatch pinning tests need no real DNS.
+var dispatchHostLookup = func(ctx context.Context, host string) ([]string, error) {
+	return net.DefaultResolver.LookupHost(ctx, host)
+}
+
+// pinDispatchHost resolves a guard-approved hostname and returns one routable
+// address for the checker to dial. The second resolution's answers are
+// re-filtered, so the pinned address itself is always validated even if DNS
+// answers changed between the guard classification and this lookup.
+func pinDispatchHost(ctx context.Context, host string) (ip string, reserved, failed bool) {
+	addrs, err := dispatchHostLookup(ctx, host)
+	if err != nil || len(addrs) == 0 {
+		return "", false, true
+	}
+	sawIP := false
+	for _, addr := range addrs {
+		if net.ParseIP(addr) == nil {
+			continue
+		}
+		sawIP = true
+		if !nodePkg.IsUnroutableServer(addr) {
+			return addr, false, false
+		}
+	}
+	if sawIP {
+		return "", true, false
+	}
+	return "", false, true
+}
+
+// pinRawServer rewrites a dispatched node's raw proxy map to dial the pinned
+// address. Without this the external checker builds its mihomo proxy from
+// raw's hostname "server" and re-resolves at dial time, bypassing the pin.
+// The original hostname is preserved as servername when the raw map carries
+// neither servername nor sni, so TLS verification keeps its name.
+func pinRawServer(rawMap map[string]interface{}, pinnedIP, host string) {
+	if rawMap == nil || host == "" {
+		return
+	}
+	rawMap["server"] = pinnedIP
+	name, _ := rawMap["servername"].(string)
+	sni, _ := rawMap["sni"].(string)
+	if strings.TrimSpace(name) == "" && strings.TrimSpace(sni) == "" {
+		rawMap["servername"] = host
+	}
 }

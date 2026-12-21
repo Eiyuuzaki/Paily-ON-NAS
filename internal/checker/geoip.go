@@ -32,8 +32,14 @@ type geoIPLookupResponse struct {
 }
 
 // lookupGeoIPCountries keeps GeoIP best-effort while bounding load on the
-// keyless endpoint (audit B-M3).
+// keyless endpoint (audit B-M3). Each call runs under its own sub-budget so
+// a large unique-IP set cannot consume the whole checker round: on timeout
+// the countries gathered so far are returned.
+var geoIPLookupTimeout = time.Minute
+
 func lookupGeoIPCountries(ctx context.Context, ips []string) map[string]string {
+	lookupCtx, cancel := context.WithTimeout(ctx, geoIPLookupTimeout)
+	defer cancel()
 	countries := make(map[string]string, len(ips))
 	uniqueIPs := make([]string, 0, len(ips))
 	seen := make(map[string]struct{}, len(ips))
@@ -58,7 +64,7 @@ func lookupGeoIPCountries(ctx context.Context, ips []string) map[string]string {
 	var mu sync.Mutex
 	const waveSize = 8
 	for start := 0; start < len(uniqueIPs); start += waveSize {
-		if ctx.Err() != nil {
+		if lookupCtx.Err() != nil {
 			return countries
 		}
 		end := start + waveSize
@@ -71,7 +77,7 @@ func lookupGeoIPCountries(ctx context.Context, ips []string) map[string]string {
 			wg.Add(1)
 			go func(ip string) {
 				defer wg.Done()
-				req, err := http.NewRequestWithContext(ctx, "GET", geoIPLookupBaseURL+"/"+ip, nil)
+				req, err := http.NewRequestWithContext(lookupCtx, "GET", geoIPLookupBaseURL+"/"+ip, nil)
 				if err != nil {
 					return
 				}
@@ -110,13 +116,13 @@ func lookupGeoIPCountries(ctx context.Context, ips []string) map[string]string {
 		}
 		if end < len(uniqueIPs) {
 			select {
-			case <-ctx.Done():
+			case <-lookupCtx.Done():
 				return countries
 			case <-time.After(250 * time.Millisecond):
 			}
 		}
 	}
-	if len(uniqueIPs) > 0 && len(countries) == 0 && ctx.Err() == nil {
+	if len(uniqueIPs) > 0 && len(countries) == 0 && lookupCtx.Err() == nil {
 		log.Warn().Msg("geoip: ipquery lookups returned no countries")
 	}
 	return countries

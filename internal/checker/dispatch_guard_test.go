@@ -10,8 +10,18 @@ import (
 
 // B1-2: dispatch drops reserved/failed hostnames and reserved literal IPs,
 // keeps public endpoints, empty servers (fixtures), and every node sharing
-// a kept hostname. The guard is faked; no real DNS.
+// a kept hostname. Guard-approved hostnames are pinned to a validated IP
+// with the name preserved in DispatchHost. Guard and lookup are faked.
 func TestDispatchableNodes(t *testing.T) {
+	oldLookup := dispatchHostLookup
+	dispatchHostLookup = func(_ context.Context, host string) ([]string, error) {
+		if host == "public.example" {
+			return []string{"93.184.216.34"}, nil
+		}
+		return nil, context.DeadlineExceeded
+	}
+	defer func() { dispatchHostLookup = oldLookup }()
+
 	nodes := []model.Node{
 		{Server: "reserved.example"},
 		{Server: "failed.example"},
@@ -33,7 +43,7 @@ func TestDispatchableNodes(t *testing.T) {
 	if !reflect.DeepEqual(gotHosts, []string{"reserved.example", "failed.example", "public.example"}) {
 		t.Fatalf("guard hosts = %v", gotHosts)
 	}
-	want := []string{"public.example", "8.8.8.8", "", "public.example"}
+	want := []string{"93.184.216.34", "8.8.8.8", "", "93.184.216.34"}
 	if len(kept) != len(want) {
 		t.Fatalf("kept %d nodes, want %d", len(kept), len(want))
 	}
@@ -41,5 +51,59 @@ func TestDispatchableNodes(t *testing.T) {
 		if kept[i].Server != want[i] {
 			t.Errorf("kept[%d].Server = %q, want %q", i, kept[i].Server, want[i])
 		}
+	}
+	if kept[0].DispatchHost != "public.example" || kept[3].DispatchHost != "public.example" {
+		t.Errorf("pinned nodes lost DispatchHost: %q / %q", kept[0].DispatchHost, kept[3].DispatchHost)
+	}
+	if kept[1].DispatchHost != "" {
+		t.Errorf("literal-IP node gained DispatchHost %q", kept[1].DispatchHost)
+	}
+}
+
+// Pinning re-filters the second resolution: a name that now answers only
+// reserved space is dropped, and a lookup failure fails closed.
+func TestDispatchableNodesPinRebinding(t *testing.T) {
+	oldLookup := dispatchHostLookup
+	defer func() { dispatchHostLookup = oldLookup }()
+	guardOK := func(_ context.Context, _ []string) map[string]string { return nil }
+
+	dispatchHostLookup = func(_ context.Context, _ string) ([]string, error) {
+		return []string{"192.168.1.10"}, nil
+	}
+	if kept := dispatchableNodes(context.Background(), []model.Node{{Server: "rebind.example"}}, guardOK); len(kept) != 0 {
+		t.Fatalf("reserved rebind kept %d nodes", len(kept))
+	}
+
+	dispatchHostLookup = func(_ context.Context, _ string) ([]string, error) {
+		return []string{"10.0.0.5", "93.184.216.34"}, nil
+	}
+	kept := dispatchableNodes(context.Background(), []model.Node{{Server: "mixed.example"}}, guardOK)
+	if len(kept) != 1 || kept[0].Server != "93.184.216.34" {
+		t.Fatalf("mixed answers kept %+v", kept)
+	}
+
+	dispatchHostLookup = func(_ context.Context, _ string) ([]string, error) {
+		return nil, context.DeadlineExceeded
+	}
+	if kept := dispatchableNodes(context.Background(), []model.Node{{Server: "down.example"}}, guardOK); len(kept) != 0 {
+		t.Fatalf("lookup failure kept %d nodes", len(kept))
+	}
+}
+
+func TestPinRawServer(t *testing.T) {
+	raw := map[string]interface{}{"server": "public.example", "type": "vless"}
+	pinRawServer(raw, "93.184.216.34", "public.example")
+	if raw["server"] != "93.184.216.34" || raw["servername"] != "public.example" {
+		t.Fatalf("pinRawServer = %v", raw)
+	}
+	raw = map[string]interface{}{"server": "public.example", "sni": "cdn.example"}
+	pinRawServer(raw, "93.184.216.34", "public.example")
+	if _, ok := raw["servername"]; ok {
+		t.Fatalf("existing sni must not gain servername: %v", raw)
+	}
+	raw = map[string]interface{}{"server": "8.8.8.8"}
+	pinRawServer(raw, "8.8.8.8", "")
+	if raw["server"] != "8.8.8.8" {
+		t.Fatalf("unpinned node rewritten: %v", raw)
 	}
 }

@@ -37,6 +37,10 @@ type Node struct {
 	ID           uuid.UUID `gorm:"type:uuid;primaryKey"`
 	Hash         string    `gorm:"uniqueIndex;not null"` // sha256(protocol|server:port|auth)
 	Server       string    `gorm:"index;not null"`
+	// DispatchHost is set only on the dispatch path: after the DNS guard
+	// pins Server to a validated IP, it preserves the original hostname
+	// for TLS SNI / Host. Never persisted.
+	DispatchHost string `gorm:"-"`
 	Port         int       `gorm:"not null;default:0"`
 	Password     string    // primary auth field (uuid/password/psk)
 	Protocol     string    `gorm:"not null"`
