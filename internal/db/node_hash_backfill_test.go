@@ -31,7 +31,79 @@ func openNodeHashBackfillTestDB(t *testing.T) *gorm.DB {
 	)`).Error; err != nil {
 		t.Fatal(err)
 	}
+	if err := db.Exec(`CREATE TABLE node_sources (
+		source_id text NOT NULL, node_id text NOT NULL, created_at datetime
+	)`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec(`CREATE UNIQUE INDEX idx_ns_source_node ON node_sources(source_id, node_id)`).Error; err != nil {
+		t.Fatal(err)
+	}
 	return db
+}
+
+func TestBackfillMergesLoserSourcesIntoWinner(t *testing.T) {
+	db := openNodeHashBackfillTestDB(t)
+
+	winnerID := "00000000-0000-0000-0000-000000000001"
+	loserID := "00000000-0000-0000-0000-000000000002"
+	if err := db.Exec(`INSERT INTO nodes (id, hash, raw, updated_at) VALUES
+		(?, 'collision-hash', '{"server":"example.com","port":443,"type":"vless"}', '2024-01-02 00:00:00'),
+		(?, 'collision-hash', '{"server":"Example.com","port":443,"type":"vless"}', '2024-01-01 00:00:00')`,
+		winnerID, loserID).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	sourceS1 := "10000000-0000-0000-0000-000000000001"
+	sourceS2 := "10000000-0000-0000-0000-000000000002"
+	sourceS3 := "10000000-0000-0000-0000-000000000003"
+	loserS2CreatedAt := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	winnerS2CreatedAt := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+	if err := db.Exec(`INSERT INTO node_sources (source_id, node_id, created_at) VALUES
+		(?, ?, ?), (?, ?, ?), (?, ?, ?), (?, ?, ?)`,
+		sourceS1, loserID, loserS2CreatedAt,
+		sourceS2, loserID, loserS2CreatedAt,
+		sourceS2, winnerID, winnerS2CreatedAt,
+		sourceS3, winnerID, winnerS2CreatedAt).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := backfillNodeIdentityHashes(db); err != nil {
+		t.Fatal(err)
+	}
+
+	type nodeSource struct {
+		SourceID  string
+		CreatedAt time.Time
+	}
+	var sources []nodeSource
+	if err := db.Raw(`SELECT source_id, created_at FROM node_sources WHERE node_id = ? ORDER BY source_id`, winnerID).Scan(&sources).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(sources) != 3 {
+		t.Fatalf("winner has %d sources, want 3: %+v", len(sources), sources)
+	}
+	wantSources := map[string]bool{sourceS1: true, sourceS2: true, sourceS3: true}
+	for _, source := range sources {
+		if !wantSources[source.SourceID] {
+			t.Errorf("unexpected winner source %q", source.SourceID)
+		}
+		delete(wantSources, source.SourceID)
+		if source.SourceID == sourceS2 && !source.CreatedAt.Equal(loserS2CreatedAt) {
+			t.Errorf("S2 created_at = %s, want %s", source.CreatedAt, loserS2CreatedAt)
+		}
+	}
+	for sourceID := range wantSources {
+		t.Errorf("winner is missing source %q", sourceID)
+	}
+
+	var archivedAt *time.Time
+	if err := db.Raw(`SELECT archived_at FROM nodes WHERE id = ?`, loserID).Scan(&archivedAt).Error; err != nil {
+		t.Fatal(err)
+	}
+	if archivedAt == nil {
+		t.Fatal("loser was not tombstoned")
+	}
 }
 
 func insertBackfillNode(t *testing.T, db *gorm.DB, id, hash, raw string, updated time.Time, archived any) {
