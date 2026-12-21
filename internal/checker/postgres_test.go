@@ -36,8 +36,8 @@ func TestPostgresDelivery(t *testing.T) {
 		var rows []model.Node
 		// Parameter order mirrors GetNodes: repMinGroup, repPerServer,
 		// repPerServer, repMinGroup, exploreSlots, unverified on,
-		// unverified pct, proofRounds, proofHours (cross-review M5).
-		must(db.Raw(probeSetQuery, 3, 2, 2, 3, 6, true, 70, 4, 24).Scan(&rows).Error)
+		// unverified pct, proofRounds, proofHours, retestSnapshot.
+		must(db.Raw(probeSetQuery, 3, 2, 2, 3, 6, true, 70, 4, 24, "").Scan(&rows).Error)
 		for _, n := range rows {
 			if n.ID == id {
 				return true
