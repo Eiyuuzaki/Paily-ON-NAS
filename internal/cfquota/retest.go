@@ -59,7 +59,9 @@ type retestClaim struct {
 	Targets map[uuid.UUID][]uuid.UUID `json:"targets"`
 }
 
-// ClaimRetest also writes empty deliveries so an older claim is not reused.
+// ClaimRetest records this run's delivery claim under the tag's claim
+// key, replacing any older claim; empty target lists from the caller
+// are preserved verbatim so a consumed account is not redelivered.
 // B-L10: claiming never removes queue entries before results have landed.
 func ClaimRetest(db *gorm.DB, tag string, runID uuid.UUID, targets map[uuid.UUID][]uuid.UUID) error {
 	if targets == nil {

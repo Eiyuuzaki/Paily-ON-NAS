@@ -25,7 +25,7 @@ async function activate() {
     activated.value = true
     repoUrl.value = res.data.repo_url
     notify("CF 模块已激活")
-    await loadAccounts()
+    await reloadAll()
   } catch (e: unknown) {
     notify("激活失败：" + errMsg(e), "error")
   } finally { activating.value = false }
