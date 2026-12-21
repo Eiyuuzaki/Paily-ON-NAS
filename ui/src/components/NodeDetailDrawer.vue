@@ -261,7 +261,7 @@ const deepHeaders = [
                          across tags, so the two need not match (A22). -->
                     <div class="text-caption text-disabled mb-1">
                       单标签分解（标签 {{ detail.score_breakdown.checker_tag || '未知' }}）· 该标签得分
-                      {{ (detail.score_breakdown.score ?? 0).toFixed(3) }}
+                      {{ detail.score_breakdown.score === undefined ? '—' : (detail.score_breakdown.score ?? 0).toFixed(3) }}
                     </div>
                     <div class="d-flex flex-wrap ga-4 text-caption">
                       <div>

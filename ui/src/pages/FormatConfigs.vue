@@ -35,21 +35,28 @@ const subUrls = computed<Record<FormatName, string>>(() => {
   }
 })
 
+let extAccessSeq = 0
+
 async function loadExtToken() {
+  const seq = ++extAccessSeq
   extAccessReady.value = false
   try {
     const info = (await getExtAccess()).data
+    if (seq !== extAccessSeq) return
     extToken.value = info.token ?? ''
     lanPort.value = info.lan_port ?? lanPort.value
     extAccessReady.value = true
   } catch (e) {
+    if (seq !== extAccessSeq) return
     console.warn('[FormatConfigs] extaccess token failed')
+    notify('外部访问配置加载失败，订阅链接暂不可用', 'error')
   }
 }
 
 // The card below owns token rotation; keep this page's links on the
 // confirmed config it emits instead of the mount-time snapshot (A25).
 function updateExtAccess(info: { token?: string; lan_port?: number } | null) {
+  ++extAccessSeq
   extAccessReady.value = !!info
   extToken.value = info?.token ?? ''
   if (info?.lan_port) lanPort.value = info.lan_port
@@ -101,7 +108,7 @@ async function loadTab(fmt: FormatName) {
 async function reloadTab(fmt: FormatName) {
   if (tabs[fmt].loading || tabs[fmt].saving) return
   tabs[fmt].loaded = false
-  await loadTab(fmt)
+  await Promise.all([loadTab(fmt), loadExtToken()])
 }
 
 async function saveTab(fmt: FormatName) {

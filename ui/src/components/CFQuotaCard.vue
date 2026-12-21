@@ -57,8 +57,12 @@ const resetText = computed(() => {
   const mins = Math.round((reset.getTime() - now.value) / 60000)
   return mins >= 60 ? `${Math.floor(mins / 60)} 小时 ${mins % 60} 分` : `${mins} 分钟`
 })
-async function fetchData() {
+let loadGeneration = 0
+
+async function fetchData(generation: number) {
   const [sum, acc] = await Promise.all([getCFSummary(), getCFAccounts()])
+  if (generation !== loadGeneration) return
+  // No await between this guard and the following state writes.
   alive.value = sum.data.cf_alive ?? 0
   total.value = sum.data.cf_total ?? 0
   quotaPerAccount.value = typeof sum.data.quota_daily === 'number' ? sum.data.quota_daily : 100000
@@ -66,17 +70,26 @@ async function fetchData() {
   accounts.value = acc.data.data
   loaded.value = true
   for (const a of enabledAccounts.value) {
+    if (generation !== loadGeneration) return
     let u: Awaited<ReturnType<typeof getAccountUsage>> | null = null
     for (let k = 0; k < 2; k++) {
-      try { u = await getAccountUsage(a.id); break }
-      catch (e) { console.warn('[CFQuotaCard] usage', a.name, 'attempt', k, e instanceof Error ? e.message : e) }
+      try {
+        u = await getAccountUsage(a.id)
+        if (generation !== loadGeneration) return
+        break
+      } catch (e) {
+        if (generation !== loadGeneration) return
+        console.warn('[CFQuotaCard] usage', a.name, 'attempt', k, e instanceof Error ? e.message : e)
+      }
     }
     const value = (u?.data as { total_today?: unknown } | null | undefined)?.total_today
+    if (generation !== loadGeneration) return
     usageMap.value[a.id] = typeof value === 'number' && Number.isFinite(value) ? value : -1
   }
 }
 
 async function loadWithRetry() {
+  const generation = ++loadGeneration
   loading.value = true
   loaded.value = false
   usageMap.value = {}
@@ -84,21 +97,26 @@ async function loadWithRetry() {
   const delays = [1500, 4000, 8000]
   try {
     for (let attempt = 0; attempt < delays.length + 1; attempt++) {
+      if (generation !== loadGeneration) return
       if (attempt > 0) await new Promise(r2 => setTimeout(r2, delays[attempt - 1]))
+      if (generation !== loadGeneration) return
       try {
-        await fetchData()
+        await fetchData(generation)
+        if (generation !== loadGeneration) return
         break
-      } catch (e) { console.warn('[CFQuotaCard] attempt', attempt, 'failed:', e instanceof Error ? e.message : e) }
+      } catch (e) {
+        if (generation !== loadGeneration) return
+        console.warn('[CFQuotaCard] attempt', attempt, 'failed:', e instanceof Error ? e.message : e)
+      }
     }
-    if (!loaded.value) loadFailed.value = true
+    if (generation === loadGeneration && !loaded.value) loadFailed.value = true
   } finally {
-    loading.value = false
+    if (generation === loadGeneration) loading.value = false
   }
 }
 
 // The dashboard refresh button must reach this card too (A26).
 function reload() {
-  loadFailed.value = false
   void loadWithRetry()
 }
 

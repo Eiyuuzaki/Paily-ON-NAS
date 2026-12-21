@@ -72,6 +72,10 @@ export function rawToShareUri(raw: string | Record<string, unknown>): string {
     }
   }
 
+  const http = o['http-opts'] as Record<string, unknown> | undefined
+  if (network === 'http' && http?.method !== undefined &&
+      String(http.method).toUpperCase() !== 'GET') return ''
+
   const setTransportParams = () => {
     if (network) u.set('type', network)
     const getHost = (headers: unknown): string => {
@@ -85,6 +89,13 @@ export function rawToShareUri(raw: string | Record<string, unknown>): string {
       if (network === 'ws' && ws?.['v2ray-http-upgrade'] === true) u.set('type', 'httpupgrade')
       if (ws?.path) u.set('path', String(ws.path))
       const host = getHost(ws?.headers)
+      if (host) u.set('host', host)
+    } else if (network === 'http') {
+      const path = Array.isArray(http?.path) ? http.path[0] : http?.path
+      if (typeof path === 'string' && path) u.set('path', path)
+      const hosts = http?.host
+      const host = (Array.isArray(hosts) ? String(hosts[0] ?? '') : '') ||
+        getHost(http?.headers)
       if (host) u.set('host', host)
     } else if (network === 'grpc') {
       const grpc = o['grpc-opts'] as Record<string, unknown> | undefined

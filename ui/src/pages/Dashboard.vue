@@ -103,6 +103,7 @@ async function loadExtToken() {
     extAccessReady.value = true
   } catch (e) {
     console.warn('[Dashboard] extaccess token failed')
+    notify('外部访问配置加载失败，订阅链接暂不可用', 'error')
   }
 }
 
@@ -307,6 +308,7 @@ const quotaLoading = ref(false)
 
 function refreshAll() {
   refreshKey.value++
+  void loadExtToken()
   fetchStats()
   fetchTraffic()
   fetchObservability()

@@ -242,9 +242,12 @@ async function submitCreate() {
     if (res.status === 201) {
       notify('来源已创建')
     } else {
-      notify(`该来源已存在（标识：${res.data.identifier || '无'}），已打开原记录`)
-      selectedSourceId.value = res.data.id
-      drawerVisible.value = true
+      const isCurrentSession = session === createSessionSeq
+      notify(`该来源已存在（标识：${res.data.identifier || '无'}）${isCurrentSession ? '，已打开原记录' : ''}`)
+      if (isCurrentSession) {
+        selectedSourceId.value = res.data.id
+        drawerVisible.value = true
+      }
     }
     if (session === createSessionSeq) closeCreate()
   } finally {

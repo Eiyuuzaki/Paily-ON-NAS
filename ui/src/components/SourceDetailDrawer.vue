@@ -158,11 +158,14 @@ async function submitEdit() {
   // Send only changed fields: a full payload seeded from an unloaded
   // detail used to overwrite identifier/priority with defaults (A19).
   const payload: SourceUpdateRequest = {}
-  if (editForm.value.identifier !== sourceDetail.identifier) payload.identifier = editForm.value.identifier
-  if (editForm.value.info !== sourceDetail.info) payload.info = editForm.value.info
+  const identifier = editForm.value.identifier ?? ''
+  const info = editForm.value.info ?? ''
+  const content = editForm.value.content ?? ''
+  if (identifier !== (sourceDetail.identifier ?? '')) payload.identifier = identifier
+  if (info !== (sourceDetail.info ?? '')) payload.info = info
   if (editForm.value.priority !== (sourceDetail.priority ?? 0)) payload.priority = editForm.value.priority
-  if (sourceDetail.type === 'subscribe' && editForm.value.content !== sourceDetail.content) {
-    payload.content = editForm.value.content
+  if (sourceDetail.type === 'subscribe' && content !== (sourceDetail.content ?? '')) {
+    payload.content = content
   }
   if (Object.keys(payload).length === 0) {
     editDialogVisible.value = false
