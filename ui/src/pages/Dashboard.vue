@@ -302,14 +302,18 @@ async function fetchCoverage() {
 }
 
 // 刷新按钮覆盖页面上全部面板，避免用户以为整页已是最新而实际只刷了一半。
+const refreshKey = ref(0)
+const quotaLoading = ref(false)
+
 function refreshAll() {
+  refreshKey.value++
   fetchStats()
   fetchTraffic()
   fetchObservability()
   fetchCoverage()
 }
 const anyLoading = computed(
-  () => loading.value || trafficLoading.value || obsLoading.value || coverageLoading.value,
+  () => loading.value || trafficLoading.value || obsLoading.value || coverageLoading.value || quotaLoading.value,
 )
 
 onMounted(() => {
@@ -354,6 +358,8 @@ onMounted(() => {
       :traffic-range="trafficRange"
       :range-options="rangeOptions"
       :is-wide="isWide"
+      :refresh-key="refreshKey"
+      @quota-loading="quotaLoading = $event"
       @update:range="(v: TrafficRange) => { trafficRange = v; onRangeChange() }"
       @update:traffic-help-open="(v: boolean) => { trafficHelpOpen = v }"
     />

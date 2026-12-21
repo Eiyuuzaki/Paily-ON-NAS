@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ref, watch } from 'vue'
 import TrafficSetupGuide from './TrafficSetupGuide.vue'
 import CFQuotaCard from './CFQuotaCard.vue'
 import { formatBytes } from '../utils/format'
@@ -19,7 +20,7 @@ export interface TrafficSplit {
 
 function formatTrafficShare(share: number, intPct: number): string { return share === 0 ? '0%' : share < 1 ? '<1%' : `${intPct}%` }
 
-defineProps<{
+const props = defineProps<{
   stats: { aliveNodes: number | null; totalNodes: number | null }
   aliveRatio: number
   ratioColor: 'success' | 'warning' | 'error'
@@ -30,12 +31,26 @@ defineProps<{
   trafficRange: TrafficRange
   rangeOptions: { title: string; value: TrafficRange }[]
   isWide: boolean
+  refreshKey?: number
 }>()
 
 const emit = defineEmits<{
   (e: 'update:range', value: TrafficRange): void
   (e: 'update:traffic-help-open', value: boolean): void
+  (e: 'quota-loading', value: boolean): void
 }>()
+
+const quotaCard = ref<InstanceType<typeof CFQuotaCard> | null>(null)
+
+watch(() => props.refreshKey, (key, previousKey) => {
+  if (key !== previousKey) quotaCard.value?.reload()
+})
+
+watch(
+  () => quotaCard.value?.loading,
+  (value) => emit('quota-loading', Boolean(value)),
+  { immediate: true },
+)
 </script>
 
 <template>
@@ -183,7 +198,7 @@ const emit = defineEmits<{
       </div>
     </v-card>
 
-    <CFQuotaCard />
+    <CFQuotaCard ref="quotaCard" />
   </div>
 </template>
 

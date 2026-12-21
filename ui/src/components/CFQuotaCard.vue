@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue'
+import { ref, onMounted, onUnmounted, computed } from 'vue'
 import { getCFSummary, getCFAccounts, getAccountUsage, type CFAccount } from '../api/cf'
 
 const accounts = ref<CFAccount[]>([])
@@ -8,6 +8,7 @@ const alive = ref<number | null>(null)
 const total = ref<number | null>(null)
 const loaded = ref(false)
 const loadFailed = ref(false)
+const loading = ref(false)
 // 每号每日配额，来自接口的 quota_daily；100000 只是它当前的默认值。
 const serverQuota = ref<number | undefined>(undefined)
 const enabledAccounts = computed(() => accounts.value.filter((a) => a.enabled))
@@ -28,7 +29,7 @@ const rows = computed(() => {
       name: a.name,
       used,
       pct: 0,
-      pctOfAccount: quotaPerAccount.value === 0 ? 0 : Math.min(100, Math.round((used / quotaPerAccount.value) * 1000) / 10),
+      pctOfAccount: unknown || quotaPerAccount.value === 0 ? 0 : Math.min(100, Math.round((used / quotaPerAccount.value) * 1000) / 10),
       segClass: SEGS[i % SEGS.length],
       dotClass: DOTS[i % DOTS.length],
       unknown,
@@ -45,13 +46,17 @@ const totalQuota = computed(() =>
   typeof serverQuota.value === 'number' ? serverQuota.value : enabledAccounts.value.length * quotaPerAccount.value,
 )
 
+// The countdown must cross UTC midnight without a remount (A26).
+const now = ref(Date.now())
+const clock = setInterval(() => { now.value = Date.now() }, 30_000)
+onUnmounted(() => clearInterval(clock))
+
 const resetText = computed(() => {
-  const now = new Date()
-  const reset = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1))
-  const mins = Math.round((reset.getTime() - now.getTime()) / 60000)
+  const current = new Date(now.value)
+  const reset = new Date(Date.UTC(current.getUTCFullYear(), current.getUTCMonth(), current.getUTCDate() + 1))
+  const mins = Math.round((reset.getTime() - now.value) / 60000)
   return mins >= 60 ? `${Math.floor(mins / 60)} 小时 ${mins % 60} 分` : `${mins} 分钟`
 })
-
 async function fetchData() {
   const [sum, acc] = await Promise.all([getCFSummary(), getCFAccounts()])
   alive.value = sum.data.cf_alive ?? 0
@@ -71,18 +76,34 @@ async function fetchData() {
   }
 }
 
-onMounted(async () => {
+async function loadWithRetry() {
+  loading.value = true
+  loaded.value = false
+  usageMap.value = {}
+  loadFailed.value = false
   const delays = [1500, 4000, 8000]
-  for (let attempt = 0; attempt < delays.length + 1; attempt++) {
-    if (attempt > 0) await new Promise(r2 => setTimeout(r2, delays[attempt - 1]))
-    try {
-      await fetchData()
-      break
-    } catch (e) { console.warn('[CFQuotaCard] attempt', attempt, 'failed:', e instanceof Error ? e.message : e) }
+  try {
+    for (let attempt = 0; attempt < delays.length + 1; attempt++) {
+      if (attempt > 0) await new Promise(r2 => setTimeout(r2, delays[attempt - 1]))
+      try {
+        await fetchData()
+        break
+      } catch (e) { console.warn('[CFQuotaCard] attempt', attempt, 'failed:', e instanceof Error ? e.message : e) }
+    }
+    if (!loaded.value) loadFailed.value = true
+  } finally {
+    loading.value = false
   }
-  if (!loaded.value) loadFailed.value = true
-})
-</script>
+}
+
+// The dashboard refresh button must reach this card too (A26).
+function reload() {
+  loadFailed.value = false
+  void loadWithRetry()
+}
+
+defineExpose({ reload, loading })
+onMounted(() => { void loadWithRetry() })</script>
 
 <template>
   <v-card rounded="xl" flat class="bg-surface-container-low">
@@ -111,7 +132,7 @@ onMounted(async () => {
           <div>
             <div class="md3-label-medium legend-name">{{ r.name }} 号</div>
             <div class="md3-title-large legend-val">{{ r.unknown ? '—' : r.used.toLocaleString() }}</div>
-            <div class="md3-body-small legend-pct">{{ r.pctOfAccount }}% · 剩余 {{ r.unknown ? '—' : (quotaPerAccount - r.used).toLocaleString() }}</div>
+            <div class="md3-body-small legend-pct">{{ r.unknown ? '未知' : `${r.pctOfAccount}%` }} · 剩余 {{ r.unknown ? '—' : (quotaPerAccount - r.used).toLocaleString() }}</div>
           </div>
         </div>
       </div>
