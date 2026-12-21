@@ -265,7 +265,12 @@ func (h *SourceHandler) IgnoreDead(c *gin.Context, id openapi_types.UUID) {
 	}
 	aliveCounts, err := h.svc.AliveNodeCounts(c.Request.Context(), []openapi_types.UUID{id})
 	if err != nil {
-		response.InternalError(c, "failed to query alive counts")
+		// Partial success, mirroring Update: the toggle already
+		// committed; only the auxiliary count is missing. Returning
+		// 500 here made the UI roll back its optimistic switch while
+		// the DB kept the new value (audit A20).
+		log.Warn().Err(err).Msg("sources: alive count failed after ignore-dead toggle")
+		c.JSON(http.StatusOK, sourceToDetail(src, nil))
 		return
 	}
 	alive := aliveCounts[id]
