@@ -2,7 +2,9 @@ package links
 
 import (
 	"fmt"
+	"net"
 	"net/url"
+	"strings"
 )
 
 // emitSOCKS generates a socks5:// link.
@@ -46,6 +48,13 @@ func emitSOCKS(clash map[string]any, name string) (string, bool) {
 
 // emitHTTP generates an http:// or https:// link.
 func emitHTTP(clash map[string]any, name string) (string, bool) {
+	// An https:// link cannot express Reality, skip-cert-verify, or an
+	// SNI different from the dial host. Emitting one anyway would ship
+	// a node that silently connects with weaker (or wrong) security
+	// than its source configuration (B08-S1).
+	if len(lMap(clash, "reality-opts")) > 0 {
+		return "", false
+	}
 	server := lStr(clash, "server")
 	port := lInt(clash, "port")
 	if server == "" || port == 0 {
@@ -58,6 +67,12 @@ func emitHTTP(clash map[string]any, name string) (string, bool) {
 
 	scheme := "http"
 	if lBool(clash, "tls") {
+		if lBool(clash, "skip-cert-verify") {
+			return "", false
+		}
+		if sni := lSNI(clash, "sni"); sni != "" && (net.ParseIP(server) != nil || !strings.EqualFold(sni, server)) {
+			return "", false
+		}
 		scheme = "https"
 	}
 
