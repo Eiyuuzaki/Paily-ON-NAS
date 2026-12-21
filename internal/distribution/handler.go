@@ -371,9 +371,9 @@ func (h *Handler) Distribute(
 	for _, w := range workerStates {
 		switch w.State {
 		case "open":
-			openWorkers[w.WorkerID] = struct{}{}
+			openWorkers[normalizeSNI(w.WorkerID)] = struct{}{}
 		case "degraded", "half_open":
-			throttledWorkers[w.WorkerID] = struct{}{}
+			throttledWorkers[normalizeSNI(w.WorkerID)] = struct{}{}
 		}
 	}
 

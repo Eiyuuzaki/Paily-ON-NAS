@@ -201,25 +201,35 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 		if _, exists := regionUpdates[nodeID]; exists {
 			continue
 		}
-		country := ""
-		agrees := true
-		for _, ip := range nodeIPs {
-			vote := ipCountries[ip]
-			if vote == "" {
-				continue
-			}
-			if country == "" {
-				country = vote
-			} else if country != vote {
-				agrees = false
-				break
-			}
-		}
-		if agrees && country != "" {
+		country, agrees := unanimousGeoIPCountry(nodeIPs, ipCountries)
+		if agrees {
 			regionUpdates[nodeID] = country
 			regionSources[nodeID] = "inbound_mmdb"
 		}
 	}
+}
+
+// unanimousGeoIPCountry requires every address to have a vote, and every
+// vote to name the same country. An address with no GeoIP result counts
+// as disagreement, not as an abstention (S05-02): a partial answer must
+// not pin a region the unvoted addresses might contradict.
+func unanimousGeoIPCountry(ips []string, countries map[string]string) (string, bool) {
+	if len(ips) == 0 {
+		return "", false
+	}
+	country := ""
+	for _, ip := range ips {
+		vote := countries[ip]
+		if vote == "" {
+			return "", false
+		}
+		if country == "" {
+			country = vote
+		} else if country != vote {
+			return "", false
+		}
+	}
+	return country, country != ""
 }
 
 // geoIPResponseMatchesIP reports whether the provider's echoed address is

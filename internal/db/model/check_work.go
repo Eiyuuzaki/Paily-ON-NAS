@@ -33,8 +33,11 @@ type CheckWork struct {
 	BreakerDone bool `gorm:"not null;default:false"`
 	// ScoringDone checkpoints scoring so a later-stage failure does not replay
 	// the score updates (audit B2-M2).
-	ScoringDone bool       `gorm:"not null;default:false"`
-	FinishedAt  *time.Time `gorm:"index"`
+	ScoringDone bool `gorm:"not null;default:false"`
+	// ScoringFailedIDs records node scores that failed after an immediate retry,
+	// so a later checker scoring stage can retry them.
+	ScoringFailedIDs string     `gorm:"not null;default:''"`
+	FinishedAt       *time.Time `gorm:"index"`
 	// Attempts counts failed processing attempts. At the cap the row is
 	// dead-lettered with finished_at and dead_lettered_at set so the queue
 	// proceeds. Payload, attempts, and last_error stay available for forensics

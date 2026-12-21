@@ -72,7 +72,10 @@ func scoringRecoverySteps(runID, nodeID uuid.UUID, created time.Time, payload []
 		{SQL: `entry_ips`, Columns: "id sni colo"},
 	}
 	if !scoringDone {
-		steps = append(steps, dbtest.Step{SQL: `scoring_done`, Write: true})
+		steps = append(steps,
+			dbtest.Step{SQL: `scoring_failed_ids`, Columns: "run_id checker_tag scoring_failed_ids"},
+			dbtest.Step{SQL: `scoring_done`, Write: true},
+		)
 	}
 	if badVote {
 		steps = append(steps,

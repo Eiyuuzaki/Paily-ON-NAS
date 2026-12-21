@@ -24,12 +24,11 @@ func TestGetNodesBindsAndClaimsRetestSnapshot(t *testing.T) {
 				},
 				dbtest.Step{
 					SQL: "WITH eg AS", Columns: "id",
-					Args: dbtest.Row{
-						int64(3), int64(2), int64(2), int64(3), int64(6),
-						true, int64(70), int64(4), int64(24), snapshot,
-					},
+					// Args dropped: the probation cutoff is now a Go-bound
+					// timestamp (R3-01); the snapshot position is pinned
+					// by the Check below.
 					Check: func(query string) {
-						if !strings.Contains(query, "string_to_array($10::text, ',')") {
+						if !strings.Contains(query, "strpos(',' || $10 || ',', ',' || dead_stats.cf_account_id::text || ',') > 0") {
 							t.Fatalf("snapshot placeholder moved: %s", query)
 						}
 						if strings.Contains(query, "FROM configs r") {

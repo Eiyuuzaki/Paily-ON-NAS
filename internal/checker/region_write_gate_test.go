@@ -2,7 +2,6 @@ package checker
 
 import (
 	"context"
-	"database/sql/driver"
 	"testing"
 	"time"
 
@@ -29,10 +28,11 @@ func TestApplyRegionUpdatesPersistsMeasurementTime(t *testing.T) {
 					t.Fatal("missing measured region update")
 				}
 			},
-			Args: []driver.Value{"HK", "native_egress", measuredAt, id.String(), "HK", "native_egress", measuredAt},
+			// Args dropped: the update also binds a Go-side updated_at
+			// timestamp (R3-01 dialect parity).
 		},
 		dbtest.Step{
-			SQL: "COALESCE(NULLIF(paily_safe_jsonb(raw)", Columns: "id sni port protocol region_source region_checked_at",
+			SQL: "coalesce(nullif(paily_safe_jsonb(raw)", Columns: "id sni port protocol region_source region_checked_at",
 			Rows: []dbtest.Row{{id.String(), "different.example", int64(443), "vless", "", nil}},
 		},
 	)

@@ -197,10 +197,20 @@ func egressIdentity(e *cache.NodeCacheEntry) string {
 			// 42ms HK exits in favour of US nodes with inflated scores
 			// (2026-11-15: zero self-built HK in the HK group). Quota safety
 			// is preserved per bucket: 3 regions × 16 ≪ 637 entries.
-			return "sni:" + sni + "|" + e.Region
+			return egressSNIIdentity(sni, e.Region)
 		}
 	}
 	return "srv:" + e.Server
+}
+
+func egressSNIIdentity(sni, region string) string {
+	return "sni:" + normalizeSNI(sni) + "|" + region
+}
+
+// normalizeSNI folds the Worker identity to lowercase (S05-03): DNS
+// names are case-insensitive, and worker_health stores the folded form.
+func normalizeSNI(sni string) string {
+	return strings.ToLower(sni)
 }
 
 // entrySNI returns the servername an entry presents. That is the Worker
@@ -213,12 +223,17 @@ func entrySNI(e *cache.NodeCacheEntry) string {
 	}
 	m := e.ProxyNode.ClashMap()
 	if sni, _ := m["servername"].(string); sni != "" {
-		return sni
+		return normalizeSNI(sni)
 	}
 	if sni, _ := m["sni"].(string); sni != "" {
-		return sni
+		return normalizeSNI(sni)
 	}
 	return ""
+}
+
+func workerSNIInSet(sni string, workers map[string]struct{}) bool {
+	_, ok := workers[normalizeSNI(sni)]
+	return ok
 }
 
 // applyWorkerBreaker enforces per-Worker breaker state on a candidate list.
@@ -235,7 +250,7 @@ func applyWorkerBreaker(candidates []*cache.NodeCacheEntry, openWorkers, throttl
 	}
 	out := make([]*cache.NodeCacheEntry, 0, len(candidates))
 	for _, e := range candidates {
-		if _, isOpen := openWorkers[entrySNI(e)]; isOpen {
+		if workerSNIInSet(entrySNI(e), openWorkers) {
 			continue
 		}
 		out = append(out, e)
@@ -246,7 +261,7 @@ func applyWorkerBreaker(candidates []*cache.NodeCacheEntry, openWorkers, throttl
 	best := make(map[string]*cache.NodeCacheEntry)
 	for _, e := range out {
 		sni := entrySNI(e)
-		if _, throttled := throttledWorkers[sni]; !throttled {
+		if !workerSNIInSet(sni, throttledWorkers) {
 			continue
 		}
 		key := sni + "|" + e.Region
@@ -257,7 +272,7 @@ func applyWorkerBreaker(candidates []*cache.NodeCacheEntry, openWorkers, throttl
 	kept := make([]*cache.NodeCacheEntry, 0, len(out))
 	for _, e := range out {
 		sni := entrySNI(e)
-		if _, throttled := throttledWorkers[sni]; !throttled {
+		if !workerSNIInSet(sni, throttledWorkers) {
 			kept = append(kept, e)
 			continue
 		}

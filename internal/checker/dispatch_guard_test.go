@@ -98,8 +98,13 @@ func TestPinRawServer(t *testing.T) {
 	}
 	raw = map[string]interface{}{"server": "public.example", "sni": "cdn.example"}
 	pinRawServer(raw, "93.184.216.34", "public.example")
-	if _, ok := raw["servername"]; ok {
-		t.Fatalf("existing sni must not gain servername: %v", raw)
+	if raw["servername"] != "cdn.example" {
+		t.Fatalf("existing sni did not fill servername: %v", raw)
+	}
+	raw = map[string]interface{}{"server": "public.example", "servername": "cdn.example"}
+	pinRawServer(raw, "93.184.216.34", "public.example")
+	if raw["sni"] != "cdn.example" {
+		t.Fatalf("existing servername did not fill sni: %v", raw)
 	}
 	raw = map[string]interface{}{"server": "8.8.8.8"}
 	pinRawServer(raw, "8.8.8.8", "")
