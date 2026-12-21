@@ -47,6 +47,44 @@ func TestDedupeSameServerKeepsDifferentBackends(t *testing.T) {
 	}
 }
 
+func dedupeTrojanBackendEntry(t *testing.T, server, sni, path string, port int) *cache.NodeCacheEntry {
+	t.Helper()
+	raw := map[string]any{
+		"name": fmt.Sprintf("trojan-%s-%d", sni, port), "type": "trojan", "server": server,
+		"port": port, "password": "fixture-password",
+		"servername": sni, "network": "ws", "ws-opts": map[string]any{"path": path}, "tls": true,
+	}
+	n, err := node.New(raw)
+	if err != nil {
+		t.Fatalf("node.New: %v", err)
+	}
+	return &cache.NodeCacheEntry{ProxyNode: n, Raw: "", Region: "HK", Server: server, Protocol: "trojan"}
+}
+
+// The dedupe key includes the protocol: a vless and a trojan service on
+// one backend are different nodes, while identical same-protocol
+// backends still collapse.
+func TestDedupeSameServerKeepsDifferentProtocols(t *testing.T) {
+	SetSameServerDedup(true)
+	t.Cleanup(func() { SetSameServerDedup(true) })
+
+	vless := dedupeBackendEntry(t, "192.0.2.9", "shared.example", "/service", 443)
+	trojan := dedupeTrojanBackendEntry(t, "192.0.2.9", "shared.example", "/service", 443)
+	if got := dedupeSameServer(currentSelection(), []*cache.NodeCacheEntry{vless, trojan}); len(got) != 2 {
+		t.Fatalf("different protocols on the same backend must not collapse, got %d", len(got))
+	}
+
+	vlessDuplicate := dedupeBackendEntry(t, "192.0.2.9", "shared.example", "/service", 443)
+	if got := dedupeSameServer(currentSelection(), []*cache.NodeCacheEntry{vless, vlessDuplicate}); len(got) != 1 {
+		t.Fatalf("identical vless backends should collapse to one, got %d", len(got))
+	}
+
+	trojanDuplicate := dedupeTrojanBackendEntry(t, "192.0.2.9", "shared.example", "/service", 443)
+	if got := dedupeSameServer(currentSelection(), []*cache.NodeCacheEntry{trojan, trojanDuplicate}); len(got) != 1 {
+		t.Fatalf("identical trojan backends should collapse to one, got %d", len(got))
+	}
+}
+
 func dedupeH2HTTPBackendEntry(t *testing.T, name, network string, opts map[string]any) *cache.NodeCacheEntry {
 	t.Helper()
 	raw := map[string]any{
