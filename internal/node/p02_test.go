@@ -27,7 +27,7 @@ func TestAllReservedSnapshotPrunesOldMappings(t *testing.T) {
 		dbtest.Step{SQL: "urgent_checks", Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
-	err := NewUpsertService(db).UpsertFromFetchResult(context.Background(), src, true,
+	err := NewUpsertService(db).UpsertFromFetchResult(context.Background(), src, uuid.Nil, true,
 		[]json.RawMessage{json.RawMessage(`{"type":"http","server":"127.0.0.1","port":443}`)})
 	if err != nil {
 		t.Fatalf("all-reserved snapshot should prune old mappings and succeed: %v", err)
@@ -41,7 +41,7 @@ func TestDNSFailedSnapshotKeepsOldMappings(t *testing.T) {
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "sources", Columns: "status priority", Rows: []dbtest.Row{{"active", int64(1)}}},
 	)
-	err := NewUpsertService(db).UpsertFromFetchResult(context.Background(), src, true,
+	err := NewUpsertService(db).UpsertFromFetchResult(context.Background(), src, uuid.Nil, true,
 		[]json.RawMessage{json.RawMessage(`{"type":"http","server":"no-such-host.invalid","port":443}`)})
 	if err == nil {
 		t.Fatal("all-DNS-failed snapshot must surface as an error (old mappings kept)")
@@ -53,7 +53,7 @@ func TestMixedReservedAndIncompleteSnapshotDoesNotPruneOldMappings(t *testing.T)
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "sources", Columns: "status priority", Rows: []dbtest.Row{{"active", int64(1)}}},
 	)
-	err := NewUpsertService(db).UpsertFromFetchResult(context.Background(), src, true,
+	err := NewUpsertService(db).UpsertFromFetchResult(context.Background(), src, uuid.Nil, true,
 		[]json.RawMessage{
 			json.RawMessage(`{"type":"http","server":"127.0.0.1","port":443}`),
 			json.RawMessage(`{}`),
