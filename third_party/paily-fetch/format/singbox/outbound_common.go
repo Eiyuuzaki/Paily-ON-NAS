@@ -220,7 +220,18 @@ func sbFingerprint(fp string) string {
 func sbTLSAlways(clash map[string]any, sniKey string) map[string]any {
 	tls := map[string]any{"enabled": true}
 
-	if sni := clashStr(clash, sniKey); sni != "" {
+	sni := clashStr(clash, sniKey)
+	if sni == "" {
+		// Some sources carry the SNI under the other convention's key
+		// (vless/vmess "sni", trojan-family "servername"); losing it
+		// breaks TLS verification against the dialed IP.
+		alt := "servername"
+		if sniKey == "servername" {
+			alt = "sni"
+		}
+		sni = clashStr(clash, alt)
+	}
+	if sni != "" {
 		tls["server_name"] = sni
 	}
 	if clashBool(clash, "skip-cert-verify") {
@@ -284,6 +295,9 @@ func sbTransport(clash map[string]any, tlsEnabled bool) (map[string]any, bool) {
 	network := clashStr(clash, "network")
 	switch network {
 	case "", "tcp":
+		if httpOpts := clashMap(clash, "http-opts"); len(httpOpts) > 0 {
+			return sbHTTPTransport(httpOpts)
+		}
 		return nil, true
 	case "ws", "httpupgrade":
 		t := map[string]any{"type": "ws"}

@@ -17,6 +17,7 @@ package entryip
 import (
 	"context"
 	"crypto/tls"
+	"database/sql"
 	"fmt"
 	"io"
 	"net"
@@ -67,8 +68,11 @@ func RefreshPassive(ctx context.Context, db *gorm.DB, window time.Duration) (int
 		window = 6 * time.Hour
 	}
 	type row struct {
-		Server  string
-		RTTMs   float64
+		Server string
+		// RTTMs is NULL when every latest check for the server failed
+		// (lat <= 0): the median only counts successful probes, matching
+		// the success expression below.
+		RTTMs   sql.NullFloat64
 		Samples int
 		Success float64
 	}
@@ -83,7 +87,8 @@ WITH latest AS (
     ORDER BY n.id, d.checked_at DESC, d.id DESC
 )
 SELECT server,
-       percentile_disc(0.5) WITHIN GROUP (ORDER BY lat) AS rtt_ms,
+       percentile_disc(0.5) WITHIN GROUP (ORDER BY lat)
+           FILTER (WHERE lat > 0) AS rtt_ms,
        count(*) AS samples,
        avg(CASE
            -- Only JSON booleans are verdicts; other metadata stays unchecked
@@ -111,6 +116,10 @@ GROUP BY server`, int(window.Seconds())).Scan(&rows).Error
 			continue
 		}
 		ip := parsed.String()
+		rttMs := 0
+		if r.RTTMs.Valid {
+			rttMs = int(r.RTTMs.Float64)
+		}
 		if err := db.WithContext(ctx).Exec(`
 INSERT INTO entry_ips (ip, colo, rtt_ms, success_rate, samples, source, measured_at)
 VALUES (?, '', ?, ?, ?, 'passive', ?)
@@ -120,7 +129,7 @@ SET rtt_ms = EXCLUDED.rtt_ms,
     samples = EXCLUDED.samples,
     measured_at = EXCLUDED.measured_at,
     source = CASE WHEN entry_ips.source = 'scan' THEN 'scan' ELSE 'passive' END`,
-			ip, int(r.RTTMs), r.Success, r.Samples, now).Error; err != nil {
+			ip, rttMs, r.Success, r.Samples, now).Error; err != nil {
 			return n, fmt.Errorf("entryip: upsert %s: %w", ip, err)
 		}
 		n++

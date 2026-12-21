@@ -177,7 +177,9 @@ func TestOutboundTransports(t *testing.T) {
 			tls      bool
 			wantType string
 		}{
-			{"", false, ""}, {"tcp", false, ""}, {"xhttp", true, "skip"}, {"kcp", true, "skip"},
+			// The fixture always carries http-opts, so ""/tcp now yield the
+			// HTTP transport instead of silently dropping to plain TCP.
+			{"", false, "http"}, {"tcp", false, "http"}, {"xhttp", true, "skip"}, {"kcp", true, "skip"},
 			{"http", false, "http"}, {"httpupgrade", false, "httpupgrade"}, {"h2", false, "http"},
 			{"ws", false, "ws"}, {"grpc", false, "grpc"},
 			{"quic", false, "quic"}, {"quic", true, "quic"},
@@ -208,7 +210,7 @@ func TestOutboundTransports(t *testing.T) {
 				if clashStr(trans, "type") != tc.wantType {
 					t.Fatalf("transport = %#v; want %s", trans, tc.wantType)
 				}
-				if tc.network == "http" {
+				if tc.network == "http" || tc.network == "tcp" || tc.network == "" {
 					hosts := clashStringSlice(trans, "host")
 					if len(hosts) != 1 || hosts[0] != "example.com" || trans["path"] != "/transport" || trans["method"] != "GET" || clashMap(trans, "headers")["Host"] != nil {
 						t.Fatalf("incorrect HTTP transport: %#v", trans)

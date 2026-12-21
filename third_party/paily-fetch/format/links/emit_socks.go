@@ -7,6 +7,11 @@ import (
 
 // emitSOCKS generates a socks5:// link.
 func emitSOCKS(clash map[string]any, name string) (string, bool) {
+	// socks5:// cannot express TLS or Reality; emitting one would silently
+	// downgrade the node's transport security.
+	if lBool(clash, "tls") || len(lMap(clash, "reality-opts")) > 0 {
+		return "", false
+	}
 	server := lStr(clash, "server")
 	port := lInt(clash, "port")
 	if server == "" || port == 0 {

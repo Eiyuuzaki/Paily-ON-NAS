@@ -110,6 +110,14 @@ func TestEmitEmptyPasswordHasNoColon(t *testing.T) {
 			m["password"] = ""
 			m["username"] = "my user+@:/%"
 			m["tls"] = tls
+			if ptype == "socks5" && tls {
+				// socks5:// cannot express TLS; the emitter must refuse
+				// rather than silently downgrade the transport.
+				if _, ok := emitLink(m, "test", prefV2rayN); ok {
+					t.Fatalf("socks5 with tls emitted a link")
+				}
+				continue
+			}
 			u := encodingTestURL(t, m)
 			if u.User.Username() != lStr(m, "username") {
 				t.Fatalf("%s username = %q", ptype, u.User.Username())
