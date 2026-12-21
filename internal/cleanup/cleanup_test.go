@@ -169,3 +169,99 @@ func TestDeleteOldCheckerRunsPreservesDeadLetters(t *testing.T) {
 	// catches that, while the old substring assertion does not.
 	assertIDSet("check_works run_id", gotWorkRunIDs, wantWorkRunIDs)
 }
+
+func TestDeleteOldCheckRowsPreservesDeadLetterAndUnfinishedRuns(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open("file:cleanup-check-rows?mode=memory&cache=shared"), &gorm.Config{
+		Logger: logger.Discard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	if err := db.AutoMigrate(
+		&model.CheckWork{},
+		&model.NodeInitialCheck{},
+		&model.NodeDeepCheck{},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	cutoff := now.Add(-7 * 24 * time.Hour)
+	old := now.Add(-30 * 24 * time.Hour)
+	deadLetterRunID := uuid.New()
+	finishedRunID := uuid.New()
+	unfinishedRunID := uuid.New()
+
+	works := []model.CheckWork{
+		{RunID: deadLetterRunID, CreatedAt: old, FinishedAt: &old, DeadLetteredAt: &old},
+		{RunID: finishedRunID, CreatedAt: old, FinishedAt: &old},
+		{RunID: unfinishedRunID, CreatedAt: old},
+	}
+	if err := db.Create(&works).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	initial := []model.NodeInitialCheck{
+		{NodeID: uuid.New(), CheckRunID: deadLetterRunID, CheckerTag: "edge", LatencyMs: -1, CheckedAt: old},
+		{NodeID: uuid.New(), CheckRunID: finishedRunID, CheckerTag: "edge", LatencyMs: -1, CheckedAt: old},
+		{NodeID: uuid.New(), CheckRunID: unfinishedRunID, CheckerTag: "edge", LatencyMs: -1, CheckedAt: old},
+	}
+	deep := []model.NodeDeepCheck{
+		{NodeID: uuid.New(), CheckRunID: deadLetterRunID, CheckerTag: "edge", CheckedAt: old},
+		{NodeID: uuid.New(), CheckRunID: finishedRunID, CheckerTag: "edge", CheckedAt: old},
+		{NodeID: uuid.New(), CheckRunID: unfinishedRunID, CheckerTag: "edge", CheckedAt: old},
+	}
+	if err := db.Create(&initial).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&deep).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	deletedInitial, err := deleteOldUintRows[model.NodeInitialCheck](context.Background(), db, "checked_at", cutoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deletedInitial != 1 {
+		t.Fatalf("deleted initial checks = %d, want 1", deletedInitial)
+	}
+	deletedDeep, err := deleteOldUintRows[model.NodeDeepCheck](context.Background(), db, "checked_at", cutoff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deletedDeep != 1 {
+		t.Fatalf("deleted deep checks = %d, want 1", deletedDeep)
+	}
+
+	for name, table := range map[string]any{
+		"initial checks": &model.NodeInitialCheck{},
+		"deep checks":    &model.NodeDeepCheck{},
+	} {
+		var remaining []struct {
+			CheckRunID uuid.UUID
+		}
+		if err := db.Model(table).Select("check_run_id").Scan(&remaining).Error; err != nil {
+			t.Fatal(err)
+		}
+		got := make(map[uuid.UUID]struct{}, len(remaining))
+		for _, row := range remaining {
+			got[row.CheckRunID] = struct{}{}
+		}
+		if len(got) != 2 {
+			t.Fatalf("%s remain for run IDs %v, want dead-letter and unfinished runs", name, got)
+		}
+		for _, want := range []uuid.UUID{deadLetterRunID, unfinishedRunID} {
+			if _, ok := got[want]; !ok {
+				t.Fatalf("%s missing protected run %s: %v", name, want, got)
+			}
+		}
+	}
+}

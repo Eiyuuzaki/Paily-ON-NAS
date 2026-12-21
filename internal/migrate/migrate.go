@@ -5,9 +5,13 @@
 package migrate
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
+	"strconv"
+	"strings"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/glebarez/sqlite"
@@ -197,8 +201,87 @@ func readRows[T any](src *gorm.DB, tableName string, rows *[]T) error {
 	if err := src.Table(tableName).Select(selected).Find(rows).Error; err != nil {
 		return fmt.Errorf("read from source: %w", err)
 	}
+	if err := normalizeMissingDefaults(stmt, available, rows); err != nil {
+		return fmt.Errorf("normalize missing column defaults: %w", err)
+	}
 	log.Info().Str("table", tableName).Int("read", len(*rows)).Msg("migrate: table read")
 	return nil
+}
+
+// normalizeMissingDefaults fills model defaults for columns the source
+// table does not have. Without it the first insert stores the target's
+// default while the in-memory row keeps the zero value, and an
+// identical re-run then reports a phantom conflict (audit A9).
+func normalizeMissingDefaults[T any](stmt *gorm.Statement, available map[string]bool, rows *[]T) error {
+	ctx := stmt.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for _, field := range stmt.Schema.Fields {
+		if available[field.DBName] || field.DefaultValue == "" {
+			continue
+		}
+		value, ok := defaultFieldValue(field.FieldType, field.DefaultValue)
+		if !ok {
+			continue
+		}
+		for i := range *rows {
+			row := reflect.ValueOf(&(*rows)[i]).Elem()
+			if err := field.Set(ctx, row, value.Interface()); err != nil {
+				return fmt.Errorf("set default for field %q: %w", field.Name, err)
+			}
+		}
+	}
+	return nil
+}
+
+func defaultFieldValue(fieldType reflect.Type, value string) (reflect.Value, bool) {
+	if fieldType.Kind() == reflect.Ptr {
+		inner, ok := defaultFieldValue(fieldType.Elem(), value)
+		if !ok {
+			return reflect.Value{}, false
+		}
+		ptr := reflect.New(fieldType.Elem())
+		ptr.Elem().Set(inner)
+		return ptr, true
+	}
+	result := reflect.New(fieldType).Elem()
+	switch fieldType.Kind() {
+	case reflect.String:
+		// An SQL-expression default (now(), gen_random_uuid()) is not a
+		// literal value; storing its text would corrupt the row.
+		if strings.Contains(value, "(") {
+			return reflect.Value{}, false
+		}
+		result.SetString(value)
+	case reflect.Bool:
+		parsed, err := strconv.ParseBool(value)
+		if err != nil {
+			return reflect.Value{}, false
+		}
+		result.SetBool(parsed)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		parsed, err := strconv.ParseInt(value, 10, fieldType.Bits())
+		if err != nil {
+			return reflect.Value{}, false
+		}
+		result.SetInt(parsed)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		parsed, err := strconv.ParseUint(value, 10, fieldType.Bits())
+		if err != nil {
+			return reflect.Value{}, false
+		}
+		result.SetUint(parsed)
+	case reflect.Float32, reflect.Float64:
+		parsed, err := strconv.ParseFloat(value, fieldType.Bits())
+		if err != nil {
+			return reflect.Value{}, false
+		}
+		result.SetFloat(parsed)
+	default:
+		return reflect.Value{}, false
+	}
+	return result, true
 }
 
 // readOptionalRows permits older source schemas without CF accounts (audit

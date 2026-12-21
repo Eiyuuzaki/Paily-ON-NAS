@@ -107,16 +107,17 @@ test('18 disabled accounts and explicit zero quota',async()=>{
   const summary = ref({quota_daily:100,quota_total:100,probes_today:10})
   const accounts = ref([{id:'a',name:'a',enabled:true},{id:'b',name:'b',enabled:false}])
   const card = setup(block(src('components/CFQuotaCard.vue'),'const accounts','onMounted('),
-    'fetchData,rows,totalQuota',{
+    'loadWithRetry,rows,totalQuota',{
+      onUnmounted:()=>{},defineExpose:()=>{},setInterval:()=>0,clearInterval:()=>{},
       getCFSummary:async()=>({data:summary.value}),getCFAccounts:async()=>({data:{data:accounts.value}}),
       getAccountUsage:async id=>{assert.equal(id,'a');return {data:{total_today:50}}}
     })
   const panel = setup(block(src('pages/CFPanel.vue'),'const quotaDaily','const probeOnBarPct'),
     'quotaTotal,poolUsagePct,probeSharePct',{summary,accounts,usageMap:ref({a:50,b:60}),accountsLoaded:ref(true),summaryLoaded:ref(true)})
-  await card.fetchData()
+  await card.loadWithRetry()
   assert.deepEqual([card.rows.value.length,card.rows.value[0].pct,panel.poolUsagePct.value],[1,50,50])
   summary.value.quota_total=0
-  await card.fetchData()
+  await card.loadWithRetry()
   assert.deepEqual([card.totalQuota.value,card.rows.value[0].pct,panel.quotaTotal.value,panel.poolUsagePct.value,panel.probeSharePct.value],[0,0,0,0,0])
 })
 
@@ -414,12 +415,32 @@ test('F3 Sources create refreshes list after close during save',async()=>{
     const saving=page.submitCreate()
     page.closeCreate()
     if(reopen)page.openCreate()
-    create.resolve({data:{}})
+    create.resolve({status:201,data:{}})
     await saving
     assert.equal(fetches,1)
     assert.ok(notices.flat().includes('来源已创建'))
     assert.equal(page.createDialogVisible.value,reopen)
   }
+  const dupCreate=defer()
+  const dupNotices=[]
+  let dupFetches=0
+  const dupPage=setup(code,'createForm,nodeForm,openCreate,closeCreate,submitCreate,createDialogVisible,selectedSourceId,drawerVisible',{
+    ref,reactive,computed,
+    selectedSourceId:ref(null),
+    drawerVisible:ref(false),
+    createSource:()=>dupCreate.promise,
+    notify:(...args)=>dupNotices.push(args),
+    fetchSources:async()=>{dupFetches++},
+    errMsg:e=>e.message
+  })
+  dupPage.openCreate()
+  dupPage.createForm.content='https://example.com/sub'
+  const dupSaving=dupPage.submitCreate()
+  dupCreate.resolve({status:200,data:{id:'s1',identifier:'s1'}})
+  await dupSaving
+  assert.equal(dupFetches,1)
+  assert.ok(dupNotices.flat().some(n=>typeof n==='string'&&n.includes('已存在')))
+  assert.deepEqual([dupPage.selectedSourceId.value,dupPage.drawerVisible.value],['s1',true])
 })
 
 test('F3 Sponsors submit refreshes list after close during save',async()=>{
@@ -432,7 +453,7 @@ test('F3 Sponsors submit refreshes list after close during save',async()=>{
     let requests=0
     const page=setup(code,'form,openCreate,closeForm,submitForm,dialogVisible,fetchSponsors',{
       ref,reactive,computed,
-      useListRequest:()=>({loading:ref(false),begin:()=>1,isCurrent:()=>true,finish:()=>{}}),
+      useListRequest:()=>({loading:ref(false),bindPage:()=>{},begin:()=>1,isCurrent:()=>true,commit:()=>{},fail:()=>{},finish:()=>{}}),
       getSponsors:async()=>{requests++;return{data:{data:[],pagination:{total:0}}}},
       createSponsor:()=>create.promise,
       updateSponsor:async()=>{},
@@ -455,14 +476,14 @@ test('F3 Sponsors submit refreshes list after close during save',async()=>{
 
 test('F3 SourceDetailDrawer emits updated on save success only',async()=>{
   const s=src('components/SourceDetailDrawer.vue')
-  const code=block(s,'const detail = ref','const priorityItems')+block(s,'let requestVersion','async function loadFetchLogs')+block(s,'async function submitEdit','function close()')
+  const code=block(s,'const detail = ref','const priorityItems')+block(s,'const priorityQueues','async function loadFetchLogs')+block(s,'async function submitEdit','function close()')
   const defer=()=>{let resolve,reject;const promise=new Promise((res,rej)=>{resolve=res;reject=rej});return{promise,resolve,reject}}
   const source={id:'s1',type:'subscribe',identifier:'s1',info:'',content:'x',priority:0,ignore_dead:false}
   const events=[]
   let pending
-  const drawer=setup(code,'detail,editForm,submitEdit,changePriority,handleIgnoreDead,editDialogVisible',{
+  const drawer=setup(code,'detail,detailSessionSourceId,editForm,submitEdit,changePriority,handleIgnoreDead,editDialogVisible',{
     ref,reactive,computed,
-    props:{sourceId:'s1'},
+    props:{sourceId:'s1',modelValue:true},
     emit:(...args)=>events.push(args),
     getSource:async()=>({data:{...source}}),
     updateSource:()=>{pending=defer();return pending.promise},
@@ -471,6 +492,7 @@ test('F3 SourceDetailDrawer emits updated on save success only',async()=>{
     errMsg:e=>e.message
   })
   drawer.detail.value={...source}
+  drawer.detailSessionSourceId.value='s1'
   drawer.editForm.value={...source,info:'changed',content:'B'}
   drawer.editDialogVisible.value=true
   const saving=drawer.submitEdit()
@@ -478,9 +500,12 @@ test('F3 SourceDetailDrawer emits updated on save success only',async()=>{
   pending.resolve({data:{}})
   await saving
   assert.deepEqual(events,[['updated','s1']])
+  const flush=async()=>{await Promise.resolve();await Promise.resolve();await Promise.resolve()}
   const prioritySaving=drawer.changePriority(7)
   assert.equal(drawer.detail.value.priority,7)
+  await flush()
   pending.resolve({data:{}})
+  await flush()
   await prioritySaving
   assert.deepEqual(events,[['updated','s1'],['updated','s1']])
   const ignoring=drawer.handleIgnoreDead(true)
@@ -489,7 +514,9 @@ test('F3 SourceDetailDrawer emits updated on save success only',async()=>{
   assert.equal(drawer.detail.value.ignore_dead,true)
   assert.deepEqual(events,[['updated','s1'],['updated','s1'],['updated','s1']])
   const failing=drawer.changePriority(9)
+  await flush()
   pending.reject(new Error('save failed'))
+  await flush()
   await failing
   assert.equal(drawer.detail.value.priority,7)
   assert.equal(events.filter(([name])=>name==='updated').length,3)

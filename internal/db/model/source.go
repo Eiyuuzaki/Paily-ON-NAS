@@ -46,6 +46,10 @@ type Source struct {
 	Download int64 `gorm:"not null;default:0"` // 累计下载字节
 	Total    int64 `gorm:"not null;default:0"` // 总量字节
 	Expire   int64 `gorm:"not null;default:0"` // 到期 unix timestamp, 0=无
+	// UsageEpoch is the content_hash the usage baseline belongs to.
+	// A content change clears it; the first report of the new epoch
+	// re-baselines without booking its cumulative counters (A5).
+	UsageEpoch string `gorm:"not null;default:''"`
 
 	CreatedAt time.Time
 	UpdatedAt time.Time

@@ -11,7 +11,10 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtest"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/gin-gonic/gin"
+	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 // P2-2: the canonical hash is order-insensitive but content-sensitive.
@@ -203,5 +206,80 @@ func TestPersistNodeIDsAndFilterPersistChecks(t *testing.T) {
 	}
 	if len(keptDeep) != 0 {
 		t.Fatalf("deleted deep node was not filtered: %#v", keptDeep)
+	}
+}
+
+// Regression guard for A1 (batched lock recheck dropping checks past the
+// first 5000-id batch). The clause-accumulation failure reproduces on
+// PostgreSQL; on SQLite this asserts the end-to-end count contract.
+func TestPersistRoundKeepsKnownNodesAcrossBatches(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open("file:"+uuid.NewString()+"?mode=memory&cache=shared"), &gorm.Config{
+		Logger: logger.Discard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	if err := db.Exec("CREATE TABLE nodes (id text PRIMARY KEY)").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AutoMigrate(
+		&model.CheckerRun{},
+		&model.CheckWork{},
+		&model.NodeInitialCheck{},
+		&model.NodeDeepCheck{},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	const nodeCount = 5001
+	now := time.Now()
+	runID := uuid.New()
+	initial := make([]model.NodeInitialCheck, nodeCount)
+	for i := range initial {
+		nodeID := uuid.New()
+		if err := db.Exec("INSERT INTO nodes (id) VALUES (?)", nodeID).Error; err != nil {
+			t.Fatal(err)
+		}
+		initial[i] = model.NodeInitialCheck{
+			NodeID:     nodeID,
+			CheckRunID: runID,
+			CheckerTag: "edge",
+			LatencyMs:  10,
+			CheckedAt:  now,
+		}
+	}
+
+	run := model.CheckerRun{
+		ID:          runID,
+		CheckerTag:  "edge",
+		CompletedAt: now,
+	}
+	work := model.CheckWork{RunID: runID, CreatedAt: now}
+	if err := persistRound(db, run, initial, nil, work, false); err != nil {
+		t.Fatal(err)
+	}
+
+	var storedRun model.CheckerRun
+	if err := db.First(&storedRun, "id = ?", runID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if storedRun.NodeCount != nodeCount {
+		t.Fatalf("stored run node count = %d, want %d", storedRun.NodeCount, nodeCount)
+	}
+
+	var storedChecks int64
+	if err := db.Model(&model.NodeInitialCheck{}).Where("check_run_id = ?", runID).Count(&storedChecks).Error; err != nil {
+		t.Fatal(err)
+	}
+	if storedChecks != nodeCount {
+		t.Fatalf("stored initial checks = %d, want %d", storedChecks, nodeCount)
 	}
 }

@@ -104,6 +104,67 @@ func TestBackfillMergesLoserSourcesIntoWinner(t *testing.T) {
 	if archivedAt == nil {
 		t.Fatal("loser was not tombstoned")
 	}
+
+	// A2 residual: the loser's mappings must be gone, or the liveness
+	// revival path (EXISTS node_sources) resurrects the tombstone when a
+	// pre-merge observation replays.
+	var loserSources int64
+	if err := db.Raw(`SELECT COUNT(*) FROM node_sources WHERE node_id = ?`, loserID).Scan(&loserSources).Error; err != nil {
+		t.Fatal(err)
+	}
+	if loserSources != 0 {
+		t.Fatalf("loser still has %d source mappings after merge, want 0", loserSources)
+	}
+}
+
+// A2 residual: tombstones created before source merging existed get their
+// mappings compensated into the unique active winner; re-running is a
+// no-op, and a tombstone without a winner keeps its mappings.
+func TestBackfillCompensatesHistoricalTombstoneSources(t *testing.T) {
+	db := openNodeHashBackfillTestDB(t)
+
+	winnerID := "00000000-0000-0000-0000-000000000011"
+	tombstoneID := "00000000-0000-0000-0000-000000000012"
+	orphanID := "00000000-0000-0000-0000-000000000013"
+	now := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
+	insertBackfillNode(t, db, winnerID, "identity-hash", `{"server":"example.com","port":443,"type":"vless"}`, now, nil)
+	// Normalize the winner to its canonical identity hash first, as a
+	// production database would already carry.
+	if err := backfillNodeIdentityHashes(db); err != nil {
+		t.Fatal(err)
+	}
+	var winnerHash string
+	if err := db.Raw(`SELECT hash FROM nodes WHERE id = ?`, winnerID).Scan(&winnerHash).Error; err != nil {
+		t.Fatal(err)
+	}
+	insertBackfillNode(t, db, tombstoneID, winnerHash+"#m00000000", `{"server":"Example.com","port":443,"type":"vless"}`, now, now)
+	insertBackfillNode(t, db, orphanID, "orphan-hash#m00000000", `{"server":"orphan.example.com","port":443,"type":"vless"}`, now, now)
+
+	sourceS1 := "10000000-0000-0000-0000-000000000011"
+	sourceS2 := "10000000-0000-0000-0000-000000000012"
+	if err := db.Exec(`INSERT INTO node_sources (source_id, node_id, created_at) VALUES (?, ?, ?), (?, ?, ?)`,
+		sourceS1, tombstoneID, now, sourceS2, orphanID, now).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	for run := 0; run < 2; run++ {
+		if err := backfillNodeIdentityHashes(db); err != nil {
+			t.Fatal(err)
+		}
+		var winnerSources, tombstoneSources, orphanSources int64
+		if err := db.Raw(`SELECT COUNT(*) FROM node_sources WHERE node_id = ?`, winnerID).Scan(&winnerSources).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Raw(`SELECT COUNT(*) FROM node_sources WHERE node_id = ?`, tombstoneID).Scan(&tombstoneSources).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Raw(`SELECT COUNT(*) FROM node_sources WHERE node_id = ?`, orphanID).Scan(&orphanSources).Error; err != nil {
+			t.Fatal(err)
+		}
+		if winnerSources != 1 || tombstoneSources != 0 || orphanSources != 1 {
+			t.Fatalf("run %d: winner=%d tombstone=%d orphan=%d, want 1/0/1", run, winnerSources, tombstoneSources, orphanSources)
+		}
+	}
 }
 
 func insertBackfillNode(t *testing.T, db *gorm.DB, id, hash, raw string, updated time.Time, archived any) {

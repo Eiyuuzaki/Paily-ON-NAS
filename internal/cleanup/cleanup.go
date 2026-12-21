@@ -388,7 +388,7 @@ func deleteOldUintRows[T any](ctx context.Context, db *gorm.DB, timeColumn strin
 		q := db.WithContext(ctx).Model(new(T))
 		switch any(new(T)).(type) {
 		case *model.NodeInitialCheck, *model.NodeDeepCheck:
-			q = q.Where("check_run_id NOT IN (SELECT run_id FROM check_works WHERE finished_at IS NULL)")
+			q = q.Where("check_run_id NOT IN (SELECT run_id FROM check_works WHERE finished_at IS NULL OR dead_lettered_at IS NOT NULL)")
 		}
 		if err := q.Where(timeColumn+" < ?", cutoff).
 			Order("id ASC").

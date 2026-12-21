@@ -216,12 +216,21 @@ func (h *CFHandler) CreateAccount(c *gin.Context) {
 	if req.Health == "" {
 		req.Health = "unknown"
 	}
-	// One INSERT: with the default supplied above there is no second
-	// force-write to keep atomic (audit 8-1 supersedes the RA-12 tx).
-	if err := h.db.WithContext(c).Create(&req).Error; err != nil {
+	// A10: creation and ownership convergence share one transaction,
+	// like the node_hosts update path: a new account's matching nodes
+	// must be owned (and, when disabled, excluded) immediately, not
+	// from the next checker round.
+	if err := h.db.WithContext(c).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&req).Error; err != nil {
+			return err
+		}
+		_, err := cfhealth.ConvergeAssignmentsTx(tx)
+		return err
+	}); err != nil {
 		response.InternalError(c, "failed to create account")
 		return
 	}
+	h.triggerRebuild(c.Request.Context())
 	response.OK(c, req)
 }
 
@@ -1018,7 +1027,7 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 	for _, a := range accts.Result {
 		visibleIDs = append(visibleIDs, a.ID)
 	}
-	atag, err := h.resolveAccountTag(ctx, id, acc.AccountTag, visibleIDs)
+	atag, err := h.resolveAccountTag(ctx, id, acc.AccountTag, visibleIDs, sha256.Sum256(tb))
 	if err != nil {
 		return nil, err
 	}

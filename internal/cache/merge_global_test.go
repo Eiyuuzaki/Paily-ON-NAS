@@ -197,3 +197,87 @@ func TestMergeGlobalFillsEvidenceGaps(t *testing.T) {
 		t.Fatal("filled streaming map aliases the loser entry")
 	}
 }
+
+func TestMergeGlobalEvidenceByField(t *testing.T) {
+	id := uuid.New()
+	merge := func(t *testing.T, rows map[string]*NodeCacheEntry) *NodeCacheEntry {
+		t.Helper()
+		tags := make(map[string]*tagSubCache, len(rows))
+		set := make(map[string]struct{}, len(rows))
+		for tag, row := range rows {
+			tags[tag] = &tagSubCache{entries: map[uuid.UUID]*NodeCacheEntry{id: row}}
+			set[tag] = struct{}{}
+		}
+		got := mergeGlobal(tags, set, nil).entries[id]
+		if got == nil {
+			t.Fatal("missing global entry")
+		}
+		return got
+	}
+
+	oldest := time.Unix(100, 0)
+	middle := oldest.Add(time.Minute)
+	latest := middle.Add(time.Minute)
+	for _, tc := range []struct {
+		name            string
+		betaOK, gammaOK bool
+		gammaAt         time.Time
+		wantOK          bool
+	}{
+		{"newer failure", true, false, middle, false},
+		{"newer recovery", false, true, middle, true},
+		{"equal times favor beta", false, true, oldest, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := merge(t, map[string]*NodeCacheEntry{
+				"alpha": {SpeedKbps: 900, EvidenceCheckedAt: latest},
+				"beta":  {PathChecked: true, PathVerified: tc.betaOK, EvidenceCheckedAt: oldest},
+				"gamma": {PathChecked: true, PathVerified: tc.gammaOK, EvidenceCheckedAt: tc.gammaAt},
+			})
+			if !got.PathChecked || got.PathVerified != tc.wantOK {
+				t.Fatalf("path checked=%t verified=%t, want checked=true verified=%t",
+					got.PathChecked, got.PathVerified, tc.wantOK)
+			}
+			if got.SpeedKbps != 900 || !got.EvidenceCheckedAt.Equal(latest) {
+				t.Fatalf("speed=%d checked_at=%v, want 900 at %v", got.SpeedKbps, got.EvidenceCheckedAt, latest)
+			}
+		})
+	}
+
+	t.Run("speed and streaming from different tags", func(t *testing.T) {
+		streaming := map[string]bool{"netflix": false}
+		got := merge(t, map[string]*NodeCacheEntry{
+			"alpha": {PathChecked: true, PathVerified: true, EvidenceCheckedAt: latest},
+			"beta": {
+				SpeedKbps:         900,
+				StreamingResult:   map[string]bool{"netflix": true, "old": true},
+				EvidenceCheckedAt: oldest,
+			},
+			"delta":   {StreamingResult: streaming, EvidenceCheckedAt: middle},
+			"epsilon": {EvidenceCheckedAt: latest.Add(time.Minute)},
+			"gamma":   {SpeedKbps: 300, EvidenceCheckedAt: middle},
+			"omega":   {SpeedKbps: 500, StreamingResult: map[string]bool{"netflix": true}, EvidenceCheckedAt: middle},
+		})
+		if got.SpeedKbps != 300 || !got.EvidenceCheckedAt.Equal(latest) {
+			t.Fatalf("speed=%d checked_at=%v, want 300 at %v", got.SpeedKbps, got.EvidenceCheckedAt, latest)
+		}
+		if ok, found := got.StreamingResult["netflix"]; !found || ok || len(got.StreamingResult) != 1 {
+			t.Fatalf("streaming=%v, want %v", got.StreamingResult, streaming)
+		}
+		got.StreamingResult["netflix"] = true
+		if streaming["netflix"] {
+			t.Fatal("global streaming map aliases delta")
+		}
+	})
+
+	t.Run("no evidence", func(t *testing.T) {
+		got := merge(t, map[string]*NodeCacheEntry{
+			"alpha": {EvidenceCheckedAt: latest},
+			"beta":  {EvidenceCheckedAt: oldest},
+			"gamma": {EvidenceCheckedAt: middle},
+		})
+		if got.PathChecked || !got.EvidenceCheckedAt.IsZero() {
+			t.Fatalf("missing evidence reported as checked: %+v", got)
+		}
+	})
+}

@@ -23,6 +23,7 @@ const activeTab = ref('info')
 
 const detail = ref<SourceDetail | null>(null)
 const loadingDetail = ref(false)
+const detailSessionSourceId = ref<string | null>(null)
 const fetchLogs = ref<FetchLogEntry[]>([])
 const loadingLogs = ref(false)
 const sourceNodes = ref<NodeSummary[]>([])
@@ -30,6 +31,14 @@ const nodesTotal = ref(0)
 const loadingNodes = ref(false)
 
 // edit
+// Editing opens only once this drawer's session has loaded the detail
+// for the current source; before that the form would be seeded with
+// defaults that a submit would write over the real values (audit A19).
+const editReady = computed(() =>
+  props.modelValue &&
+  detailSessionSourceId.value === props.sourceId &&
+  detail.value?.id === props.sourceId,
+)
 const editDialogVisible = ref(false)
 const editLoading = ref(false)
 const editForm = ref({ identifier: '', info: '', content: '', priority: 0 })
@@ -55,6 +64,12 @@ const quotaPct = computed(() => {
   return t > 0 ? Math.min(100, Math.round((quotaUsed.value / t) * 100)) : 0
 })
 const hasQuota = computed(() => (detail.value?.total || 0) > 0)
+
+// Priority saves serialise per source; a late failure rolls back to
+// the last successfully saved value, never over a newer success (A19).
+const priorityQueues = new Map<string, Promise<void>>()
+const prioritySequences = new Map<string, number>()
+const lastSavedPriorities = new Map<string, number>()
 let requestVersion = 0
 
 async function loadDetail() {
@@ -63,7 +78,10 @@ async function loadDetail() {
   loadingDetail.value = true
   try {
     const res = await getSource(sourceId)
-    if (version === requestVersion && sourceId === props.sourceId) detail.value = res.data
+    if (version === requestVersion && sourceId === props.sourceId) {
+      detail.value = res.data
+      lastSavedPriorities.set(sourceId, res.data.priority ?? 0)
+    }
   } finally {
     if (version === requestVersion && sourceId === props.sourceId) loadingDetail.value = false
   }
@@ -102,11 +120,15 @@ watch(
     requestVersion++
     if (open) {
       activeTab.value = 'info'
+      detailSessionSourceId.value = props.sourceId
       detail.value = null
+      editDialogVisible.value = false
       fetchLogs.value = []
       sourceNodes.value = []
       nodesTotal.value = 0
       loadDetail()
+    } else {
+      detailSessionSourceId.value = null
     }
   },
   { immediate: true },
@@ -118,6 +140,7 @@ function onTabChange(tab: unknown) {
 }
 
 function openEdit() {
+  if (!editReady.value || !detail.value) return
   editForm.value = {
     identifier: detail.value?.identifier ?? '',
     info: detail.value?.info ?? '',
@@ -128,23 +151,37 @@ function openEdit() {
 }
 
 async function submitEdit() {
+  if (!editReady.value || !detail.value || editLoading.value) return
   const sourceId = props.sourceId
   const version = requestVersion
+  const sourceDetail = detail.value
+  // Send only changed fields: a full payload seeded from an unloaded
+  // detail used to overwrite identifier/priority with defaults (A19).
+  const payload: SourceUpdateRequest = {}
+  const identifier = editForm.value.identifier ?? ''
+  const info = editForm.value.info ?? ''
+  const content = editForm.value.content ?? ''
+  if (identifier !== (sourceDetail.identifier ?? '')) payload.identifier = identifier
+  if (info !== (sourceDetail.info ?? '')) payload.info = info
+  if (editForm.value.priority !== (sourceDetail.priority ?? 0)) payload.priority = editForm.value.priority
+  if (sourceDetail.type === 'subscribe' && content !== (sourceDetail.content ?? '')) {
+    payload.content = content
+  }
+  if (Object.keys(payload).length === 0) {
+    editDialogVisible.value = false
+    return
+  }
   editLoading.value = true
   try {
-    const payload: SourceUpdateRequest = {
-      identifier: editForm.value.identifier,
-      info: editForm.value.info,
-      priority: editForm.value.priority,
-    }
-    if (detail.value?.type === 'subscribe') payload.content = editForm.value.content
     await updateSource(sourceId, payload)
     notify('已保存')
     emit('updated', sourceId)
-    if (version === requestVersion && sourceId === props.sourceId) {
+    if (version === requestVersion && sourceId === props.sourceId && editReady.value) {
       editDialogVisible.value = false
       await loadDetail()
     }
+  } catch (e: unknown) {
+    notify('保存失败：' + errMsg(e), 'error')
   } finally {
     editLoading.value = false
   }
@@ -182,22 +219,38 @@ async function handleIgnoreDead(val: boolean) {
 }
 
 async function changePriority(val: number) {
-  if (!detail.value) return
+  if (!editReady.value || !detail.value) return
   const sourceId = props.sourceId
   const version = requestVersion
   const currentDetail = detail.value
-  const prev = currentDetail.priority ?? 0
-  currentDetail.priority = val
-  try {
-    await updateSource(sourceId, { priority: val })
-    notify(`优先级改为 ${val}`)
-    emit('updated', sourceId)
-  } catch (e: unknown) {
-    if (version === requestVersion && sourceId === props.sourceId && detail.value === currentDetail) {
-      detail.value.priority = prev
-    }
-    notify('保存失败：' + errMsg(e), 'error')
+  if (!lastSavedPriorities.has(sourceId)) {
+    lastSavedPriorities.set(sourceId, currentDetail.priority ?? 0)
   }
+  const sequence = (prioritySequences.get(sourceId) ?? 0) + 1
+  prioritySequences.set(sourceId, sequence)
+  currentDetail.priority = val
+  const previous = priorityQueues.get(sourceId) ?? Promise.resolve()
+  const operation = previous.catch(() => {}).then(async () => {
+    try {
+      await updateSource(sourceId, { priority: val })
+      lastSavedPriorities.set(sourceId, val)
+      notify(`优先级改为 ${val}`)
+      emit('updated', sourceId)
+    } catch (e: unknown) {
+      // Only the latest queued change may roll the display back, and
+      // only to the last value the server actually accepted.
+      if (
+        prioritySequences.get(sourceId) === sequence &&
+        version === requestVersion &&
+        sourceId === props.sourceId &&
+        detail.value === currentDetail
+      ) {
+        currentDetail.priority = lastSavedPriorities.get(sourceId) ?? 0
+      }
+      notify('保存失败：' + errMsg(e), 'error')
+    }
+  })
+  priorityQueues.set(sourceId, operation)
 }
 
 function close() {
@@ -234,7 +287,7 @@ const logHeaders = [
         <div v-if="detail" class="text-caption text-disabled mono">{{ detail.id.slice(0, 8) }}…</div>
       </div>
       <v-spacer />
-      <v-btn icon="mdi-pencil-outline" variant="text" size="small" title="编辑" @click="openEdit" />
+      <v-btn icon="mdi-pencil-outline" variant="text" size="small" title="编辑" :disabled="!editReady" @click="openEdit" />
       <v-btn icon="mdi-delete-outline" variant="text" size="small" color="error" title="删除" @click="handleDelete" />
       <v-btn icon="mdi-close" variant="text" size="small" @click="close" />
     </div>
@@ -432,7 +485,7 @@ const logHeaders = [
         <v-card-actions>
           <v-spacer />
           <v-btn variant="text" @click="editDialogVisible = false">取消</v-btn>
-          <v-btn color="primary" :loading="editLoading" @click="submitEdit">保存</v-btn>
+          <v-btn color="primary" :loading="editLoading" :disabled="!editReady" @click="submitEdit">保存</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>

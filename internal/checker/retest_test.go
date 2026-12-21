@@ -2,6 +2,7 @@ package checker
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -63,22 +64,19 @@ func TestOrdinaryRoundConsumesClaimWithoutDroppingLaterAppend(t *testing.T) {
 	account := uuid.NewString()
 	later := uuid.NewString()
 	node := uuid.New()
+	runID := uuid.New()
+	claim := fmt.Sprintf(`{"v":2,"run":%q,"targets":{%q:[%q]}}`, runID.String(), account, node.String())
 	h := &Handler{db: dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{
 			SQL: "FOR UPDATE", Columns: "value",
 			Args: dbtest.Row{cfquota.RetestClaimKey("edge")},
-			Rows: []dbtest.Row{{account}},
+			Rows: []dbtest.Row{{claim}},
 		},
 		dbtest.Step{
 			SQL: "FOR UPDATE", Columns: "value",
 			Args: dbtest.Row{cfquota.RetestKey},
 			Rows: []dbtest.Row{{account + "," + later}},
-		},
-		dbtest.Step{
-			SQL: "SELECT DISTINCT cf_account_id", Columns: "id",
-			Args: dbtest.Row{node.String()},
-			Rows: []dbtest.Row{{account}},
 		},
 		dbtest.Step{
 			SQL: "SELECT a.id FROM cf_accounts", Columns: "id",
@@ -90,12 +88,12 @@ func TestOrdinaryRoundConsumesClaimWithoutDroppingLaterAppend(t *testing.T) {
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)}
 
-	h.consumeRoundRetest(context.Background(), "edge", false, []uuid.UUID{node})
+	h.consumeRoundRetest(context.Background(), "edge", false, runID, []uuid.UUID{node})
 }
 
 func TestUrgentRoundNeverConsumesOrdinaryRetest(t *testing.T) {
 	h := &Handler{db: dbtest.Open(t)}
-	h.consumeRoundRetest(context.Background(), "edge", true, []uuid.UUID{uuid.New()})
+	h.consumeRoundRetest(context.Background(), "edge", true, uuid.New(), []uuid.UUID{uuid.New()})
 }
 
 func TestRetestConsumeFailureIsBestEffort(t *testing.T) {
@@ -107,5 +105,5 @@ func TestRetestConsumeFailureIsBestEffort(t *testing.T) {
 
 	// Persistence has already succeeded; this path logs instead of returning
 	// an error that could turn the acknowledged submission into a 500.
-	h.consumeRoundRetest(context.Background(), "edge", false, []uuid.UUID{uuid.New()})
+	h.consumeRoundRetest(context.Background(), "edge", false, uuid.New(), []uuid.UUID{uuid.New()})
 }

@@ -85,17 +85,30 @@ async function loadAccounts() {
 // /cf/summary 的 accounts 是带统计的精简投影。表格必须用完整记录，
 // 统计字段从 summary 按 id 合并进来，避免编辑对话框读到 undefined 后把原值清空。
 async function reloadAll() {
-  await Promise.all([loadAccounts(), loadSummary()])
+  await Promise.all([loadAccounts(), loadSummary(), loadExtToken()])
   await loadUsages()
 }
 
+const saving = ref(false)
+let dialogSession = 0
+
 function openCreate() {
+  // A new dialog session must not inherit the previous session's
+  // in-flight save state (cross-review: saving stuck true forever).
+  saving.value = false
+  dialogSession++
   isEditing.value = false
   Object.assign(form, { name: "", role: "backup", worker_url: "", worker_name: "", subdomain: "", node_hosts: "", uuid: "", note: "" })
   dialogVisible.value = true
 }
 
 function openEdit(a: CFAccount) {
+  saving.value = false
+  // A24: resolve against the account list so the form never starts
+  // from a summary-stale copy.
+  const fresh = accounts.value.find((x) => x.id === a.id) ?? a
+  a = fresh
+  dialogSession++
   isEditing.value = true
   editingId.value = a.id
   Object.assign(form, { name: a.name, role: a.role, worker_url: a.worker_url, worker_name: a.worker_name, subdomain: a.subdomain, node_hosts: a.node_hosts ?? "", uuid: a.uuid, note: a.note })
@@ -103,14 +116,36 @@ function openEdit(a: CFAccount) {
 }
 
 async function save() {
+  if (saving.value) return
   if (!form.name.trim()) return notify("名称必填", "warning")
+  // A6: capture the dialog session and target up front. A late
+  // response may only close/notify for its own session — cancelling
+  // and opening another account must not lose that dialog to this one.
+  const session = dialogSession
+  const editing = isEditing.value
+  const targetId = editingId.value
+  const payload = { ...form }
+  saving.value = true
   try {
-    if (isEditing.value) await updateCFAccount(editingId.value, { ...form })
-    else await createCFAccount({ ...form })
-    dialogVisible.value = false
-    notify(isEditing.value ? "已更新" : "已添加")
+    if (editing) await updateCFAccount(targetId, payload)
+    else await createCFAccount(payload)
+    if (session === dialogSession) {
+      dialogVisible.value = false
+      notify(editing ? "已更新" : "已添加")
+    }
+  } catch (e: unknown) {
+    if (session === dialogSession) notify("保存失败：" + errMsg(e), "error")
+    return
+  } finally {
+    if (session === dialogSession) saving.value = false
+  }
+  // Refresh outside the save's try: a refresh failure must not read
+  // as a save failure and invite a duplicate create on retry.
+  try {
     await reloadAll()
-  } catch (e: unknown) { notify("保存失败：" + errMsg(e), "error") }
+  } catch (e: unknown) {
+    if (session === dialogSession) notify("已保存，但列表刷新失败：" + errMsg(e), "warning")
+  }
 }
 
 async function remove(a: CFAccount) {
@@ -170,7 +205,14 @@ async function loadSummary() {
 // summary.accounts 是精简投影，不能直接当 CFAccount 用。
 const mergedAccounts = computed(() => {
   const byId = new Map((summary.value?.accounts ?? []).map((a) => [a.id, a]))
-  return accounts.value.map((a) => ({ ...a, ...(byId.get(a.id) ?? {}) }))
+  // A24: summary is a stale-able projection; only its node counts may
+  // merge. Name, health and timestamps stay with the account list and
+  // live check results, or an old summary overwrites fresh values and
+  // the edit form writes the old name back.
+  return accounts.value.map((a) => {
+    const s = byId.get(a.id)
+    return { ...a, node_alive: s?.node_alive ?? 0, node_total: s?.node_total ?? 0 }
+  })
 })
 
 // 每号配额取自接口，而不是写死 100k。两个数字目前相同，所以写死时看不出问题；
@@ -243,6 +285,8 @@ const qrDataUrl = ref('')
 // subscription link (Dashboard, FormatConfigs, ExtAccessCard) append it; this
 // one did not, which made the QR code a dead link.
 const extToken = ref('')
+const extAccessReady = ref(false)
+let qrSession = 0
 // The core reports the port it listens on. A literal here was wrong as soon
 // as a deployment moved the port.
 const lanPort = ref(21380)
@@ -256,6 +300,7 @@ function safeHref(value: string): string {
 }
 
 const subUrl = computed(() => {
+  if (!extAccessReady.value) return ''
   const host = window.location.hostname
   const proto = window.location.protocol
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''
@@ -263,25 +308,48 @@ const subUrl = computed(() => {
 })
 
 async function loadExtToken() {
+  extAccessReady.value = false
+  qrSession++
+  qrDataUrl.value = ''
   try {
     const info = (await getExtAccess()).data
     extToken.value = info.token ?? ''
     lanPort.value = info.lan_port ?? lanPort.value
+    extAccessReady.value = true
   } catch (e) {
-    console.warn('[CFPanel] extaccess token', e)
+    console.warn('[CFPanel] extaccess token failed')
+    notify('外部访问配置加载失败，订阅链接暂不可用', 'error')
   }
 }
 
 async function openQr() {
+  if (!extAccessReady.value) return
+  // A QR rendered for a superseded link must never land after a newer
+  // one (audit A25): capture the session and the URL it encodes.
+  const session = ++qrSession
+  const url = subUrl.value
+  if (!url) return
   qrDialog.value = true
+  qrDataUrl.value = ''
   try {
     const QR = (await import('qrcode')).default
-    qrDataUrl.value = await QR.toDataURL(subUrl.value, { width: 260, margin: 2 })
+    const dataUrl = await QR.toDataURL(url, { width: 260, margin: 2 })
+    if (session === qrSession && url === subUrl.value) {
+      qrDataUrl.value = dataUrl
+    } else {
+      notify('链接已更新，请重新打开二维码', 'warning')
+    }
   } catch (e) {
-    qrDataUrl.value = ''
-    // A client-side failure the global interceptor never sees.
-    console.warn('[CFPanel] qr failed', e)
-    notify('二维码生成失败，请改用下方链接', 'error')
+    if (session !== qrSession || url !== subUrl.value) {
+      notify('链接已更新，请重新打开二维码', 'warning')
+      return
+    }
+    if (session === qrSession) {
+      qrDataUrl.value = ''
+      // A client-side failure the global interceptor never sees.
+      console.warn('[CFPanel] qr failed')
+      notify('二维码生成失败，请改用下方链接', 'error')
+    }
   }
 }
 
@@ -328,25 +396,43 @@ const tokenInput = ref('')
 const tokenSaving = ref(false)
 const showToken = ref(false)
 
+let tokenSession = 0
+
 function openTokenDialog(acc: CFAccount) {
+  tokenSaving.value = false
+  tokenSession++
   tokenAccount.value = acc
   tokenInput.value = ''
   tokenDialog.value = true
 }
 
 async function saveToken() {
+  if (tokenSaving.value) return
   if (!tokenAccount.value || !tokenInput.value.trim()) return
+  // A6: same session discipline as the account dialog — a late
+  // response must not clear another account's token input.
+  const session = tokenSession
+  const accountId = tokenAccount.value.id
+  const accountName = tokenAccount.value.name
+  const token = tokenInput.value.trim()
   tokenSaving.value = true
   try {
-    await setCFToken(tokenAccount.value.id, tokenInput.value.trim())
-    tokenInput.value = ''
-    tokenDialog.value = false
-    notify(tokenAccount.value.name + ' 号 Analytics Token 已保存', 'success')
-    await loadAccounts()
+    await setCFToken(accountId, token)
+    if (session === tokenSession) {
+      tokenInput.value = ''
+      tokenDialog.value = false
+      notify(accountName + ' 号 Analytics Token 已保存', 'success')
+    }
   } catch (e: any) {
-    notify(e?.message || 'Token 保存失败', 'error')
+    if (session === tokenSession) notify(e?.message || 'Token 保存失败', 'error')
+    return
   } finally {
-    tokenSaving.value = false
+    if (session === tokenSession) tokenSaving.value = false
+  }
+  try {
+    await loadAccounts()
+  } catch (e: unknown) {
+    if (session === tokenSession) notify('Token 已保存，但列表刷新失败：' + errMsg(e), 'warning')
   }
 }
 const remainingQuota = computed(() => {
@@ -418,7 +504,7 @@ onMounted(bootstrap)
       <div class="d-flex ga-2 align-center flex-wrap">
         <v-tooltip text="订阅二维码" location="bottom">
           <template #activator="{ props }">
-            <v-btn v-bind="props" size="small" variant="text" icon="mdi-qrcode" aria-label="订阅二维码" @click="openQr"></v-btn>
+            <v-btn v-bind="props" size="small" variant="text" icon="mdi-qrcode" aria-label="订阅二维码" :disabled="!extAccessReady" @click="openQr"></v-btn>
           </template>
         </v-tooltip>
         <v-chip v-if="activated === true" size="small" color="success" variant="tonal" prepend-icon="mdi-check-circle-outline">已启用</v-chip>
@@ -624,7 +710,7 @@ onMounted(bootstrap)
         <v-card-actions>
           <v-spacer />
           <v-btn variant="text" @click="dialogVisible = false">取消</v-btn>
-          <v-btn color="primary" @click="save">保存</v-btn>
+          <v-btn color="primary" :loading="saving" :disabled="saving" @click="save">保存</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>

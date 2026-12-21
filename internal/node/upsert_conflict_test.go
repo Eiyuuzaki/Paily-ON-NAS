@@ -52,7 +52,7 @@ func TestUpsertBatchSkipsNodeRetiredDuringIngest(t *testing.T) {
 	)
 
 	u := &UpsertService{db: db}
-	if err := u.UpsertFromFetchResult(context.Background(), srcID, true, []json.RawMessage{node1, node2}); err != nil {
+	if err := u.UpsertFromFetchResult(context.Background(), srcID, uuid.Nil, true, []json.RawMessage{node1, node2}); err != nil {
 		t.Fatalf("UpsertFromFetchResult() error = %v, want nil", err)
 	}
 }

@@ -23,8 +23,10 @@ const BASE = computed(
 
 const formats: FormatName[] = ['clash', 'singbox', 'base64']
 const extToken = ref('')
+const extAccessReady = ref(false)
 
 const subUrls = computed<Record<FormatName, string>>(() => {
+  if (!extAccessReady.value) return { clash: '', singbox: '', base64: '' }
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''
   return {
     clash: `${BASE.value}/clash${q}`,
@@ -33,14 +35,31 @@ const subUrls = computed<Record<FormatName, string>>(() => {
   }
 })
 
+let extAccessSeq = 0
+
 async function loadExtToken() {
+  const seq = ++extAccessSeq
+  extAccessReady.value = false
   try {
     const info = (await getExtAccess()).data
+    if (seq !== extAccessSeq) return
     extToken.value = info.token ?? ''
     lanPort.value = info.lan_port ?? lanPort.value
+    extAccessReady.value = true
   } catch (e) {
-    console.warn('[FormatConfigs] extaccess token', e)
+    if (seq !== extAccessSeq) return
+    console.warn('[FormatConfigs] extaccess token failed')
+    notify('外部访问配置加载失败，订阅链接暂不可用', 'error')
   }
+}
+
+// The card below owns token rotation; keep this page's links on the
+// confirmed config it emits instead of the mount-time snapshot (A25).
+function updateExtAccess(info: { token?: string; lan_port?: number } | null) {
+  ++extAccessSeq
+  extAccessReady.value = !!info
+  extToken.value = info?.token ?? ''
+  if (info?.lan_port) lanPort.value = info.lan_port
 }
 const formatLabels: Record<FormatName, string> = {
   clash: 'Clash',
@@ -89,7 +108,7 @@ async function loadTab(fmt: FormatName) {
 async function reloadTab(fmt: FormatName) {
   if (tabs[fmt].loading || tabs[fmt].saving) return
   tabs[fmt].loaded = false
-  await loadTab(fmt)
+  await Promise.all([loadTab(fmt), loadExtToken()])
 }
 
 async function saveTab(fmt: FormatName) {
@@ -206,6 +225,7 @@ onMounted(() => { loadTab('clash'); loadExtToken() })
                 size="small"
                 variant="tonal"
                 :prepend-icon="copied === fmt ? 'mdi-check' : 'mdi-content-copy'"
+                :disabled="!extAccessReady"
                 @click="copyUrl(fmt, subUrls[fmt])"
               >
                 {{ copied === fmt ? '已复制' : '复制' }}
@@ -221,7 +241,7 @@ onMounted(() => { loadTab('clash'); loadExtToken() })
       </v-window>
     </v-card>
 
-<ExtAccessCard class="mt-4" />
+<ExtAccessCard class="mt-4" @updated="updateExtAccess" />
   </div>
 </template>
 

@@ -14,9 +14,10 @@ import { notify } from '../utils/notify'
 
 // ── list state ──────────────────────────────────────────────────────────
 const tableData = ref<SourceSummary[]>([])
-const { loading, begin, isCurrent, finish } = useListRequest()
+const { loading, bindPage, begin, isCurrent, commit, fail, finish } = useListRequest()
 const total = ref(0)
 const page = ref(1)
+bindPage(page)
 const pageSize = ref(20)
 const filtersOpen = ref(true)
 const pageOptions = [20, 50, 100]
@@ -77,7 +78,7 @@ const editForm = reactive({
 
 // ── fetch ───────────────────────────────────────────────────────────────
 async function fetchSources() {
-  const token = begin()
+  const token = begin(page.value)
   try {
     let res: Awaited<ReturnType<typeof getSources>>
     if (advancedMode.value && exprValue.value.trim()) {
@@ -95,6 +96,10 @@ async function fetchSources() {
     if (!isCurrent(token)) return
     tableData.value = res.data.data
     total.value = res.data.pagination.total
+    commit(token)
+  } catch (e) {
+    fail(token)
+    throw e
   } finally {
     finish(token)
   }
@@ -224,15 +229,26 @@ async function submitCreate() {
   }
   createLoading.value = true
   try {
-    await createSource({
+    const res = await createSource({
       type: createForm.type,
       content,
       ...(createForm.identifier ? { identifier: createForm.identifier } : {}),
       ...(createForm.info ? { info: createForm.info } : {}),
     })
     // 保存已落库，列表必须刷新；会话守卫只管对话框本地状态。
-    notify('来源已创建')
+    // 后端按内容去重：201 是新建，200 是命中已有记录——把 200 报成
+    // 「已创建」会让管理员以为新标识已保存（审计 A23）。
     fetchSources()
+    if (res.status === 201) {
+      notify('来源已创建')
+    } else {
+      const isCurrentSession = session === createSessionSeq
+      notify(`该来源已存在（标识：${res.data.identifier || '无'}）${isCurrentSession ? '，已打开原记录' : ''}`)
+      if (isCurrentSession) {
+        selectedSourceId.value = res.data.id
+        drawerVisible.value = true
+      }
+    }
     if (session === createSessionSeq) closeCreate()
   } finally {
     if (session === createSessionSeq) createLoading.value = false

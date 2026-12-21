@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -16,7 +17,7 @@ import (
 
 // resolveAccountTag preserves explicit bindings: the CF API round trip must
 // not turn an earlier empty read into an unconditional overwrite (audit A-32).
-func (h *CFHandler) resolveAccountTag(ctx context.Context, id uuid.UUID, currentTag string, visibleIDs []string) (string, error) {
+func (h *CFHandler) resolveAccountTag(ctx context.Context, id uuid.UUID, currentTag string, visibleIDs []string, tokenHash [32]byte) (string, error) {
 	if len(visibleIDs) == 0 {
 		return "", errors.New("token has no account access")
 	}
@@ -35,16 +36,32 @@ func (h *CFHandler) resolveAccountTag(ctx context.Context, id uuid.UUID, current
 		return "", fmt.Errorf("token sees %d CF accounts; set account_tag to bind this account", len(visibleIDs))
 	}
 	tag := visibleIDs[0]
+	// A11: the network lookup ran outside tokenFileMu; the binding
+	// write must not. Re-read the token under the rotation lock and
+	// refuse to bind when the credential changed mid-flight, so a
+	// stale response cannot poison the binding with the old account.
+	tokenFileMu.Lock()
+	currentToken, err := os.ReadFile(cfTokenPath(id))
+	if err != nil {
+		tokenFileMu.Unlock()
+		return "", fmt.Errorf("recheck token before binding: %w", err)
+	}
+	if sha256.Sum256(currentToken) != tokenHash {
+		tokenFileMu.Unlock()
+		return "", errors.New("token changed during account lookup; binding not written")
+	}
 	// NULL-safe emptiness test: the column was once nullable, and `= ''`
 	// alone silently matched nothing on NULL rows.
 	res := h.db.WithContext(ctx).Model(&model.CFAccount{}).
 		Where("id = ? AND COALESCE(account_tag, '') = ''", id).
 		Update("account_tag", tag)
 	if res.Error != nil {
+		tokenFileMu.Unlock()
 		// Preserve the existing best-effort write policy, not CAS-loss handling.
 		log.Warn().Err(res.Error).Str("account", id.String()).Msg("cf: bind account tag failed")
 		return tag, nil
 	}
+	tokenFileMu.Unlock()
 	if res.RowsAffected != 0 {
 		return tag, nil
 	}

@@ -25,6 +25,7 @@ func TestPostResultsPersistsToInbox(t *testing.T) {
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
+		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
 		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},
@@ -53,6 +54,7 @@ func TestPostResultsDoesNotInsertDuplicatePendingPayload(t *testing.T) {
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
+		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
 		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},
@@ -60,6 +62,7 @@ func TestPostResultsDoesNotInsertDuplicatePendingPayload(t *testing.T) {
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
+		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
 		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{{pendingID.String(), nil}}},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
@@ -89,6 +92,7 @@ func TestPostResultsDiscardsRetryOfRecentlyProcessedPayload(t *testing.T) {
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
+		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
 		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{{existingID.String(), time.Now()}}},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
@@ -112,6 +116,7 @@ func TestPostResultsAcceptsIdenticalPayloadAfterTombstoneWindow(t *testing.T) {
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
+		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
 		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{{existingID.String(), time.Now().Add(-time.Hour)}}},
 		dbtest.Step{
 			SQL:   `UPDATE "fetch_inbox"`,
@@ -143,6 +148,7 @@ func TestPostResultsInboxFullReturns503(t *testing.T) {
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(inboxPendingLimit), int64(0)}}},
+		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
 		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
@@ -168,8 +174,10 @@ func TestPostResultsPartialAdmissionReportsCountsAndSignalsInbox(t *testing.T) {
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(inboxPendingLimit - 1), int64(0)}}},
+		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
 		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
+		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
 		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
@@ -221,11 +229,12 @@ func TestProcessInboxNextUsageFailureRetries(t *testing.T) {
 		dbtest.Step{SQL: "sources", Columns: "id", Rows: []dbtest.Row{{sourceID.String()}}},
 		dbtest.Step{SQL: `INSERT INTO "source_fetch_histories"`},
 		dbtest.Step{SQL: "COMMIT", Write: true},
+		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{
 			SQL:     "sources",
-			Columns: "upload download total expire",
-			Rows:    []dbtest.Row{{int64(3), int64(1), int64(1000), int64(0)}},
+			Columns: "content_hash usage_epoch upload download total expire",
+			Rows:    []dbtest.Row{{"hash-a", "hash-a", int64(3), int64(1), int64(1000), int64(0)}},
 		},
 		dbtest.Step{SQL: "source_traffic_daily", Err: dbtest.ErrRead},
 		dbtest.Step{SQL: "ROLLBACK", Write: true},
@@ -267,6 +276,7 @@ func TestProcessOneInvalidUsageIsNonRetryable(t *testing.T) {
 		dbtest.Step{SQL: "sources", Columns: "id", Rows: []dbtest.Row{{sourceID.String()}}},
 		dbtest.Step{SQL: `INSERT INTO "source_fetch_histories"`},
 		dbtest.Step{SQL: "COMMIT", Write: true},
+		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
 		dbtest.Step{
 			SQL:     "sources",
 			Columns: "id type status ignore_dead created_at",

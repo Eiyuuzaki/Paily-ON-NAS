@@ -1,6 +1,7 @@
 package cfquota
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -29,6 +30,15 @@ func lockedRetestStep(t *testing.T, key string, rows []dbtest.Row) dbtest.Step {
 	}
 }
 
+func retestV2JSON(t *testing.T, runID uuid.UUID, targets map[uuid.UUID][]uuid.UUID) string {
+	t.Helper()
+	raw, err := json.Marshal(retestClaim{Version: 2, Run: runID, Targets: targets})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
 func TestRetestSetDifferencePreservesLaterAccountsAndDeduplicates(t *testing.T) {
 	first := uuid.MustParse("00000000-0000-0000-0000-000000000001")
 	later := uuid.MustParse("00000000-0000-0000-0000-000000000002")
@@ -45,21 +55,48 @@ func TestRetestSetDifferencePreservesLaterAccountsAndDeduplicates(t *testing.T) 
 
 // B-L10: the old round claimed first, while later was appended before submit.
 // Only first may be removed, even though later is visible at consumption time.
+func TestRetestTargetsSeedsUndeliveredAccounts(t *testing.T) {
+	deliveredAccount := uuid.New()
+	undeliveredA := uuid.New()
+	undeliveredB := uuid.New()
+	outsideAccount := uuid.New()
+	nodeID := uuid.New()
+
+	snapshot := deliveredAccount.String() + "," + undeliveredA.String() + "," + undeliveredB.String()
+	targets := RetestTargets(snapshot, map[uuid.UUID][]uuid.UUID{
+		deliveredAccount: {nodeID},
+		outsideAccount:   {uuid.New()},
+	})
+	if len(targets) != 3 {
+		t.Fatalf("RetestTargets returned %d accounts, want 3", len(targets))
+	}
+	if nodes := targets[deliveredAccount]; len(nodes) != 1 || nodes[0] != nodeID {
+		t.Fatalf("delivered targets = %v, want [%s]", nodes, nodeID)
+	}
+	for _, accountID := range []uuid.UUID{undeliveredA, undeliveredB} {
+		nodes, ok := targets[accountID]
+		if !ok || nodes == nil || len(nodes) != 0 {
+			t.Fatalf("targets[%s] = %v (present %t), want a non-nil empty slice", accountID, nodes, ok)
+		}
+	}
+	if _, ok := targets[outsideAccount]; ok {
+		t.Fatal("RetestTargets included an account outside the snapshot")
+	}
+}
+
 func TestConsumeRetestPreservesPostSnapshotAppend(t *testing.T) {
 	first := uuid.New()
 	later := uuid.New()
 	node := uuid.New()
+	runID := uuid.New()
+	claim := retestV2JSON(t, runID, map[uuid.UUID][]uuid.UUID{first: {node}})
 	claimKey := RetestClaimKey("edge")
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
-		lockedRetestStep(t, claimKey, []dbtest.Row{{first.String()}}),
+		lockedRetestStep(t, claimKey, []dbtest.Row{{claim}}),
 		lockedRetestStep(t, RetestKey, []dbtest.Row{{
 			first.String() + "," + later.String() + "," + later.String(),
 		}}),
-		dbtest.Step{
-			SQL: "SELECT DISTINCT cf_account_id", Columns: "id",
-			Rows: []dbtest.Row{{first.String()}},
-		},
 		dbtest.Step{
 			SQL: "SELECT a.id FROM cf_accounts", Columns: "id",
 			Rows: []dbtest.Row{{first.String()}},
@@ -73,7 +110,7 @@ func TestConsumeRetestPreservesPostSnapshotAppend(t *testing.T) {
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
 
-	if err := ConsumeRetest(db, "edge", []uuid.UUID{node}); err != nil {
+	if err := ConsumeRetest(db, "edge", runID, []uuid.UUID{node}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -90,22 +127,17 @@ func TestConsumeRetestKeepsUntestedAndDropsUnprobeableAccounts(t *testing.T) {
 	snapshot := strings.Join([]string{
 		tested.String(), untested.String(), deleted.String(), nodeLess.String(),
 	}, ",")
-	// The queue UPDATE below must write exactly this value; its Args are
-	// no longer asserted because the update now also binds a Go timestamp
-	// (F1-4), so keep the expectation documented here.
-	want := formatIDs(map[uuid.UUID]struct{}{
-		untested: {},
-		later:    {},
+	runID := uuid.New()
+	claim := retestV2JSON(t, runID, map[uuid.UUID][]uuid.UUID{
+		tested:   {node},
+		untested: {uuid.New()},
+		deleted:  {uuid.New()},
+		nodeLess: {uuid.New()},
 	})
-	_ = want
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
-		lockedRetestStep(t, RetestClaimKey("edge"), []dbtest.Row{{snapshot}}),
+		lockedRetestStep(t, RetestClaimKey("edge"), []dbtest.Row{{claim}}),
 		lockedRetestStep(t, RetestKey, []dbtest.Row{{snapshot + "," + later.String()}}),
-		dbtest.Step{
-			SQL: "SELECT DISTINCT cf_account_id", Columns: "id",
-			Rows: []dbtest.Row{{tested.String()}},
-		},
 		dbtest.Step{
 			SQL: "SELECT a.id FROM cf_accounts", Columns: "id",
 			Rows: []dbtest.Row{{tested.String()}, {untested.String()}},
@@ -119,7 +151,7 @@ func TestConsumeRetestKeepsUntestedAndDropsUnprobeableAccounts(t *testing.T) {
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
 
-	if err := ConsumeRetest(db, "edge", []uuid.UUID{node}); err != nil {
+	if err := ConsumeRetest(db, "edge", runID, []uuid.UUID{node}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -138,7 +170,7 @@ func TestConsumeRetestWithoutClaimDoesNotReadQueue(t *testing.T) {
 				lockedRetestStep(t, RetestClaimKey(""), tc.rows),
 				dbtest.Step{SQL: "COMMIT", Write: true},
 			)
-			if err := ConsumeRetest(db, "", []uuid.UUID{uuid.New()}); err != nil {
+			if err := ConsumeRetest(db, "", uuid.New(), []uuid.UUID{uuid.New()}); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -146,9 +178,11 @@ func TestConsumeRetestWithoutClaimDoesNotReadQueue(t *testing.T) {
 }
 
 func TestConsumeRetestMissingQueueOnlyClearsClaim(t *testing.T) {
+	runID := uuid.New()
+	claim := retestV2JSON(t, runID, map[uuid.UUID][]uuid.UUID{uuid.New(): {uuid.New()}})
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
-		lockedRetestStep(t, RetestClaimKey("edge"), []dbtest.Row{{uuid.NewString()}}),
+		lockedRetestStep(t, RetestClaimKey("edge"), []dbtest.Row{{claim}}),
 		lockedRetestStep(t, RetestKey, nil),
 		dbtest.Step{
 			SQL: "UPDATE configs", Write: true,
@@ -156,16 +190,19 @@ func TestConsumeRetestMissingQueueOnlyClearsClaim(t *testing.T) {
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
 
-	if err := ConsumeRetest(db, "edge", nil); err != nil {
+	if err := ConsumeRetest(db, "edge", runID, nil); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestConsumeRetestFailureRollsBackClaimAndQueueTogether(t *testing.T) {
 	account := uuid.NewString()
+	runID := uuid.New()
+	node := uuid.New()
+	claim := retestV2JSON(t, runID, map[uuid.UUID][]uuid.UUID{uuid.MustParse(account): {node}})
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
-		lockedRetestStep(t, RetestClaimKey("edge"), []dbtest.Row{{account}}),
+		lockedRetestStep(t, RetestClaimKey("edge"), []dbtest.Row{{claim}}),
 		lockedRetestStep(t, RetestKey, []dbtest.Row{{account}}),
 		dbtest.Step{SQL: "SELECT a.id FROM cf_accounts", Columns: "id"},
 		dbtest.Step{
@@ -177,17 +214,20 @@ func TestConsumeRetestFailureRollsBackClaimAndQueueTogether(t *testing.T) {
 		dbtest.Step{SQL: "ROLLBACK", Write: true},
 	)
 
-	if err := ConsumeRetest(db, "edge", nil); !errors.Is(err, dbtest.ErrRead) {
+	if err := ConsumeRetest(db, "edge", runID, []uuid.UUID{node}); !errors.Is(err, dbtest.ErrRead) {
 		t.Fatalf("claim-clear failure was swallowed: %v", err)
 	}
 }
 
 func TestClaimRetestOverwritesEmptySnapshotAndDefaultsTag(t *testing.T) {
-	for _, snapshot := range []string{uuid.NewString(), ""} {
+	for _, targets := range []map[uuid.UUID][]uuid.UUID{
+		{uuid.New(): {uuid.New()}},
+		{},
+	} {
 		db := dbtest.Open(t, dbtest.Step{
 			SQL: "INSERT INTO configs", Write: true,
 		})
-		if err := ClaimRetest(db, "", snapshot); err != nil {
+		if err := ClaimRetest(db, "", uuid.New(), targets); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -198,6 +238,9 @@ func TestClaimRetestOverwritesEmptySnapshotAndDefaultsTag(t *testing.T) {
 func TestConsumeRetestSuccessiveTagsUseCurrentQueue(t *testing.T) {
 	account := uuid.NewString()
 	later := uuid.NewString()
+	runID := uuid.New()
+	node := uuid.New()
+	claim := retestV2JSON(t, runID, map[uuid.UUID][]uuid.UUID{uuid.MustParse(account): {node}})
 	var steps []dbtest.Step
 	for i, tag := range []string{"first", "second"} {
 		current := later
@@ -206,7 +249,7 @@ func TestConsumeRetestSuccessiveTagsUseCurrentQueue(t *testing.T) {
 		}
 		steps = append(steps,
 			dbtest.Step{SQL: "BEGIN", Write: true},
-			lockedRetestStep(t, RetestClaimKey(tag), []dbtest.Row{{account}}),
+			lockedRetestStep(t, RetestClaimKey(tag), []dbtest.Row{{claim}}),
 			lockedRetestStep(t, RetestKey, []dbtest.Row{{current}}),
 			dbtest.Step{SQL: "SELECT a.id FROM cf_accounts", Columns: "id"},
 			dbtest.Step{
@@ -220,7 +263,7 @@ func TestConsumeRetestSuccessiveTagsUseCurrentQueue(t *testing.T) {
 	}
 	db := dbtest.Open(t, steps...)
 	for _, tag := range []string{"first", "second"} {
-		if err := ConsumeRetest(db, tag, nil); err != nil {
+		if err := ConsumeRetest(db, tag, runID, []uuid.UUID{node}); err != nil {
 			t.Fatal(err)
 		}
 	}

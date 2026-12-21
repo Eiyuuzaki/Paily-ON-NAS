@@ -52,13 +52,16 @@ func New(
 	db *gorm.DB,
 	cfg *config.Config,
 ) *Server {
+	sponsorHandler := &SponsorHandler{svc: sponsorSvc}
+	sponsorHandler.SetRebuildTrigger(aliveCache.TriggerRebuild)
+
 	return &Server{
 		auth:         auth.NewHandler(adminPassword, jwtSecret),
 		sources:      &SourceHandler{svc: sourceSvc, cache: aliveCache},
 		fetcher:      fetcherHandler,
 		nodes:        &NodeHandler{svc: nodeSvc, db: db, cache: aliveCache, scorer: scoringSvc},
 		checker:      checkerHandler,
-		sponsor:      &SponsorHandler{svc: sponsorSvc},
+		sponsor:      sponsorHandler,
 		filter:       &FilterHandler{db: db},
 		search:       &SearchHandler{db: db},
 		formatConfig: &FormatConfigHandler{db: db},

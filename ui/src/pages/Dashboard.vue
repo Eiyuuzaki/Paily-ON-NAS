@@ -67,6 +67,7 @@ const obsError = ref('')
 const copiedKey = ref<string | null>(null)
 
 const extToken = ref('')
+const extAccessReady = ref(false)
 const linkMode = ref<'lan' | 'public'>('lan')
 // 公网域名来自 extaccess 配置（界面「公网域名」输入框），不再写死：
 // 写死的那一份在域名被封后就成了死链，而界面上明明可以改。
@@ -91,6 +92,7 @@ const subscriptions = computed(() => {
 })
 
 async function loadExtToken() {
+  extAccessReady.value = false
   try {
     const info = (await getExtAccess()).data
     extToken.value = info?.token ?? ''
@@ -98,8 +100,10 @@ async function loadExtToken() {
     // 用硬编码域名——界面上改了「公网域名」这里也不会变。
     publicHost.value = info?.public_host ?? ''
     lanPort.value = info?.lan_port ?? lanPort.value
+    extAccessReady.value = true
   } catch (e) {
-    console.warn('[Dashboard] extaccess token', e)
+    console.warn('[Dashboard] extaccess token failed')
+    notify('外部访问配置加载失败，订阅链接暂不可用', 'error')
   }
 }
 
@@ -299,14 +303,19 @@ async function fetchCoverage() {
 }
 
 // 刷新按钮覆盖页面上全部面板，避免用户以为整页已是最新而实际只刷了一半。
+const refreshKey = ref(0)
+const quotaLoading = ref(false)
+
 function refreshAll() {
+  refreshKey.value++
+  void loadExtToken()
   fetchStats()
   fetchTraffic()
   fetchObservability()
   fetchCoverage()
 }
 const anyLoading = computed(
-  () => loading.value || trafficLoading.value || obsLoading.value || coverageLoading.value,
+  () => loading.value || trafficLoading.value || obsLoading.value || coverageLoading.value || quotaLoading.value,
 )
 
 onMounted(() => {
@@ -351,6 +360,8 @@ onMounted(() => {
       :traffic-range="trafficRange"
       :range-options="rangeOptions"
       :is-wide="isWide"
+      :refresh-key="refreshKey"
+      @quota-loading="quotaLoading = $event"
       @update:range="(v: TrafficRange) => { trafficRange = v; onRangeChange() }"
       @update:traffic-help-open="(v: boolean) => { trafficHelpOpen = v }"
     />
@@ -359,6 +370,7 @@ onMounted(() => {
       :subscriptions="subscriptions"
       :mode="linkMode"
       :copied-key="copiedKey"
+      :export-ready="extAccessReady"
       @update:mode="(v: 'lan' | 'public') => { linkMode = v }"
       @copy="copyUrl"
     />

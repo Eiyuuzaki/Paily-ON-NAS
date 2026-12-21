@@ -2,6 +2,7 @@ package cfquota
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -108,6 +109,166 @@ func insertRetestAccount(t *testing.T, db *gorm.DB, id uuid.UUID) {
 	}
 }
 
+func checkRetestV2Config(t *testing.T, db *gorm.DB, key, want string) {
+	t.Helper()
+	if got := readConfig(t, db, key); got != want {
+		t.Fatalf("config %q: got %q, want %q", key, got, want)
+	}
+}
+
+func seedRetestV2Account(t *testing.T, db *gorm.DB, id uuid.UUID, nodes ...uuid.UUID) {
+	t.Helper()
+	insertRetestAccount(t, db, id)
+	for _, node := range nodes {
+		if err := db.Exec("INSERT INTO nodes (id, cf_account_id) VALUES (?, ?)",
+			node.String(), id.String()).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestRetestV2RequiresAllTargetsSQLite(t *testing.T) {
+	db := newRetestSQLite(t)
+	account, a, b := uuid.New(), uuid.New(), uuid.New()
+	seedRetestV2Account(t, db, account, a, b)
+	insertRetestConfig(t, db, RetestKey, account.String())
+	targets := map[uuid.UUID][]uuid.UUID{account: {a, b}}
+	run := uuid.New()
+	if err := ClaimRetest(db, "edge", run, targets); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf(`{"v":2,"run":"%s","targets":{"%s":["%s","%s"]}}`, run, account, a, b)
+	checkRetestV2Config(t, db, RetestClaimKey("edge"), want)
+
+	// Seeing A twice must not count as covering A and B.
+	if err := ConsumeRetest(db, "edge", run, []uuid.UUID{a, a}); err != nil {
+		t.Fatal(err)
+	}
+	checkRetestV2Config(t, db, RetestKey, account.String())
+	checkRetestV2Config(t, db, RetestClaimKey("edge"), "")
+
+	// A claim is single-use. The next round must persist both targets.
+	run = uuid.New()
+	if err := ClaimRetest(db, "edge", run, targets); err != nil {
+		t.Fatal(err)
+	}
+	if err := ConsumeRetest(db, "edge", run, []uuid.UUID{b, a}); err != nil {
+		t.Fatal(err)
+	}
+	checkRetestV2Config(t, db, RetestKey, "")
+	checkRetestV2Config(t, db, RetestClaimKey("edge"), "")
+}
+
+func TestRetestV2RunBindingSQLite(t *testing.T) {
+	run := uuid.New()
+	for _, tc := range []struct {
+		name      string
+		get, post uuid.UUID
+		consumes  bool
+	}{
+		{"different run", run, uuid.New(), false},
+		// Legacy checkers send no run id on the ordinary GET; the claim
+		// they leave is unbound and the POST consumes it by targets.
+		{"missing GET id consumes (legacy checker)", uuid.Nil, run, true},
+		{"missing POST id", run, uuid.Nil, false},
+		{"both missing", uuid.Nil, uuid.Nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newRetestSQLite(t)
+			account, node := uuid.New(), uuid.New()
+			seedRetestV2Account(t, db, account, node)
+			insertRetestConfig(t, db, RetestKey, account.String())
+			targets := map[uuid.UUID][]uuid.UUID{account: {node}}
+			if err := ClaimRetest(db, "edge", tc.get, targets); err != nil {
+				t.Fatal(err)
+			}
+			claim := readConfig(t, db, RetestClaimKey("edge"))
+			if claim == "" {
+				t.Fatal("missing claim")
+			}
+			if err := ConsumeRetest(db, "edge", tc.post, []uuid.UUID{node}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.consumes {
+				checkRetestV2Config(t, db, RetestKey, "")
+				checkRetestV2Config(t, db, RetestClaimKey("edge"), "")
+			} else {
+				checkRetestV2Config(t, db, RetestKey, account.String())
+				checkRetestV2Config(t, db, RetestClaimKey("edge"), claim)
+			}
+		})
+	}
+}
+
+// Seeded empty targets: a nodeless account leaves the queue, an active
+// account whose nodes were not delivered stays queued.
+func TestRetestV2EmptyTargetsSQLite(t *testing.T) {
+	db := newRetestSQLite(t)
+	deliveredAcct, nodelessAcct, activeUndeliveredAcct := uuid.New(), uuid.New(), uuid.New()
+	nodeA, nodeB, run := uuid.New(), uuid.New(), uuid.New()
+	seedRetestV2Account(t, db, deliveredAcct, nodeA)
+	seedRetestV2Account(t, db, activeUndeliveredAcct, nodeB)
+	snapshot := strings.Join([]string{
+		deliveredAcct.String(), nodelessAcct.String(), activeUndeliveredAcct.String(),
+	}, ",")
+	insertRetestConfig(t, db, RetestKey, snapshot)
+
+	targets := RetestTargets(snapshot, map[uuid.UUID][]uuid.UUID{deliveredAcct: {nodeA}})
+	if err := ClaimRetest(db, "edge", run, targets); err != nil {
+		t.Fatal(err)
+	}
+	if err := ConsumeRetest(db, "edge", run, []uuid.UUID{nodeA}); err != nil {
+		t.Fatal(err)
+	}
+
+	checkRetestV2Config(t, db, RetestKey, activeUndeliveredAcct.String())
+	checkRetestV2Config(t, db, RetestClaimKey("edge"), "")
+}
+
+func TestRetestLegacyClaimOnlyClearsClaimSQLite(t *testing.T) {
+	db := newRetestSQLite(t)
+	a, b := uuid.New(), uuid.New()
+	csv := a.String() + "," + b.String()
+	insertRetestConfig(t, db, RetestKey, csv)
+	insertRetestConfig(t, db, RetestClaimKey("edge"), csv)
+	if err := ConsumeRetest(db, "edge", uuid.New(), nil); err != nil {
+		t.Fatal(err)
+	}
+	checkRetestV2Config(t, db, RetestKey, csv)
+	checkRetestV2Config(t, db, RetestClaimKey("edge"), "")
+}
+
+func TestRetestV2CleansInactiveAndKeepsLaterAppendSQLite(t *testing.T) {
+	db := newRetestSQLite(t)
+	deleted, archived, later, done := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	a, b, c, d := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	seedRetestV2Account(t, db, deleted, a)
+	seedRetestV2Account(t, db, archived, b)
+	seedRetestV2Account(t, db, later, c)
+	seedRetestV2Account(t, db, done, d)
+	insertRetestConfig(t, db, RetestKey, deleted.String()+","+archived.String()+","+done.String())
+	run := uuid.New()
+	targets := map[uuid.UUID][]uuid.UUID{deleted: {a}, archived: {b}, done: {d}}
+	if err := ClaimRetest(db, "edge", run, targets); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("DELETE FROM cf_accounts WHERE id = ?", deleted.String()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Exec("UPDATE nodes SET archived_at = CURRENT_TIMESTAMP WHERE id = ?", b.String()).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := storeRetest(db, []uuid.UUID{later}); err != nil {
+		t.Fatal(err)
+	}
+	// Even a reported node for later is not part of this delivery.
+	if err := ConsumeRetest(db, "edge", run, []uuid.UUID{d, c}); err != nil {
+		t.Fatal(err)
+	}
+	checkRetestV2Config(t, db, RetestKey, later.String())
+	checkRetestV2Config(t, db, RetestClaimKey("edge"), "")
+}
+
 func TestStoreRetestWritesDeduplicatedUnionSQLite(t *testing.T) {
 	db := newRetestSQLite(t)
 
@@ -168,14 +329,20 @@ func TestClaimAndConsumeRetestWriteComputedValuesSQLite(t *testing.T) {
 		t.Fatalf("insert nodes: %v", err)
 	}
 
-	snapshot := formatIDs(map[uuid.UUID]struct{}{tested: {}, untested: {}, nodeLess: {}, deleted: {}})
-	if err := ClaimRetest(db, "edge", snapshot); err != nil {
+	run := mustRetestUUID(t, "00000000-0000-0000-0000-0000000000aa")
+	targets := map[uuid.UUID][]uuid.UUID{
+		tested:   {testedNodeID},
+		untested: {untestedNodeID},
+		nodeLess: {nodeLessNodeID},
+		deleted:  {},
+	}
+	if err := ClaimRetest(db, "edge", run, targets); err != nil {
 		t.Fatalf("ClaimRetest: %v", err)
 	}
 
 	claimKey := RetestClaimKey("edge")
-	if got := readConfig(t, db, claimKey); got != snapshot {
-		t.Fatalf("retest claim after claim = %q, want %q", got, snapshot)
+	if got := readConfig(t, db, claimKey); got == "" {
+		t.Fatalf("retest claim after claim is empty, want v2 claim")
 	}
 
 	insertRetestConfig(
@@ -185,7 +352,7 @@ func TestClaimAndConsumeRetestWriteComputedValuesSQLite(t *testing.T) {
 		formatIDs(map[uuid.UUID]struct{}{tested: {}, untested: {}, nodeLess: {}, deleted: {}, later: {}}),
 	)
 
-	if err := ConsumeRetest(db, "edge", []uuid.UUID{testedNodeID}); err != nil {
+	if err := ConsumeRetest(db, "edge", run, []uuid.UUID{testedNodeID}); err != nil {
 		t.Fatalf("ConsumeRetest: %v", err)
 	}
 

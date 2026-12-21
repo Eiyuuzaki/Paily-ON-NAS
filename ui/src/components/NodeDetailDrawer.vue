@@ -31,12 +31,14 @@ const activeTab = ref('info')
 const initialChecks = ref<InitialCheckRecord[]>([])
 const initialTotal = ref(0)
 const initialPage = ref(1)
+const displayedInitialPage = ref(1)
 const loadingInitial = ref(false)
 const initialTagFilter = ref('')
 
 const deepChecks = ref<DeepCheckRecord[]>([])
 const deepTotal = ref(0)
 const deepPage = ref(1)
+const displayedDeepPage = ref(1)
 const loadingDeep = ref(false)
 const deepTagFilter = ref('')
 
@@ -75,9 +77,11 @@ async function loadInitialChecks(p = 1) {
       initialChecks.value = res.data.data
       initialTotal.value = res.data.pagination.total
       initialPage.value = p
+      displayedInitialPage.value = p
     }
   } catch (e) {
     if (seq === loadInitialChecksSeq && version === requestVersion && nodeId === props.nodeId) {
+      initialPage.value = displayedInitialPage.value
       console.warn('[NodeDetailDrawer] initial checks failed', e)
       notify('加载初筛记录失败：' + errMsg(e), 'error')
     }
@@ -101,9 +105,11 @@ async function loadDeepChecks(p = 1) {
       deepChecks.value = res.data.data
       deepTotal.value = res.data.pagination.total
       deepPage.value = p
+      displayedDeepPage.value = p
     }
   } catch (e) {
     if (seq === loadDeepChecksSeq && version === requestVersion && nodeId === props.nodeId) {
+      deepPage.value = displayedDeepPage.value
       console.warn('[NodeDetailDrawer] deep checks failed', e)
       notify('加载复筛记录失败：' + errMsg(e), 'error')
     }
@@ -238,7 +244,7 @@ const deepHeaders = [
                 <StatusTag :status="detail.alive ? 'alive' : 'dead'" />
               </v-col>
               <v-col cols="12" class="mt-2">
-                <div class="text-caption text-disabled mb-1">分数 {{ detail.score.toFixed(3) }}</div>
+                <div class="text-caption text-disabled mb-1">分数（全局均分） {{ detail.score.toFixed(3) }}</div>
                 <v-progress-linear
                   :model-value="Math.round(detail.score * 100)"
                   :color="detail.score >= 0.6 ? 'success' : detail.score >= 0.3 ? 'warning' : 'error'"
@@ -250,6 +256,13 @@ const deepHeaders = [
                      低速节点被压分时，这里能直接看出是速度拉下来的。 -->
                 <div v-if="detail.score_breakdown" class="mt-2">
                   <v-sheet class="pa-2 rounded" color="surface-variant">
+                    <!-- The breakdown explains ONE checker tag (the latest
+                         direct re-check); the headline score is the mean
+                         across tags, so the two need not match (A22). -->
+                    <div class="text-caption text-disabled mb-1">
+                      单标签分解（标签 {{ detail.score_breakdown.checker_tag || '未知' }}）· 该标签得分
+                      {{ detail.score_breakdown.score === undefined ? '—' : (detail.score_breakdown.score ?? 0).toFixed(3) }}
+                    </div>
                     <div class="d-flex flex-wrap ga-4 text-caption">
                       <div>
                         <span class="text-disabled">质量</span>

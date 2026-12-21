@@ -19,6 +19,11 @@ type nodeHashBackfillRow struct {
 	UpdatedAt time.Time  `gorm:"column:updated_at"`
 }
 
+type nodeHashTombstoneRow struct {
+	ID   string `gorm:"column:id"`
+	Hash string `gorm:"column:hash"`
+}
+
 type nodeHashBackfillCandidate struct {
 	ID        string
 	Hash      string
@@ -33,6 +38,7 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 	const batchSize = 500
 
 	scanned, updated, merged, tombstoned, skipped := 0, 0, 0, 0, 0
+	compensationSkipped := 0
 	groups := make(map[string][]nodeHashBackfillCandidate)
 
 	var lastID string
@@ -156,6 +162,17 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 					return err
 				}
 
+				// Drop the loser's mappings now that they live on the
+				// winner: a retained mapping would let the liveness
+				// revival path resurrect the tombstone on replayed
+				// pre-merge observations.
+				if err := tx.Exec(
+					"DELETE FROM node_sources WHERE node_id = ?",
+					row.ID,
+				).Error; err != nil {
+					return err
+				}
+
 				archived := row.Archived
 				if archived == nil {
 					archived = &now
@@ -193,11 +210,67 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 		}
 	}
 
+	// Compensate tombstones created before source mappings were merged
+	// into winners. Idempotent: once mappings have moved, re-running
+	// finds no loser mappings left to move.
+	var tombstones []nodeHashTombstoneRow
+	if err := db.Raw(
+		"SELECT id, hash FROM nodes WHERE hash LIKE '%#m%' ORDER BY id",
+	).Scan(&tombstones).Error; err != nil {
+		return fmt.Errorf("read tombstones for node source compensation: %w", err)
+	}
+	for _, tombstone := range tombstones {
+		marker := strings.Index(tombstone.Hash, "#m")
+		if marker < 0 {
+			continue
+		}
+		base := tombstone.Hash[:marker]
+		var winners []string
+		if err := db.Raw(
+			"SELECT id FROM nodes WHERE hash = ? AND archived_at IS NULL",
+			base,
+		).Scan(&winners).Error; err != nil {
+			return fmt.Errorf("find active winner for tombstone %q: %w", tombstone.ID, err)
+		}
+		if len(winners) != 1 {
+			compensationSkipped++
+			continue
+		}
+		if err := db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Exec(
+				`INSERT INTO node_sources (source_id, node_id, created_at)
+				SELECT source_id, ?, created_at
+				FROM node_sources
+				WHERE node_id = ?
+				ON CONFLICT (source_id, node_id) DO UPDATE SET
+					created_at = CASE
+						WHEN excluded.created_at IS NULL THEN node_sources.created_at
+						WHEN node_sources.created_at IS NULL THEN excluded.created_at
+						WHEN excluded.created_at < node_sources.created_at THEN excluded.created_at
+						ELSE node_sources.created_at
+					END`,
+				winners[0], tombstone.ID,
+			).Error; err != nil {
+				return err
+			}
+			return tx.Exec(
+				"DELETE FROM node_sources WHERE node_id = ?",
+				tombstone.ID,
+			).Error
+		}); err != nil {
+			return fmt.Errorf("compensate node sources for tombstone %q: %w", tombstone.ID, err)
+		}
+	}
+
 	log.Info().Int("scanned", scanned).Int("updated", updated).
 		Int("merged_groups", merged).Int("tombstoned", tombstoned).
 		Int("skipped", skipped).Msg("db: node identity hashes backfilled")
 	if skipped > 0 {
 		log.Warn().Int("skipped", skipped).Msg("db: skipped nodes with invalid identity JSON")
+	}
+	if compensationSkipped > 0 {
+		log.Warn().Int("skipped", compensationSkipped).
+			Msg("db: skipped tombstones without exactly one active identity winner")
 	}
 	return nil
 }

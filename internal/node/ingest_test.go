@@ -22,7 +22,7 @@ func TestIncompleteReadDoesNotPruneMappings(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			u := NewUpsertService(dbtest.Open(t, steps...))
-			if err := u.UpsertFromFetchResult(context.Background(), id, true, []json.RawMessage{json.RawMessage(`{"type":"http","server":"example.com","port":443}`)}); err == nil {
+			if err := u.UpsertFromFetchResult(context.Background(), id, uuid.Nil, true, []json.RawMessage{json.RawMessage(`{"type":"http","server":"example.com","port":443}`)}); err == nil {
 				t.Fatal("unsafe snapshot treated as complete")
 			}
 		})

@@ -81,6 +81,7 @@ func (u *UpsertService) ensureMappingAfterConflict(ctx context.Context, sourceID
 func (u *UpsertService) UpsertFromFetchResult(
 	ctx context.Context,
 	sourceID uuid.UUID,
+	inboxID uuid.UUID,
 	success bool,
 	nodes []json.RawMessage,
 ) error {
@@ -219,7 +220,7 @@ func (u *UpsertService) UpsertFromFetchResult(
 		}
 		return errors.New("node upsert: no usable entries in non-empty snapshot")
 	}
-	incoming, err := u.gateIncoming(ctx, sourceID, src.Priority, incoming)
+	incoming, err := u.gateIncoming(ctx, sourceID, src.Priority, inboxID, incoming)
 	if err != nil {
 		return err
 	}
@@ -519,7 +520,84 @@ func endpointKey(server string, port int) string {
 // budget for a ~10% yield, and the checker pool becomes its backlog
 // (2026-11-15: kooker-jp 469 nodes/round, 40 alive). Higher-priority
 // sources — paid airports (1) and self-built (2) — are exempt.
-func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, sourcePriority int, incoming []parsedNode) ([]parsedNode, error) {
+func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, sourcePriority int, inboxID uuid.UUID, incoming []parsedNode) ([]parsedNode, error) {
+	// A8: a durable inbox row decides admission once. Retries reuse the
+	// persisted set, so nodes admitted (and written) by an earlier
+	// attempt cannot free quota for a second new endpoint.
+	if inboxID != uuid.Nil {
+		admitted, decided, err := u.loadAdmission(ctx, inboxID)
+		if err != nil {
+			return nil, err
+		}
+		if decided {
+			out := make([]parsedNode, 0, len(incoming))
+			seen := make(map[string]struct{}, len(incoming))
+			for _, p := range incoming {
+				if _, dup := seen[p.hash]; dup {
+					continue
+				}
+				seen[p.hash] = struct{}{}
+				if _, ok := admitted[p.hash]; ok {
+					out = append(out, p)
+				}
+			}
+			return out, nil
+		}
+		out, err := u.gateIncomingFresh(ctx, sourceID, sourcePriority, incoming)
+		if err != nil {
+			return nil, err
+		}
+		if err := u.storeAdmission(ctx, inboxID, out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	return u.gateIncomingFresh(ctx, sourceID, sourcePriority, incoming)
+}
+
+type inboxAdmission struct {
+	Admitted []string `json:"admitted"`
+}
+
+func (u *UpsertService) loadAdmission(ctx context.Context, inboxID uuid.UUID) (map[string]struct{}, bool, error) {
+	var row struct{ AdmissionJSON *string }
+	if err := u.db.WithContext(ctx).Model(&model.FetchInbox{}).
+		Select("admission_json").Where("id = ?", inboxID).Take(&row).Error; err != nil {
+		return nil, false, fmt.Errorf("read inbox admission: %w", err)
+	}
+	if row.AdmissionJSON == nil {
+		return nil, false, nil
+	}
+	var adm inboxAdmission
+	if err := json.Unmarshal([]byte(*row.AdmissionJSON), &adm); err != nil {
+		return nil, false, fmt.Errorf("decode inbox admission: %w", err)
+	}
+	set := make(map[string]struct{}, len(adm.Admitted))
+	for _, h := range adm.Admitted {
+		set[h] = struct{}{}
+	}
+	return set, true, nil
+}
+
+func (u *UpsertService) storeAdmission(ctx context.Context, inboxID uuid.UUID, admitted []parsedNode) error {
+	hashes := make([]string, 0, len(admitted))
+	for _, p := range admitted {
+		hashes = append(hashes, p.hash)
+	}
+	raw, err := json.Marshal(inboxAdmission{Admitted: hashes})
+	if err != nil {
+		return fmt.Errorf("encode inbox admission: %w", err)
+	}
+	text := string(raw)
+	if err := u.db.WithContext(ctx).Model(&model.FetchInbox{}).
+		Where("id = ?", inboxID).
+		Update("admission_json", text).Error; err != nil {
+		return fmt.Errorf("store inbox admission: %w", err)
+	}
+	return nil
+}
+
+func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUID, sourcePriority int, incoming []parsedNode) ([]parsedNode, error) {
 	limits, err := settings.Limits(ctx, u.db, map[string]int{
 		"ingress_max_per_endpoint": 3, "ingress_zero_yield_quota": 20, "ingress_max_new_per_source": 40,
 		"ingress_backlog_soft": 50, "ingress_backlog_hard": 200, "ingress_backlog_soft_cap": 30, "ingress_backlog_hard_cap": 10,

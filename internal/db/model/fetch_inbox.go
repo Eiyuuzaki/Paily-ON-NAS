@@ -19,6 +19,14 @@ type FetchInbox struct {
 	SourceID      *uuid.UUID `gorm:"type:uuid;index"`
 	QueuePosition int64      `gorm:"not null;default:0;index"`
 	Payload       []byte     `gorm:"not null"`
+	// ContentHash is the source content version captured at admission;
+	// usage reports from a superseded subscription are discarded (A5).
+	ContentHash string `gorm:"not null;default:''"`
+	// AdmissionJSON persists the ingress-gate decision for this row
+	// ({"admitted":[hash,...]}) before the first node write, so a
+	// retry reuses the same admission set instead of re-rolling the
+	// per-source new-node quota (A8). NULL means undecided.
+	AdmissionJSON *string `gorm:"type:text"`
 	// DedupeKey is unique. It is kept after successful processing as a
 	// time-bounded tombstone so whole-batch retries do not double-ingest;
 	// it is cleared on terminal failure or invalid payload, and retired
