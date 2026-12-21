@@ -209,6 +209,9 @@ func TestPersistNodeIDsAndFilterPersistChecks(t *testing.T) {
 	}
 }
 
+// Regression guard for A1 (batched lock recheck dropping checks past the
+// first 5000-id batch). The clause-accumulation failure reproduces on
+// PostgreSQL; on SQLite this asserts the end-to-end count contract.
 func TestPersistRoundKeepsKnownNodesAcrossBatches(t *testing.T) {
 	db, err := gorm.Open(sqlite.Open("file:"+uuid.NewString()+"?mode=memory&cache=shared"), &gorm.Config{
 		Logger: logger.Discard,
