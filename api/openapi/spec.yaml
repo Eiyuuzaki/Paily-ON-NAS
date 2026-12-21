@@ -35,7 +35,7 @@ components:
       description: >-
         Subscription token for GET /{format}; may also be supplied as a
         Bearer <redacted> When no token is configured, subscriptions are
-        open unless auth.subscribe_require_token is enabled.
+        open unless auth.subscribe_require_token is enabled. The runtime middleware enforces this scheme on GET /{format} (query token or Bearer); the generated wrapper only records the scope.
 
   schemas:
     # ── Pagination ──────────────────────────────────────────────────────────
@@ -1544,6 +1544,8 @@ paths:
       operationId: Distribute
       tags: [distribution]
       summary: Get subscription file in the requested format
+      security:
+        - SubscribeToken: []
       parameters:
         - {
             name: format,

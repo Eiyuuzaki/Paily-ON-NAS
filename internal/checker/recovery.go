@@ -350,7 +350,7 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 			deepSet[id] = struct{}{}
 		}
 		if err := retryPersistedScoringFailures(ctx, db, h.scoring, deepSet); err != nil {
-			return err
+			log.Warn().Err(err).Msg("checker: persisted scoring retry failed; continuing round")
 		}
 		failedIDs := scoreDeepNodes(ctx, h.scoring, deep, run.CheckerTag)
 		// Checkpoint the completed scoring stage so a later retry does not
@@ -440,9 +440,13 @@ func retryPersistedScoringFailures(ctx context.Context, db *gorm.DB, scorer tagS
 			continue
 		}
 		if err := db.Model(&model.CheckWork{}).
-			Where("run_id = ?", work.RunID).
+			Where("run_id = ? AND scoring_failed_ids = ?", work.RunID, work.ScoringFailedIDs).
 			Update("scoring_failed_ids", remaining).Error; err != nil {
-			return err
+			log.Warn().
+				Err(err).
+				Str("run_id", work.RunID.String()).
+				Msg("checker: failed to persist scoring retry result")
+			continue
 		}
 	}
 	return nil

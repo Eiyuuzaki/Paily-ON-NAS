@@ -946,6 +946,7 @@ func (s *Service) loadDirectRecords(ctx context.Context, nodeID uuid.UUID, check
 		// deliberately excluded from score, grade and EWMA.
 		q := s.db.WithContext(ctx).Where("node_id = ? AND checker_tag = ? AND source = ?", nodeID, checkerTag, "direct")
 		if !cutoff.IsZero() {
+			cutoff = cutoff.UTC()
 			q = q.Where("checked_at >= ?", cutoff)
 		}
 		if err := q.Order("checked_at DESC, id DESC").Limit(20).Find(&records).Error; err != nil {
@@ -998,6 +999,7 @@ func (s *Service) loadSpeedEvidence(ctx context.Context, nodeID uuid.UUID, check
 		q := s.db.WithContext(ctx).
 			Where("node_id = ? AND checker_tag = ? AND source = ? AND speed_kbps > 0", nodeID, checkerTag, "direct")
 		if !cutoff.IsZero() {
+			cutoff = cutoff.UTC()
 			q = q.Where("checked_at >= ?", cutoff)
 		}
 		return q.Order("checked_at DESC, id DESC").Limit(1).Find(&records).Error

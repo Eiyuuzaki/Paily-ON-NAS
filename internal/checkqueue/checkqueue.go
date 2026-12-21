@@ -92,7 +92,7 @@ func Enqueue(db *gorm.DB, ids []uuid.UUID) (int, int, error) {
 		}
 		if len(requeued) > 0 {
 			if err := tx.Model(&model.UrgentCheck{}).Where("node_id IN ?", requeued).
-				Updates(map[string]any{"version": gorm.Expr("version + 1"), "created_at": time.Now()}).Error; err != nil {
+				Updates(map[string]any{"version": gorm.Expr("version + 1"), "created_at": time.Now().UTC()}).Error; err != nil {
 				return err
 			}
 		}

@@ -364,7 +364,7 @@ func (h *Handler) GetNodes(c *gin.Context) {
 	// every round. 0 disables the rule and restores pure sampling.
 	unverifiedMinScorePct := cfg.Int("check_unverified_min_score_pct", 70)
 	retestSnapshot := cfg[cfquota.RetestKey]
-	probationCutoff := time.Now().Add(-time.Duration(proofHours) * time.Hour)
+	probationCutoff := time.Now().UTC().Add(-time.Duration(proofHours) * time.Hour)
 	utcDay := time.Now().UTC().Format("2006-01-02")
 	if err := h.db.WithContext(ctx).Raw(probeSetQuery(h.db.Dialector.Name()), repMinGroup, repPerServer, repPerServer, repMinGroup, exploreSlots, unverifiedMinScorePct > 0, unverifiedMinScorePct, proofRounds, probationCutoff, retestSnapshot, utcDay).Scan(&nodes).Error; err != nil {
 		checkDBError(c, "failed to query nodes", err)
@@ -413,7 +413,7 @@ func (h *Handler) GetNodes(c *gin.Context) {
 	speedRelevant := make(map[uuid.UUID]struct{}, len(nodes))
 	if len(nodes) > 0 {
 		if speedRefreshHours > 0 {
-			cutoff := time.Now().Add(-time.Duration(speedRefreshHours) * time.Hour)
+			cutoff := time.Now().UTC().Add(-time.Duration(speedRefreshHours) * time.Hour)
 			var freshRows []struct{ NodeID uuid.UUID }
 			if err := h.db.WithContext(c.Request.Context()).
 				Model(&model.NodeDeepCheck{}).
@@ -638,7 +638,7 @@ func (h *Handler) PostResults(c *gin.Context) {
 		c.Status(http.StatusNoContent)
 		return
 	}
-	now := time.Now()
+	now := time.Now().UTC()
 	initial, deep, _, _, _ := h.buildCheckRecords(results, tag, runID, now)
 	work, err := newWork(runID, now, results)
 	if err != nil {

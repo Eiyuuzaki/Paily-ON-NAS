@@ -78,3 +78,50 @@ func TestRefreshPassiveSQLite(t *testing.T) {
 		t.Fatalf("all-failed entry = %+v, want success 0 rtt 0", e2)
 	}
 }
+
+// Cross-review R3: SQLite stores time.Time as offset-bearing text and
+// compares lexicographically, so a row written with a +08:00 location must
+// still be windowed by instant, not by its wall-clock text.
+func TestRefreshPassiveSQLiteNonUTCOffset(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "entryip.sqlite")),
+		&gorm.Config{Logger: logger.Discard})
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if err := db.AutoMigrate(&model.Node{}, &model.NodeDeepCheck{}, &model.EntryIP{}); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+
+	const ip = "192.0.2.1"
+	const window = 6 * time.Hour
+	now := time.Now().UTC()
+	cst := time.FixedZone("CST", 8*3600)
+	for _, checkedAt := range []time.Time{
+		now.Add(-time.Hour).In(cst),
+		// Outside the window, but sorts after the UTC cutoff as text.
+		now.Add(-7 * time.Hour).In(cst),
+	} {
+		id := uuid.New()
+		node := model.Node{ID: id, Hash: fmt.Sprintf("h-%s", id), Server: ip,
+			Protocol: "vless", Raw: "{}"}
+		if err := db.Create(&node).Error; err != nil {
+			t.Fatalf("node: %v", err)
+		}
+		chk := model.NodeDeepCheck{NodeID: id, AvgLatencyMs: 10,
+			Metadata: `{"path_ok":true}`, CheckedAt: checkedAt}
+		if err := db.Create(&chk).Error; err != nil {
+			t.Fatalf("check: %v", err)
+		}
+	}
+
+	if _, err := RefreshPassive(context.Background(), db, window); err != nil {
+		t.Fatalf("RefreshPassive: %v", err)
+	}
+	var entry model.EntryIP
+	if err := db.Where("ip = ?", ip).First(&entry).Error; err != nil {
+		t.Fatalf("read entry: %v", err)
+	}
+	if entry.Samples != 1 {
+		t.Fatalf("samples = %d, want 1", entry.Samples)
+	}
+}

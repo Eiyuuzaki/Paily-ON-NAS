@@ -1254,7 +1254,7 @@ func releaseRecoveredNodes(ctx context.Context, db *gorm.DB, ids []uuid.UUID) er
 	// form is PostgreSQL-only, and this update runs inside the quota
 	// publication transaction — on SQLite it rolled back the whole
 	// publication, not just the restore.
-	now := time.Now()
+	now := time.Now().UTC()
 	cutoff := now.Add(-7 * 24 * time.Hour)
 	for start := 0; start < len(ids); start += 5000 {
 		end := start + 5000

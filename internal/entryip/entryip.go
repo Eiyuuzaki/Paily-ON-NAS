@@ -92,13 +92,13 @@ func RefreshPassive(ctx context.Context, db *gorm.DB, window time.Duration) (int
                 END, 1) = 1 THEN 1 ELSE 0 END`
 		latest = `SELECT server, lat, metadata FROM (
         SELECT n.server AS server, d.avg_latency_ms AS lat, d.metadata AS metadata,
-               ROW_NUMBER() OVER (PARTITION BY n.id ORDER BY d.checked_at DESC, d.id DESC) AS rn
+               ROW_NUMBER() OVER (PARTITION BY n.id ORDER BY julianday(d.checked_at) DESC, d.id DESC) AS rn
         FROM nodes n
         JOIN node_deep_checks d ON d.node_id = n.id
-        WHERE n.archived_at IS NULL AND d.checked_at > ?
+        WHERE n.archived_at IS NULL AND julianday(d.checked_at) > julianday(?)
     ) WHERE rn = 1`
 	}
-	cutoff := time.Now().Add(-window)
+	cutoff := time.Now().UTC().Add(-window)
 	err := db.WithContext(ctx).Raw(`
 WITH latest AS (
     `+latest+`

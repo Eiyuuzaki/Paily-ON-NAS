@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	AdminJWTScopes      = "AdminJWT.Scopes"
-	ServiceBearerScopes = "ServiceBearer.Scopes"
+	AdminJWTScopes       = "AdminJWT.Scopes"
+	ServiceBearerScopes  = "ServiceBearer.Scopes"
+	SubscribeTokenScopes = "SubscribeToken.Scopes"
 )
 
 // Defines values for FilterPreviewRequestTarget.
@@ -2375,7 +2376,7 @@ func (siw *ServerInterfaceWrapper) Distribute(c *gin.Context) {
 		return
 	}
 
-	c.Set(AdminJWTScopes, []string{})
+	c.Set(SubscribeTokenScopes, []string{})
 
 	// Parameter object where we will unmarshal all parameters from the context
 	var params DistributeParams

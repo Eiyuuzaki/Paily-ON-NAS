@@ -44,7 +44,7 @@ const (
 // than only successful ones. (Deep-check rows with latency -1 are filtered out
 // upstream by filter_dead_deep, so in practice this means "attempted" rounds.)
 func RecomputeConfidence(ctx context.Context, db *gorm.DB) error {
-	now := time.Now()
+	now := time.Now().UTC()
 	cutoff6 := now.Add(-confHighWindowH * time.Hour)
 	cutoff24 := now.Add(-confLowWindowH * time.Hour)
 	freshCutoff := now.Add(-confHighFreshH * time.Hour)

@@ -164,7 +164,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	if speedRefreshHours <= 0 {
 		speedRefreshHours = 168
 	}
-	speedCutoff := time.Now().Add(-2 * time.Duration(speedRefreshHours) * time.Hour)
+	speedCutoff := time.Now().UTC().Add(-2 * time.Duration(speedRefreshHours) * time.Hour)
 
 	type deepRow struct {
 		NodeID          uuid.UUID `gorm:"column:node_id"`

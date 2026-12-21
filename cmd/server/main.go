@@ -548,7 +548,7 @@ func main() {
 		if err := database.WithContext(c.Request.Context()).
 			Table("node_initial_checks").
 			Select("COALESCE(NULLIF(fail_reason, ''), 'unknown') AS reason, COUNT(*) AS count").
-			Where("latency_ms = -1 AND checked_at >= ?", time.Now().Add(-time.Duration(hours)*time.Hour)).
+			Where("latency_ms = -1 AND checked_at >= ?", time.Now().UTC().Add(-time.Duration(hours)*time.Hour)).
 			Group("reason").Order("count DESC").
 			Scan(&rows).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "query failed"})
@@ -596,7 +596,7 @@ func main() {
 		// 长窗口（如 30 天 ≈360 轮）会截掉最新的轮次、只留下最旧的——与本接口
 		// "看最近健康度"的语义相反。total 也用 COUNT(nic.id) 与 alive 同口径，
 		// 避免 node_count 与实际写入行数不一致时算出 >100% 的存活率。
-		cutoff := time.Now().Add(-time.Duration(hours) * time.Hour)
+		cutoff := time.Now().UTC().Add(-time.Duration(hours) * time.Hour)
 		db := database.WithContext(c.Request.Context())
 		dialect := db.Dialector.Name()
 		var rows []healthTrendRunRow
