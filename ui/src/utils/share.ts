@@ -37,31 +37,91 @@ export function rawToShareUri(raw: string | Record<string, unknown>): string {
   const host = formatHostForUrl(String(o.server ?? ''))
   const port = String(o.port ?? '').trim()
   const authority = host + (port ? `:${port}` : '')
-  if (o.type === 'vless') {
-    u.set('type', String(o.network || 'tcp'))
-    u.set('security', o.tls ? 'tls' : 'none')
-    if (o.servername) u.set('sni', String(o.servername))
+  const network = String(o.network || '')
+  const supportedNetworks = new Set(['tcp', 'ws', 'http', 'httpupgrade', 'grpc', 'h2', 'xhttp'])
+  // A transport the share link cannot express must not degrade into a
+  // plain link that imports broken (audit A21).
+  if (network && !supportedNetworks.has(network)) return ''
+
+  const realityValue = o['reality-opts']
+  const reality = realityValue && typeof realityValue === 'object' && !Array.isArray(realityValue)
+    ? realityValue as Record<string, unknown>
+    : undefined
+  // Reality without a public key cannot be expressed; refuse instead
+  // of silently downgrading to ordinary TLS (audit A21).
+  if (realityValue !== undefined && (!reality || !String(reality['public-key'] || '').trim())) return ''
+
+  const setTLSParams = (sniKey: 'servername' | 'sni') => {
+    const sni = String(o[sniKey] || o[sniKey === 'servername' ? 'sni' : 'servername'] || '')
+    if (o.tls) u.set('security', 'tls')
+    if (sni) u.set('sni', sni)
+    if (o['skip-cert-verify']) u.set('allowInsecure', '1')
     if (o['client-fingerprint']) u.set('fp', String(o['client-fingerprint']))
-    const ws = o['ws-opts'] as Record<string, unknown> | undefined
-    if (ws) {
-      u.set('path', String(ws.path || '/'))
-      const h = ws.headers as Record<string, string> | undefined
-      if (h?.Host) u.set('host', h.Host)
+    const alpn = o.alpn
+    if (Array.isArray(alpn) && alpn.length) {
+      u.set('alpn', alpn.map(String).join(','))
+    } else if (typeof alpn === 'string' && alpn) {
+      u.set('alpn', alpn)
     }
+    if (reality) {
+      u.set('security', 'reality')
+      u.set('pbk', String(reality['public-key']))
+      if (reality['short-id']) u.set('sid', String(reality['short-id']))
+    } else if (!o.tls) {
+      u.set('security', 'none')
+    }
+  }
+
+  const setTransportParams = () => {
+    if (network) u.set('type', network)
+    const getHost = (headers: unknown): string => {
+      if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return ''
+      const entry = Object.entries(headers as Record<string, unknown>)
+        .find(([key]) => key.toLowerCase() === 'host')
+      return entry ? String(entry[1] ?? '') : ''
+    }
+    if (network === 'ws' || network === 'httpupgrade') {
+      const ws = o['ws-opts'] as Record<string, unknown> | undefined
+      if (network === 'ws' && ws?.['v2ray-http-upgrade'] === true) u.set('type', 'httpupgrade')
+      if (ws?.path) u.set('path', String(ws.path))
+      const host = getHost(ws?.headers)
+      if (host) u.set('host', host)
+    } else if (network === 'grpc') {
+      const grpc = o['grpc-opts'] as Record<string, unknown> | undefined
+      if (grpc?.['grpc-service-name']) u.set('serviceName', String(grpc['grpc-service-name']))
+      if (grpc?.['grpc-authority']) u.set('authority', String(grpc['grpc-authority']))
+      if (grpc?.['grpc-mode']) u.set('mode', String(grpc['grpc-mode']))
+    } else if (network === 'h2') {
+      const h2 = o['h2-opts'] as Record<string, unknown> | undefined
+      if (h2?.path) u.set('path', String(h2.path))
+      const hosts = h2?.host
+      if (Array.isArray(hosts) && hosts.length) u.set('host', String(hosts[0]))
+    } else if (network === 'xhttp') {
+      const xhttp = o['xhttp-opts'] as Record<string, unknown> | undefined
+      if (xhttp?.path) u.set('path', String(xhttp.path))
+      if (xhttp?.host) u.set('host', String(xhttp.host))
+      if (xhttp?.mode) u.set('mode', String(xhttp.mode))
+      if (xhttp?.extra) {
+        u.set('extra', typeof xhttp.extra === 'string' ? xhttp.extra : JSON.stringify(xhttp.extra))
+      }
+    }
+  }
+
+  if (o.type === 'vless') {
+    if (!network) u.set('type', 'tcp')
+    setTLSParams('servername')
+    setTransportParams()
+    if (o.flow) u.set('flow', String(o.flow))
     const ech = o['ech-opts'] as Record<string, unknown> | undefined
     if (ech?.enable && ech.config) u.set('ech', String(ech.config))
     return `vless://${encodeURIComponent(String(o.uuid ?? ''))}@${authority}${frag(u)}`
   }
   if (o.type === 'trojan') {
-    if (o.servername) u.set('sni', String(o.servername))
-    if (o['client-fingerprint']) u.set('fp', String(o['client-fingerprint']))
-    const ws = o['ws-opts'] as Record<string, unknown> | undefined
-    if (ws) {
-      u.set('type', String(o.network || 'tcp'))
-      u.set('path', String(ws.path || '/'))
-      const h = ws.headers as Record<string, string> | undefined
-      if (h?.Host) u.set('host', h.Host)
-    }
+    setTLSParams('sni')
+    // Trojan is TLS by definition; the backend defaults security=tls
+    // when the clash entry carries no explicit tls flag.
+    if (!u.get('security') || u.get('security') === 'none') u.set('security', 'tls')
+    setTransportParams()
     return `trojan://${encodeURIComponent(String(o.password ?? ''))}@${authority}${frag(u)}`
   }
   return ''

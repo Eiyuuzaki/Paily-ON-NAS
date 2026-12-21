@@ -148,12 +148,24 @@ const pageOptions = [20, 50, 100]
 
 let copyShareSeq = 0
 
-async function getShareUri(id: string, seq: number): Promise<string | null> {
+async function getShareUri(id: string, seq: number): Promise<{ uri: string; protocolSupported: boolean } | null> {
   try {
     const res = await getNode(id)
     if (seq !== copyShareSeq) return null
     const raw = (res.data as unknown as Record<string, unknown>).raw
-    return rawToShareUri(raw as string | Record<string, unknown>)
+    let parsed: Record<string, unknown> | undefined
+    if (typeof raw === 'string') {
+      try {
+        const value: unknown = JSON.parse(raw)
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          parsed = value as Record<string, unknown>
+        }
+      } catch { /* rawToShareUri reports malformed input as an empty URI */ }
+    } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      parsed = raw as Record<string, unknown>
+    }
+    const uri = rawToShareUri(raw as string | Record<string, unknown>)
+    return { uri, protocolSupported: parsed?.type === 'vless' || parsed?.type === 'trojan' }
   } catch (e) {
     if (seq !== copyShareSeq) return null
     // The caller reads an empty link as "protocol not supported", which sent
@@ -170,16 +182,21 @@ async function copyShare(item: { id: string }) {
   const uri = await getShareUri(item.id, seq)
   if (seq !== copyShareSeq) return
   if (uri === null) return
-  if (!uri) { alert('仅支持 vless/trojan 节点导出'); return }
+  if (!uri.uri) {
+    // A supported protocol whose parameters cannot be expressed must
+    // not be copied as a silently degraded link (audit A21).
+    alert(uri.protocolSupported ? '该节点参数无法完整导出为分享链接' : '仅支持 vless/trojan 节点导出')
+    return
+  }
   // http 内网非 secure context 无 navigator.clipboard，降级 execCommand
   if (navigator.clipboard && window.isSecureContext) {
-    await navigator.clipboard.writeText(uri)
+    await navigator.clipboard.writeText(uri.uri)
     if (seq !== copyShareSeq) return
     notify('节点链接已复制')
     return
   }
   const ta = document.createElement('textarea')
-  ta.value = uri
+  ta.value = uri.uri
   ta.style.position = 'fixed'
   ta.style.opacity = '0'
   document.body.appendChild(ta)
