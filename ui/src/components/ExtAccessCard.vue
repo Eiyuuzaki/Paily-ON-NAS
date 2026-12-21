@@ -75,18 +75,27 @@ function configKey(config: ExtAccessInfo | null = info.value) {
 
 function clearTestResult() {
   testSequence++
+  // The superseded test's finally will not reset this (its sequence
+  // no longer matches), so clear it here or the button spins forever.
+  testing.value = false
   testResult.value = null
   testResultConfigKey.value = null
   testError.value = ''
 }
 
+let loadSequence = 0
+
 async function load() {
+  const sequence = ++loadSequence
   // Invalidate the parent's links until the fresh config lands, so a
   // rotation never leaves the old token copyable in between (A25).
   info.value = null
   emit('updated', null)
   try {
-    info.value = (await getExtAccess()).data
+    const data = (await getExtAccess()).data
+    // A superseded load must not overwrite the newer config.
+    if (sequence !== loadSequence) return
+    info.value = data
     if (testResultConfigKey.value !== null && testResultConfigKey.value !== configKey()) {
       clearTestResult()
     }
@@ -95,6 +104,7 @@ async function load() {
     loadError.value = ''
     emit('updated', info.value)
   } catch (e) {
+    if (sequence !== loadSequence) return
     // Without this the card rendered empty inputs, which reads as "never
     // configured" rather than "the read failed".
     loadError.value = errMsg(e)

@@ -85,7 +85,7 @@ async function loadAccounts() {
 // /cf/summary 的 accounts 是带统计的精简投影。表格必须用完整记录，
 // 统计字段从 summary 按 id 合并进来，避免编辑对话框读到 undefined 后把原值清空。
 async function reloadAll() {
-  await Promise.all([loadAccounts(), loadSummary()])
+  await Promise.all([loadAccounts(), loadSummary(), loadExtToken()])
   await loadUsages()
 }
 
@@ -93,6 +93,9 @@ const saving = ref(false)
 let dialogSession = 0
 
 function openCreate() {
+  // A new dialog session must not inherit the previous session's
+  // in-flight save state (cross-review: saving stuck true forever).
+  saving.value = false
   dialogSession++
   isEditing.value = false
   Object.assign(form, { name: "", role: "backup", worker_url: "", worker_name: "", subdomain: "", node_hosts: "", uuid: "", note: "" })
@@ -100,6 +103,7 @@ function openCreate() {
 }
 
 function openEdit(a: CFAccount) {
+  saving.value = false
   // A24: resolve against the account list so the form never starts
   // from a summary-stale copy.
   const fresh = accounts.value.find((x) => x.id === a.id) ?? a
@@ -129,11 +133,18 @@ async function save() {
       dialogVisible.value = false
       notify(editing ? "已更新" : "已添加")
     }
-    await reloadAll()
   } catch (e: unknown) {
     if (session === dialogSession) notify("保存失败：" + errMsg(e), "error")
+    return
   } finally {
     if (session === dialogSession) saving.value = false
+  }
+  // Refresh outside the save's try: a refresh failure must not read
+  // as a save failure and invite a duplicate create on retry.
+  try {
+    await reloadAll()
+  } catch (e: unknown) {
+    if (session === dialogSession) notify("已保存，但列表刷新失败：" + errMsg(e), "warning")
   }
 }
 
@@ -307,6 +318,7 @@ async function loadExtToken() {
     extAccessReady.value = true
   } catch (e) {
     console.warn('[CFPanel] extaccess token failed')
+    notify('外部访问配置加载失败，订阅链接暂不可用', 'error')
   }
 }
 
@@ -322,8 +334,16 @@ async function openQr() {
   try {
     const QR = (await import('qrcode')).default
     const dataUrl = await QR.toDataURL(url, { width: 260, margin: 2 })
-    if (session === qrSession && url === subUrl.value) qrDataUrl.value = dataUrl
+    if (session === qrSession && url === subUrl.value) {
+      qrDataUrl.value = dataUrl
+    } else {
+      notify('链接已更新，请重新打开二维码', 'warning')
+    }
   } catch (e) {
+    if (session !== qrSession || url !== subUrl.value) {
+      notify('链接已更新，请重新打开二维码', 'warning')
+      return
+    }
     if (session === qrSession) {
       qrDataUrl.value = ''
       // A client-side failure the global interceptor never sees.
@@ -379,6 +399,7 @@ const showToken = ref(false)
 let tokenSession = 0
 
 function openTokenDialog(acc: CFAccount) {
+  tokenSaving.value = false
   tokenSession++
   tokenAccount.value = acc
   tokenInput.value = ''
@@ -402,11 +423,16 @@ async function saveToken() {
       tokenDialog.value = false
       notify(accountName + ' 号 Analytics Token 已保存', 'success')
     }
-    await loadAccounts()
   } catch (e: any) {
     if (session === tokenSession) notify(e?.message || 'Token 保存失败', 'error')
+    return
   } finally {
     if (session === tokenSession) tokenSaving.value = false
+  }
+  try {
+    await loadAccounts()
+  } catch (e: unknown) {
+    if (session === tokenSession) notify('Token 已保存，但列表刷新失败：' + errMsg(e), 'warning')
   }
 }
 const remainingQuota = computed(() => {
