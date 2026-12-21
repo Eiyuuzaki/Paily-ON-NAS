@@ -364,7 +364,9 @@ func (h *Handler) GetNodes(c *gin.Context) {
 	// every round. 0 disables the rule and restores pure sampling.
 	unverifiedMinScorePct := cfg.Int("check_unverified_min_score_pct", 70)
 	retestSnapshot := cfg[cfquota.RetestKey]
-	if err := h.db.WithContext(ctx).Raw(probeSetQuery, repMinGroup, repPerServer, repPerServer, repMinGroup, exploreSlots, unverifiedMinScorePct > 0, unverifiedMinScorePct, proofRounds, proofHours, retestSnapshot).Scan(&nodes).Error; err != nil {
+	probationCutoff := time.Now().Add(-time.Duration(proofHours) * time.Hour)
+	utcDay := time.Now().UTC().Format("2006-01-02")
+	if err := h.db.WithContext(ctx).Raw(probeSetQuery(h.db.Dialector.Name()), repMinGroup, repPerServer, repPerServer, repMinGroup, exploreSlots, unverifiedMinScorePct > 0, unverifiedMinScorePct, proofRounds, probationCutoff, retestSnapshot, utcDay).Scan(&nodes).Error; err != nil {
 		checkDBError(c, "failed to query nodes", err)
 		return
 	}
@@ -439,16 +441,10 @@ func (h *Handler) GetNodes(c *gin.Context) {
 			// Rank inside each egress_key exactly the way distribution groups it,
 			// so the measured set is the set that can actually win a slot.
 			var topRows []struct{ ID uuid.UUID }
-			if err := h.db.WithContext(c.Request.Context()).Raw(`
+			rankingQuery := `
 				WITH eg AS (
 				    SELECT id, score,
-				           CASE WHEN coalesce(nullif(paily_safe_jsonb(raw)->>'servername',''),
-				                             nullif(paily_safe_jsonb(raw)->>'sni',''), '') <> ''
-				                     AND (server ~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' OR server LIKE '%:%')
-				                THEN coalesce(nullif(paily_safe_jsonb(raw)->>'servername',''),
-				                              nullif(paily_safe_jsonb(raw)->>'sni',''), server) || '|' || coalesce(region,'')
-				                ELSE server
-				           END AS egress_key
+				           ` + egressKeyExpr(h.db.Dialector.Name()) + ` AS egress_key
 				    FROM nodes
 				    WHERE archived_at IS NULL AND alive = true AND coalesce(region,'') <> ''
 				), ranked AS (
@@ -456,7 +452,8 @@ func (h *Handler) GetNodes(c *gin.Context) {
 				                                  ORDER BY score DESC, id) AS rn
 				    FROM eg
 				)
-				SELECT id FROM ranked WHERE rn <= ?`, groupTop).Scan(&topRows).Error; err != nil {
+				SELECT id FROM ranked WHERE rn <= ?`
+			if err := h.db.WithContext(c.Request.Context()).Raw(rankingQuery, groupTop).Scan(&topRows).Error; err != nil {
 				checkDBError(c, "failed to read speed ranking", err)
 				return
 			}
