@@ -224,15 +224,23 @@ async function submitCreate() {
   }
   createLoading.value = true
   try {
-    await createSource({
+    const res = await createSource({
       type: createForm.type,
       content,
       ...(createForm.identifier ? { identifier: createForm.identifier } : {}),
       ...(createForm.info ? { info: createForm.info } : {}),
     })
     // 保存已落库，列表必须刷新；会话守卫只管对话框本地状态。
-    notify('来源已创建')
+    // 后端按内容去重：201 是新建，200 是命中已有记录——把 200 报成
+    // 「已创建」会让管理员以为新标识已保存（审计 A23）。
     fetchSources()
+    if (res.status === 201) {
+      notify('来源已创建')
+    } else {
+      notify(`该来源已存在（标识：${res.data.identifier || '无'}），已打开原记录`)
+      selectedSourceId.value = res.data.id
+      drawerVisible.value = true
+    }
     if (session === createSessionSeq) closeCreate()
   } finally {
     if (session === createSessionSeq) createLoading.value = false
