@@ -90,6 +90,8 @@ async function load() {
   // Invalidate the parent's links until the fresh config lands, so a
   // rotation never leaves the old token copyable in between (A25).
   info.value = null
+  tokenDraft.value = ''
+  hostDraft.value = ''
   emit('updated', null)
   try {
     const data = (await getExtAccess()).data
@@ -113,6 +115,7 @@ async function load() {
 }
 
 async function saveToken() {
+  if (saving.value) return
   const tok = tokenDraft.value.trim()
   if (tok.length < 16) {
     window.dispatchEvent(new CustomEvent('paily-notify', { detail: { text: '令牌至少需要 16 位', color: 'error' } }))
@@ -135,6 +138,7 @@ async function saveToken() {
 }
 
 async function doRotate() {
+  if (saving.value) return
   saving.value = true
   try {
     await rotateExtToken()
@@ -151,6 +155,7 @@ async function doRotate() {
 }
 
 async function saveHost() {
+  if (saving.value) return
   saving.value = true
   hostError.value = ''
   try {
@@ -248,7 +253,7 @@ onMounted(load)
                 class="mr-2"
                 @click="showToken = !showToken"
               />
-              <v-icon icon="mdi-refresh" size="small" @click="doRotate" />
+              <v-icon icon="mdi-refresh" size="small" :disabled="saving" @click="doRotate" />
             </template>
           </v-text-field>
         </v-col>
