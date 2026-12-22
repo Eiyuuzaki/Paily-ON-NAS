@@ -124,6 +124,7 @@ async function saveToken() {
     clearTestResult()
     await load()
   } catch (e) {
+    await load()
     // Saving used to fail silently: the input kept the old value and nothing
     // said why, which reads as "saved but not applied".
     console.warn('[ExtAccessCard] saveToken failed')
@@ -141,6 +142,7 @@ async function doRotate() {
     await load()
     tokenDraft.value = info.value?.token ?? ''
   } catch (e) {
+    await load()
     console.warn('[ExtAccessCard] rotate failed')
     window.dispatchEvent(new CustomEvent('paily-notify', { detail: { text: '生成令牌失败：' + errMsg(e), color: 'error' } }))
   } finally {
