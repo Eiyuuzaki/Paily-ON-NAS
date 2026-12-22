@@ -35,19 +35,49 @@ func readOnlyDSN(path string) (string, error) {
 	return uri.String(), nil
 }
 
-// configConflicts lists source config keys whose target row already holds a
-// different value. Only the value is compared: descriptions are code-owned
-// (syncConfigDocs rewrites them at startup) and timestamps are not content.
+// canonicalConfigKey duplicates internal/db/db.go's renamedConfigs because
+// importing db here would create an import cycle. Keep these aliases in sync:
+// without canonicalisation a source row under a retired key and a target row
+// under its new name never compare equal, the migration inserts the retired
+// key, and startup's migrateRenamedConfigs then deletes it in favour of the
+// target value — the migrated value is silently discarded (R5).
+func canonicalConfigKey(key string) string {
+	switch key {
+	case "max_distribute":
+		return "dist_max_nodes"
+	case "region_other_max":
+		return "dist_region_other_max"
+	case "profile_update_interval":
+		return "dist_profile_update_interval"
+	default:
+		return key
+	}
+}
+
+// configConflicts lists canonical config keys whose source and target rows
+// (under either spelling) hold different values, including a source that
+// carries both spellings with different values. Only values are compared:
+// descriptions are code-owned (syncConfigDocs rewrites them at startup) and
+// timestamps are not content.
 func configConflicts(src, dst []model.Config) []string {
-	existing := make(map[string]string, len(dst))
+	sourceValues := make(map[string]string, len(src))
+	conflicting := make(map[string]struct{})
+	for _, c := range src {
+		key := canonicalConfigKey(c.Key)
+		if v, ok := sourceValues[key]; ok && v != c.Value {
+			conflicting[key] = struct{}{}
+		}
+		sourceValues[key] = c.Value
+	}
 	for _, c := range dst {
-		existing[c.Key] = c.Value
+		key := canonicalConfigKey(c.Key)
+		if v, ok := sourceValues[key]; ok && v != c.Value {
+			conflicting[key] = struct{}{}
+		}
 	}
 	var conflicts []string
-	for _, c := range src {
-		if v, ok := existing[c.Key]; ok && v != c.Value {
-			conflicts = append(conflicts, c.Key)
-		}
+	for key := range conflicting {
+		conflicts = append(conflicts, key)
 	}
 	slices.Sort(conflicts)
 	return conflicts
