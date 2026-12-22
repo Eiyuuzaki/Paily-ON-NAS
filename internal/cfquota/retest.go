@@ -171,7 +171,7 @@ func ConsumeRetest(db *gorm.DB, tag string, runID uuid.UUID, nodeIDs []uuid.UUID
 			for _, chunk := range chunkUUIDs(ids, 5000) {
 				var batch []struct{ ID uuid.UUID }
 				if err := tx.Raw(
-					"SELECT a.id FROM cf_accounts a WHERE a.id IN ?"+
+					"SELECT a.id FROM cf_accounts a WHERE a.id IN ? AND a.enabled = true"+
 						" AND EXISTS (SELECT 1 FROM nodes n WHERE n.cf_account_id = a.id"+
 						" AND n.archived_at IS NULL)", chunk).Scan(&batch).Error; err != nil {
 					return err

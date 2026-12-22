@@ -21,6 +21,7 @@ func TestDeleteAccountTokenStagingA33(t *testing.T) {
 			name: "delete fails",
 			steps: []dbtest.Step{
 				{SQL: "BEGIN", Write: true},
+				{SQL: "SELECT pg_advisory_xact_lock", Write: true},
 				{SQL: `DELETE FROM "cf_accounts"`, Write: true, Err: dbtest.ErrRead},
 				{SQL: "ROLLBACK", Write: true},
 			},
@@ -30,6 +31,7 @@ func TestDeleteAccountTokenStagingA33(t *testing.T) {
 			name: "missing account restores token",
 			steps: []dbtest.Step{
 				{SQL: "BEGIN", Write: true},
+				{SQL: "SELECT pg_advisory_xact_lock", Write: true},
 				{SQL: `DELETE FROM "cf_accounts"`, Write: true, NoMatch: true},
 				{SQL: "ROLLBACK", Write: true},
 			},
@@ -39,6 +41,7 @@ func TestDeleteAccountTokenStagingA33(t *testing.T) {
 			name: "later transaction failure restores token",
 			steps: []dbtest.Step{
 				{SQL: "BEGIN", Write: true},
+				{SQL: "SELECT pg_advisory_xact_lock", Write: true},
 				{SQL: `DELETE FROM "cf_accounts"`, Write: true},
 				{SQL: `UPDATE "nodes"`, Write: true, Err: dbtest.ErrRead},
 				{SQL: "ROLLBACK", Write: true},
@@ -49,8 +52,12 @@ func TestDeleteAccountTokenStagingA33(t *testing.T) {
 			name: "committed delete discards token",
 			steps: []dbtest.Step{
 				{SQL: "BEGIN", Write: true},
+				{SQL: "SELECT pg_advisory_xact_lock", Write: true},
 				{SQL: `DELETE FROM "cf_accounts"`, Write: true},
 				{SQL: `UPDATE "nodes"`, Write: true},
+				{SQL: "SELECT pg_advisory_xact_lock", Write: true},
+				{SQL: `FROM "cf_accounts"`, Write: false},
+				{SQL: `FROM "nodes"`, Write: false},
 				{SQL: `DELETE FROM "configs"`, Write: true},
 				{SQL: "COMMIT", Write: true},
 			},
@@ -65,7 +72,7 @@ func TestDeleteAccountTokenStagingA33(t *testing.T) {
 			}
 			// Check the failure window itself, not only the final state:
 			// DB deletion must see a recoverable staged token (audit A-33).
-			tt.steps[1].Check = func(_ string) {
+			tt.steps[2].Check = func(_ string) {
 				a33AssertAbsent(t, cfTokenPath(id))
 				a33AssertToken(t, cfTokenStagingPath(id))
 			}

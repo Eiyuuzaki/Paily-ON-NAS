@@ -27,10 +27,22 @@ func AssignAccounts(ctx context.Context, db *gorm.DB) (int, error) {
 	return changed, nil
 }
 
+// LockAssignmentsTx serializes changes to the account set with every
+// ownership convergence. SQLite tests use their normal transaction locking.
+func LockAssignmentsTx(tx *gorm.DB) error {
+	if tx.Dialector.Name() != "postgres" {
+		return nil
+	}
+	return tx.Exec("SELECT pg_advisory_xact_lock(hashtext('cfhealth.assignments'))").Error
+}
+
 // ConvergeAssignmentsTx requires a caller-owned transaction (audit D-21).
 // Lock accounts before nodes, as account updates and deletion do. Include
 // disabled accounts: ownership must survive so distribution can exclude them.
 func ConvergeAssignmentsTx(tx *gorm.DB) (int, error) {
+	if err := LockAssignmentsTx(tx); err != nil {
+		return 0, err
+	}
 	lock := tx
 	if tx.Dialector.Name() == "postgres" {
 		lock = lock.Clauses(clause.Locking{Strength: "SHARE"})

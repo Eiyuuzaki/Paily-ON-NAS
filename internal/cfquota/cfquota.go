@@ -200,7 +200,7 @@ func PublishExhausted(tx *gorm.DB) (PublishResult, error) {
 	if len(candidates) > 0 {
 		// D-02: deleted accounts must not revive orphan nodes or enter retest.
 		// KEY SHARE keeps an existing account from disappearing before commit.
-		query := "SELECT id FROM cf_accounts WHERE id IN ? ORDER BY id"
+		query := "SELECT id FROM cf_accounts WHERE id IN ? AND enabled = true ORDER BY id"
 		if tx.Dialector.Name() == "postgres" {
 			query += " FOR KEY SHARE"
 		}
