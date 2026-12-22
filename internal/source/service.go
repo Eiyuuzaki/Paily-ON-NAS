@@ -167,8 +167,12 @@ func (s *Service) List(ctx context.Context, f ListFilter) ([]model.Source, int64
 
 // Get returns a single source by ID.
 func (s *Service) Get(ctx context.Context, id uuid.UUID) (*model.Source, error) {
+	return getSource(ctx, s.db, id)
+}
+
+func getSource(ctx context.Context, db *gorm.DB, id uuid.UUID) (*model.Source, error) {
 	var src model.Source
-	if err := s.db.WithContext(ctx).First(&src, "id = ?", id).Error; err != nil {
+	if err := db.WithContext(ctx).First(&src, "id = ?", id).Error; err != nil {
 		return nil, err
 	}
 	return &src, nil
@@ -176,62 +180,80 @@ func (s *Service) Get(ctx context.Context, id uuid.UUID) (*model.Source, error) 
 
 // Update updates a source's identifier, info, content and/or priority.
 func (s *Service) Update(ctx context.Context, id uuid.UUID, identifier, info, content *string, priority *int) (*model.Source, error) {
-	current, err := s.Get(ctx, id)
+	var updated *model.Source
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		// Serialize content switches with usage updates and other edits:
+		// the baseline-reset decision must read the locked row, or two
+		// concurrent identical edits can clear an established baseline
+		// twice (R9-02). SQLite has no row FOR UPDATE; its transaction
+		// read is used.
+		lock := tx
+		if tx.Dialector.Name() == "postgres" {
+			lock = lock.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		var current model.Source
+		if err := lock.Where("id = ?", id).First(&current).Error; err != nil {
+			return err
+		}
+		updates := map[string]any{"updated_at": time.Now()}
+		if identifier != nil {
+			updates["identifier"] = *identifier
+		}
+		if info != nil {
+			updates["info"] = *info
+		}
+		if content != nil {
+			// Create rejects empty content; Update used to accept it and
+			// blank the source (cross-review P2-7).
+			if *content == "" {
+				return ErrEmptyContent
+			}
+			hash := model.ContentHashFor(*content)
+			// Precheck the (type, content_hash) dedup key so a duplicate
+			// edit is a 409, not a unique-index 500. Hash equality alone is
+			// not duplication — Create's find() also requires the content
+			// itself to match (hash collision is not the same source).
+			var count int64
+			if err := tx.Model(&model.Source{}).
+				Where("type = ? AND content_hash = ? AND id <> ? AND content = ?", current.Type, hash, id, *content).
+				Count(&count).Error; err != nil {
+				return err
+			}
+			if count > 0 {
+				return ErrContentConflict
+			}
+			updates["content"] = *content
+			updates["content_hash"] = hash
+			if hash != current.ContentHash {
+				// A5: a content change is a subscription switch. Reset the
+				// usage baseline in the same UPDATE so the new
+				// subscription's counters are never booked against the old
+				// one's ledger; settled daily history is untouched.
+				updates["upload"] = 0
+				updates["download"] = 0
+				updates["total"] = 0
+				updates["expire"] = 0
+				updates["usage_epoch"] = ""
+			}
+		}
+		if priority != nil {
+			p := *priority
+			if p < 0 {
+				p = 0
+			}
+			if p > 9 {
+				p = 9
+			}
+			updates["priority"] = p
+		}
+		if err := tx.Model(&model.Source{}).Where("id = ?", id).Updates(updates).Error; err != nil {
+			return err
+		}
+		var err error
+		updated, err = getSource(ctx, tx, id)
+		return err
+	})
 	if err != nil {
-		return nil, err
-	}
-	updates := map[string]any{"updated_at": time.Now()}
-	if identifier != nil {
-		updates["identifier"] = *identifier
-	}
-	if info != nil {
-		updates["info"] = *info
-	}
-	if content != nil {
-		// Create rejects empty content; Update used to accept it and
-		// blank the source (cross-review P2-7).
-		if *content == "" {
-			return nil, ErrEmptyContent
-		}
-		hash := model.ContentHashFor(*content)
-		// Precheck the (type, content_hash) dedup key so a duplicate
-		// edit is a 409, not a unique-index 500. Hash equality alone is
-		// not duplication — Create's find() also requires the content
-		// itself to match (hash collision is not the same source).
-		var count int64
-		if err := s.db.WithContext(ctx).Model(&model.Source{}).
-			Where("type = ? AND content_hash = ? AND id <> ? AND content = ?", current.Type, hash, id, *content).
-			Count(&count).Error; err != nil {
-			return nil, err
-		}
-		if count > 0 {
-			return nil, ErrContentConflict
-		}
-		updates["content"] = *content
-		updates["content_hash"] = hash
-		if hash != current.ContentHash {
-			// A5: a content change is a subscription switch. Reset the
-			// usage baseline in the same UPDATE so the new
-			// subscription's counters are never booked against the old
-			// one's ledger; settled daily history is untouched.
-			updates["upload"] = 0
-			updates["download"] = 0
-			updates["total"] = 0
-			updates["expire"] = 0
-			updates["usage_epoch"] = ""
-		}
-	}
-	if priority != nil {
-		p := *priority
-		if p < 0 {
-			p = 0
-		}
-		if p > 9 {
-			p = 9
-		}
-		updates["priority"] = p
-	}
-	if err := s.db.WithContext(ctx).Model(&model.Source{}).Where("id = ?", id).Updates(updates).Error; err != nil {
 		// A concurrent edit can still win the race between precheck and
 		// update; the unique index is the backstop, mapped to the same
 		// conflict instead of a 500.
@@ -244,7 +266,7 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, identifier, info, co
 		}
 		return nil, err
 	}
-	return s.Get(ctx, id)
+	return updated, nil
 }
 
 // UpdateUsage stores subscription quota info from the subscription-userinfo header.

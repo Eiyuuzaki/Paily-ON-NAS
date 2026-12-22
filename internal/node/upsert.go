@@ -345,6 +345,18 @@ func pruneMappings(tx *gorm.DB, mappings []model.NodeSource) error {
 		return left.NodeID.String() < right.NodeID.String()
 	})
 
+	// Match node deletion's parent-before-child lock order (R9-03).
+	if tx.Dialector.Name() == "postgres" {
+		for _, m := range ordered {
+			var parent model.Node
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Select("id").Where("id = ?", m.NodeID).First(&parent).Error; err != nil &&
+				!errors.Is(err, gorm.ErrRecordNotFound) {
+				return fmt.Errorf("lock node before pruning: %w", err)
+			}
+		}
+	}
+
 	for _, m := range ordered {
 		result := tx.Delete(&model.NodeSource{}, "node_id = ? AND source_id = ?", m.NodeID, m.SourceID)
 		if result.Error != nil {

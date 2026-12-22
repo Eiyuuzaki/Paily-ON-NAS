@@ -61,15 +61,27 @@ const healthText = (h: string) =>
 const roleText = (r: string) => ({ main: "主力", backup: "备用", asset: "资产" }[r] || r)
 
 let accountsSeq = 0
+const accountHealthVersions = new Map<string, number>()
 
 async function loadAccounts() {
   const seq = ++accountsSeq
+  const healthVersions = new Map(accountHealthVersions)
   accountsLoaded.value = false
   loading.value = true
   try {
     const res = await getCFAccounts()
     if (seq !== accountsSeq) return
-    accounts.value = res.data.data
+    // A check that landed while this list was in flight is newer than
+    // the snapshot: keep its health fields (R9-08).
+    accounts.value = res.data.data.map((account) => {
+      if ((accountHealthVersions.get(account.id) ?? 0) === (healthVersions.get(account.id) ?? 0)) {
+        return account
+      }
+      const current = accounts.value.find((item) => item.id === account.id)
+      return current
+        ? { ...account, health: current.health, last_check_at: current.last_check_at }
+        : account
+    })
     accountsLoaded.value = true
     accountsError.value = ""
   } catch (e) {
@@ -160,11 +172,15 @@ async function remove(a: CFAccount) {
   }
 }
 
-const checking = ref<string | null>(null)
+const checking = ref<Set<string>>(new Set())
+const checkSequences = new Map<string, number>()
 async function check(a: CFAccount) {
-  checking.value = a.id
+  const sequence = (checkSequences.get(a.id) ?? 0) + 1
+  checkSequences.set(a.id, sequence)
+  checking.value = new Set(checking.value).add(a.id)
   try {
     const res = await checkCFAccount(a.id)
+    if (checkSequences.get(a.id) !== sequence) return
     // 表格渲染的是 mergedAccounts 里 computed 生成的普通对象副本，行内按钮传进来的
     // 就是那份副本：改它既不会写回 accounts，也不会触发重渲染（它不是响应式代理）。
     // 所以必须按 id 找回 accounts 里的原对象再改。"全部探活"看起来有效只是因为它在
@@ -173,10 +189,18 @@ async function check(a: CFAccount) {
     if (t) {
       t.health = res.data.health
       t.last_check_at = res.data.checked_at
+      accountHealthVersions.set(a.id, (accountHealthVersions.get(a.id) ?? 0) + 1)
     }
     notify(`${a.name}: ${healthText(res.data.health)}`, res.data.health === "ok" ? "success" : "warning")
-  } catch (e: unknown) { notify("探活失败：" + errMsg(e), "error") }
-  finally { checking.value = null }
+  } catch (e: unknown) {
+    if (checkSequences.get(a.id) === sequence) notify("探活失败：" + errMsg(e), "error")
+  } finally {
+    if (checkSequences.get(a.id) === sequence) {
+      const next = new Set(checking.value)
+      next.delete(a.id)
+      checking.value = next
+    }
+  }
 }
 
 // ── summary ──────────────────────────────────────────────────────────
@@ -439,6 +463,11 @@ async function saveToken() {
     await loadAccounts()
   } catch (e: unknown) {
     if (session === tokenSession) notify('Token 已保存，但列表刷新失败：' + errMsg(e), 'warning')
+  } finally {
+    // loadAccounts invalidated any in-flight usage loop; restart it
+    // even when the refresh failed, or unqueried accounts spin
+    // forever (R9-09).
+    await loadUsages()
   }
 }
 const remainingQuota = computed(() => {
@@ -624,7 +653,7 @@ onMounted(bootstrap)
           <v-spacer />
           <v-tooltip text="依次检测所有账号的 Worker 可用性" location="bottom">
             <template #activator="{ props }">
-              <v-btn v-bind="props" size="small" variant="tonal" prepend-icon="mdi-pulse" :loading="checking !== null" @click="checkAll">全部探活</v-btn>
+              <v-btn v-bind="props" size="small" variant="tonal" prepend-icon="mdi-pulse" :loading="checking.size > 0" @click="checkAll">全部探活</v-btn>
             </template>
           </v-tooltip>
           <v-tooltip text="重新加载账号列表、统计与用量" location="bottom">
@@ -676,7 +705,7 @@ onMounted(bootstrap)
               <div class="d-flex ga-1">
                 <v-tooltip text="探活：立即检测该 Worker 可用性" location="top">
                   <template #activator="{ props }">
-                    <v-btn v-bind="props" icon="mdi-pulse" size="small" variant="text" color="primary" :loading="checking === item.id" @click="check(item)" />
+                    <v-btn v-bind="props" icon="mdi-pulse" size="small" variant="text" color="primary" :loading="checking.has(item.id)" @click="check(item)" />
                   </template>
                 </v-tooltip>
                 <v-tooltip text="编辑账号信息" location="top">

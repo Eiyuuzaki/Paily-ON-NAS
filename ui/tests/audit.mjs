@@ -587,7 +587,9 @@ test('F3 SourceDetailDrawer waits for and serializes ignore-dead writes',async()
   assert.deepEqual(writes.map(({id,val})=>[id,val]),[['s1',true],['s1',false]])
   writes[1].reject(new Error('save failed'))
   await Promise.all([first,second])
-  assert.equal(drawer.detail.value.ignore_dead,false)
+  // R9-10: the first toggle succeeded server-side, so the display must
+  // settle on that last successful value, not the pre-queue value.
+  assert.equal(drawer.detail.value.ignore_dead,true)
   assert.equal(events.length,0)
 })
 

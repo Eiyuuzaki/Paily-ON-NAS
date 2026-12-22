@@ -319,6 +319,9 @@ SET colo = EXCLUDED.colo,
 	if err := verifyStable(ctx, db, survivors, opt); err != nil {
 		return found, probed, err
 	}
+	if err := ctx.Err(); err != nil {
+		return found, probed, err
+	}
 
 	log.Info().Interface("colos", stats).Int("found_hkg", found).Int("probed", probed).Msg("entryip: discovery done")
 	if firstErr != nil {
@@ -347,7 +350,7 @@ SET colo = EXCLUDED.colo,
 // reason — back-to-back probes reuse one path and agree with themselves.
 func verifyStable(ctx context.Context, db *gorm.DB, cands []string, opt ScanOptions) error {
 	if len(cands) == 0 {
-		return nil
+		return ctx.Err()
 	}
 	rounds := opt.StabilityRounds
 	if rounds <= 0 {
@@ -381,6 +384,9 @@ func verifyStable(ctx context.Context, db *gorm.DB, cands []string, opt ScanOpti
 		// says the same thing as one).
 		rtt, ok := tcpRTT(ctx, ip, 5000)
 		if !ok {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			// Never completed a handshake; leave the row alone rather than record 0 ms.
 			continue
 		}

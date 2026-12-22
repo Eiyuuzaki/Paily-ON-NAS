@@ -554,10 +554,16 @@ func durationValue(value any) (string, bool) {
 	case int64:
 		return strconv.FormatInt(value, 10) + "s", value >= 0
 	case float64:
-		if value < 0 || value != math.Trunc(value) {
+		if math.IsNaN(value) || math.IsInf(value, 0) ||
+			value < 0 || value >= float64(math.MaxInt64) ||
+			value != math.Trunc(value) {
 			return "", false
 		}
-		return strconv.FormatInt(int64(value), 10) + "s", true
+		seconds := int64(value)
+		if seconds < 0 {
+			return "", false
+		}
+		return strconv.FormatInt(seconds, 10) + "s", true
 	case string:
 		value = strings.TrimSpace(value)
 		if value == "" {
