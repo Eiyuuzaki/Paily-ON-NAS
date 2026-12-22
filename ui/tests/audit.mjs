@@ -562,3 +562,108 @@ test('F3 SourceDetailDrawer discards detail response started before a write and 
   assert.equal(reads,3)
   assert.equal(drawer.detail.value.ignore_dead,true)
 })
+
+test('F3 SourceDetailDrawer waits for and serializes ignore-dead writes',async()=>{
+  const s=src('components/SourceDetailDrawer.vue')
+  const code=block(s,'const detail = ref','const priorityItems')+block(s,'const priorityQueues','async function loadFetchLogs')+block(s,'async function submitEdit','function close()')
+  const defer=()=>{let resolve,reject;const promise=new Promise((res,rej)=>{resolve=res;reject=rej});return{promise,resolve,reject}}
+  const source={id:'s1',type:'subscribe',identifier:'s1',info:'',content:'x',priority:0,ignore_dead:false}
+  const events=[], writes=[]
+  const drawer=setup(code,'detail,detailSessionSourceId,handleIgnoreDead,editReady,editDialogVisible',{
+    ref,reactive,computed,
+    props:{sourceId:'s1',modelValue:true},
+    emit:(...args)=>events.push(args),
+    ignoreDeadSource:(id,val)=>{const d=defer();writes.push({id,val,...d});return d.promise},
+    notify:()=>{},
+    errMsg:e=>e.message,
+  })
+  drawer.detail.value={...source}
+  drawer.detailSessionSourceId.value='s1'
+  const first=drawer.handleIgnoreDead(true)
+  const second=drawer.handleIgnoreDead(false)
+  assert.deepEqual(writes.map(({id,val})=>[id,val]),[['s1',true]])
+  writes[0].resolve({data:{}})
+  for(let i=0;i<8;i++) await Promise.resolve()
+  assert.deepEqual(writes.map(({id,val})=>[id,val]),[['s1',true],['s1',false]])
+  writes[1].reject(new Error('save failed'))
+  await Promise.all([first,second])
+  assert.equal(drawer.detail.value.ignore_dead,false)
+  assert.equal(events.length,0)
+})
+
+test('F3 SourceDetailDrawer serializes rapid priority writes and rolls back latest failure',async()=>{
+  const s=src('components/SourceDetailDrawer.vue')
+  const code=block(s,'const detail = ref','const priorityItems')+block(s,'const priorityQueues','async function loadFetchLogs')+block(s,'async function submitEdit','function close()')
+  const defer=()=>{let resolve,reject;const promise=new Promise((res,rej)=>{resolve=res;reject=rej});return{promise,resolve,reject}}
+  const source={id:'s1',type:'subscribe',identifier:'s1',info:'',content:'x',priority:0,ignore_dead:false}
+  const events=[], writes=[]
+  const drawer=setup(code,'detail,detailSessionSourceId,changePriority,editReady',{
+    ref,reactive,computed,
+    props:{sourceId:'s1',modelValue:true},
+    emit:(...args)=>events.push(args),
+    updateSource:(id,payload)=>{const d=defer();writes.push({id,payload,...d});return d.promise},
+    notify:()=>{},
+    errMsg:e=>e.message,
+  })
+  drawer.detail.value={...source}
+  drawer.detailSessionSourceId.value='s1'
+  const first=drawer.changePriority(1)
+  const second=drawer.changePriority(2)
+  assert.deepEqual(writes.map(({id,payload})=>[id,payload]),[['s1',{ priority:1}]])
+  writes[0].resolve({data:{}})
+  for(let i=0;i<8;i++) await Promise.resolve()
+  assert.deepEqual(writes.map(({id,payload})=>[id,payload]),[['s1',{ priority:1}],['s1',{ priority:2}]])
+  writes[1].reject(new Error('save failed'))
+  await Promise.all([first,second])
+  assert.equal(drawer.detail.value.priority,1)
+  assert.equal(events.filter(([name])=>name==='updated').length,1)
+})
+
+test('F3 ExtAccessCard resyncs failed token mutations and clears stale drafts on reload failure',async()=>{
+  const s=src('components/ExtAccessCard.vue')
+  const code=block(s,'const emit = defineEmits','onMounted(load)')
+  const notifications=[],updates=[]
+  const CustomEvent=class {constructor(type,init){this.type=type;this.detail=init?.detail}}
+  const window={location:{hostname:'example.com'},dispatchEvent:event=>notifications.push(event.detail)}
+  let access={token:'old-token-123456',enabled:true,public_host:'example.com',urls:{clash:'',singbox:'',base64:''},lan_port:21380}
+  let reads=0
+  const card=setup(code,'load,saveToken,doRotate,tokenDraft,saving,info,loadError',{
+    ref,computed,
+    defineEmits:()=> (event,info)=>updates.push([event,info]),
+    useOneShot:()=>()=>{},
+    window,CustomEvent,
+    getExtAccess:async()=>({data:{...access}}),
+    setExtToken:async token=>{access={...access,token};throw new Error('write timeout')},
+    rotateExtToken:async()=>{access={...access,token:'rotated-token-123456'};throw new Error('rotate timeout')},
+    errMsg:e=>e.message,
+  })
+  await card.load()
+  card.tokenDraft.value='new-token-123456'
+  await card.saveToken()
+  assert.equal(card.info.value.token,'new-token-123456')
+  assert.equal(card.tokenDraft.value,'new-token-123456')
+  assert.equal(card.saving.value,false)
+  card.tokenDraft.value='stale-draft-123456'
+  await card.doRotate()
+  assert.equal(card.info.value.token,'rotated-token-123456')
+  assert.equal(card.tokenDraft.value,'rotated-token-123456')
+  assert.equal(card.saving.value,false)
+  const failing=setup(code,'load,saveToken,tokenDraft,saving,info,loadError',{
+    ref,computed,
+    defineEmits:()=>()=>{},
+    useOneShot:()=>()=>{},
+    window,CustomEvent,
+    getExtAccess:async()=>{reads++;if(reads===1)return{data:{...access}};throw new Error('read timeout')},
+    setExtToken:async()=>{throw new Error('write timeout')},
+    errMsg:e=>e.message,
+  })
+  await failing.load()
+  failing.tokenDraft.value='stale-draft-123456'
+  await failing.saveToken()
+  assert.equal(failing.info.value,null)
+  assert.equal(failing.tokenDraft.value,'')
+  assert.equal(failing.saving.value,false)
+  assert.equal(failing.loadError.value,'read timeout')
+  assert.ok(notifications.some(item=>item?.text?.includes('保存令牌失败')))
+  assert.ok(updates.some(([event,info])=>event==='updated'&&info===null))
+})

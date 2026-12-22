@@ -96,6 +96,69 @@ function finishDetailWrite() {
   }
 }
 
+function enqueuePriorityOperation(sourceId: string, run: () => Promise<void>): Promise<void> {
+  const previous = priorityQueues.get(sourceId)
+  let operation: Promise<void>
+  if (previous) {
+    operation = previous.catch(() => {}).then(run)
+  } else {
+    try {
+      // Start the first request in the current call stack. Queuing an empty
+      // Promise.resolve().then(run) leaves callers with no in-flight request
+      // until the next microtask.
+      operation = Promise.resolve(run())
+    } catch (e: unknown) {
+      operation = Promise.reject(e)
+    }
+  }
+  priorityQueues.set(sourceId, operation)
+  void operation.then(
+    () => {
+      if (priorityQueues.get(sourceId) === operation) {
+        priorityQueues.delete(sourceId)
+        prioritySequences.delete(sourceId)
+      }
+    },
+    () => {
+      if (priorityQueues.get(sourceId) === operation) {
+        priorityQueues.delete(sourceId)
+        prioritySequences.delete(sourceId)
+      }
+    },
+  )
+  return operation
+}
+
+function enqueueIgnoreDeadOperation(sourceId: string, run: () => Promise<void>): Promise<void> {
+  const previous = ignoreDeadQueues.get(sourceId)
+  let operation: Promise<void>
+  if (previous) {
+    operation = previous.catch(() => {}).then(run)
+  } else {
+    try {
+      operation = Promise.resolve(run())
+    } catch (e: unknown) {
+      operation = Promise.reject(e)
+    }
+  }
+  ignoreDeadQueues.set(sourceId, operation)
+  void operation.then(
+    () => {
+      if (ignoreDeadQueues.get(sourceId) === operation) {
+        ignoreDeadQueues.delete(sourceId)
+        ignoreDeadSequences.delete(sourceId)
+      }
+    },
+    () => {
+      if (ignoreDeadQueues.get(sourceId) === operation) {
+        ignoreDeadQueues.delete(sourceId)
+        ignoreDeadSequences.delete(sourceId)
+      }
+    },
+  )
+  return operation
+}
+
 async function loadDetail() {
   const version = requestVersion
   const sequence = ++detailLoadSequence
@@ -207,13 +270,12 @@ async function submitEdit() {
   editLoading.value = true
   beginDetailWrite()
   try {
-    const previous = priorityQueues.get(sourceId) ?? Promise.resolve()
-    const operation = previous.catch(() => {}).then(() => updateSource(sourceId, payload)).then(() => {
+    const operation = enqueuePriorityOperation(sourceId, async () => {
+      await updateSource(sourceId, payload)
       if (payload.priority !== undefined) {
         lastSavedPriorities.set(sourceId, payload.priority)
       }
     })
-    priorityQueues.set(sourceId, operation)
     await operation
     notify('已保存')
     emit('updated', sourceId)
@@ -255,8 +317,7 @@ async function handleIgnoreDead(val: boolean) {
   // on the last request's result, not whichever response lands last.
   const sequence = (ignoreDeadSequences.get(sourceId) ?? 0) + 1
   ignoreDeadSequences.set(sourceId, sequence)
-  const previous = ignoreDeadQueues.get(sourceId) ?? Promise.resolve()
-  const operation = previous.catch(() => {}).then(async () => {
+  const operation = enqueueIgnoreDeadOperation(sourceId, async () => {
     try {
       await ignoreDeadSource(sourceId, val)
       if (
@@ -274,7 +335,7 @@ async function handleIgnoreDead(val: boolean) {
       }
     }
   }).finally(() => finishDetailWrite())
-  ignoreDeadQueues.set(sourceId, operation)
+  await operation
 }
 
 async function changePriority(val: number) {
@@ -289,8 +350,7 @@ async function changePriority(val: number) {
   const sequence = (prioritySequences.get(sourceId) ?? 0) + 1
   prioritySequences.set(sourceId, sequence)
   currentDetail.priority = val
-  const previous = priorityQueues.get(sourceId) ?? Promise.resolve()
-  const operation = previous.catch(() => {}).then(async () => {
+  const operation = enqueuePriorityOperation(sourceId, async () => {
     try {
       await updateSource(sourceId, { priority: val })
       lastSavedPriorities.set(sourceId, val)
@@ -310,7 +370,7 @@ async function changePriority(val: number) {
       notify('保存失败：' + errMsg(e), 'error')
     }
   }).finally(() => finishDetailWrite())
-  priorityQueues.set(sourceId, operation)
+  await operation
 }
 
 function close() {
