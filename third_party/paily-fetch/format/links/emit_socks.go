@@ -55,6 +55,16 @@ func emitHTTP(clash map[string]any, name string) (string, bool) {
 	if len(lMap(clash, "reality-opts")) > 0 {
 		return "", false
 	}
+	if network := lStr(clash, "network"); network != "" && network != "tcp" {
+		return "", false
+	}
+	if lBool(lMap(clash, "ech-opts"), "enable") {
+		return "", false
+	}
+	if len(lStringSlice(clash, "alpn")) > 0 ||
+		lStr(clash, "client-fingerprint") != "" {
+		return "", false
+	}
 	server := lStr(clash, "server")
 	port := lInt(clash, "port")
 	if server == "" || port == 0 {

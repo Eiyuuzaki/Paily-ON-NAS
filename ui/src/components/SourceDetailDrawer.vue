@@ -70,6 +70,7 @@ const hasQuota = computed(() => (detail.value?.total || 0) > 0)
 const priorityQueues = new Map<string, Promise<void>>()
 const prioritySequences = new Map<string, number>()
 const ignoreDeadSequences = new Map<string, number>()
+const ignoreDeadQueues = new Map<string, Promise<void>>()
 const lastSavedPriorities = new Map<string, number>()
 let requestVersion = 0
 
@@ -174,7 +175,14 @@ async function submitEdit() {
   }
   editLoading.value = true
   try {
-    await updateSource(sourceId, payload)
+    const previous = priorityQueues.get(sourceId) ?? Promise.resolve()
+    const operation = previous.catch(() => {}).then(() => updateSource(sourceId, payload)).then(() => {
+      if (payload.priority !== undefined) {
+        lastSavedPriorities.set(sourceId, payload.priority)
+      }
+    })
+    priorityQueues.set(sourceId, operation)
+    await operation
     notify('已保存')
     emit('updated', sourceId)
     if (version === requestVersion && sourceId === props.sourceId && editReady.value) {
@@ -213,22 +221,26 @@ async function handleIgnoreDead(val: boolean) {
   // on the last request's result, not whichever response lands last.
   const sequence = (ignoreDeadSequences.get(sourceId) ?? 0) + 1
   ignoreDeadSequences.set(sourceId, sequence)
-  try {
-    await ignoreDeadSource(sourceId, val)
-    if (
-      ignoreDeadSequences.get(sourceId) === sequence &&
-      version === requestVersion &&
-      sourceId === props.sourceId &&
-      detail.value === currentDetail
-    ) {
-      currentDetail.ignore_dead = val
-      emit('updated', sourceId)
+  const previous = ignoreDeadQueues.get(sourceId) ?? Promise.resolve()
+  const operation = previous.catch(() => {}).then(async () => {
+    try {
+      await ignoreDeadSource(sourceId, val)
+      if (
+        ignoreDeadSequences.get(sourceId) === sequence &&
+        version === requestVersion &&
+        sourceId === props.sourceId &&
+        detail.value === currentDetail
+      ) {
+        currentDetail.ignore_dead = val
+        emit('updated', sourceId)
+      }
+    } catch (e: unknown) {
+      if (ignoreDeadSequences.get(sourceId) === sequence) {
+        notify('保存失败：' + errMsg(e), 'error')
+      }
     }
-  } catch (e: unknown) {
-    if (ignoreDeadSequences.get(sourceId) === sequence) {
-      notify('保存失败：' + errMsg(e), 'error')
-    }
-  }
+  })
+  ignoreDeadQueues.set(sourceId, operation)
 }
 
 async function changePriority(val: number) {
