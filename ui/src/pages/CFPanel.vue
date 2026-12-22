@@ -11,8 +11,9 @@ const repoUrl = ref("")
 const repoInput = ref("")
 const activating = ref(false)
 
-async function loadStatus() {
+async function loadStatus(isCurrent: () => boolean = () => true) {
   const res = await getCFStatus()
+  if (!isCurrent()) return
   activated.value = res.data.activated
   repoUrl.value = res.data.repo_url || ""
 }
@@ -461,21 +462,30 @@ async function checkAll() {
 // 这里显式记录失败并给出重试入口，而不是把 activated 置成 false（那会显示激活向导，
 // 诱导用户重新激活并覆盖掉已有的 repo_url）。
 const loadError = ref("")
+let bootstrapSeq = 0
 
 async function bootstrap() {
+  const seq = ++bootstrapSeq
+  const isCurrent = () => seq === bootstrapSeq
   loadError.value = ""
   try {
     await loadExtToken()
-    await loadStatus()
+    if (!isCurrent()) return
+    await loadStatus(isCurrent)
+    if (!isCurrent()) return
     if (activated.value) {
       await loadAccounts()
+      if (!isCurrent()) return
       if (!accountsLoaded.value) {
         loadError.value = accountsError.value || '账号列表加载失败'
       }
       await loadSummary()
+      if (!isCurrent()) return
+      if (!accountsLoaded.value) return
       loadUsages()
     }
   } catch (e: unknown) {
+    if (!isCurrent()) return
     loadError.value = errMsg(e)
     notify("加载 CF 状态失败：" + errMsg(e), "error")
   }

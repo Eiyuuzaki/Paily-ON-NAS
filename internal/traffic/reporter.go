@@ -175,7 +175,7 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 	// used to vanish silently, which is exactly how a mihomo build that
 	// omits credential fields would zero the whole attribution (M2).
 	fallbackMatched, ambiguous, unmatched := 0, 0, 0
-	for _, proxy := range proxies {
+	for name, proxy := range proxies {
 		if !individualProxyTypes[proxy.Type] {
 			continue // skip proxy groups
 		}
@@ -184,7 +184,7 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 		// changed once at deploy: baselines reset for one poll, then
 		// counting resumes. Accepted; the alternative is a dual-key
 		// transition for a 10-minute statistic.
-		key := proxyKey(proxy.Server, proxy.Port, proxy.Type, proxy.fingerprint())
+		key := observationKey(name, proxyKey(proxy.Server, proxy.Port, proxy.Type, proxy.fingerprint()))
 		// Baseline for the next poll, recorded before any filtering so a proxy
 		// whose node row is missing, or that moved nothing, still has one.
 		last, seen := r.lastCounters[key]
@@ -431,6 +431,10 @@ func proxyKey(server string, port int, protocol, fingerprint string) string {
 	return fmt.Sprintf("%s:%d:%s:%s", server, port, protocol, fingerprint)
 }
 
+// observationKey keeps independent mihomo proxy entries on separate counter
+// baselines even when their endpoint and credentials are indistinguishable.
+func observationKey(name, key string) string { return name + "\x00" + key }
+
 // endpointKey identifies one proxy endpoint without credentials; it keys the
 // fallback index used when mihomo omits credential fields.
 func endpointKey(server string, port int, protocol string) string {
@@ -478,8 +482,16 @@ const (
 // means the node row is absent or its credentials rotated, and the caller
 // logs it instead of misattributing.
 func matchProxyNode(proxy mihomoProxy, nodeMap map[string]uuid.UUID, endpointNodes map[string][]uuid.UUID) (uuid.UUID, proxyMatch) {
+	// With no credentials, exact equality is not proof of identity: a
+	// credentialed sibling has the same empty mihomo fingerprint.
+	if !proxy.hasCredentials() && len(endpointNodes[endpointKey(proxy.Server, proxy.Port, proxy.Type)]) > 1 {
+		return uuid.Nil, matchAmbiguousEndpoint
+	}
 	key := proxyKey(proxy.Server, proxy.Port, proxy.Type, proxy.fingerprint())
 	if nodeID, ok := nodeMap[key]; ok {
+		if nodeID == uuid.Nil {
+			return uuid.Nil, matchAmbiguousEndpoint
+		}
 		return nodeID, matchExact
 	}
 	if proxy.hasCredentials() {
@@ -538,19 +550,18 @@ func (r *Reporter) buildNodeMap(ctx context.Context) (map[string]uuid.UUID, map[
 			rawString(raw, "key"),
 		))
 		if _, exists := nodeMap[key]; exists {
-			// Two alive rows with identical endpoint+credentials are
-			// indistinguishable to mihomo; the later row wins the exact
-			// key (existing behavior), but the collision is no longer
-			// silent — the endpoint fallback sees both and refuses to guess.
+			// A repeated full key cannot safely be attributed to either row.
+			nodeMap[key] = uuid.Nil
 			collisions++
+		} else {
+			nodeMap[key] = n.ID
 		}
-		nodeMap[key] = n.ID
 		endpoint := endpointKey(n.Server, n.Port, n.Protocol)
 		endpointNodes[endpoint] = append(endpointNodes[endpoint], n.ID)
 	}
 	if collisions > 0 {
 		log.Warn().Int("collisions", collisions).
-			Msg("traffic reporter: duplicate full proxy keys; later node overwrote earlier node")
+			Msg("traffic reporter: duplicate full proxy keys marked ambiguous")
 	}
 	return nodeMap, endpointNodes, nil
 }

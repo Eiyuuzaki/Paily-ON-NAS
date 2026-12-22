@@ -485,6 +485,15 @@ func createIndexes(db *gorm.DB) error {
 			log.Warn().Str("index", inv.Name).Str("table", inv.Table).Msg("db: index is INVALID; dropping and rebuilding")
 			if err := db.Exec("DROP INDEX CONCURRENTLY IF EXISTS " + quoteIdent(inv.Schema) + "." + quoteIdent(inv.Name)).Error; err != nil {
 				log.Warn().Err(err).Str("index", inv.Name).Msg("db: could not drop invalid index")
+				if inv.Name == "idx_sources_type_content_hash" {
+					dups, checkErr := hasDuplicateSourceGroups(db)
+					if checkErr != nil {
+						return checkErr
+					}
+					if !dups {
+						return fmt.Errorf("drop INVALID source unique index: %w", err)
+					}
+				}
 				continue
 			}
 			if err := db.Exec(ix.ddl).Error; err != nil {
@@ -571,17 +580,12 @@ func backfillSourceContentHashes(db *gorm.DB) error {
 // block the index: they are reported loudly and the index is skipped
 // rather than bricking startup — merging duplicates is an operator call.
 func ensureSourceUniqueIndex(db *gorm.DB, concurrently string) error {
-	var dups []struct {
-		Type        string `gorm:"column:type"`
-		ContentHash string `gorm:"column:content_hash"`
-		N           int64  `gorm:"column:n"`
+	dups, err := hasDuplicateSourceGroups(db)
+	if err != nil {
+		return err
 	}
-	if err := db.Raw("SELECT type, content_hash, count(*) AS n FROM sources WHERE content_hash <> '' GROUP BY type, content_hash HAVING count(*) > 1").Scan(&dups).Error; err != nil {
-		return fmt.Errorf("check duplicate sources before unique index: %w", err)
-	}
-	if len(dups) > 0 {
-		log.Error().Int("duplicate_groups", len(dups)).
-			Msg("db: duplicate (type, content) sources exist; unique index skipped until they are merged")
+	if dups {
+		log.Error().Msg("db: duplicate (type, content) sources exist; unique index skipped until they are merged")
 		return nil
 	}
 	ix := sourceUniqueIndex(concurrently)
@@ -592,6 +596,18 @@ func ensureSourceUniqueIndex(db *gorm.DB, concurrently string) error {
 		return fmt.Errorf("build source unique index: %w", err)
 	}
 	return nil
+}
+
+func hasDuplicateSourceGroups(db *gorm.DB) (bool, error) {
+	var dups []struct {
+		Type        string `gorm:"column:type"`
+		ContentHash string `gorm:"column:content_hash"`
+		N           int64  `gorm:"column:n"`
+	}
+	if err := db.Raw("SELECT type, content_hash, count(*) AS n FROM sources WHERE content_hash <> '' GROUP BY type, content_hash HAVING count(*) > 1").Scan(&dups).Error; err != nil {
+		return false, fmt.Errorf("check duplicate sources before unique index: %w", err)
+	}
+	return len(dups) > 0, nil
 }
 
 // SeedFormatConfig inserts the default FormatConfig for formatName when the row

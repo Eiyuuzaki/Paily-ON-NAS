@@ -221,6 +221,9 @@ func (h *CFHandler) CreateAccount(c *gin.Context) {
 	// must be owned (and, when disabled, excluded) immediately, not
 	// from the next checker round.
 	if err := h.db.WithContext(c).Transaction(func(tx *gorm.DB) error {
+		if err := cfhealth.LockAssignmentsTx(tx); err != nil {
+			return err
+		}
 		if err := tx.Create(&req).Error; err != nil {
 			return err
 		}
@@ -350,6 +353,9 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 		// Re-read under the write lock: the initial response snapshot may be
 		// stale after another editor changes node_hosts (audit D-21).
 		err := h.db.WithContext(c).Transaction(func(tx *gorm.DB) error {
+			if err := cfhealth.LockAssignmentsTx(tx); err != nil {
+				return err
+			}
 			lock := tx
 			if tx.Dialector.Name() == "postgres" {
 				lock = lock.Clauses(clause.Locking{Strength: "UPDATE"})
@@ -421,6 +427,9 @@ func (h *CFHandler) DeleteAccount(c *gin.Context) {
 	// Delete the account before touching nodes, matching convergence's lock
 	// order; rollback must not leave dangling owners or cached usage (audit D-02).
 	err = h.db.WithContext(c).Transaction(func(tx *gorm.DB) error {
+		if err := cfhealth.LockAssignmentsTx(tx); err != nil {
+			return err
+		}
 		res := tx.Delete(&model.CFAccount{}, "id = ?", id)
 		if res.Error != nil {
 			return res.Error
@@ -430,6 +439,9 @@ func (h *CFHandler) DeleteAccount(c *gin.Context) {
 		}
 		if err := tx.Model(&model.Node{}).
 			Where("cf_account_id = ?", id).Update("cf_account_id", nil).Error; err != nil {
+			return err
+		}
+		if _, err := cfhealth.ConvergeAssignmentsTx(tx); err != nil {
 			return err
 		}
 		return tx.Where("key = ?", cfquota.CacheKey(id)).Delete(&model.Config{}).Error
@@ -1198,15 +1210,28 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 		return nil, errors.New("account binding or token changed during usage lookup")
 	}
 	// cache
+	fetchedAt := queryStart.UTC().Format(time.RFC3339Nano)
 	cb, _ := json.Marshal(map[string]any{
-		"fetched_at": queryStart,
+		"fetched_at": fetchedAt,
 		"usage_date": queryStart.Format("2006-01-02"),
 		"payload":    payload,
 	})
+	upsert := "INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) " +
+		"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at"
+	switch h.db.Dialector.Name() {
+	case "sqlite":
+		upsert += " WHERE CASE WHEN json_valid(configs.value) " +
+			"AND json_type(configs.value, '$.fetched_at') = 'text' " +
+			"THEN COALESCE(julianday(json_extract(configs.value, '$.fetched_at')) <= " +
+			"julianday(json_extract(EXCLUDED.value, '$.fetched_at')), 1) ELSE 1 END"
+	case "postgres":
+		upsert += " WHERE CASE WHEN pg_input_is_valid(configs.value, 'jsonb') THEN " +
+			"CASE WHEN pg_input_is_valid(configs.value::jsonb ->> 'fetched_at', 'timestamptz') " +
+			"THEN (configs.value::jsonb ->> 'fetched_at')::timestamptz <= " +
+			"(EXCLUDED.value::jsonb ->> 'fetched_at')::timestamptz ELSE TRUE END ELSE TRUE END"
+	}
 	if err := h.db.WithContext(ctx).Exec(
-		"INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) "+
-			"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
-		cacheKey, string(cb), time.Now()).Error; err != nil {
+		upsert, cacheKey, string(cb), time.Now()).Error; err != nil {
 		// The reading is real but unpersisted: return it WITH the failure
 		// so the background refresher logs it instead of publishing from a
 		// stale snapshot as if the refresh had landed (audit 6-6). The
