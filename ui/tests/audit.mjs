@@ -495,12 +495,13 @@ test('F3 SourceDetailDrawer emits updated on save success only',async()=>{
   drawer.detailSessionSourceId.value='s1'
   drawer.editForm.value={...source,info:'changed',content:'B'}
   drawer.editDialogVisible.value=true
+  const flush=async()=>{await Promise.resolve();await Promise.resolve();await Promise.resolve()}
   const saving=drawer.submitEdit()
+  await flush()
   drawer.editDialogVisible.value=false
   pending.resolve({data:{}})
   await saving
   assert.deepEqual(events,[['updated','s1']])
-  const flush=async()=>{await Promise.resolve();await Promise.resolve();await Promise.resolve()}
   const prioritySaving=drawer.changePriority(7)
   assert.equal(drawer.detail.value.priority,7)
   await flush()
@@ -509,7 +510,9 @@ test('F3 SourceDetailDrawer emits updated on save success only',async()=>{
   await prioritySaving
   assert.deepEqual(events,[['updated','s1'],['updated','s1']])
   const ignoring=drawer.handleIgnoreDead(true)
+  await flush()
   pending.resolve({data:{}})
+  await flush()
   await ignoring
   assert.equal(drawer.detail.value.ignore_dead,true)
   assert.deepEqual(events,[['updated','s1'],['updated','s1'],['updated','s1']])
