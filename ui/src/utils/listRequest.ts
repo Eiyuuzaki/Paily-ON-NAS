@@ -32,6 +32,11 @@ export function useListRequest() {
   function invalidate() {
     sequence++
     loading.value = false
+    // The discarded response may have been a page turn: pagination already
+    // wrote the new page into pageRef while the old rows stay on screen,
+    // so restore the displayed page like fail() does (R10).
+    if (pageRef) pageRef.value = displayedPage
+    requestedPage = displayedPage
   }
 
   function isCurrent(token: number) {

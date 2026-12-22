@@ -303,6 +303,10 @@ type Service struct {
 	// (F1-12); guarded by mu.
 	aggParams   scoreParams
 	aggExpireAt time.Time
+	// aggGeneration bumps on every agg-cache publish/invalidation so a
+	// slow aggregate load that read older settings cannot overwrite a
+	// newer cache entry when it finally stores.
+	aggGeneration uint64
 	// pendingChanged carries changed keys from an unsuccessful refresh to the
 	// next generation (P1-A); guarded by refreshMu.
 	pendingChanged map[string]struct{}
@@ -316,6 +320,12 @@ type Service struct {
 // so the pool sat at 2.0-2.6s; afterwards the same nodes read 0.3-0.5s. Mixing
 // the two would drag every score down for many cycles. Empty means no cutoff.
 type scoreParams struct {
+	// snap is the scoringSnapshot generation published with these
+	// params. Scorers must use it rather than re-loading the global:
+	// params read from the cache and a snapshot published by a
+	// concurrent refresh are different generations, and mixing them
+	// stored scores (and fingerprints) no single config produced.
+	snap                *scoringSnapshot
 	historySince        time.Time
 	speedEvidenceMaxAge time.Duration
 	alpha               float64
@@ -555,6 +565,7 @@ func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[stri
 	s.mu.Lock()
 	s.paramsExpireAt = time.Time{}
 	s.aggExpireAt = time.Time{}
+	s.aggGeneration++
 	s.mu.Unlock()
 	if _, err := s.loadParams(ctx); err != nil {
 		return 0, err
@@ -684,10 +695,11 @@ func (s *Service) computeAndUpdateTagScore(ctx context.Context, nodeID uuid.UUID
 	if err != nil {
 		return err
 	}
-	// One snapshot generation for the whole computation and its fingerprint:
-	// reading the globals again inside computeScore let a concurrent refresh
-	// mix two generations into one stored score (audit 4-2).
-	snap := scoringSnap.Load()
+	// One snapshot generation for the whole computation and its
+	// fingerprint: the snapshot published with these params, not a
+	// fresh global load a concurrent refresh may have advanced past
+	// the cached params (audit 4-2).
+	snap := params.snapshot()
 
 	records, err := s.loadDirectRecords(ctx, nodeID, checkerTag, params.historySince)
 	if err != nil {
@@ -829,6 +841,16 @@ func recomputeNodeAggregate(tx *gorm.DB, nodeID uuid.UUID, params scoreParams) e
 		Updates(map[string]any{"score": avg, "eff_latency_ms": int(eff), "grade": grade}).Error
 }
 
+// snapshot returns the snapshot generation bundled with these params,
+// falling back to the global for params constructed outside loadParams
+// (aggregate loads and tests), which carry no speed-band generation.
+func (p scoreParams) snapshot() *scoringSnapshot {
+	if p.snap != nil {
+		return p.snap
+	}
+	return scoringSnap.Load()
+}
+
 // loadAggregateParamsCached serves the grade parameters RecomputeNodeAggregates
 // needs through the same TTL cache as loadParams (F1-12): the previous
 // package-level loader read configs on every prune batch and could
@@ -843,16 +865,33 @@ func (s *Service) loadAggregateParamsCached(ctx context.Context, tx *gorm.DB) (s
 		s.mu.RUnlock()
 		return params, nil
 	}
+	generation := s.aggGeneration
 	s.mu.RUnlock()
 	params, err := loadAggregateParams(ctx, tx)
 	if err != nil {
 		return scoreParams{}, err
 	}
+	return s.storeAggParams(generation, params), nil
+}
+
+// storeAggParams publishes an aggregate load only if no newer publish
+// or invalidation landed while it was reading (possibly through an
+// older transaction snapshot): storing then would overwrite the new
+// cache with old settings for a fresh TTL. The newer entry is served
+// when it is fresh; otherwise the loaded params are returned unstored.
+func (s *Service) storeAggParams(generation uint64, params scoreParams) scoreParams {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if generation != s.aggGeneration {
+		if time.Now().Before(s.aggExpireAt) {
+			return s.aggParams
+		}
+		return params
+	}
 	s.aggParams = params
 	s.aggExpireAt = time.Now().Add(scoreParamsTTL)
-	s.mu.Unlock()
-	return params, nil
+	s.aggGeneration++
+	return params
 }
 
 // RecomputeNodeAggregates recomputes materialized aggregates for the supplied
@@ -1198,7 +1237,10 @@ func speedMultiplier(kbps float64, snap *scoringSnapshot) float64 {
 	// below the 500 kbps neutral on a log scale, so no spread in [0.8, 2.0] pushed
 	// it under the 0.70 gate (best case 0.759, measured 2026-12-05). But 40 KB/s
 	// cannot load a page whatever its latency, so this is a rule, not a curve.
-	if kbps < snap.unusable() {
+	// Only a measured reading can be unusable: an unmeasured node sits at
+	// the neutral point, and a dirty config with neutral < unusable must
+	// not zero every unmeasured node (the gate below skips them likewise).
+	if measured && kbps < snap.unusable() {
 		return 0
 	}
 
@@ -1225,7 +1267,7 @@ func (s *Service) ExplainNode(ctx context.Context, nodeID uuid.UUID, checkerTag 
 	if err != nil {
 		return Breakdown{}, err
 	}
-	snap := scoringSnap.Load()
+	snap := params.snapshot()
 
 	// The shared loaders keep the explanation on the scorer's exact window,
 	// order, fallback and speed evidence, so it cannot drift from the stored
@@ -1575,7 +1617,9 @@ func (s *Service) loadParams(ctx context.Context) (scoreParams, error) {
 	}
 	// Publish the whole generation in one pointer swap (P1-A): a scorer that
 	// reads several of these getters never sees a half-applied loadParams.
-	scoringSnap.Store(&scoringSnapshot{
+	// The same snapshot is bundled into params so a scorer holding this
+	// generation keeps using it after a later refresh swaps the global.
+	params.snap = &scoringSnapshot{
 		SpeedAnchorKbps:   params.speedAnchorKbps,
 		SpeedNeutralKbps:  params.speedNeutralKbps,
 		SpeedMultMin:      params.speedMultMin,
@@ -1585,12 +1629,14 @@ func (s *Service) loadParams(ctx context.Context) (scoreParams, error) {
 		SpeedGatePenalty:  params.speedGatePenalty,
 		UnmeasuredCap:     params.unmeasuredCap,
 		JitterMedian:      median == 1,
-	})
+	}
+	scoringSnap.Store(params.snap)
 
 	s.params = params
 	s.paramsExpireAt = time.Now().Add(scoreParamsTTL)
 	// F1-12: publish the same grade parameters and expiry for aggregate loads.
 	s.aggParams = params
 	s.aggExpireAt = s.paramsExpireAt
+	s.aggGeneration++
 	return params, nil
 }

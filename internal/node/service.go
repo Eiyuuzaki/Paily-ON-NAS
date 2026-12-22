@@ -105,12 +105,18 @@ func (s *Service) List(ctx context.Context, f NodeListFilter) ([]model.Node, int
 		// Nodes alive in the latest COMPLETED run for this tag (latency_ms != -1).
 		// A checker_run row is inserted at submission, before its CheckWork is
 		// processed; a run still being processed must not become "the latest".
+		// Dead-lettered work also carries finished_at, but its round never
+		// completed processing, so it must not count either. A run with no
+		// work row predates the outbox and completed synchronously, so only
+		// an unfinished or dead-lettered work row disqualifies a run (the
+		// same completed test cleanup uses).
 		q = q.Where(`nodes.id IN (
 			SELECT DISTINCT node_id FROM node_initial_checks
 			WHERE checker_tag = ? AND latency_ms != -1
 			AND check_run_id = (
 				SELECT cr.id FROM checker_runs cr WHERE cr.checker_tag = ?
-				  AND EXISTS (SELECT 1 FROM check_works w WHERE w.run_id = cr.id AND w.finished_at IS NOT NULL)
+				  AND NOT EXISTS (SELECT 1 FROM check_works w WHERE w.run_id = cr.id
+				    AND (w.finished_at IS NULL OR w.dead_lettered_at IS NOT NULL))
 				ORDER BY cr.completed_at DESC, cr.id DESC LIMIT 1
 			)
 		)`, tag, tag)

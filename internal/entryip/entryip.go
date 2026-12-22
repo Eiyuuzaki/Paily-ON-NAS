@@ -119,10 +119,21 @@ SELECT server, lat, `+verdict+` AS verdict FROM latest`, cutoff).Scan(&rows).Err
 	}
 	byServer := make(map[string]*aggregate)
 	for _, r := range rows {
-		a := byServer[r.Server]
+		// Group by the normalized address, not the raw server text:
+		// equivalent spellings (surrounding space, expanded IPv6,
+		// IPv4-mapped form) are one entry, and splitting them made
+		// each partial aggregate upsert over the same entry_ips row,
+		// discarding the other spelling's samples. Hostnames are not
+		// entry IPs and are skipped here as before.
+		parsed := net.ParseIP(strings.TrimSpace(r.Server))
+		if parsed == nil {
+			continue
+		}
+		ip := parsed.String()
+		a := byServer[ip]
 		if a == nil {
 			a = &aggregate{}
-			byServer[r.Server] = a
+			byServer[ip] = a
 		}
 		a.samples++
 		if r.Lat >= 0 && r.Verdict != 0 {
@@ -135,15 +146,7 @@ SELECT server, lat, `+verdict+` AS verdict FROM latest`, cutoff).Scan(&rows).Err
 
 	now := time.Now()
 	n := 0
-	for server, a := range byServer {
-		// entry_ips.ip is varchar(64) and keyed by address: a hostname
-		// server is not an entry IP, and an over-long one would fail
-		// the upsert and abort the whole refresh (audit 5-9).
-		parsed := net.ParseIP(strings.TrimSpace(server))
-		if parsed == nil {
-			continue
-		}
-		ip := parsed.String()
+	for ip, a := range byServer {
 		rttMs := sql.NullInt64{}
 		if len(a.lats) > 0 {
 			sort.Float64s(a.lats)

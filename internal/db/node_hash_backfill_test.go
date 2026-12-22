@@ -27,7 +27,8 @@ func openNodeHashBackfillTestDB(t *testing.T) *gorm.DB {
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	if err := db.Exec(`CREATE TABLE nodes (
 		id text PRIMARY KEY, hash text NOT NULL, raw text NOT NULL,
-		archived_at datetime, updated_at datetime NOT NULL
+		archived_at datetime, alive numeric NOT NULL DEFAULT 0,
+		updated_at datetime NOT NULL
 	)`).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -372,5 +373,47 @@ func TestBackfillShortIDTombstone(t *testing.T) {
 	}
 	if winner.Archived != nil {
 		t.Fatalf("winner was archived at %v", winner.Archived)
+	}
+}
+
+// R10-12: an alive, newer row wins over an older canonical-hash row;
+// canonical only breaks ties (the winner's hash is rewritten anyway).
+func TestBackfillPrefersAliveNewerOverCanonical(t *testing.T) {
+	db := openNodeHashBackfillTestDB(t)
+	const raw = `{"server":"Case.example","port":443,"type":"vless"}`
+	hash := pailyfetchnode.Hash(map[string]any{
+		"server": "Case.example", "port": float64(443), "type": "vless",
+	})
+	older := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	// Canonical but dead and older.
+	insertBackfillNode(t, db, "canonical-dead", hash, raw, older, nil)
+	// Legacy hash but alive and newer.
+	insertBackfillNode(t, db, "alive-newer", "legacy-hash", raw, older.Add(time.Hour), nil)
+	if err := db.Exec(`UPDATE nodes SET alive = 1 WHERE id = 'alive-newer'`).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if err := backfillNodeIdentityHashes(db); err != nil {
+		t.Fatal(err)
+	}
+	var winner struct {
+		Hash     string
+		Archived *time.Time `gorm:"column:archived_at"`
+	}
+	if err := db.Raw(`SELECT hash, archived_at FROM nodes WHERE id = 'alive-newer'`).Scan(&winner).Error; err != nil {
+		t.Fatal(err)
+	}
+	if winner.Hash != hash || winner.Archived != nil {
+		t.Fatalf("alive newer row = %+v, want canonical hash %q unarchived", winner, hash)
+	}
+	var loser struct {
+		Hash     string
+		Archived *time.Time `gorm:"column:archived_at"`
+	}
+	if err := db.Raw(`SELECT hash, archived_at FROM nodes WHERE id = 'canonical-dead'`).Scan(&loser).Error; err != nil {
+		t.Fatal(err)
+	}
+	if loser.Archived == nil || !strings.Contains(loser.Hash, "#m") {
+		t.Fatalf("canonical dead row = %+v, want archived tombstone", loser)
 	}
 }

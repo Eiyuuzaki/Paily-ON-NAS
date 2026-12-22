@@ -631,7 +631,10 @@ GROUP BY cf_account_id`).Scan(&counts).Error; err != nil {
 		"SELECT CASE WHEN region IS NULL OR region = '' THEN '其他' ELSE region END AS region, COUNT(*) AS cnt FROM nodes " +
 			// Same as above: the account link is the identity, not a host fragment.
 			"WHERE alive = true AND archived_at IS NULL AND cf_account_id IS NOT NULL " +
-			"GROUP BY region ORDER BY cnt DESC LIMIT 8").Scan(&regions).Error; err != nil {
+			// GROUP BY 1 (the CASE), not GROUP BY region: the bare name
+			// resolves to the input column, splitting NULL and '' into
+			// two groups that both display as '其他' (R10).
+			"GROUP BY 1 ORDER BY cnt DESC LIMIT 8").Scan(&regions).Error; err != nil {
 		log.Warn().Err(err).Msg("cf summary: egress region query failed")
 		response.InternalError(c, "failed to aggregate egress regions")
 		return
@@ -810,7 +813,12 @@ func (h *CFHandler) SelfCheck(c *gin.Context) {
 	// The "direct" probe must not inherit HTTPS_PROXY from the environment:
 	// the default transport honours it, which made direct and proxied rows
 	// measure the same path (audit 6-9).
-	client := &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{Proxy: nil, IdleConnTimeout: 30 * time.Second}}
+	// One-shot transport, like the proxied probe below: close its idle
+	// connections when the check ends instead of leaving them to the
+	// 30s idle timeout on every call (R10).
+	directTransport := &http.Transport{Proxy: nil, IdleConnTimeout: 30 * time.Second}
+	defer directTransport.CloseIdleConnections()
+	client := &http.Client{Timeout: 8 * time.Second, Transport: directTransport}
 	type checkResult struct {
 		Name    string `json:"name"`
 		OK      bool   `json:"ok"`
@@ -1351,6 +1359,7 @@ func usageRefreshTick(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) 
 		log.Warn().Err(err).Msg("cf: usage refresh skipped")
 		return
 	}
+	cacheWriteFailed := false
 	for _, id := range ids {
 		if _, err := h.accountUsage(ctx, id, true); err != nil {
 			// A missing token is expected for accounts nobody configured;
@@ -1359,7 +1368,18 @@ func usageRefreshTick(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) 
 			if !errors.Is(err, errNoToken) {
 				log.Warn().Err(err).Str("account", id.String()).Msg("cf: usage refresh failed")
 			}
+			if errors.Is(err, errUsageCacheWrite) {
+				cacheWriteFailed = true
+			}
 		}
+	}
+	if cacheWriteFailed {
+		// A fresh reading that could not be cached leaves the previous
+		// cache entry in place; publishing now would republish that
+		// stale reading as if the refresh had landed (R10). Keep the
+		// last published set and let the next tick retry.
+		log.Warn().Msg("cf: usage cache write failed; skipping quota publish")
+		return
 	}
 	// Publish once, after every reading is refreshed, so SQL readers see a
 	// consistent list rather than a half-updated fleet. Publishing a plain

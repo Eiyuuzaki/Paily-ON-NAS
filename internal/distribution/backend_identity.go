@@ -15,6 +15,8 @@ func entryBackendIdentity(e *cache.NodeCacheEntry) string {
 	}
 	m := e.ProxyNode.ClashMap()
 	network, _ := m["network"].(string)
+	servername, _ := m["servername"].(string)
+	sni, _ := m["sni"].(string)
 	ws, _ := m["ws-opts"].(map[string]any)
 	wsPath, _ := ws["path"].(string)
 	grpc, _ := m["grpc-opts"].(map[string]any)
@@ -31,8 +33,14 @@ func entryBackendIdentity(e *cache.NodeCacheEntry) string {
 	httpMethod, _ := http["method"].(string)
 
 	// Labels and separators keep adjacent transport fields from aliasing.
+	// Both SNI spellings are backend identity: protocols read different
+	// fields (vless servername, trojan/hysteria sni), so entries sharing
+	// one field but differing in the other are different backends and
+	// must not merge even when a caller forgets to add SNI itself.
 	return strings.Join([]string{
 		"network:" + network,
+		"servername:" + strings.ToLower(strings.TrimSpace(servername)),
+		"sni:" + strings.ToLower(strings.TrimSpace(sni)),
 		"ws:" + wsPath,
 		"wshost:" + strings.ToLower(backendHost(ws["headers"])),
 		"grpc:" + service,

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -351,6 +352,27 @@ WHERE nd.is_airport = 1
 		airMed = int(*median)
 	}
 	now := time.Now().UTC()
+	// Run completion times, cached across workers: the stale-replay
+	// guard below compares this run against each row's last evaluated
+	// run, which is normally the same previous run for every worker.
+	runTimes := make(map[string]*time.Time)
+	runCompletedAt := func(tx *gorm.DB, id string) (*time.Time, error) {
+		if at, ok := runTimes[id]; ok {
+			return at, nil
+		}
+		var run model.CheckerRun
+		err := tx.Select("completed_at").Where("id = ?", id).Take(&run).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			runTimes[id] = nil
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		at := run.CompletedAt
+		runTimes[id] = &at
+		return &at, nil
+	}
 	var workerErr error
 	for _, row := range cfs {
 		if err := ctx.Err(); err != nil {
@@ -402,6 +424,32 @@ WHERE nd.is_airport = 1
 			}
 			if cur.LastEvaluatedRunID == runID {
 				return nil // this run's verdict already applied
+			}
+			if cur.LastEvaluatedRunID != "" &&
+				uuid.Validate(cur.LastEvaluatedRunID) == nil &&
+				uuid.Validate(runID) == nil {
+				// Only the LAST evaluated run was remembered, so
+				// replaying an older run after a newer one applied
+				// its verdict again and repeated the transition.
+				// Runs are ordered by submission (completed_at):
+				// a verdict older than the last applied one is
+				// stale evidence and must not move the breaker.
+				// Unknown runs (legacy rows already cleaned up, or
+				// synthetic ids) keep the equality-only guard.
+				lastAt, err := runCompletedAt(tx, cur.LastEvaluatedRunID)
+				if err != nil {
+					return fmt.Errorf("workerhealth: load last run: %w", err)
+				}
+				thisAt, err := runCompletedAt(tx, runID)
+				if err != nil {
+					return fmt.Errorf("workerhealth: load run: %w", err)
+				}
+				// Equal completion times cannot be ordered (UUIDs
+				// carry no sequence), so only a strictly older
+				// verdict is stale.
+				if lastAt != nil && thisAt != nil && lastAt.After(*thisAt) {
+					return nil
+				}
 			}
 			state := State(cur.State)
 			// Dwell: a latched non-healthy state may not persist without fresh

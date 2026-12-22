@@ -5,6 +5,7 @@ const props = defineProps<{
   modelValue: string
   placeholder?: string
   target?: 'node' | 'node-name' | 'source'
+  disabled?: boolean
 }>()
 const emit = defineEmits<{ (e: 'update:modelValue', v: string): void }>()
 
@@ -68,6 +69,7 @@ const headers = [
       class="mono"
       variant="outlined"
       hide-details
+      :disabled="props.disabled"
       @update:model-value="(v: string) => emit('update:modelValue', v)"
     />
 

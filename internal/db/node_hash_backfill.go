@@ -16,6 +16,7 @@ type nodeHashBackfillRow struct {
 	Hash      string     `gorm:"column:hash"`
 	Raw       string     `gorm:"column:raw"`
 	Archived  *time.Time `gorm:"column:archived_at"`
+	Alive     bool       `gorm:"column:alive"`
 	UpdatedAt time.Time  `gorm:"column:updated_at"`
 }
 
@@ -28,6 +29,7 @@ type nodeHashBackfillCandidate struct {
 	ID        string
 	Hash      string
 	Archived  *time.Time
+	Alive     bool
 	UpdatedAt time.Time
 }
 
@@ -47,13 +49,13 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 		var q *gorm.DB
 		if lastID == "" {
 			q = db.Raw(
-				"SELECT id, hash, raw, archived_at, updated_at FROM nodes "+
+				"SELECT id, hash, raw, archived_at, alive, updated_at FROM nodes "+
 					"ORDER BY id LIMIT ?",
 				batchSize,
 			)
 		} else {
 			q = db.Raw(
-				"SELECT id, hash, raw, archived_at, updated_at FROM nodes "+
+				"SELECT id, hash, raw, archived_at, alive, updated_at FROM nodes "+
 					"WHERE id > ? ORDER BY id LIMIT ?",
 				lastID, batchSize,
 			)
@@ -87,12 +89,18 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 				ID:        row.ID,
 				Hash:      row.Hash,
 				Archived:  row.Archived,
+				Alive:     row.Alive,
 				UpdatedAt: row.UpdatedAt,
 			})
 		}
 	}
 
 	for hash, group := range groups {
+		// Winner priority: non-archived, then alive, then most recently
+		// updated; already-canonical hash only breaks ties. The winner's
+		// hash is rewritten to canonical either way, so preferring the
+		// canonical row over a newer or alive one tombstoned the row
+		// carrying the fresh state and history.
 		winner := 0
 		for i := 1; i < len(group); i++ {
 			candidate, current := group[i], group[winner]
@@ -104,17 +112,21 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 				}
 				continue
 			}
-
-			candidateCanonical := candidate.Hash == hash
-			currentCanonical := current.Hash == hash
-			if candidateCanonical != currentCanonical {
-				if candidateCanonical {
+			if candidate.Alive != current.Alive {
+				if candidate.Alive {
 					winner = i
 				}
 				continue
 			}
-
-			if candidate.UpdatedAt.After(current.UpdatedAt) {
+			if !candidate.UpdatedAt.Equal(current.UpdatedAt) {
+				if candidate.UpdatedAt.After(current.UpdatedAt) {
+					winner = i
+				}
+				continue
+			}
+			candidateCanonical := candidate.Hash == hash
+			currentCanonical := current.Hash == hash
+			if candidateCanonical != currentCanonical && candidateCanonical {
 				winner = i
 			}
 		}

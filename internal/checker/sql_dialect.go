@@ -17,7 +17,11 @@ func sniExpr(rawCol, dialect string) string {
 }
 
 func rawServerExpr(rawCol, serverCol, dialect string) string {
-	return fmt.Sprintf("COALESCE(%s, %s)", jsonTextExpr(rawCol, "server", dialect), serverCol)
+	// nullif like sniExpr: a present-but-empty raw.server must fall
+	// back to the server column, not shadow it with '' — otherwise
+	// entry-IP joins miss and sibling grouping keys every such node
+	// under the same empty backend (R10).
+	return fmt.Sprintf("COALESCE(nullif(%s,''), %s)", jsonTextExpr(rawCol, "server", dialect), serverCol)
 }
 
 func egressKeyExpr(dialect string) string {

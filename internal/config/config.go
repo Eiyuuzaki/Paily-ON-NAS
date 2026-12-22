@@ -176,6 +176,10 @@ const minAdminPasswordLen = 8
 // minBcryptCost is the lowest bcrypt cost accepted at startup.
 const minBcryptCost = 10
 
+// bcryptHashLen is the canonical encoded length: "$2a$10$" plus 22 chars of
+// salt and 31 chars of hash in bcrypt's base64 alphabet.
+const bcryptHashLen = 60
+
 // minSubscribeTokenLen is the shortest non-empty subscription token accepted at startup.
 const minSubscribeTokenLen = 16
 
@@ -318,6 +322,13 @@ func (c *Config) validate() error {
 	// message instead of an admin locked out forever.
 	// Weak-cost hashes are vulnerable to offline brute force if the config leaks.
 	if isBcryptHashString(admin) {
+		// bcrypt.Cost only parses the prefix and cost: a hash truncated to
+		// 59 chars (or with a non-alphabet salt character) passes Cost yet
+		// CompareHashAndPassword can never match it, locking the admin out
+		// despite a clean startup. Validate the structure Cost ignores.
+		if !isWellFormedBcryptHash(admin) {
+			return fmt.Errorf("auth.admin_password is a malformed bcrypt hash: want the canonical %d-character form", bcryptHashLen)
+		}
 		cost, err := bcrypt.Cost([]byte(admin))
 		if err != nil {
 			return fmt.Errorf("auth.admin_password is a malformed bcrypt hash: %w", err)
@@ -358,4 +369,27 @@ func validateTrustedProxies(proxies []string) error {
 // auth.isBcryptHash (the package that consumes the hash).
 func isBcryptHashString(s string) bool {
 	return strings.HasPrefix(s, "$2a$") || strings.HasPrefix(s, "$2b$") || strings.HasPrefix(s, "$2y$")
+}
+
+// isWellFormedBcryptHash reports whether s has the full canonical structure:
+// at least bcryptHashLen characters, with the salt+hash body (everything
+// after the "$2x$NN$" prefix) drawn from bcrypt's base64 alphabet. Trailing
+// characters beyond the canonical length are tolerated because
+// CompareHashAndPassword ignores them; a shorter or off-alphabet body can
+// never match any password.
+func isWellFormedBcryptHash(s string) bool {
+	if len(s) < bcryptHashLen {
+		return false
+	}
+	for _, c := range s[7:bcryptHashLen] {
+		switch {
+		case c == '.' || c == '/':
+		case '0' <= c && c <= '9':
+		case 'A' <= c && c <= 'Z':
+		case 'a' <= c && c <= 'z':
+		default:
+			return false
+		}
+	}
+	return true
 }

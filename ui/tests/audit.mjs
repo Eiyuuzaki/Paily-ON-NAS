@@ -30,7 +30,7 @@ function setup(code, names, api = {}) {
 
 test('08 editor blocks premature saves and ignores stale detail', async () => {
   const s = src('pages/Sources.vue')
-  assert.match(s, /v-model="editForm\.content"[\s\S]*?:disabled="editDetailLoading"/)
+  assert.match(s, /v-model="editForm\.content"[\s\S]*?:disabled="editDetailLoading \|\| editLoading"/)
   const waiting = {}, writes = []
   const e = setup(block(s,'const editDialogVisible','// ── fetch') + block(s,'function closeEdit','const headers'),
     'editForm,openEdit,submitEdit,editDialogVisible', {
@@ -666,4 +666,115 @@ test('F3 ExtAccessCard resyncs failed token mutations and clears stale drafts on
   assert.equal(failing.loadError.value,'read timeout')
   assert.ok(notifications.some(item=>item?.text?.includes('保存令牌失败')))
   assert.ok(updates.some(([event,info])=>event==='updated'&&info===null))
+})
+
+test('R10 drawer edit cannot reopen on stale detail during/after save reload',async()=>{
+  const s=src('components/SourceDetailDrawer.vue')
+  const code=block(s,'const detail = ref','const priorityItems')+block(s,'const priorityQueues','async function loadFetchLogs')+block(s,'function openEdit','function close()')
+  const defer=()=>{let resolve,reject;const promise=new Promise((res,rej)=>{resolve=res;reject=rej});return{promise,resolve,reject}}
+  const source={id:'s1',type:'subscribe',identifier:'s1',info:'old',content:'x',priority:0,ignore_dead:false}
+  const notices=[]
+  let reload=defer()
+  const drawer=setup(code,'detail,detailSessionSourceId,editForm,openEdit,submitEdit,editDialogVisible,editLoading',{
+    ref,reactive,computed,
+    props:{sourceId:'s1',modelValue:true},
+    emit:()=>{},
+    getSource:()=>reload.promise,
+    updateSource:async()=>({data:{}}),
+    ignoreDeadSource:async()=>{},
+    notify:(...args)=>notices.push(args),
+    errMsg:e=>e.message
+  })
+  drawer.detail.value={...source}
+  drawer.detailSessionSourceId.value='s1'
+  drawer.openEdit()
+  drawer.editForm.value.info='new'
+  const saving=drawer.submitEdit()
+  for(let i=0;i<8;i++) await Promise.resolve()
+  // Save landed, reload still pending: editor must not reopen seeded old.
+  assert.equal(drawer.editDialogVisible.value,false)
+  drawer.openEdit()
+  assert.equal(drawer.editDialogVisible.value,false)
+  // Reload fails: not a save failure, and detail already carries saved value.
+  reload.reject(new Error('read timeout'))
+  await saving
+  assert.ok(notices.some(([text])=>text==='已保存'))
+  assert.ok(!notices.some(([text])=>String(text).includes('保存失败')))
+  assert.ok(notices.some(([text,color])=>String(text).includes('刷新详情失败')&&color==='warning'))
+  assert.equal(drawer.detail.value.info,'new')
+  drawer.openEdit()
+  assert.equal(drawer.editDialogVisible.value,true)
+  assert.equal(drawer.editForm.value.info,'new')
+})
+
+test('R10 drawer priority save refreshes detail replaced by close/reopen',async()=>{
+  const s=src('components/SourceDetailDrawer.vue')
+  const code=block(s,'const detail = ref','const priorityItems')+block(s,'const priorityQueues','async function loadFetchLogs')+block(s,'function openEdit','function close()')
+  const defer=()=>{let resolve,reject;const promise=new Promise((res,rej)=>{resolve=res;reject=rej});return{promise,resolve,reject}}
+  const source={id:'s1',type:'subscribe',identifier:'s1',info:'',content:'x',priority:0,ignore_dead:false}
+  const put=defer()
+  let reads=0
+  const drawer=setup(code,'detail,detailSessionSourceId,changePriority',{
+    ref,reactive,computed,
+    props:{sourceId:'s1',modelValue:true},
+    emit:()=>{},
+    getSource:async()=>{reads++;return{data:{...source,priority:2}}},
+    updateSource:()=>put.promise,
+    ignoreDeadSource:async()=>{},
+    notify:()=>{},
+    errMsg:e=>e.message
+  })
+  drawer.detail.value={...source}
+  drawer.detailSessionSourceId.value='s1'
+  const saving=drawer.changePriority(2)
+  // Close/reopen while PUT in flight: fresh detail object with old priority.
+  drawer.detail.value={...source,priority:0}
+  put.resolve({data:{}})
+  await saving
+  for(let i=0;i<8;i++) await Promise.resolve()
+  assert.ok(reads>=1)
+  assert.equal(drawer.detail.value.priority,2)
+})
+
+test('R10 listRequest invalidate restores displayed page',async()=>{
+  const s=src('utils/listRequest.ts').replace(/^import.*$/m,'').replace('export function','function')
+  const {useListRequest}=setup(s,'useListRequest',{ref})
+  const page=ref(1)
+  const list=useListRequest()
+  list.bindPage(page)
+  const first=list.begin(1)
+  list.commit(first); list.finish(first)
+  page.value=2
+  const turn=list.begin(2)
+  list.invalidate()
+  assert.equal(page.value,1)
+  assert.equal(list.isCurrent(turn),false)
+  assert.equal(list.loading.value,false)
+})
+
+test('R10 clipboard fallback removes textarea when copy throws',async()=>{
+  const s=src('utils/clipboard.ts').replace('export async function','async function')
+  for(const failAt of ['focus','execCommand']){
+    const removed=[]
+    const ta={value:'',style:{},setAttribute(){},focus(){if(failAt==='focus')throw new Error('no focus')},select(){},setSelectionRange(){},remove(){removed.push(this)}}
+    const {copyText}=setup(s,'copyText',{
+      navigator:{},
+      window:{isSecureContext:false},
+      document:{createElement:()=>ta,body:{appendChild(){}},execCommand(){if(failAt==='execCommand')throw new Error('denied');return true}}
+    })
+    assert.equal(await copyText('hello'),false)
+    assert.deepEqual(removed,[ta])
+  }
+})
+
+test('R10 submit forms disable inputs while saving',async()=>{
+  const sources=src('pages/Sources.vue')
+  for(const field of ['createForm.type','createForm.content','nodeForm.formatType','nodeForm.nodeContent','createForm.identifier','createForm.info'])
+    assert.match(sources,new RegExp('v-model="'+field.replace('.','\\.')+'"[\\s\\S]{0,400}?:disabled="createLoading"'),field)
+  assert.equal((sources.match(/:disabled="editDetailLoading \|\| editLoading"/g)||[]).length,5) // 4 fields + save button
+  const sponsors=src('pages/Sponsors.vue')
+  assert.equal((sponsors.match(/:disabled="formLoading"/g)||[]).length,4) // 3 fields + ExprEditor
+  const expr=src('components/ExprEditor.vue')
+  assert.match(expr,/disabled\?: boolean/)
+  assert.match(expr,/:disabled="props\.disabled"/)
 })

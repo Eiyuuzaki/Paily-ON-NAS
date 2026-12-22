@@ -81,6 +81,7 @@ let requestVersion = 0
 let detailLoadSequence = 0
 let detailChangeVersion = 0
 let detailWritesInFlight = 0
+let detailWritesCompleted = 0
 let detailReloadNeeded = false
 
 function beginDetailWrite() {
@@ -90,6 +91,7 @@ function beginDetailWrite() {
 
 function finishDetailWrite() {
   detailWritesInFlight--
+  detailWritesCompleted++
   if (detailWritesInFlight === 0 && detailReloadNeeded && props.modelValue) {
     detailReloadNeeded = false
     void loadDetail()
@@ -163,12 +165,16 @@ async function loadDetail() {
   const version = requestVersion
   const sequence = ++detailLoadSequence
   const changeVersion = detailChangeVersion
+  const writesCompleted = detailWritesCompleted
   const sourceId = props.sourceId
   loadingDetail.value = true
   try {
     const res = await getSource(sourceId)
     if (version !== requestVersion || sequence !== detailLoadSequence || sourceId !== props.sourceId) return
-    if (changeVersion !== detailChangeVersion) {
+    // A write that completed while this GET was in flight may postdate
+    // the GET's snapshot (close/reopen during a priority save): discard
+    // and reload rather than paint the pre-write values (R10).
+    if (changeVersion !== detailChangeVersion || writesCompleted !== detailWritesCompleted) {
       detailReloadNeeded = true
       if (detailWritesInFlight === 0 && props.modelValue) {
         detailReloadNeeded = false
@@ -236,7 +242,10 @@ function onTabChange(tab: unknown) {
 }
 
 function openEdit() {
-  if (!editReady.value || !detail.value) return
+  // While a save (or its post-save reload) is still running, detail may
+  // still hold pre-save values; seeding the form from them would let a
+  // second save silently revert the first (R10).
+  if (!editReady.value || !detail.value || editLoading.value) return
   editForm.value = {
     identifier: detail.value?.identifier ?? '',
     info: detail.value?.info ?? '',
@@ -281,7 +290,21 @@ async function submitEdit() {
     emit('updated', sourceId)
     if (version === requestVersion && sourceId === props.sourceId && editReady.value) {
       editDialogVisible.value = false
-      await loadDetail()
+      // Merge the saved payload into detail before reloading: reopening
+      // the editor during (or after a failed) reload must seed the saved
+      // values, not the pre-save ones (R10).
+      if (detail.value?.id === sourceId) detail.value = { ...detail.value, ...payload }
+      try {
+        await loadDetail()
+      } catch (e: unknown) {
+        // The update already landed; a failed refresh must not be
+        // reported as a failed save (R10).
+        notify('已保存，但刷新详情失败：' + errMsg(e), 'warning')
+      }
+    } else if (props.modelValue && sourceId === props.sourceId) {
+      // Drawer was closed/reopened while saving: the visible detail may
+      // predate the write and nothing else refreshes it.
+      void loadDetail().catch(() => {})
     }
   } catch (e: unknown) {
     notify('保存失败：' + errMsg(e), 'error')
@@ -356,6 +379,11 @@ async function changePriority(val: number) {
       lastSavedPriorities.set(sourceId, val)
       notify(`优先级改为 ${val}`)
       emit('updated', sourceId)
+      if (props.modelValue && sourceId === props.sourceId && detail.value !== currentDetail) {
+        // Closed/reopened (or reloaded) while the PUT was in flight: the
+        // visible detail can hold the pre-write priority (R10).
+        void loadDetail().catch(() => {})
+      }
     } catch (e: unknown) {
       // Only the latest queued change may roll the display back, and
       // only to the last value the server actually accepted.
@@ -407,7 +435,7 @@ const logHeaders = [
         <div v-if="detail" class="text-caption text-disabled mono">{{ detail.id.slice(0, 8) }}…</div>
       </div>
       <v-spacer />
-      <v-btn icon="mdi-pencil-outline" variant="text" size="small" title="编辑" :disabled="!editReady" @click="openEdit" />
+      <v-btn icon="mdi-pencil-outline" variant="text" size="small" title="编辑" :disabled="!editReady || editLoading" @click="openEdit" />
       <v-btn icon="mdi-delete-outline" variant="text" size="small" color="error" title="删除" @click="handleDelete" />
       <v-btn icon="mdi-close" variant="text" size="small" @click="close" />
     </div>
@@ -592,11 +620,11 @@ const logHeaders = [
       <v-card rounded="lg">
         <v-card-title>编辑来源</v-card-title>
         <v-card-text>
-          <v-text-field v-model="editForm.identifier" label="标识符" class="mb-2" />
-          <v-text-field v-model="editForm.info" label="描述" class="mb-2" />
-          <v-select v-model="editForm.priority" :items="priorityItems" label="优先级" class="mb-2" />
+          <v-text-field v-model="editForm.identifier" label="标识符" class="mb-2" :disabled="editLoading" />
+          <v-text-field v-model="editForm.info" label="描述" class="mb-2" :disabled="editLoading" />
+          <v-select v-model="editForm.priority" :items="priorityItems" label="优先级" class="mb-2" :disabled="editLoading" />
           <template v-if="detail?.type === 'subscribe'">
-            <v-textarea v-model="editForm.content" label="内容（每行一个条目）" rows="6" class="mono" />
+            <v-textarea v-model="editForm.content" label="内容（每行一个条目）" rows="6" class="mono" :disabled="editLoading" />
             <v-alert type="info" variant="tonal" density="compact" class="text-caption mt-2">
               支持 https:// / expr: / exprdate: / extract: 四种格式
             </v-alert>

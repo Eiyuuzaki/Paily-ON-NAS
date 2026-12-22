@@ -19,8 +19,9 @@ export async function copyText(text: string): Promise<boolean> {
   }
 
   // 降级：临时 textarea + execCommand（http 内网可用）
+  let ta: HTMLTextAreaElement | undefined
   try {
-    const ta = document.createElement('textarea')
+    ta = document.createElement('textarea')
     ta.value = text
     ta.setAttribute('readonly', '')
     ta.style.position = 'fixed'
@@ -31,10 +32,12 @@ export async function copyText(text: string): Promise<boolean> {
     ta.focus()
     ta.select()
     ta.setSelectionRange(0, text.length)
-    const ok = document.execCommand('copy')
-    document.body.removeChild(ta)
-    return ok
+    return document.execCommand('copy')
   } catch {
     return false
+  } finally {
+    // focus/select/execCommand can throw after appendChild; the temporary
+    // textarea must not leak into the page (R10).
+    ta?.remove()
   }
 }

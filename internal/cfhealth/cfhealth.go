@@ -163,8 +163,13 @@ func ComputeAccount(db *gorm.DB, accountID uuid.UUID, workerURL string) (health 
 		suffix := suffixPattern(host)
 		dialect := db.Dialector.Name()
 		rawServer := "lower(coalesce(nullif(" + jsonText("raw", "server", dialect) + ",''), ''))"
+		// Include raw.host (the WS Host header) in the same precedence
+		// NodeHost uses for ownership: a node presenting the Worker
+		// only as Host was assigned to the account yet invisible to
+		// this URL-only fallback (R10).
 		sni := "lower(coalesce(nullif(" + jsonText("raw", "servername", dialect) + ",''), nullif(" +
-			jsonText("raw", "sni", dialect) + ",''), ''))"
+			jsonText("raw", "sni", dialect) + ",''), nullif(" +
+			jsonText("raw", "host", dialect) + ",''), ''))"
 		where := `lower(server) = ? OR lower(server) LIKE ? ESCAPE '\'
 			OR ` + rawServer + ` = ? OR ` + rawServer + ` LIKE ? ESCAPE '\'
 			OR ` + sni + ` = ? OR ` + sni + ` LIKE ? ESCAPE '\'`

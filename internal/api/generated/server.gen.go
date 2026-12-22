@@ -477,11 +477,12 @@ type FetchLogListResponse struct {
 
 // FetchResult Successful updates require nodes or an explicit zero node_count. If supplied, node_count must match the length of nodes. Failed downloads preserve mappings.
 type FetchResult struct {
-	NodeCount *int                      `json:"node_count,omitempty"`
-	Nodes     *[]map[string]interface{} `json:"nodes,omitempty"`
-	SourceId  openapi_types.UUID        `json:"source_id"`
-	Success   bool                      `json:"success"`
-	UsageInfo *UsageInfo                `json:"usage_info,omitempty"`
+	ContentHash *string                   `json:"content_hash,omitempty"`
+	NodeCount   *int                      `json:"node_count,omitempty"`
+	Nodes       *[]map[string]interface{} `json:"nodes,omitempty"`
+	SourceId    openapi_types.UUID        `json:"source_id"`
+	Success     bool                      `json:"success"`
+	UsageInfo   *UsageInfo                `json:"usage_info,omitempty"`
 }
 
 // FetchResultsRequest defines model for FetchResultsRequest.
@@ -751,6 +752,7 @@ type SourceCreateRequestType string
 type SourceDetail struct {
 	AliveNodeCount *int               `json:"alive_node_count,omitempty"`
 	Content        *string            `json:"content,omitempty"`
+	ContentHash    *string            `json:"content_hash,omitempty"`
 	ContentPreview *string            `json:"content_preview,omitempty"`
 	CreatedAt      *time.Time         `json:"created_at,omitempty"`
 	Download       *int64             `json:"download,omitempty"`
