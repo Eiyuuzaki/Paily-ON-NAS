@@ -33,6 +33,8 @@ func emitMieru(clash map[string]any, name string) (string, bool) {
 		q.Set("port", portRange)
 	} else if port := lInt(clash, "port"); port > 0 {
 		q.Set("port", fmt.Sprintf("%d", port))
+	} else {
+		return "", false
 	}
 
 	// Protocol (transport)
