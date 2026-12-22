@@ -444,10 +444,10 @@ WHERE nd.is_airport = 1
 				if err != nil {
 					return fmt.Errorf("workerhealth: load run: %w", err)
 				}
-				// Equal completion times cannot be ordered (UUIDs
-				// carry no sequence), so only a strictly older
-				// verdict is stale.
-				if lastAt != nil && thisAt != nil && lastAt.After(*thisAt) {
+				// Match the latest-run ordering used by node filters:
+				// completed_at DESC, then UUID/id DESC for ties.
+				if lastAt != nil && thisAt != nil &&
+					(lastAt.After(*thisAt) || (lastAt.Equal(*thisAt) && cur.LastEvaluatedRunID > runID)) {
 					return nil
 				}
 			}
