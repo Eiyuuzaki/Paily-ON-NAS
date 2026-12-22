@@ -14,7 +14,7 @@ import { notify } from '../utils/notify'
 
 // ── list state ──────────────────────────────────────────────────────────
 const tableData = ref<SourceSummary[]>([])
-const { loading, bindPage, begin, isCurrent, commit, fail, finish } = useListRequest()
+const { loading, bindPage, begin, invalidate, isCurrent, commit, fail, finish } = useListRequest()
 const total = ref(0)
 const page = ref(1)
 bindPage(page)
@@ -130,6 +130,7 @@ const ignoreDeadInFlight = new Set<string>()
 async function changePriority(row: SourceSummary, val: number) {
   const id = row.id
   if (priorityInFlight.has(id)) return
+  invalidate()
   priorityInFlight.add(id)
   const prev = row.priority ?? 0
   row.priority = val
@@ -149,6 +150,7 @@ async function changePriority(row: SourceSummary, val: number) {
 async function handleIgnoreDead(row: SourceSummary, val: boolean) {
   const id = row.id
   if (ignoreDeadInFlight.has(id)) return
+  invalidate()
   ignoreDeadInFlight.add(id)
   const prev = row.ignore_dead
   row.ignore_dead = val

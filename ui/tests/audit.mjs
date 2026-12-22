@@ -524,3 +524,41 @@ test('F3 SourceDetailDrawer emits updated on save success only',async()=>{
   assert.equal(drawer.detail.value.priority,7)
   assert.equal(events.filter(([name])=>name==='updated').length,3)
 })
+
+test('F3 SourceDetailDrawer discards detail response started before a write and reloads after it settles',async()=>{
+  const s=src('components/SourceDetailDrawer.vue')
+  const code=block(s,'const detail = ref','const priorityItems')+block(s,'const priorityQueues','async function loadFetchLogs')+block(s,'async function submitEdit','function close()')
+  const defer=()=>{let resolve,reject;const promise=new Promise((res,rej)=>{resolve=res;reject=rej});return{promise,resolve,reject}}
+  const initial=defer()
+  const saved=defer()
+  const source={id:'s1',type:'subscribe',identifier:'s1',info:'',content:'x',priority:0,ignore_dead:false}
+  let reads=0
+  const drawer=setup(code,'detail,detailSessionSourceId,editForm,submitEdit,handleIgnoreDead,editDialogVisible,loadDetail',{
+    ref,reactive,computed,
+    props:{sourceId:'s1',modelValue:true},
+    emit:()=>{},
+    getSource:()=>++reads===1?initial.promise:Promise.resolve({data:{...source,ignore_dead:true}}),
+    updateSource:()=>saved.promise,
+    ignoreDeadSource:async()=>{},
+    notify:()=>{},
+    errMsg:e=>e.message
+  })
+  drawer.detail.value={...source}
+  drawer.detailSessionSourceId.value='s1'
+  drawer.editForm.value={...source,info:'changed'}
+  const loading=drawer.loadDetail()
+  const saving=drawer.submitEdit()
+  await Promise.resolve()
+  initial.resolve({data:{...source,info:'old'}})
+  await Promise.resolve()
+  await Promise.resolve()
+  assert.notEqual(drawer.detail.value.info,'old')
+  saved.resolve({data:{}})
+  await saving
+  await loading
+  await Promise.resolve()
+  await Promise.resolve()
+  // stale GET discarded; submitEdit's own reload plus the deferred reload
+  assert.equal(reads,3)
+  assert.equal(drawer.detail.value.ignore_dead,true)
+})
