@@ -475,7 +475,7 @@ func createIndexes(db *gorm.DB) error {
 		JOIN pg_class t ON t.oid = x.indrelid
 		JOIN pg_namespace n ON n.oid = i.relnamespace
 		WHERE NOT x.indisvalid AND n.nspname = current_schema()`).Scan(&invalid).Error; err != nil {
-		log.Warn().Err(err).Msg("db: could not verify index validity")
+		return fmt.Errorf("verify index validity: %w", err)
 	} else {
 		for _, inv := range invalid {
 			ix, ours := byName[inv.Name]

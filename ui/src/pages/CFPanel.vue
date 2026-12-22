@@ -307,16 +307,21 @@ const subUrl = computed(() => {
   return `${proto}//${host}:${lanPort.value}/clash${q}`
 })
 
+let extAccessSeq = 0
+
 async function loadExtToken() {
+  const seq = ++extAccessSeq
   extAccessReady.value = false
   qrSession++
   qrDataUrl.value = ''
   try {
     const info = (await getExtAccess()).data
+    if (seq !== extAccessSeq) return
     extToken.value = info.token ?? ''
     lanPort.value = info.lan_port ?? lanPort.value
     extAccessReady.value = true
   } catch (e) {
+    if (seq !== extAccessSeq) return
     console.warn('[CFPanel] extaccess token failed')
     notify('外部访问配置加载失败，订阅链接暂不可用', 'error')
   }

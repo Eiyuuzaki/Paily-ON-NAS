@@ -91,10 +91,14 @@ const subscriptions = computed(() => {
   ]
 })
 
+let extAccessSeq = 0
+
 async function loadExtToken() {
+  const seq = ++extAccessSeq
   extAccessReady.value = false
   try {
     const info = (await getExtAccess()).data
+    if (seq !== extAccessSeq) return
     extToken.value = info?.token ?? ''
     // 同一份响应里已经带了 public_host，之前只取了 token，公网链接便一直
     // 用硬编码域名——界面上改了「公网域名」这里也不会变。
@@ -102,6 +106,7 @@ async function loadExtToken() {
     lanPort.value = info?.lan_port ?? lanPort.value
     extAccessReady.value = true
   } catch (e) {
+    if (seq !== extAccessSeq) return
     console.warn('[Dashboard] extaccess token failed')
     notify('外部访问配置加载失败，订阅链接暂不可用', 'error')
   }

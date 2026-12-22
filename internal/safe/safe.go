@@ -71,15 +71,25 @@ func (g *Group) Wait(d time.Duration) bool {
 		g.mu.Unlock()
 		return true
 	}
-	drained := g.drained
 	g.mu.Unlock()
 
 	timer := time.NewTimer(d)
 	defer timer.Stop()
-	select {
-	case <-drained:
-		return true
-	case <-timer.C:
-		return false
+	for {
+		g.mu.Lock()
+		if g.count == 0 {
+			g.mu.Unlock()
+			return true
+		}
+		drained := g.drained
+		g.mu.Unlock()
+
+		select {
+		case <-drained:
+			// A new task may have started after this drain notification.
+			// Recheck the count and, if needed, wait on the new drain cycle.
+		case <-timer.C:
+			return false
+		}
 	}
 }
