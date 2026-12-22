@@ -37,6 +37,11 @@ async function fetchSponsors() {
   try {
     const res = await getSponsors({ page: page.value, limit: pageSize.value })
     if (!isCurrent(token)) return
+    const lastPage = Math.max(1, Math.ceil(res.data.pagination.total / pageSize.value))
+    if (res.data.data.length === 0 && res.data.pagination.total > 0 && page.value > lastPage) {
+      page.value = lastPage
+      return fetchSponsors()
+    }
     tableData.value = res.data.data
     total.value = res.data.pagination.total
     commit(token)

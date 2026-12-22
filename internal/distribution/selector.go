@@ -151,7 +151,11 @@ func applyOtherScoreFloor(sel *selectionConfig, xs []*cache.NodeCacheEntry, keep
 	kept := xs[:0]
 	for _, e := range xs {
 		floor := min
-		if e.Origin == "self-built" && selfMin < floor {
+		if e.Origin == "self-built" {
+			// Self-built entries use SelfBuiltMinScore exactly, even when
+			// it is higher than OtherMinScore: the old selfMin<floor guard
+			// meant a raised self-built floor silently never applied
+			// (audit R11/A3). Zero disables the self-built floor.
 			floor = selfMin
 		}
 		if e.Score >= floor {

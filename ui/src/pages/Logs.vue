@@ -31,6 +31,7 @@ const fetchTotal = ref(0)
 const fetchPage = ref(1)
 const displayedFetchPage = ref(1)
 const fetchPageSize = ref(20)
+const displayedFetchPageSize = ref(20)
 const fetchLoading = ref(false)
 const fetchFilter = reactive({ source_id: '' })
 
@@ -49,11 +50,21 @@ async function loadFetchLogs(p = fetchPage.value) {
     if (fetchFilter.source_id) params.source_id = fetchFilter.source_id
     const res = await getFetchLogs(params)
     if (mySeq !== fetchLogsSeq) return
+    const lastPage = Math.max(1, Math.ceil(res.data.pagination.total / fetchPageSize.value))
+    if (res.data.data.length === 0 && res.data.pagination.total > 0 && p > lastPage) {
+      return loadFetchLogs(lastPage)
+    }
     fetchLogs.value = res.data.data
     fetchTotal.value = res.data.pagination.total
     displayedFetchPage.value = p
+    displayedFetchPageSize.value = fetchPageSize.value
   } catch (e) {
-    if (mySeq === fetchLogsSeq) fetchPage.value = displayedFetchPage.value
+    if (mySeq === fetchLogsSeq) {
+      fetchPage.value = displayedFetchPage.value
+      // The page size is part of what is on screen: restore it too, or
+      // the pager math runs on the new size over the old rows (R11).
+      fetchPageSize.value = displayedFetchPageSize.value
+    }
     throw e
   } finally {
     if (mySeq === fetchLogsSeq) fetchLoading.value = false
@@ -66,6 +77,7 @@ const checkTotal = ref(0)
 const checkPage = ref(1)
 const displayedCheckPage = ref(1)
 const checkPageSize = ref(20)
+const displayedCheckPageSize = ref(20)
 const checkLoading = ref(false)
 const checkFilter = reactive({ node_id: '' })
 
@@ -78,11 +90,19 @@ async function loadCheckLogs(p = checkPage.value) {
     if (checkFilter.node_id) params.node_id = checkFilter.node_id
     const res = await getCheckLogs(params)
     if (mySeq !== checkLogsSeq) return
+    const lastPage = Math.max(1, Math.ceil(res.data.pagination.total / checkPageSize.value))
+    if (res.data.data.length === 0 && res.data.pagination.total > 0 && p > lastPage) {
+      return loadCheckLogs(lastPage)
+    }
     checkLogs.value = res.data.data
     checkTotal.value = res.data.pagination.total
     displayedCheckPage.value = p
+    displayedCheckPageSize.value = checkPageSize.value
   } catch (e) {
-    if (mySeq === checkLogsSeq) checkPage.value = displayedCheckPage.value
+    if (mySeq === checkLogsSeq) {
+      checkPage.value = displayedCheckPage.value
+      checkPageSize.value = displayedCheckPageSize.value
+    }
     throw e
   } finally {
     if (mySeq === checkLogsSeq) checkLoading.value = false
@@ -122,7 +142,7 @@ onMounted(() => loadFetchLogs(1))
         <v-tab value="check" prepend-icon="mdi-heart-pulse">检测日志</v-tab>
       </v-tabs>
 
-      <v-window v-model="activeTab">
+      <v-window v-model="activeTab" @update:model-value="onTabChange">
         <!-- 抓取日志 -->
         <v-window-item value="fetch">
           <v-card-text>

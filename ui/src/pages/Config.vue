@@ -72,6 +72,10 @@ const KEY_LABELS: Record<string, string> = {
 
 const loading = ref(false)
 const saving = ref(false)
+// The distribution panel renders before the config arrives; its
+// controls stay disabled until then or edits land on empty defaults
+// and are overwritten when the load lands (R11).
+const configLoaded = ref(false)
 const serverKeys = ref<string[]>([])
 const configEtag = ref('')
 const localConfig = reactive<ConfigMap>({})
@@ -127,10 +131,12 @@ const FALLBACK_OPTS = [
 ]
 const showPlainWarn = ref(false)
 function setDistBool(k: string, v: boolean) {
+  if (!configLoaded.value) return
   if (k === 'dist_allow_plaintext' && v) { showPlainWarn.value = true; return }
   localConfig[k] = v ? '1' : '0'
 }
-function confirmPlaintext() { localConfig['dist_allow_plaintext'] = '1'; showPlainWarn.value = false }
+function confirmPlaintext() {
+  if (!configLoaded.value) { showPlainWarn.value = false; return } localConfig['dist_allow_plaintext'] = '1'; showPlainWarn.value = false }
 
 const DEFAULTS: Record<string, string> = {
   dist_max_nodes: '200',
@@ -195,6 +201,7 @@ async function loadConfig() {
     configEtag.value = res.headers.etag ?? ''
     refreshMachineKeys(res.headers['x-paily-machine-keys'], true)
     replaceConfig(res.data)
+    configLoaded.value = true
   } catch (err) {
     console.warn('加载配置失败', err)
     notify('加载配置失败', 'error')
@@ -317,26 +324,26 @@ onMounted(loadConfig)
       <div class="text-subtitle-1 mb-2">分发规则</div>
       <v-row density="compact">
         <v-col cols="12" sm="6">
-          <v-text-field v-model="localConfig['cf_per_worker_max']" type="number" variant="filled" hide-details :label="KEY_LABELS['cf_per_worker_max']" />
+          <v-text-field :disabled="!configLoaded" v-model="localConfig['cf_per_worker_max']" type="number" variant="filled" hide-details :label="KEY_LABELS['cf_per_worker_max']" />
         </v-col>
         <v-col cols="12" sm="6">
-          <v-text-field v-model="localConfig['dist_region_other_max']" type="number" variant="filled" hide-details :label="KEY_LABELS['dist_region_other_max']" />
+          <v-text-field :disabled="!configLoaded" v-model="localConfig['dist_region_other_max']" type="number" variant="filled" hide-details :label="KEY_LABELS['dist_region_other_max']" />
         </v-col>
       </v-row>
       <v-divider class="my-3" />
       <div class="d-flex align-center justify-space-between">
         <div class="text-body-2">{{ KEY_LABELS['dist_allow_paid_selfsigned'] }}</div>
-        <v-switch :model-value="localConfig['dist_allow_paid_selfsigned']==='1'" @update:model-value="(v:any)=>setDistBool('dist_allow_paid_selfsigned', v)" color="primary" hide-details density="compact" class="flex-grow-0 ml-4" />
+        <v-switch :disabled="!configLoaded" :model-value="localConfig['dist_allow_paid_selfsigned']==='1'" @update:model-value="(v:any)=>setDistBool('dist_allow_paid_selfsigned', v)" color="primary" hide-details density="compact" class="flex-grow-0 ml-4" />
       </div>
       <v-divider class="my-3" />
       <div class="d-flex align-center justify-space-between">
         <div class="text-body-2">{{ KEY_LABELS['dist_selfsigned_fallback'] }}</div>
-        <v-select :items="FALLBACK_OPTS" v-model="localConfig['dist_selfsigned_fallback']" variant="filled" density="compact" hide-details class="flex-grow-0" style="max-width: 200px" />
+        <v-select :disabled="!configLoaded" :items="FALLBACK_OPTS" v-model="localConfig['dist_selfsigned_fallback']" variant="filled" density="compact" hide-details class="flex-grow-0" style="max-width: 200px" />
       </div>
       <v-divider class="my-3" />
       <div class="d-flex align-center justify-space-between">
         <div class="text-body-2">{{ KEY_LABELS['dist_require_ipv4'] }}</div>
-        <v-switch v-model="localConfig['dist_require_ipv4']" true-value="1" false-value="0" color="primary" hide-details density="compact" class="flex-grow-0 ml-4" />
+        <v-switch :disabled="!configLoaded" v-model="localConfig['dist_require_ipv4']" true-value="1" false-value="0" color="primary" hide-details density="compact" class="flex-grow-0 ml-4" />
       </div>
       <v-divider class="my-3" />
       <div class="d-flex align-center justify-space-between">
@@ -344,7 +351,7 @@ onMounted(loadConfig)
           <div class="text-body-2">{{ KEY_LABELS['dist_allow_plaintext'] }}</div>
           <div class="text-caption text-medium-emphasis">不加密，可被窃听/篡改，默认关闭</div>
         </div>
-        <v-switch :model-value="localConfig['dist_allow_plaintext']==='1'" @update:model-value="(v:any)=>setDistBool('dist_allow_plaintext', v)" color="error" hide-details density="compact" class="flex-grow-0 ml-4" />
+        <v-switch :disabled="!configLoaded" :model-value="localConfig['dist_allow_plaintext']==='1'" @update:model-value="(v:any)=>setDistBool('dist_allow_plaintext', v)" color="error" hide-details density="compact" class="flex-grow-0 ml-4" />
       </div>
     </v-sheet>
 

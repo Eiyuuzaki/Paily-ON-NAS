@@ -211,6 +211,39 @@ func shouldWriteRegion(current regionState, nextSource, sni string, nextAt time.
 	return true
 }
 
+// regionWritePredicate is the SQL twin of shouldWriteRegion, appended to
+// the region UPDATEs so the rank/freshness decision is re-evaluated
+// against the row as it stands at write time (R11 B-4). The Go-side
+// check reads a snapshot; ingestMu is per checker tag, so two tags
+// writing the same node could both pass the snapshot check and the
+// weaker/older observation, landing second, overwrote the stronger
+// one. With the predicate in the UPDATE, the losing write matches zero
+// rows — a concurrent win, not an error, and nothing retries it
+// unconditionally.
+//
+// staleEntryColo mirrors regionStateRank: a stored entry_colo label on
+// a node whose SNI names none of our Workers ranks zero. It is a Go-side
+// fact about the node's SNI (one value per measured node, and per
+// backend for siblings, which share the SNI by construction), bound as
+// an integer so the comparison is valid on both dialects.
+func regionWritePredicate(staleEntryColo bool, nextSource string, nextAt time.Time) (string, []any) {
+	stale := 0
+	if staleEntryColo {
+		stale = 1
+	}
+	rank := `(CASE
+		WHEN region_source = 'entry_colo' AND ? = 1 THEN 0
+		WHEN region_source = 'entry_colo' THEN 4
+		WHEN region_source = 'native_egress' THEN 3
+		WHEN region_source = 'legacy_egress' THEN 1
+		ELSE 0
+	END)`
+	nextRank := regionSourceRank(nextSource)
+	predicate := ` AND ` + rank + ` <= ?
+		AND (` + rank + ` < ? OR COALESCE(region_checked_at, ?) <= ?)`
+	return predicate, []any{stale, nextRank, stale, nextRank, nextAt, nextAt}
+}
+
 // applyRegionUpdates writes the measured exit region for probed nodes and
 // propagates it to siblings with the same backend identity: raw server, SNI,
 // port and protocol. Nodes sharing only an entry address may reach different
@@ -399,7 +432,11 @@ func (h *Handler) loadCurrentRegionState(
 	for _, chunk := range chunkUUIDs(ids, 5000) {
 		var batch []row
 		if err := h.db.WithContext(ctx).Model(&model.Node{}).
-			Select("id, region_source AS source, region_checked_at AS checked_at").
+			// COALESCE like siblingSNIs: legacy rows can carry NULL
+			// region_source (AutoMigrate never tightened the column),
+			// and scanning NULL into string aborted the whole batch
+			// before any region was written (R11 B-3).
+			Select("id, COALESCE(region_source, '') AS source, region_checked_at AS checked_at").
 			Where("id IN ?", chunk).Scan(&batch).Error; err != nil {
 			return nil, err
 		}
@@ -506,15 +543,12 @@ func (h *Handler) applyRegionUpdates(
 		// The source label comes from the normalized observation ("unknown"
 		// when the round carried none), never from the raw map, so a conflicted
 		// group cannot write an empty region_source (round 3 finding C2').
-		if err := h.db.WithContext(ctx).Exec(`
-			UPDATE nodes
-			SET region = ?, region_source = ?, region_checked_at = ?, updated_at = ?
-			WHERE id = ?
-			  AND (
-				region IS DISTINCT FROM ?
-				OR region_source IS DISTINCT FROM ?
-				OR region_checked_at IS DISTINCT FROM ?
-			  )`,
+		predicate, predicateArgs := regionWritePredicate(
+			!naming.IsCFWorkerHost(sniByID[id]),
+			observation.source,
+			observation.checkedAt,
+		)
+		args := []any{
 			next,
 			observation.source,
 			observation.checkedAt,
@@ -523,6 +557,18 @@ func (h *Handler) applyRegionUpdates(
 			next,
 			observation.source,
 			observation.checkedAt,
+		}
+		args = append(args, predicateArgs...)
+		if err := h.db.WithContext(ctx).Exec(`
+			UPDATE nodes
+			SET region = ?, region_source = ?, region_checked_at = ?, updated_at = ?
+			WHERE id = ?
+			  AND (
+				region IS DISTINCT FROM ?
+				OR region_source IS DISTINCT FROM ?
+				OR region_checked_at IS DISTINCT FROM ?
+			  )`+predicate,
+			args...,
 		).Error; err != nil {
 			return err
 		}
@@ -554,37 +600,50 @@ func (h *Handler) applyRegionUpdates(
 			continue
 		}
 
-		query := `
+		// Siblings share the backend SNI by construction, so one
+		// stale-entry_colo flag covers the whole batch. The predicate
+		// re-checks rank/freshness at write time (R11 B-4), and keep
+		// is chunked like every other batch in this file so a large
+		// backend cannot exceed the bind-parameter limit (R11 B-5).
+		predicate, predicateArgs := regionWritePredicate(
+			!naming.IsCFWorkerHost(backend.SNI),
+			value.source,
+			value.checkedAt,
+		)
+		for _, chunk := range chunkUUIDs(keep, 5000) {
+			query := `
 			UPDATE nodes
 			SET region = ?, region_source = ?, region_checked_at = ?, updated_at = ?
 			WHERE archived_at IS NULL
 			  AND ` + rawServerExpr("raw", "server", dialect) + ` = ?
-			  AND id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(keep)), ",") + `)
+			  AND id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",") + `)
 			  AND (
 				region IS DISTINCT FROM ?
 				OR region_source IS DISTINCT FROM ?
 				OR region_checked_at IS DISTINCT FROM ?
-			  )`
+			  )` + predicate
 
-		args := []any{
-			value.region,
-			value.source,
-			value.checkedAt,
-			time.Now().UTC(),
-			backend.RawServer,
-		}
-		for _, id := range keep {
-			args = append(args, id)
-		}
-		args = append(
-			args,
-			value.region,
-			value.source,
-			value.checkedAt,
-		)
+			args := []any{
+				value.region,
+				value.source,
+				value.checkedAt,
+				time.Now().UTC(),
+				backend.RawServer,
+			}
+			for _, id := range chunk {
+				args = append(args, id)
+			}
+			args = append(
+				args,
+				value.region,
+				value.source,
+				value.checkedAt,
+			)
+			args = append(args, predicateArgs...)
 
-		if err := h.db.WithContext(ctx).Exec(query, args...).Error; err != nil {
-			return err
+			if err := h.db.WithContext(ctx).Exec(query, args...).Error; err != nil {
+				return err
+			}
 		}
 	}
 

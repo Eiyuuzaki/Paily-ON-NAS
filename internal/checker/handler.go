@@ -215,6 +215,20 @@ func (h *Handler) onlyKnownNodes(ctx context.Context, results []api.CheckResult)
 	return kept, nil
 }
 
+// clampSpeedRefreshHours bounds check_speed_refresh_hours before it is
+// converted to a Duration: an absurd config int overflowed
+// Duration(hours)*Hour into a negative window, marking every speed reading
+// fresh (or stale) at random (audit R11/A9). The cap matches scoring's
+// evidence window (24*365*5 hours); non-positive values pass through, as
+// they disable the staleness filter at the call site.
+func clampSpeedRefreshHours(hours int) int {
+	const maxSpeedRefreshHours = 24 * 365 * 5
+	if hours > maxSpeedRefreshHours {
+		return maxSpeedRefreshHours
+	}
+	return hours
+}
+
 // clampIntRange bounds v into [lo, hi]. A measurement outside the range is a
 // checker bug; clamping keeps the ordering it asserts without letting the value
 // distort averages or alive decisions.
@@ -273,6 +287,16 @@ func checkDBError(c *gin.Context, msg string, err error) {
 // round's connections on dead nodes (measured 2026-10-24: 8m24s per round).
 // Tunables live in the configs table; deleting the rows restores defaults.
 func (h *Handler) GetNodes(c *gin.Context) {
+	// Reject a present-but-invalid run id before doing any work, urgent
+	// dispatch included: silently treating it as absent bound retest
+	// consumption to the legacy unbound path while the checker believed
+	// its round was idempotency-keyed (audit R11/A10). PostResults has
+	// always 400ed on this; GetNodes now matches.
+	runID, hasID := checkRunIDFromHeader(c)
+	if c.GetHeader("X-Check-Run-Id") != "" && (!hasID || runID == uuid.Nil) {
+		response.BadRequest(c, "invalid check run id")
+		return
+	}
 	// A queued round has no dependency on rotation or speed settings.
 	if c.Query("mode") == "urgent" {
 		h.getUrgentNodes(c)
@@ -407,7 +431,7 @@ func (h *Handler) GetNodes(c *gin.Context) {
 	// currently in the subscription. A node outside both sets is not worth a
 	// download: if it later wins a distribution slot, it gets measured then.
 	// 0 disables the respective filter.
-	speedRefreshHours := cfg.Int("check_speed_refresh_hours", 168)
+	speedRefreshHours := clampSpeedRefreshHours(cfg.Int("check_speed_refresh_hours", 168))
 	groupTop := cfg.Int("check_speed_group_top", 2)
 	speedFresh := make(map[uuid.UUID]struct{}, len(nodes))
 	speedRelevant := make(map[uuid.UUID]struct{}, len(nodes))
@@ -496,7 +520,11 @@ func (h *Handler) GetNodes(c *gin.Context) {
 	}
 
 	retestTargets = cfquota.RetestTargets(retestSnapshot, retestTargets)
-	retestRunID, hasID := checkRunIDFromHeader(c)
+	// runID/hasID were validated at the top of GetNodes (audit R11/A10).
+	retestRunID := uuid.Nil
+	if hasID {
+		retestRunID = runID
+	}
 	if !hasID && len(retestAccounts) > 0 {
 		log.Warn().Str("tag", middleware.CheckerTagFromCtx(c)).Msg("checker: retest delivery without X-Check-Run-Id; consumption will use the legacy unbound path")
 	}

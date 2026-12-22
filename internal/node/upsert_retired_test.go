@@ -22,8 +22,8 @@ func TestUpsertOneRefusesArchivedTombstone(t *testing.T) {
 			Columns: "id archived_at",
 			Rows:    []dbtest.Row{{existingID.String(), time.Now()}},
 			Check: func(sql string) {
-				if !strings.Contains(sql, "FOR KEY SHARE") {
-					t.Fatalf("lookup SQL missing FOR KEY SHARE: %q", sql)
+				if !strings.Contains(sql, "FOR SHARE") || strings.Contains(sql, "KEY SHARE") {
+					t.Fatalf("lookup SQL missing FOR SHARE (R11/A11): %q", sql)
 				}
 			},
 		},
@@ -57,8 +57,8 @@ func TestEnsureMappingAfterConflictRefusesArchivedTombstone(t *testing.T) {
 			Columns: "id archived_at",
 			Rows:    []dbtest.Row{{existingID.String(), time.Now()}},
 			Check: func(sql string) {
-				if !strings.Contains(sql, "FOR KEY SHARE") {
-					t.Fatalf("lookup SQL missing FOR KEY SHARE: %q", sql)
+				if !strings.Contains(sql, "FOR SHARE") || strings.Contains(sql, "KEY SHARE") {
+					t.Fatalf("lookup SQL missing FOR SHARE (R11/A11): %q", sql)
 				}
 			},
 		},
@@ -81,8 +81,8 @@ func TestUpsertOneRefreshGuardsArchived(t *testing.T) {
 			Columns: "id archived_at",
 			Rows:    []dbtest.Row{{existingID.String(), nil}},
 			Check: func(sql string) {
-				if !strings.Contains(sql, "FOR KEY SHARE") {
-					t.Fatalf("lookup SQL missing FOR KEY SHARE: %q", sql)
+				if !strings.Contains(sql, "FOR SHARE") || strings.Contains(sql, "KEY SHARE") {
+					t.Fatalf("lookup SQL missing FOR SHARE (R11/A11): %q", sql)
 				}
 			},
 		},

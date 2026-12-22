@@ -38,6 +38,10 @@ func ImportPending(db *gorm.DB) error {
 			return res.Error
 		}
 		var rows []model.UrgentCheck
+		// Dedupe before the cap below: duplicates would otherwise eat
+		// capacity slots and push unique ids past MaxQueue out of the
+		// import, where OnConflict DoNothing cannot rescue them (R11).
+		seen := make(map[uuid.UUID]struct{})
 		for _, part := range strings.Split(old.Value, ",") {
 			if strings.TrimSpace(part) == "" {
 				continue
@@ -46,6 +50,10 @@ func ImportPending(db *gorm.DB) error {
 			if err != nil {
 				return errors.New("invalid identifier in legacy urgent queue")
 			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
 			rows = append(rows, model.UrgentCheck{NodeID: id, CreatedAt: old.UpdatedAt})
 		}
 		if len(rows) > MaxQueue {
@@ -186,6 +194,19 @@ func Claim(db *gorm.DB, tag string, run uuid.UUID, duration time.Duration) ([]mo
 				return err
 			}
 			return tx.Where("id IN ? AND archived_at IS NULL", held).Order("id").Find(&nodes).Error
+		}
+		// Retry fence (R11): rows still bearing this run id mean an
+		// earlier claim under it exists but is no longer returnable —
+		// lease expired, every version bumped by a re-request, or a
+		// different checker tag. Falling through would absorb newer
+		// requests into the old run and extend its deadline; refuse
+		// instead so the caller starts a fresh run.
+		var fenced int64
+		if err := tx.Model(&model.UrgentCheck{}).Where("run_id = ?", run).Count(&fenced).Error; err != nil {
+			return err
+		}
+		if fenced > 0 {
+			return ErrLease
 		}
 		var used int64
 		if err := tx.Model(&model.CheckerRun{}).Where("id = ?", run).Count(&used).Error; err != nil {

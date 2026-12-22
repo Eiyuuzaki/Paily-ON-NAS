@@ -318,7 +318,11 @@ WITH run_counts AS (
            streaming_result, metadata, json_extract(metadata, '$.path_key') AS path_key,
            ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY checked_at DESC, id DESC) AS rn
     FROM node_deep_checks
-    WHERE checked_at >= ? AND CASE WHEN json_valid(metadata) THEN json_type(metadata, '$.path_key') IS NOT NULL END
+    -- Non-empty string path_key is required HERE, before ranking: an
+    -- empty/null/non-string latest row otherwise wins rn=1 and is then
+    -- dropped by the outer path_key<>'' filter, shadowing the node's
+    -- older valid observation (R11 B-7).
+    WHERE checked_at >= ? AND CASE WHEN json_valid(metadata) THEN json_type(metadata, '$.path_key') = 'text' AND NULLIF(json_extract(metadata, '$.path_key'), '') IS NOT NULL END
 ), latest AS (
     SELECT node_id, avg_latency_ms, jitter_ms, checked_at, streaming_result, metadata, path_key
     FROM ranked WHERE rn = 1
@@ -366,7 +370,12 @@ WITH run_counts AS (
            streaming_result, paily_safe_jsonb(metadata) AS metadata, paily_safe_jsonb(metadata)->>'path_key' AS path_key,
            ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY checked_at DESC, id DESC) AS rn
     FROM node_deep_checks
-    WHERE checked_at >= ? AND jsonb_exists(paily_safe_jsonb(metadata), 'path_key')
+    -- Same R11 B-7 guard as the SQLite form: jsonb_exists is true for a
+    -- JSON-null path_key, so existence alone let an empty latest row
+    -- shadow the older valid observation.
+    WHERE checked_at >= ?
+      AND jsonb_typeof(paily_safe_jsonb(metadata)->'path_key') = 'string'
+      AND NULLIF(paily_safe_jsonb(metadata)->>'path_key', '') IS NOT NULL
 ), latest AS (
     SELECT node_id, avg_latency_ms, jitter_ms, checked_at, streaming_result, metadata, path_key
     FROM ranked WHERE rn = 1

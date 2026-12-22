@@ -4,7 +4,8 @@ import NodeDetailDrawer from './NodeDetailDrawer.vue'
 import SourceDetailDrawer from './SourceDetailDrawer.vue'
 
 const type = ref<'node' | 'source'>('node')
-const uuid = ref('')
+// clearable text fields emit null, not '' (R11).
+const uuid = ref<string | null>('')
 const menuOpen = ref(false)
 
 const nodeDrawerVisible = ref(false)
@@ -16,7 +17,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const errorMsg = ref('')
 
 function open() {
-  const id = uuid.value.trim()
+  const id = (uuid.value ?? '').trim()
   if (!UUID_RE.test(id)) {
     errorMsg.value = '请输入有效的 UUID'
     return

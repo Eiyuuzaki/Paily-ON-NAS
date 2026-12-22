@@ -212,7 +212,7 @@ const deepHeaders = [
       <v-tab value="deep">深度检测</v-tab>
     </v-tabs>
 
-    <v-window v-model="activeTab">
+    <v-window v-model="activeTab" @update:model-value="onTabChange">
       <!-- 基本信息 -->
       <v-window-item value="info">
         <v-card-text :loading="loadingDetail" style="min-height: 200px">

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"flag"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
+	"gorm.io/gorm"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/handler"
@@ -120,6 +122,33 @@ func fillHealthTrendP50(rows []healthTrendRunRow, latencies []healthTrendLatency
 			rows[i].P50Latency = &p50
 		}
 	}
+}
+
+// queryHealthTrend reads one health-trend snapshot: the run aggregates
+// and (on sqlite) the per-run latency samples behind the p50 must come
+// from the same snapshot, or a checker round landing between the two
+// queries mixes counts from one round set with latencies from another
+// (R11). One read-only transaction pins both queries to one snapshot.
+func queryHealthTrend(ctx context.Context, db *gorm.DB, cutoff time.Time) ([]healthTrendRunRow, error) {
+	dialect := db.Dialector.Name()
+	var rows []healthTrendRunRow
+	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Raw(healthTrendSQL(dialect), cutoff).Scan(&rows).Error; err != nil {
+			return err
+		}
+		if dialect == "sqlite" && len(rows) > 0 {
+			var latencies []healthTrendLatencyRow
+			if err := tx.Raw(healthTrendLatenciesSQL, cutoff).Scan(&latencies).Error; err != nil {
+				return err
+			}
+			fillHealthTrendP50(rows, latencies)
+		}
+		return nil
+	}, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	return rows, nil
 }
 
 func medianCont(sorted []float64) float64 {
@@ -263,8 +292,17 @@ func main() {
 	if err != nil {
 		log.Fatal().Err(err).Msg("failed to init database")
 	}
-	sqlDB, _ := database.DB()
+	sqlDB, err := database.DB()
+	if err != nil {
+		log.Fatal().Err(err).Msg("failed to get underlying sql.DB")
+	}
 	defer sqlDB.Close()
+
+	// Persist consumed refresh-token JTIs so a restart cannot resurrect
+	// a rotated refresh token (R11).
+	if err := auth.UseRefreshTokenStore(database); err != nil {
+		log.Fatal().Err(err).Msg("failed to init refresh token store")
+	}
 
 	// Root context: SIGTERM/SIGINT (docker stop / systemctl stop) cancels it,
 	// which ends every background loop and lets the shutdown sequence below
@@ -597,21 +635,10 @@ func main() {
 		// "看最近健康度"的语义相反。total 也用 COUNT(nic.id) 与 alive 同口径，
 		// 避免 node_count 与实际写入行数不一致时算出 >100% 的存活率。
 		cutoff := time.Now().UTC().Add(-time.Duration(hours) * time.Hour)
-		db := database.WithContext(c.Request.Context())
-		dialect := db.Dialector.Name()
-		var rows []healthTrendRunRow
-		if err := db.Raw(healthTrendSQL(dialect), cutoff).
-			Scan(&rows).Error; err != nil {
+		rows, err := queryHealthTrend(c.Request.Context(), database, cutoff)
+		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "query failed"})
 			return
-		}
-		if dialect == "sqlite" && len(rows) > 0 {
-			var latencies []healthTrendLatencyRow
-			if err := db.Raw(healthTrendLatenciesSQL, cutoff).Scan(&latencies).Error; err != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "query failed"})
-				return
-			}
-			fillHealthTrendP50(rows, latencies)
 		}
 		type runItem struct {
 			CompletedAt string   `json:"completed_at"`

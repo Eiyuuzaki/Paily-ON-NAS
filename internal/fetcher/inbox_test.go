@@ -339,8 +339,10 @@ func TestProcessInboxNextBadPayloadMarksProcessed(t *testing.T) {
 	)
 	h := NewHandler(nil, nil, nil, nil, db)
 	more, err := h.processInboxNext(context.Background())
-	if !more || err == nil {
-		t.Fatalf("bad payload should be consumed with its decode error: more=%v err=%v", more, err)
+	// R11: the row is terminally consumed, so no error is returned —
+	// returning it would stop the worker draining until the next tick.
+	if !more || err != nil {
+		t.Fatalf("bad payload should be consumed without error: more=%v err=%v", more, err)
 	}
 }
 

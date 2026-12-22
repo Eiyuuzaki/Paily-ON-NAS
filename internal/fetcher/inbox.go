@@ -192,7 +192,12 @@ func (h *Handler) processInboxNext(ctx context.Context) (bool, error) {
 				Msg("fetcher: invalid inbox item was already processed")
 			return true, nil
 		}
-		return true, err
+		// The row is terminally consumed; returning the decode error
+		// would make the worker log a retry and stop draining until
+		// the next tick even though nothing is left to retry (R11).
+		log.Error().Err(err).Str("fetch_inbox_id", row.ID.String()).
+			Msg("fetcher: invalid inbox item marked processed")
+		return true, nil
 	}
 
 	if err := h.processOne(ctx, row.ID, r); err != nil {
@@ -202,9 +207,12 @@ func (h *Handler) processInboxNext(ctx context.Context) (bool, error) {
 			backoff = inboxBackoffCap
 		}
 		updates := map[string]any{
-			"attempts":        attempts,
-			"last_error":      err.Error(),
-			"next_attempt_at": now.Add(backoff),
+			"attempts":   attempts,
+			"last_error": err.Error(),
+			// Backoff counts from the failure, not from when the row
+			// was picked: a slow processOne would otherwise eat the
+			// whole delay before the retry is even scheduled (R11).
+			"next_attempt_at": time.Now().Add(backoff),
 		}
 		if attempts >= inboxMaxAttempts {
 			// Terminal failure: keep attempts/last_error for inspection,

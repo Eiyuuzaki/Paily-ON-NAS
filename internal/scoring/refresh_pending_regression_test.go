@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtest"
 )
@@ -17,6 +18,14 @@ func TestMF8RefreshLoadParamsFailureRestoresChanged(t *testing.T) {
 	svc.pendingChanged = map[string]struct{}{
 		"score_max_latency_ms": {},
 	}
+	// R11/A1: a failed refresh arms a background retry; keep it from firing
+	// into the dbtest mock after this test ends.
+	svc.retryBackoffBase = time.Hour
+	t.Cleanup(func() {
+		svc.refreshMu.Lock()
+		svc.cancelRefreshRetryLocked()
+		svc.refreshMu.Unlock()
+	})
 	changed := map[string]struct{}{
 		"score_curve":       {},
 		"score_decay_alpha": {},
@@ -60,6 +69,14 @@ func TestMF8RefreshFailureRestoresInheritedPendingChanged(t *testing.T) {
 		"score_curve":               {},
 		"check_speed_refresh_hours": {},
 	}
+	// R11/A1: a failed refresh arms a background retry; keep it from firing
+	// into the dbtest mock after this test ends.
+	svc.retryBackoffBase = time.Hour
+	t.Cleanup(func() {
+		svc.refreshMu.Lock()
+		svc.cancelRefreshRetryLocked()
+		svc.refreshMu.Unlock()
+	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

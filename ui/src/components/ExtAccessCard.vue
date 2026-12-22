@@ -92,6 +92,8 @@ async function load() {
   info.value = null
   tokenDraft.value = ''
   hostDraft.value = ''
+  // A reload resyncs the drafts; a host error from before it is stale (R11).
+  hostError.value = ''
   emit('updated', null)
   try {
     const data = (await getExtAccess()).data
@@ -115,7 +117,9 @@ async function load() {
 }
 
 async function saveToken() {
-  if (saving.value) return
+  // Before the first load lands the drafts are empty defaults; saving
+  // them would overwrite the real config (R11).
+  if (saving.value || !info.value) return
   const tok = tokenDraft.value.trim()
   if (tok.length < 16) {
     window.dispatchEvent(new CustomEvent('paily-notify', { detail: { text: '令牌至少需要 16 位', color: 'error' } }))
@@ -138,7 +142,7 @@ async function saveToken() {
 }
 
 async function doRotate() {
-  if (saving.value) return
+  if (saving.value || !info.value) return
   saving.value = true
   try {
     await rotateExtToken()
@@ -155,7 +159,7 @@ async function doRotate() {
 }
 
 async function saveHost() {
-  if (saving.value) return
+  if (saving.value || !info.value) return
   saving.value = true
   hostError.value = ''
   try {
@@ -253,7 +257,7 @@ onMounted(load)
                 class="mr-2"
                 @click="showToken = !showToken"
               />
-              <v-icon icon="mdi-refresh" size="small" :disabled="saving" @click="doRotate" />
+              <v-icon icon="mdi-refresh" size="small" :disabled="saving || !info" @click="doRotate" />
             </template>
           </v-text-field>
         </v-col>
@@ -269,8 +273,8 @@ onMounted(load)
         </v-col>
       </v-row>
       <div class="d-flex justify-end mt-2">
-        <v-btn variant="text" size="small" :loading="saving" @click="saveHost">保存域名</v-btn>
-        <v-btn variant="text" size="small" :loading="saving" @click="saveToken">保存令牌</v-btn>
+        <v-btn variant="text" size="small" :loading="saving" :disabled="!info" @click="saveHost">保存域名</v-btn>
+        <v-btn variant="text" size="small" :loading="saving" :disabled="!info" @click="saveToken">保存令牌</v-btn>
       </div>
 
       <v-divider class="my-3" />

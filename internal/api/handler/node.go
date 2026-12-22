@@ -296,7 +296,10 @@ func nodeToDetail(n *model.Node, sources []model.Source, latestDeep *model.NodeD
 	if n.Raw != "" {
 		if err := json.Unmarshal([]byte(n.Raw), &rawMap); err != nil {
 			// raw:null must not silently mean both "no raw stored" and
-			// "stored raw is corrupt" (audit 7-9).
+			// "stored raw is corrupt" (audit 7-9). Unmarshal may have
+			// partially filled rawMap before failing (R11 group C), so
+			// discard it to actually return null as logged.
+			rawMap = nil
 			log.Warn().Err(err).Str("node_id", n.ID.String()).Msg("node raw is not valid JSON; returning null")
 		}
 	}

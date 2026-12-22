@@ -239,23 +239,24 @@ func ApplyAIGate(region string, streaming map[string]bool) {
 // F1-21: alpha-3 from a checker/GeoIP source previously normalized to ""
 // and silently bypassed the AI gate and region quotas.
 func NormalizeRegion(s string) string {
-	s = strings.ToUpper(strings.TrimSpace(s))
-	switch len(s) {
-	case 2:
-		if s[0] < 'A' || s[0] > 'Z' || s[1] < 'A' || s[1] > 'Z' {
-			return ""
-		}
-		return s
-	case 3:
-		if s[0] < 'A' || s[0] > 'Z' ||
-			s[1] < 'A' || s[1] > 'Z' ||
-			s[2] < 'A' || s[2] > 'Z' {
-			return ""
-		}
-		return regionAlpha3ToAlpha2[s]
-	default:
+	s = strings.TrimSpace(s)
+	if len(s) != 2 && len(s) != 3 {
 		return ""
 	}
+	// ASCII-validate before ToUpper (R11): Unicode case folding maps
+	// non-ASCII letters into ASCII (long-s ſ -> S, dotless ı -> I), so
+	// "ſg"/"ſgp" previously normalized to SG — a forged region that
+	// could claim a supported AI region or another region's quota.
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
+			return ""
+		}
+	}
+	s = strings.ToUpper(s)
+	if len(s) == 2 {
+		return s
+	}
+	return regionAlpha3ToAlpha2[s]
 }
 
 // regionAlpha3ToAlpha2 keeps recognized alpha-3 values compatible with

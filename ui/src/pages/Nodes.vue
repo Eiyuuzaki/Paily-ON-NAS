@@ -136,14 +136,14 @@ function openDetail(node: NodeSummary) {
 // ── 表格列（Vuetify data-table 用 headers 定义）─────────────────────────
 const headers = [
   { title: 'ID', key: 'id', minWidth: 110, sortable: false },
-  { title: '协议', key: 'protocol', minWidth: 90 },
-  { title: '服务器', key: 'server', minWidth: 200 },
+  { title: '协议', key: 'protocol', minWidth: 90, sortable: false },
+  { title: '服务器', key: 'server', minWidth: 200, sortable: false },
   { title: '来源', key: 'sources', minWidth: 140, sortable: false },
-  { title: '区域', key: 'region', minWidth: 80 },
+  { title: '区域', key: 'region', minWidth: 80, sortable: false },
   { title: '延迟', key: 'latency', minWidth: 140, sortable: false },
-  { title: '分数', key: 'score', minWidth: 170 },
+  { title: '分数', key: 'score', minWidth: 170, sortable: false },
   { title: '通路', key: 'path', minWidth: 90, sortable: false },
-  { title: '状态', key: 'alive', minWidth: 90 },
+  { title: '状态', key: 'alive', minWidth: 90, sortable: false },
   { title: '操作', key: 'actions', minWidth: 170, sortable: false, align: 'end' as const },
 ]
 
@@ -193,24 +193,13 @@ async function copyShare(item: { id: string }) {
     alert(uri.protocolSupported ? '该节点参数无法完整导出为分享链接' : '仅支持 vless/trojan 节点导出')
     return
   }
-  // http 内网非 secure context 无 navigator.clipboard，降级 execCommand
-  if (navigator.clipboard && window.isSecureContext) {
-    await navigator.clipboard.writeText(uri.uri)
-    if (seq !== copyShareSeq) return
-    notify('节点链接已复制')
-    return
-  }
-  const ta = document.createElement('textarea')
-  ta.value = uri.uri
-  ta.style.position = 'fixed'
-  ta.style.opacity = '0'
-  document.body.appendChild(ta)
-  ta.select()
-  let ok = false
-  try { ok = document.execCommand('copy') } catch { ok = false }
-  document.body.removeChild(ta)
-  if (ok) notify('节点链接已复制')
-  else notify('复制失败，请手动复制', 'error')
+  // copyText falls back to execCommand when the Clipboard API is
+  // unavailable (http intranet) or rejects (permission); a bare
+  // writeText rejection here used to escape unhandled with no
+  // fallback and no feedback (R11).
+  const ok = await copyText(uri.uri)
+  if (seq !== copyShareSeq) return
+  notify(ok ? '节点链接已复制' : '复制失败，请手动复制', ok ? 'success' : 'error')
 }
 
 onMounted(async () => {

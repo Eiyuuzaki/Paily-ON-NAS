@@ -160,10 +160,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	// A5. Latest deep check per (node, tag).
 	// Speed readings age out at twice the refresh cadence: an ancient
 	// reading must not pin a node's displayed speed forever (audit 5-12).
-	speedRefreshHours := values.Int("check_speed_refresh_hours", 168)
-	if speedRefreshHours <= 0 {
-		speedRefreshHours = 168
-	}
+	speedRefreshHours := clampSpeedRefreshHours(values.Int("check_speed_refresh_hours", 168))
 	speedCutoff := time.Now().UTC().Add(-2 * time.Duration(speedRefreshHours) * time.Hour)
 
 	type deepRow struct {
@@ -563,9 +560,34 @@ func copyGlobalEntry(e *NodeCacheEntry, n *model.Node) *NodeCacheEntry {
 // timestamp cannot date evidence borrowed from another row (audit A12).
 type globalEntrySources struct {
 	base, path, speed, streaming *NodeCacheEntry
+	// ChainEntryOnly is not a property of whichever per-tag copy became
+	// the base: the distribution filter evaluates per tag, so one tag may
+	// flag the node entry-only while another admits it as a full exit.
+	// If ANY copy is not entry-only, the global entry is not either
+	// (audit R11/A8).
+	anyNonEntryOnly bool
+}
+
+// clampSpeedRefreshHours bounds check_speed_refresh_hours before it is
+// converted to a Duration: an absurd config int overflowed
+// 2*Duration(hours)*Hour into a negative window and silently expired every
+// speed reading (audit R11/A9). The cap matches scoring's evidence window
+// (24*365*5 hours); non-positive means the 168h default.
+func clampSpeedRefreshHours(hours int) int {
+	const maxSpeedRefreshHours = 24 * 365 * 5
+	if hours <= 0 {
+		return 168
+	}
+	if hours > maxSpeedRefreshHours {
+		return maxSpeedRefreshHours
+	}
+	return hours
 }
 
 func (s *globalEntrySources) consider(e *NodeCacheEntry) {
+	if !e.ChainEntryOnly {
+		s.anyNonEntryOnly = true
+	}
 	if globalEntryWins(s.base, e) {
 		s.base = e
 	}
@@ -585,6 +607,9 @@ func (s *globalEntrySources) consider(e *NodeCacheEntry) {
 
 func (s globalEntrySources) entry(n *model.Node) *NodeCacheEntry {
 	merged := *s.base
+	if s.anyNonEntryOnly {
+		merged.ChainEntryOnly = false
+	}
 	// The base contributes the newest selected evidence, if any.
 	// A row without evidence must not supply a check timestamp.
 	if !hasDeepEvidence(s.base) {

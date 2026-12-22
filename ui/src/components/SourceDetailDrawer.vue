@@ -354,6 +354,12 @@ async function handleIgnoreDead(val: boolean) {
       ) {
         currentDetail.ignore_dead = val
         emit('updated', sourceId)
+      } else if (props.modelValue && sourceId === props.sourceId && detail.value !== currentDetail) {
+        // Closed/reopened (or reloaded) while the write was in flight:
+        // the visible detail can hold the pre-write value (R11, mirrors
+        // changePriority).
+        emit('updated', sourceId)
+        void loadDetail().catch(() => {})
       }
     } catch (e: unknown) {
       if (ignoreDeadSequences.get(sourceId) === sequence) {
@@ -461,7 +467,7 @@ const logHeaders = [
       <v-tab value="nodes">节点列表</v-tab>
     </v-tabs>
 
-    <v-window v-model="activeTab">
+    <v-window v-model="activeTab" @update:model-value="onTabChange">
       <!-- 基本信息 -->
       <v-window-item value="info">
         <v-card-text :loading="loadingDetail" style="min-height: 200px">

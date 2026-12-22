@@ -12,18 +12,21 @@ import (
 func TestLoginThrottleAcquireReleaseDecay(t *testing.T) {
 	th := newLoginThrottle()
 	now := time.Now()
+	var reservation uint64
 	for i := 0; i < loginThrottleAfter; i++ {
-		if wait := th.acquire("k", now); wait != 0 {
+		wait, id := th.acquire("k", now)
+		if wait != 0 {
 			t.Fatalf("acquire %d: wait=%v, want 0", i, wait)
 		}
+		reservation = id
 	}
-	if wait := th.acquire("k", now); wait <= 0 {
+	if wait, _ := th.acquire("k", now); wait <= 0 {
 		t.Fatalf("acquire past threshold: wait=%v, want >0", wait)
 	}
 	// A cancelled validation releases its reservation: after one release
 	// the key is below the threshold again (until cleared).
-	th.release("k")
-	if wait := th.acquire("k", now); wait != 0 {
+	th.release("k", reservation)
+	if wait, _ := th.acquire("k", now); wait != 0 {
 		t.Fatalf("acquire after release: wait=%v, want 0", wait)
 	}
 	// Success clears everything.
@@ -37,10 +40,10 @@ func TestLoginThrottleAcquireReleaseDecay(t *testing.T) {
 		th.acquire("k", now)
 	}
 	later := now.Add(loginThrottleMax + time.Second)
-	if wait := th.acquire("k", later); wait != 0 {
+	if wait, _ := th.acquire("k", later); wait != 0 {
 		t.Fatalf("acquire after expiry: wait=%v, want 0 (the decaying attempt itself)", wait)
 	}
-	if wait := th.acquire("k", later); wait <= 0 {
+	if wait, _ := th.acquire("k", later); wait <= 0 {
 		t.Fatalf("failure after expiry must re-lock: wait=%v", wait)
 	}
 }
@@ -53,23 +56,23 @@ func TestLoginThrottleBackoffGrowsAfterExpiry(t *testing.T) {
 	for i := 0; i < loginThrottleAfter; i++ {
 		th.acquire("k", now)
 	}
-	if wait := th.acquire("k", now); wait <= 0 || wait > loginThrottleStep {
+	if wait, _ := th.acquire("k", now); wait <= 0 || wait > loginThrottleStep {
 		t.Fatalf("first lockout wait=%v, want (0, %v]", wait, loginThrottleStep)
 	}
 	// Expire the first lockout; the next failure re-locks for 2 steps.
 	t1 := now.Add(loginThrottleStep + time.Second)
-	if wait := th.acquire("k", t1); wait != 0 {
+	if wait, _ := th.acquire("k", t1); wait != 0 {
 		t.Fatalf("acquire after first expiry: wait=%v, want 0", wait)
 	}
-	if wait := th.acquire("k", t1); wait <= loginThrottleStep || wait > 2*loginThrottleStep {
+	if wait, _ := th.acquire("k", t1); wait <= loginThrottleStep || wait > 2*loginThrottleStep {
 		t.Fatalf("second lockout wait=%v, want (%v, %v]", wait, loginThrottleStep, 2*loginThrottleStep)
 	}
 	// Expire again; the next failure re-locks for 3 steps.
 	t2 := t1.Add(2*loginThrottleStep + time.Second)
-	if wait := th.acquire("k", t2); wait != 0 {
+	if wait, _ := th.acquire("k", t2); wait != 0 {
 		t.Fatalf("acquire after second expiry: wait=%v, want 0", wait)
 	}
-	if wait := th.acquire("k", t2); wait <= 2*loginThrottleStep || wait > 3*loginThrottleStep {
+	if wait, _ := th.acquire("k", t2); wait <= 2*loginThrottleStep || wait > 3*loginThrottleStep {
 		t.Fatalf("third lockout wait=%v, want (%v, %v]", wait, 2*loginThrottleStep, 3*loginThrottleStep)
 	}
 	// A cancelled reservation after a grown re-lock leaves no lock:
@@ -77,14 +80,15 @@ func TestLoginThrottleBackoffGrowsAfterExpiry(t *testing.T) {
 	// a reservation, releasing it, and confirming the next acquire is
 	// allowed (and re-locks grown if it fails).
 	t3 := t2.Add(3*loginThrottleStep + time.Second)
-	if wait := th.acquire("k", t3); wait != 0 {
+	wait, reservation := th.acquire("k", t3)
+	if wait != 0 {
 		t.Fatalf("acquire after third expiry: wait=%v, want 0", wait)
 	}
-	th.release("k")
-	if wait := th.acquire("k", t3); wait != 0 {
+	th.release("k", reservation)
+	if wait, _ := th.acquire("k", t3); wait != 0 {
 		t.Fatalf("acquire after release of grown re-lock: wait=%v, want 0", wait)
 	}
-	if wait := th.acquire("k", t3); wait <= 3*loginThrottleStep {
+	if wait, _ := th.acquire("k", t3); wait <= 3*loginThrottleStep {
 		t.Fatalf("lockout after release+failure wait=%v, want > %v (still grown)", wait, 3*loginThrottleStep)
 	}
 }
