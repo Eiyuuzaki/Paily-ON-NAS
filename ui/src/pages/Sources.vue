@@ -94,6 +94,13 @@ async function fetchSources() {
       res = await getSources(params)
     }
     if (!isCurrent(token)) return
+    // Deleting the last row of the last page leaves page past the end:
+    // step back to the new last page instead of showing an empty one (R11).
+    const lastPage = Math.max(1, Math.ceil(res.data.pagination.total / pageSize.value))
+    if (res.data.data.length === 0 && res.data.pagination.total > 0 && page.value > lastPage) {
+      page.value = lastPage
+      return fetchSources()
+    }
     tableData.value = res.data.data
     total.value = res.data.pagination.total
     commit(token)
@@ -144,6 +151,10 @@ async function changePriority(row: SourceSummary, val: number) {
     console.warn('[Sources] priority change failed', e)
   } finally {
     priorityInFlight.delete(id)
+    // invalidate() discarded any in-flight list response; without a
+    // refetch the rows can stay pre-write (or a rollback lands on a
+    // detached row object) (R11).
+    void fetchSources().catch(() => {})
   }
 }
 
@@ -162,6 +173,7 @@ async function handleIgnoreDead(row: SourceSummary, val: boolean) {
     notify('修改失败', 'error')
   } finally {
     ignoreDeadInFlight.delete(id)
+    void fetchSources().catch(() => {})
   }
 }
 

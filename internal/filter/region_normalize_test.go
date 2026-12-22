@@ -19,6 +19,12 @@ func TestNormalizeRegion(t *testing.T) {
 		{input: "", want: ""},
 		{input: "un", want: "UN"},
 		{input: "twn", want: "TW"},
+		// R11: non-ASCII letters that Unicode-fold into ASCII must not
+		// normalize into a real region.
+		{input: "ſg", want: ""},
+		{input: "ſgp", want: ""},
+		{input: "ıd", want: ""},
+		{input: "ıdn", want: ""},
 	}
 
 	// F1-21: map known alpha-3 codes without passing unknown ones through.

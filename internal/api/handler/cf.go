@@ -301,7 +301,15 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 	enabledChanged, hostsChanged := false, false
 	updates := map[string]any{}
 	if req.Name != nil {
-		row.Name = *req.Name
+		// Mirror CreateAccount: a name is required, and the stored form
+		// is trimmed. Accepting "" here let an edit blank the label the
+		// create path insists on (R11).
+		name := strings.TrimSpace(*req.Name)
+		if name == "" {
+			response.BadRequest(c, "name is required")
+			return
+		}
+		row.Name = name
 		updates["name"] = row.Name
 	}
 	if req.Role != nil {

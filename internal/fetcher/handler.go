@@ -224,15 +224,25 @@ func (h *Handler) PostResults(c *gin.Context) {
 						continue
 					}
 					if existing.ProcessedAt.After(now.Add(-inboxTombstoneWindow)) {
-						// The tombstone only proves a retry when nothing
-						// else for this source has been processed since:
-						// success A, then failure B, then success A again
-						// inside the window is a recovery snapshot, and
-						// discarding it leaves the source in B's state.
+						// The tombstone only proves a retry when no later
+						// snapshot for this source has been admitted, in
+						// any state: success A, then failure B (still
+						// pending or already processed), then success A
+						// again inside the window is a recovery snapshot,
+						// and discarding it leaves the source in B's
+						// state. "Later" is admission time (created_at),
+						// strictly greater: rows of one batch share the
+						// same created_at, so a whole-batch retry whose
+						// sibling B was processed after A stays a
+						// duplicate instead of re-ingesting A. FetchResult
+						// carries no fetch timestamp, so a snapshot
+						// admitted at the same instant as A is
+						// indistinguishable from that batch retry;
+						// idempotency wins (R11).
 						var intervening int64
 						if err := tx.Model(&model.FetchInbox{}).
-							Where("source_id = ? AND id <> ? AND processed_at IS NOT NULL AND (processed_at > ? OR (processed_at = ? AND created_at > ?))",
-								*row.SourceID, existing.ID, *existing.ProcessedAt, *existing.ProcessedAt, existing.CreatedAt).
+							Where("source_id = ? AND id <> ? AND created_at > ?",
+								*row.SourceID, existing.ID, existing.CreatedAt).
 							Count(&intervening).Error; err != nil {
 							return err
 						}
@@ -242,17 +252,26 @@ func (h *Handler) PostResults(c *gin.Context) {
 							continue
 						}
 					}
+				} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+					return err
+				}
+				// Capacity before tombstone retirement (R11): a row
+				// deferred by a full inbox must keep its dedupe key,
+				// or the caller's whole-batch retry would re-ingest a
+				// payload that was already processed. Duplicate
+				// verdicts above still continue without consuming
+				// capacity, so retrying an admitted batch against a
+				// full inbox reports duplicates, not deferrals.
+				if pendingCount >= inboxPendingLimit {
+					deferred++
+					continue
+				}
+				if err == nil {
 					if err := tx.Model(&model.FetchInbox{}).
 						Where("id = ?", existing.ID).
 						Update("dedupe_key", nil).Error; err != nil {
 						return err
 					}
-				} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-					return err
-				}
-				if pendingCount >= inboxPendingLimit {
-					deferred++
-					continue
 				}
 
 				// Assign positions only at the admission point, under the

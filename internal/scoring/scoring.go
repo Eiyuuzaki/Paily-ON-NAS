@@ -298,6 +298,11 @@ type Service struct {
 	nodeLocks      map[uuid.UUID]*sync.Mutex
 	params         scoreParams
 	paramsExpireAt time.Time
+	// paramsGeneration bumps on every params-cache publish/invalidation so a
+	// slow loadParams that read older settings cannot overwrite a newer cache
+	// entry when it finally stores (audit R11/A2), mirroring aggGeneration;
+	// guarded by mu.
+	paramsGeneration uint64
 	// aggParams/aggExpireAt mirror the grade subset of params for
 	// RecomputeNodeAggregates, sharing loadParams' TTL and invalidation
 	// (F1-12); guarded by mu.
@@ -310,7 +315,32 @@ type Service struct {
 	// pendingChanged carries changed keys from an unsuccessful refresh to the
 	// next generation (P1-A); guarded by refreshMu.
 	pendingChanged map[string]struct{}
+	// A failed refresh that leaves pendingChanged must retry on its own
+	// instead of waiting for the next config change (audit R11/A1).
+	// retryTimer/retrySeq/retryBackoff are guarded by refreshMu;
+	// retryBackoffBase is a test seam (zero means defaultRefreshRetryBase).
+	retryTimer       *time.Timer
+	retrySeq         uint64
+	retryBackoff     time.Duration
+	retryBackoffBase time.Duration
+	retryAttempts    int
 }
+
+// Refresh-retry backoff (audit R11/A1): a failed config-change rescore retains
+// pendingChanged, and re-arming a timer is what eventually drains it.
+const (
+	defaultRefreshRetryBase = 30 * time.Second
+	refreshRetryMax         = 5 * time.Minute
+	// Generous because a full rescore of a large pool can take minutes; the
+	// timeout only bounds a hung DB, it is not a per-node budget.
+	refreshRetryTimeout = 10 * time.Minute
+	// Cap consecutive background retries (cross-review R11): a
+	// deterministic failure (e.g. a data-triggered panic, now converted
+	// to an error by recoverRefreshPanic) must not rescore the whole
+	// pool every backoff interval forever. pendingChanged is retained,
+	// so the next external config change still merges and retries it.
+	refreshRetryMaxAttempts = 20
+)
 
 // scoreParams mirrors the configurable scoring tunables.
 //
@@ -542,9 +572,15 @@ func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[stri
 	// may have updated some rows, but repeating those rows is safe and keeps
 	// failed rows from being lost without tracking per-row retry state.
 	completed := false
+	// Registered after the refreshMu unlock defer, so it runs BEFORE the
+	// unlock and can safely arm/cancel the retry timer under refreshMu
+	// (audit R11/A1).
 	defer func() {
 		if !completed {
 			s.recordPendingChanged(changed)
+			s.armRefreshRetryLocked()
+		} else {
+			s.cancelRefreshRetryLocked()
 		}
 	}()
 
@@ -566,6 +602,7 @@ func (s *Service) RefreshAfterConfigChange(ctx context.Context, changed map[stri
 	s.paramsExpireAt = time.Time{}
 	s.aggExpireAt = time.Time{}
 	s.aggGeneration++
+	s.paramsGeneration++ // audit R11/A2: invalidate any in-flight params load
 	s.mu.Unlock()
 	if _, err := s.loadParams(ctx); err != nil {
 		return 0, err
@@ -620,7 +657,12 @@ WHERE n.archived_at IS NULL AND n.alive`
 		safe.Go("scoring-refresh-worker", func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			err := s.ComputeAndUpdateTagScore(ctx, row.NodeID, row.CheckerTag)
+			// Recover inside the worker so a panic becomes firstErr instead
+			// of being swallowed by safe.Go after the refresh already
+			// reported success (audit R11/A5).
+			err := recoverRefreshPanic(func() error {
+				return s.ComputeAndUpdateTagScore(ctx, row.NodeID, row.CheckerTag)
+			})
 			countMu.Lock()
 			defer countMu.Unlock()
 			if err != nil {
@@ -657,6 +699,107 @@ func (s *Service) recordPendingChanged(changed map[string]struct{}) {
 	for k := range changed {
 		s.pendingChanged[k] = struct{}{}
 	}
+}
+
+// armRefreshRetryLocked schedules a background retry of
+// RefreshAfterConfigChange when a run fails and leaves pendingChanged with no
+// consumer (audit R11/A1). Caller holds refreshMu. Only one timer is kept
+// armed; a later failure while a retry is pending merges into that retry's
+// pendingChanged instead of stacking a second timer. The delay backs off from
+// the base to the cap.
+func (s *Service) armRefreshRetryLocked() {
+	if len(s.pendingChanged) == 0 || s.retryTimer != nil {
+		return
+	}
+	if s.retryAttempts >= refreshRetryMaxAttempts {
+		log.Error().Int("attempts", s.retryAttempts).
+			Msg("scoring: config-change rescore retry cap reached; pending changes retained for next config change")
+		return
+	}
+	s.retryAttempts++
+	base := s.retryBackoffBase
+	if base <= 0 {
+		base = defaultRefreshRetryBase
+	}
+	delay := s.retryBackoff
+	if delay <= 0 {
+		delay = base
+	}
+	if delay > refreshRetryMax {
+		delay = refreshRetryMax
+	}
+	s.retryBackoff = delay * 2
+	if s.retryBackoff > refreshRetryMax {
+		s.retryBackoff = refreshRetryMax
+	}
+	// A seq token lets cancelRefreshRetryLocked invalidate a callback that
+	// time.Timer.Stop could not prevent from running.
+	s.retrySeq++
+	seq := s.retrySeq
+	s.retryTimer = time.AfterFunc(delay, func() {
+		s.refreshMu.Lock()
+		if s.retrySeq != seq {
+			s.refreshMu.Unlock()
+			return
+		}
+		// Clear our slot before running so a failed retry can re-arm.
+		s.retryTimer = nil
+		s.refreshMu.Unlock()
+
+		ctx, cancel := context.WithTimeout(context.Background(), refreshRetryTimeout)
+		defer cancel()
+		// nil changed merges pendingChanged; a failure re-arms via the defer
+		// in RefreshAfterConfigChange, a success cancels and resets backoff.
+		if _, err := s.RefreshAfterConfigChange(ctx, nil); err != nil {
+			log.Warn().Err(err).Msg("scoring: config-change rescore retry failed; will retry with backoff")
+		}
+	})
+}
+
+// cancelRefreshRetryLocked stops a pending retry and resets the backoff after
+// a successful refresh (audit R11/A1). Caller holds refreshMu.
+func (s *Service) cancelRefreshRetryLocked() {
+	if s.retryTimer != nil {
+		s.retryTimer.Stop()
+		s.retryTimer = nil
+	}
+	// Invalidate any callback Stop could not prevent from running.
+	s.retrySeq++
+	s.retryBackoff = 0
+	s.retryAttempts = 0
+}
+
+// recoverRefreshPanic runs fn and converts any panic into an error. The
+// refresh worker previously relied on safe.Go to recover panics, which
+// happened after the worker returned, so RefreshAfterConfigChange reported
+// success despite a crashed rescore (audit R11/A5). Kept as a free function
+// so the panic path is testable without a live DB.
+func recoverRefreshPanic(fn func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("scoring refresh worker panic: %v", r)
+		}
+	}()
+	return fn()
+}
+
+// clampAnchorMs converts a configurable anchor (ms) to an int, clamping to
+// [1, 600000]. The previous int(x) cast truncated fractional configs and
+// overflowed to an implementation-defined value for huge floats, turning a
+// missing sample (-1) into a nonsense latency (audit R11/A6). NaN maps to the
+// floor, +Inf to the ceiling.
+func clampAnchorMs(v float64) int {
+	const (
+		minAnchorMs = 1
+		maxAnchorMs = 600000
+	)
+	if math.IsNaN(v) || v < minAnchorMs {
+		return minAnchorMs
+	}
+	if v > maxAnchorMs {
+		return maxAnchorMs
+	}
+	return int(v)
 }
 
 // lockNode serialises scoring of one node; the returned func releases it.
@@ -1094,10 +1237,10 @@ func computeScore(
 		latency := r.AvgLatencyMs
 		jitter := r.JitterMs
 		if latency == -1 {
-			latency = int(latencyAnchorMs)
+			latency = clampAnchorMs(latencyAnchorMs)
 		}
 		if jitter == -1 {
-			jitter = int(jitterAnchorMs)
+			jitter = clampAnchorMs(jitterAnchorMs)
 		}
 
 		w := math.Pow(alpha, float64(i))
@@ -1363,10 +1506,10 @@ func ExplainScore(records []model.NodeDeepCheck, params BreakdownParams, snap *s
 		latency := r.AvgLatencyMs
 		jitter := r.JitterMs
 		if latency == -1 {
-			latency = int(latencyAnchorMs)
+			latency = clampAnchorMs(latencyAnchorMs)
 		}
 		if jitter == -1 {
-			jitter = int(jitterAnchorMs)
+			jitter = clampAnchorMs(jitterAnchorMs)
 		}
 		w := math.Pow(alpha, float64(i))
 		sumW += w
@@ -1492,12 +1635,12 @@ func (s *Service) loadParams(ctx context.Context) (scoreParams, error) {
 		s.mu.RUnlock()
 		return params, nil
 	}
+	// Capture the generation before releasing the lock so a load that races
+	// a publish/invalidation cannot overwrite the newer cache. The DB read
+	// below runs OUTSIDE s.mu: holding the write lock across it deadlocked
+	// against DB-connection holders that needed s.mu (audit R11/A2).
+	generation := s.paramsGeneration
 	s.mu.RUnlock()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if time.Now().Before(s.paramsExpireAt) {
-		return s.params, nil
-	}
 
 	defaults := scoreParams{
 		speedEvidenceMaxAge: defaultSpeedEvidenceMaxAge,
@@ -1615,10 +1758,10 @@ func (s *Service) loadParams(ctx context.Context) (scoreParams, error) {
 			params.speedEvidenceMaxAge = speedEvidenceMaxAgeFor(v)
 		}
 	}
-	// Publish the whole generation in one pointer swap (P1-A): a scorer that
-	// reads several of these getters never sees a half-applied loadParams.
-	// The same snapshot is bundled into params so a scorer holding this
-	// generation keeps using it after a later refresh swaps the global.
+	// The snapshot is bundled into params so a scorer holding this
+	// generation keeps using it after a later refresh swaps the global
+	// (P1-A). It is only published to scoringSnap inside storeParams, and
+	// only if this load was not superseded (audit R11/A2).
 	params.snap = &scoringSnapshot{
 		SpeedAnchorKbps:   params.speedAnchorKbps,
 		SpeedNeutralKbps:  params.speedNeutralKbps,
@@ -1630,13 +1773,34 @@ func (s *Service) loadParams(ctx context.Context) (scoreParams, error) {
 		UnmeasuredCap:     params.unmeasuredCap,
 		JitterMedian:      median == 1,
 	}
-	scoringSnap.Store(params.snap)
+	return s.storeParams(generation, params), nil
+}
 
+// storeParams publishes a scoring-params load only if no newer publish or
+// invalidation landed while it was reading (audit R11/A2). Storing a stale
+// load would overwrite the fresh cache for a whole TTL; instead the newer
+// entry is served when fresh, otherwise the loaded params are returned
+// unstored. scoringSnap is only swapped on a real publish so readers never
+// observe a generation the cache rejected. Mirrors storeAggParams.
+func (s *Service) storeParams(generation uint64, params scoreParams) scoreParams {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if generation != s.paramsGeneration {
+		if time.Now().Before(s.paramsExpireAt) {
+			return s.params
+		}
+		return params
+	}
+	// Publish the whole generation in one pointer swap (P1-A): a scorer that
+	// reads several of these getters never sees a half-applied loadParams.
+	scoringSnap.Store(params.snap)
 	s.params = params
 	s.paramsExpireAt = time.Now().Add(scoreParamsTTL)
 	// F1-12: publish the same grade parameters and expiry for aggregate loads.
 	s.aggParams = params
 	s.aggExpireAt = s.paramsExpireAt
 	s.aggGeneration++
-	return params, nil
+	// Bump so any concurrent stale load sees the change and drops its result.
+	s.paramsGeneration++
+	return params
 }

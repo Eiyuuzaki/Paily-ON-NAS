@@ -68,6 +68,18 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger, scorer 
 	// the rebuild trigger must not be lost with its error (audit 10-4).
 	changed := false
 
+	// Stamp the non-prunable ever-succeeded marker BEFORE any history
+	// pruning below can delete the success rows it is derived from
+	// (R11 B-2). If stamping fails, this pass must neither prune check
+	// history nor run the never-alive archives: both would act on
+	// "no success row" evidence that may only be missing because the
+	// marker was never written.
+	everSucceededStamped := true
+	if err := stampEverSucceeded(ctx, db); err != nil {
+		everSucceededStamped = false
+		log.Warn().Err(err).Msg("cleanup: stamp ever-succeeded failed; skipping check-history pruning and never-alive archive this pass")
+	}
+
 	// ── Source fetch history ──────────────────────────────────────────────
 	fetchWindowDays := limits["fetch_history_window_days"]
 	fetchDeadDays := limits["fetch_dead_window_days"]
@@ -91,7 +103,7 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger, scorer 
 	// derived retention is the largest consumer window plus one day.
 	runHistoryDays := limits["check_run_history_days"]
 	nodeDeadDays := limits["node_dead_window_days"]
-	if runHistoryDays > 0 {
+	if runHistoryDays > 0 && everSucceededStamped {
 		effectiveRunDays := max(
 			runHistoryDays, nodeDeadDays, 7,
 			limits["node_dead_retention_days"], limits["node_never_alive_retention_days"],
@@ -126,7 +138,7 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger, scorer 
 	// window is dead weight: free-list entries either work when first
 	// seen or they never do (observed: 95% of dead nodes never succeeded).
 	neverAliveDays := limits["node_never_alive_retention_days"]
-	if neverAliveDays > 0 {
+	if neverAliveDays > 0 && everSucceededStamped {
 		archived, err := archiveNeverAliveNodes(ctx, db, now.AddDate(0, 0, -neverAliveDays))
 		if err != nil {
 			log.Warn().Err(err).Msg("cleanup: archive never-alive nodes failed")
@@ -150,7 +162,7 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger, scorer 
 	// the ingress gate in spirit: free-list entries either work when first seen
 	// or they never do.
 	neverAliveMinChecks := limits["node_never_alive_min_checks"]
-	if neverAliveMinChecks > 0 {
+	if neverAliveMinChecks > 0 && everSucceededStamped {
 		archived, err := archiveNeverAliveByChecks(ctx, db, neverAliveMinChecks)
 		if err != nil {
 			log.Warn().Err(err).Msg("cleanup: archive never-alive-by-checks failed")
@@ -496,6 +508,42 @@ const probeEvidenceWindow = 48 * time.Hour
 
 func probeCutoff(now time.Time) time.Time { return now.Add(-probeEvidenceWindow) }
 
+// stampEverSucceeded persists the ever-succeeded marker (and the newest
+// observed success time) onto nodes, derived from the check rows that
+// still exist. It runs at the top of every cleanup pass, before history
+// pruning: a success row lives at least the derived retention window
+// (8+ days) while cleanup runs every interval, so every success is
+// stamped long before its row can be pruned. alive=true also stamps —
+// a currently-alive node has by definition passed a check, even if that
+// row was already pruned before this marker existed. Successes pruned
+// before the marker shipped, on nodes no longer alive, cannot be
+// reconstructed; those rows keep the old "no success on record"
+// reading until they succeed again.
+//
+// The success predicate (latency_ms <> -1) matches the never-alive
+// archive queries exactly, so the marker and the row-based guard can
+// never disagree about what counts as a success.
+func stampEverSucceeded(ctx context.Context, db *gorm.DB) error {
+	if err := db.WithContext(ctx).Exec(
+		"UPDATE nodes SET ever_succeeded = true" +
+			" WHERE ever_succeeded = false" +
+			" AND (alive = true OR EXISTS (SELECT 1 FROM node_initial_checks c" +
+			" WHERE c.node_id = nodes.id AND c.latency_ms <> -1))",
+	).Error; err != nil {
+		return err
+	}
+	// last_success_at only moves forward: once the newest success row is
+	// pruned, MAX over surviving rows would regress it.
+	return db.WithContext(ctx).Exec(
+		"UPDATE nodes SET last_success_at = (" +
+			"SELECT MAX(c.checked_at) FROM node_initial_checks c" +
+			" WHERE c.node_id = nodes.id AND c.latency_ms <> -1)" +
+			" WHERE EXISTS (SELECT 1 FROM node_initial_checks c" +
+			" WHERE c.node_id = nodes.id AND c.latency_ms <> -1" +
+			" AND (nodes.last_success_at IS NULL OR c.checked_at > nodes.last_success_at))",
+	).Error
+}
+
 // archiveNeverAliveNodes retires nodes created before cutoff that have no
 // successful initial check on record. Rows are kept rather than deleted so the
 // unique hash index keeps blocking re-ingestion: free sources republish the same
@@ -511,7 +559,12 @@ func archiveNeverAliveNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) 
 	// idx_nic_node_time rather than a per-node aggregate. Cross-table reads
 	// still use the statement snapshot; alive votes close the remaining
 	// persist/archive race by reviving the in-flight success (C-M1).
+	// ever_succeeded is the non-prunable guard (R11 B-2): the row-based
+	// NOT EXISTS alone mis-archives a node whose success rows aged out
+	// of retention. Both stay — the marker covers pruned history, the
+	// NOT EXISTS covers a success that landed after this pass stamped.
 	query := "UPDATE nodes SET archived_at = ? WHERE alive = false AND archived_at IS NULL" +
+		" AND ever_succeeded = false" +
 		" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c" +
 		" WHERE c.node_id = nodes.id AND c.latency_ms <> -1)" +
 		" AND EXISTS (SELECT 1 FROM node_initial_checks c" +
@@ -521,7 +574,7 @@ func archiveNeverAliveNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) 
 		"SELECT node_id, MAX(CASE WHEN latency_ms <> -1 THEN 1 ELSE 0 END) AS has_success," +
 		" MAX(checked_at) AS last_probe FROM node_initial_checks GROUP BY node_id" +
 		") c ON c.node_id = n.id" +
-		" WHERE n.alive = false AND n.archived_at IS NULL" +
+		" WHERE n.alive = false AND n.archived_at IS NULL AND n.ever_succeeded = false" +
 		" AND n.created_at < ? AND c.has_success = 0" +
 		" AND c.last_probe > ? LIMIT ?)"
 	var total int64
@@ -555,7 +608,12 @@ func archiveNeverAliveByChecks(ctx context.Context, db *gorm.DB, minChecks int) 
 	// The count only grows while checker writes; history retention runs in
 	// this cleanup goroutine before archiving, so a correlated COUNT would
 	// add hot-table work without covering another dangerous direction.
+	// ever_succeeded is the non-prunable guard (R11 B-2): the row-based
+	// NOT EXISTS alone mis-archives a node whose success rows aged out
+	// of retention. Both stay — the marker covers pruned history, the
+	// NOT EXISTS covers a success that landed after this pass stamped.
 	query := "UPDATE nodes SET archived_at = ? WHERE alive = false AND archived_at IS NULL" +
+		" AND ever_succeeded = false" +
 		" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c" +
 		" WHERE c.node_id = nodes.id AND c.latency_ms <> -1)" +
 		" AND EXISTS (SELECT 1 FROM node_initial_checks c" +
@@ -566,7 +624,7 @@ func archiveNeverAliveByChecks(ctx context.Context, db *gorm.DB, minChecks int) 
 		" MAX(CASE WHEN latency_ms <> -1 THEN 1 ELSE 0 END) AS has_success," +
 		" MAX(checked_at) AS last_probe FROM node_initial_checks GROUP BY node_id" +
 		") c ON c.node_id = n.id" +
-		" WHERE n.alive = false AND n.archived_at IS NULL" +
+		" WHERE n.alive = false AND n.archived_at IS NULL AND n.ever_succeeded = false" +
 		" AND c.has_success = 0 AND c.checks >= ?" +
 		" AND c.last_probe > ? LIMIT ?)"
 	var total int64

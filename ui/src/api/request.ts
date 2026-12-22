@@ -9,10 +9,31 @@ const request = axios.create({
 
 type SessionRequest = InternalAxiosRequestConfig & { _session?: number; _retry?: boolean }
 
-request.interceptors.request.use((config: SessionRequest) => {
+// 刷新接口自身也可能返回 401。若它也进入下面的自动刷新分支，就会无限递归，
+// 所以这里显式跳过，并用 single-flight 锁合并并发刷新。
+const authPaths = new Set(['/api/v1/auth/login', '/api/v1/auth/refresh'])
+let refreshInFlight: { session: number; promise: Promise<void> } | undefined
+
+request.interceptors.request.use(async (config: SessionRequest) => {
   const authStore = useAuthStore()
   if (config._session !== undefined && config._session !== authStore.session) {
     throw new axios.CanceledError('Session changed')
+  }
+  // A refresh is already replacing the access token: sending now would
+  // carry the known-expired token and bounce off a 401 (then retry).
+  // Wait for the refresh and stamp the new token instead (R11). Auth
+  // paths are exempt — the refresh request itself must not wait on
+  // its own promise.
+  if (!authPaths.has(config.url ?? '') && refreshInFlight?.session === authStore.session) {
+    try {
+      await refreshInFlight.promise
+    } catch {
+      // Refresh failed: fall through with whatever token remains; the
+      // response interceptor decides logout vs transient failure.
+    }
+    if (config._session !== undefined && config._session !== authStore.session) {
+      throw new axios.CanceledError('Session changed')
+    }
   }
   config._session = authStore.session
   if (authStore.accessToken) {
@@ -20,11 +41,6 @@ request.interceptors.request.use((config: SessionRequest) => {
   }
   return config
 })
-
-// 刷新接口自身也可能返回 401。若它也进入下面的自动刷新分支，就会无限递归，
-// 所以这里显式跳过，并用 single-flight 锁合并并发刷新。
-const authPaths = new Set(['/api/v1/auth/login', '/api/v1/auth/refresh'])
-let refreshInFlight: { session: number; promise: Promise<void> } | undefined
 
 request.interceptors.response.use(
   (response: AxiosResponse) => response,
@@ -46,8 +62,16 @@ request.interceptors.response.use(
         }
         try {
           await refreshInFlight.promise
-        } catch {
-          if (session === auth.session) {
+        } catch (refreshError) {
+          // Only a definitive rejection (401 from the refresh endpoint,
+          // or no refresh token at all) ends the session. A transient
+          // failure — network drop, timeout, 5xx — must not log the
+          // user out; the next request retries the refresh (R11).
+          const status = axios.isAxiosError(refreshError) ? refreshError.response?.status : undefined
+          const definitive =
+            status === 401 ||
+            (refreshError instanceof Error && refreshError.message === 'No refresh token')
+          if (definitive && session === auth.session) {
             auth.logout()
             if (!window.location.pathname.startsWith('/login')) window.location.replace('/login')
           }

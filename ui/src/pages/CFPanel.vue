@@ -10,8 +10,10 @@ const activated = ref<boolean | null>(null) // null = loading
 const repoUrl = ref("")
 const repoInput = ref("")
 const activating = ref(false)
+let bootstrapSeq = 0
 
 async function loadStatus(isCurrent: () => boolean = () => true) {
+  if (!isCurrent()) return
   const res = await getCFStatus()
   if (!isCurrent()) return
   activated.value = res.data.activated
@@ -20,6 +22,8 @@ async function loadStatus(isCurrent: () => boolean = () => true) {
 
 async function activate() {
   if (!repoInput.value.trim()) return notify("请输入 GitHub 项目地址", "warning")
+  // An in-flight bootstrap must not overwrite the activation result (R11).
+  bootstrapSeq++
   activating.value = true
   try {
     const res = await activateCF(repoInput.value.trim())
@@ -33,6 +37,7 @@ async function activate() {
 }
 
 async function deactivate() {
+  bootstrapSeq++
   try {
     await deactivateCF()
     activated.value = false
@@ -63,7 +68,8 @@ const roleText = (r: string) => ({ main: "主力", backup: "备用", asset: "资
 let accountsSeq = 0
 const accountHealthVersions = new Map<string, number>()
 
-async function loadAccounts() {
+async function loadAccounts(isCurrent: () => boolean = () => true) {
+  if (!isCurrent()) return
   const seq = ++accountsSeq
   const healthVersions = new Map(accountHealthVersions)
   accountsLoaded.value = false
@@ -175,6 +181,9 @@ async function remove(a: CFAccount) {
 const checking = ref<Set<string>>(new Set())
 const checkSequences = new Map<string, number>()
 async function check(a: CFAccount) {
+  // The verdict describes the worker_url it probed; if the account was
+  // edited mid-flight the result must not land on the new URL (R11).
+  const probedUrl = a.worker_url
   const sequence = (checkSequences.get(a.id) ?? 0) + 1
   checkSequences.set(a.id, sequence)
   checking.value = new Set(checking.value).add(a.id)
@@ -186,11 +195,13 @@ async function check(a: CFAccount) {
     // 所以必须按 id 找回 accounts 里的原对象再改。"全部探活"看起来有效只是因为它在
     // 循环结束后调了 loadSummary()，让 summary 换了新值、computed 重算了一遍。
     const t = accounts.value.find((x) => x.id === a.id)
-    if (t) {
-      t.health = res.data.health
-      t.last_check_at = res.data.checked_at
-      accountHealthVersions.set(a.id, (accountHealthVersions.get(a.id) ?? 0) + 1)
+    if (!t || t.worker_url !== probedUrl) {
+      notify(`${a.name}: 账号已变更或删除，探活结果已丢弃`, "warning")
+      return
     }
+    t.health = res.data.health
+    t.last_check_at = res.data.checked_at
+    accountHealthVersions.set(a.id, (accountHealthVersions.get(a.id) ?? 0) + 1)
     notify(`${a.name}: ${healthText(res.data.health)}`, res.data.health === "ok" ? "success" : "warning")
   } catch (e: unknown) {
     if (checkSequences.get(a.id) === sequence) notify("探活失败：" + errMsg(e), "error")
@@ -209,7 +220,8 @@ const summaryLoaded = ref(false)
 
 let summarySeq = 0
 
-async function loadSummary() {
+async function loadSummary(isCurrent: () => boolean = () => true) {
+  if (!isCurrent()) return
   const seq = ++summarySeq
   summaryLoaded.value = false
   try {
@@ -334,7 +346,8 @@ const subUrl = computed(() => {
 
 let extAccessSeq = 0
 
-async function loadExtToken() {
+async function loadExtToken(isCurrent: () => boolean = () => true) {
+  if (!isCurrent()) return
   const seq = ++extAccessSeq
   extAccessReady.value = false
   qrSession++
@@ -388,13 +401,15 @@ const usageMap = ref<Record<string, number>>({})
 
 let usagesSeq = 0
 
-async function loadUsages() {
+async function loadUsages(isCurrent: () => boolean = () => true) {
+  if (!isCurrent()) return
   const seq = ++usagesSeq
   const listSeq = accountsSeq
   const accountSnapshot = accounts.value
   const ids = enabledAccounts.value.map((a) => a.id)
   // A newer refresh or account list must not receive usage from an older list.
-  const isCurrent = () =>
+  const stillCurrent = () =>
+    isCurrent() &&
     seq === usagesSeq && listSeq === accountsSeq && accounts.value === accountSnapshot &&
     ids.length === enabledAccounts.value.length &&
     ids.every((id, i) => id === enabledAccounts.value[i]?.id)
@@ -404,14 +419,14 @@ async function loadUsages() {
     if (!a.enabled) usageMap.value[a.id] = -1
   }
   for (const id of ids) {
-    if (!isCurrent()) return
+    if (!stillCurrent()) return
     try {
       const res = await getAccountUsage(id)
-      if (!isCurrent()) return
+      if (!stillCurrent()) return
       const value = (res.data as { total_today?: unknown } | null | undefined)?.total_today
       usageMap.value[id] = typeof value === 'number' && Number.isFinite(value) ? value : -1
     } catch (e) {
-      if (!isCurrent()) return
+      if (!stillCurrent()) return
       usageMap.value[id] = -1
       console.warn('[CFPanel] usage failed', id, e)
     }
@@ -491,27 +506,26 @@ async function checkAll() {
 // 这里显式记录失败并给出重试入口，而不是把 activated 置成 false（那会显示激活向导，
 // 诱导用户重新激活并覆盖掉已有的 repo_url）。
 const loadError = ref("")
-let bootstrapSeq = 0
 
 async function bootstrap() {
   const seq = ++bootstrapSeq
   const isCurrent = () => seq === bootstrapSeq
   loadError.value = ""
   try {
-    await loadExtToken()
+    await loadExtToken(isCurrent)
     if (!isCurrent()) return
     await loadStatus(isCurrent)
     if (!isCurrent()) return
     if (activated.value) {
-      await loadAccounts()
+      await loadAccounts(isCurrent)
       if (!isCurrent()) return
       if (!accountsLoaded.value) {
         loadError.value = accountsError.value || '账号列表加载失败'
       }
-      await loadSummary()
+      await loadSummary(isCurrent)
       if (!isCurrent()) return
       if (!accountsLoaded.value) return
-      loadUsages()
+      loadUsages(isCurrent)
     }
   } catch (e: unknown) {
     if (!isCurrent()) return

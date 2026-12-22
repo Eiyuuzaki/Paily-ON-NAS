@@ -59,6 +59,11 @@ type Handler struct {
 	cfgMu     sync.RWMutex
 	cfgValues map[string]string
 	cfgSel    *selectionConfig
+	// cfgErr remembers the last refresh failure while cfgValues is still
+	// nil. Without it a failed first load set cfgExpire but the fast path
+	// required cfgValues != nil, so every request bypassed the backoff and
+	// retried the DB under the write lock (audit R11/A7).
+	cfgErr    error
 	cfgExpire time.Time
 }
 
@@ -90,17 +95,31 @@ func NewHandler(c *cache.AliveCache, db *gorm.DB, cfg *config.Config) *Handler {
 func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, *selectionConfig, error) {
 	now := time.Now()
 	h.cfgMu.RLock()
-	if h.cfgValues != nil && now.Before(h.cfgExpire) {
-		values, sel := h.cfgValues, h.cfgSel
-		h.cfgMu.RUnlock()
-		return values, sel, nil
+	if now.Before(h.cfgExpire) {
+		if h.cfgValues != nil {
+			values, sel := h.cfgValues, h.cfgSel
+			h.cfgMu.RUnlock()
+			return values, sel, nil
+		}
+		if h.cfgErr != nil {
+			// First load already failed: serve the stored error during
+			// the backoff window instead of hammering the DB (R11/A7).
+			err := h.cfgErr
+			h.cfgMu.RUnlock()
+			return nil, nil, err
+		}
 	}
 	h.cfgMu.RUnlock()
 
 	h.cfgMu.Lock()
 	defer h.cfgMu.Unlock()
-	if h.cfgValues != nil && now.Before(h.cfgExpire) {
-		return h.cfgValues, h.cfgSel, nil
+	if now.Before(h.cfgExpire) {
+		if h.cfgValues != nil {
+			return h.cfgValues, h.cfgSel, nil
+		}
+		if h.cfgErr != nil {
+			return nil, nil, h.cfgErr
+		}
 	}
 	var rows []model.Config
 	if err := h.db.WithContext(ctx).Select("key", "value").Find(&rows).Error; err != nil {
@@ -108,11 +127,23 @@ func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, *selec
 		// back to every built-in default and change what gets distributed. A
 		// failed refresh also backs off before retrying instead of hammering
 		// the DB on every request (P1-A).
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			// Caller-scoped failure, not a DB outage: caching it would
+			// fail every later request for the whole backoff window
+			// (cross-review R11).
+			if h.cfgValues != nil {
+				return h.cfgValues, h.cfgSel, nil
+			}
+			return nil, nil, err
+		}
 		log.Warn().Err(err).Msg("distribution: config snapshot failed, keeping previous values")
 		h.cfgExpire = now.Add(configFailBackoff)
 		if h.cfgValues != nil {
 			return h.cfgValues, h.cfgSel, nil
 		}
+		// Record the error so the fast path returns it during backoff
+		// without re-entering the DB (audit R11/A7).
+		h.cfgErr = err
 		// No previous snapshot: refuse the request (503) rather than serve the
 		// factory defaults, which can only widen the selection policy.
 		return nil, nil, err
@@ -124,6 +155,7 @@ func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, *selec
 	sel := buildSelectionConfig(values)
 	h.cfgValues = values
 	h.cfgSel = sel
+	h.cfgErr = nil // clear any first-load failure (audit R11/A7)
 	selectionCfg.Store(sel)
 	h.cfgExpire = now.Add(configCacheTTL)
 	return values, sel, nil

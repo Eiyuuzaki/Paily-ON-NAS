@@ -67,7 +67,10 @@ func TestVoteTieSurvivesAndSilenceIsNotFailure(t *testing.T) {
 func TestFailedClaimDoesNotDeliverUnownedNodes(t *testing.T) {
 	w := serveCheck(t, "/nodes?mode=urgent", "",
 		dbtest.Step{SQL: "BEGIN", Write: true}, dbtest.Step{SQL: "pg_advisory_xact_lock", Write: true},
-		dbtest.Step{SQL: "urgent_checks", Columns: "node_id"}, dbtest.Step{SQL: "checker_runs", Columns: "count", Rows: []dbtest.Row{{int64(0)}}},
+		dbtest.Step{SQL: "urgent_checks", Columns: "node_id"},
+		// R11 retry fence: count rows still bearing this run id.
+		dbtest.Step{SQL: "urgent_checks", Columns: "count", Rows: []dbtest.Row{{int64(0)}}},
+		dbtest.Step{SQL: "checker_runs", Columns: "count", Rows: []dbtest.Row{{int64(0)}}},
 		dbtest.Step{SQL: "DELETE", Write: true}, dbtest.Step{SQL: "UPDATE", Write: true},
 		dbtest.Step{SQL: "urgent_checks", Columns: "node_id", Rows: []dbtest.Row{{sampleID}}},
 		dbtest.Step{SQL: "UPDATE", Write: true, Err: dbtest.ErrRead}, dbtest.Step{SQL: "ROLLBACK", Write: true})

@@ -85,8 +85,12 @@ func isSkipCert(e *cache.NodeCacheEntry) bool {
 	if e.Raw == "" {
 		return false
 	}
-	p, _ := parseRaw(e.Raw)
-	return p.SkipCertVerify
+	// Fail closed on unparseable raw, symmetric with isPlaintext: a raw
+	// that cannot be decoded cannot prove the cert is verified, so it must
+	// not slip into the secure bucket past the self-signed gate (R11
+	// group C).
+	p, ok := parseRaw(e.Raw)
+	return !ok || p.SkipCertVerify
 }
 
 func rankPick(xs []*cache.NodeCacheEntry) {
@@ -183,7 +187,11 @@ func regionAlreadyServed(sel *selectionConfig, skipOther []*cache.NodeCacheEntry
 	}
 	for _, e := range skipOther {
 		floor := sel.OtherMinScore
-		if e.Origin == "self-built" && sel.SelfBuiltMinScore < floor {
+		if e.Origin == "self-built" {
+			// Same exact self-built floor as applyOtherScoreFloor
+			// (R11/A3): a raised SelfBuiltMinScore must apply here
+			// too, or a self-built entry the floor pass will drop
+			// still counts the region as already served.
 			floor = sel.SelfBuiltMinScore
 		}
 		if e.Score >= floor {

@@ -54,7 +54,8 @@ func TestInboxHeadSelectionSQLite(t *testing.T) {
 			seen[id] = true
 		}
 		more, err := h.processInboxNext(ctx)
-		if !more || err == nil {
+		// R11: invalid payloads are consumed terminally with no error.
+		if !more || err != nil {
 			t.Fatalf("processInboxNext more=%v err=%v, want invalid-payload selection", more, err)
 		}
 		var after []uuid.UUID

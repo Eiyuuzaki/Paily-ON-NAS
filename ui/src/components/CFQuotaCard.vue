@@ -141,7 +141,10 @@ onMounted(() => { void loadWithRetry() })</script>
         <span>0</span>
         <span>{{ totalQuota.toLocaleString() }}</span>
       </div>
-      <div v-if="loaded && totalQuota === 0" class="md3-body-small" style="color: rgb(var(--v-theme-on-surface-variant))">
+      <div v-if="loadFailed" class="md3-body-small" style="color: rgb(var(--v-theme-on-surface-variant))">
+        加载失败，请刷新页面重试
+      </div>
+      <div v-else-if="loaded && totalQuota === 0" class="md3-body-small" style="color: rgb(var(--v-theme-on-surface-variant))">
         无可用额度（无启用账号）
       </div>
       <div class="split-legend" v-else-if="rows.length">
@@ -155,7 +158,7 @@ onMounted(() => { void loadWithRetry() })</script>
         </div>
       </div>
       <div v-else class="md3-body-small" style="color: rgb(var(--v-theme-on-surface-variant))">
-        {{ loadFailed ? '加载失败，请刷新页面重试' : loaded ? '暂无用量数据' : '加载中…' }}
+        {{ loaded ? '暂无用量数据' : '加载中…' }}
       </div>
       <v-divider class="my-3" />
       <div class="md3-body-medium" style="color: rgb(var(--v-theme-on-surface))">

@@ -130,12 +130,19 @@ func (m *SubscribeTokenManager) publicHost() (string, error) {
 }
 
 func subURLs(host, token string) map[string]string {
+	// Normalize like SetHost/Test do: the stored value may predate
+	// validation or be unset, and splicing it in raw produced dead
+	// https:///clash links instead of no links (R11 group C).
+	normalized, err := normalizePublicHost(host)
+	if err != nil {
+		return map[string]string{}
+	}
 	// Built through url.URL so the token is attached as encoded query data —
 	// the raw "?token=" + concatenation shape also reads as a credential
 	// assignment to the privacy gate.
 	out := make(map[string]string, 3)
 	for _, format := range []string{"clash", "singbox", "base64"} {
-		u := url.URL{Scheme: "https", Host: host, Path: "/" + format}
+		u := url.URL{Scheme: "https", Host: normalized, Path: "/" + format}
 		q := u.Query()
 		q.Set("token", token)
 		u.RawQuery = q.Encode()
@@ -232,9 +239,15 @@ func (h *ExtAccessHandler) RotateToken(c *gin.Context) {
 // only what can never be a hostname.
 func normalizePublicHost(raw string) (string, error) {
 	host := strings.TrimSpace(raw)
-	// Operators paste full URLs; strip the scheme rather than reject the input.
-	host = strings.TrimPrefix(host, "https://")
-	host = strings.TrimPrefix(host, "http://")
+	// Operators paste full URLs; strip the scheme rather than reject the
+	// input. Scheme matching is case-insensitive (R11 group C): a pasted
+	// "HTTPS://sub.example.com/" is the same URL, not a host with a slash.
+	for _, scheme := range []string{"https://", "http://"} {
+		if len(host) >= len(scheme) && strings.EqualFold(host[:len(scheme)], scheme) {
+			host = host[len(scheme):]
+			break
+		}
+	}
 	host = strings.TrimSuffix(host, "/")
 	if host == "" {
 		return "", errors.New("host is required")
@@ -335,6 +348,55 @@ func resolveProbeAddrs(ctx context.Context, host string) ([]string, error) {
 	return addrs, nil
 }
 
+// probePerAddrTimeout splits the remaining probe budget evenly across the
+// addresses still to try (R11 group C).
+func probePerAddrTimeout(remaining time.Duration, remainingAddrs int) time.Duration {
+	if remaining <= 0 || remainingAddrs <= 0 {
+		return 0
+	}
+	return remaining / time.Duration(remainingAddrs)
+}
+
+// dialProbeAddrs dials the verified addresses in order, giving each attempt
+// an equal share of the budget that is left. The old per-address 20s dialer
+// timeout equalled the whole client timeout, so one black-holed first
+// address consumed everything and later usable addresses were never tried.
+func dialProbeAddrs(ctx context.Context, network, port string, addrs []string, dial func(ctx context.Context, network, address string) (net.Conn, error)) (net.Conn, error) {
+	if len(addrs) == 0 {
+		return nil, errors.New("probe has no verified addresses")
+	}
+	// Without a caller deadline the probe budget is the client's 20s.
+	fallbackStart := time.Now()
+	var lastErr error
+	for i, ip := range addrs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		remaining := 20*time.Second - time.Since(fallbackStart)
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining = time.Until(deadline)
+		}
+		budget := probePerAddrTimeout(remaining, len(addrs)-i)
+		if budget <= 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, context.DeadlineExceeded
+		}
+		attemptCtx, cancel := context.WithTimeout(ctx, budget)
+		conn, err := dial(attemptCtx, network, net.JoinHostPort(ip, port))
+		cancel()
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
 func pinnedProbeTransport(host string, addrs []string) *http.Transport {
 	return &http.Transport{
 		Proxy: nil,
@@ -343,19 +405,9 @@ func pinnedProbeTransport(host string, addrs []string) *http.Transport {
 			if err != nil || port == "" {
 				port = "443"
 			}
-			lastErr := errors.New("probe has no verified addresses")
-			dialer := &net.Dialer{Timeout: 20 * time.Second}
-			for _, ip := range addrs {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-				conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
-				if err == nil {
-					return conn, nil
-				}
-				lastErr = err
-			}
-			return nil, lastErr
+			// No fixed dialer timeout: dialProbeAddrs bounds each attempt
+			// with its share of the remaining budget.
+			return dialProbeAddrs(ctx, network, port, addrs, (&net.Dialer{}).DialContext)
 		},
 		TLSClientConfig:     &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
 		DisableKeepAlives:   true,
@@ -431,23 +483,37 @@ func (h *ExtAccessHandler) Test(c *gin.Context) {
 		return
 	}
 	resp, err := client.Do(req)
+	if err == nil {
+		// On error Go has already closed resp.Body when resp is non-nil.
+		defer resp.Body.Close()
+	}
+	response.OK(c, probeOutcome(resp, err, start))
+}
+
+// probeOutcome renders a probe result. client.Do can return a non-nil resp
+// together with err — an unparsable redirect Location bypasses
+// ErrUseLastResponse — and that first response is still the answer, so its
+// status code is reported instead of 0 (R11 group C).
+func probeOutcome(resp *http.Response, err error, start time.Time) gin.H {
+	out := gin.H{
+		"ok":         false,
+		"http_code":  0,
+		"latency_ms": time.Since(start).Milliseconds(),
+	}
+	if resp != nil {
+		out["http_code"] = resp.StatusCode
+	}
 	if err != nil {
 		// url.Error includes the token-bearing URL; report only the cause.
 		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
+		if errors.As(err, &urlErr) && urlErr.Err != nil {
 			err = urlErr.Err
 		}
-		response.OK(c, gin.H{
-			"ok": false, "http_code": 0,
-			"latency_ms": time.Since(start).Milliseconds(),
-			"error":      err.Error(),
-		})
-		return
+		out["error"] = err.Error()
+		return out
 	}
-	defer resp.Body.Close()
-	response.OK(c, gin.H{
-		"ok":         resp.StatusCode == http.StatusOK,
-		"http_code":  resp.StatusCode,
-		"latency_ms": time.Since(start).Milliseconds(),
-	})
+	if resp != nil {
+		out["ok"] = resp.StatusCode == http.StatusOK
+	}
+	return out
 }

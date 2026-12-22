@@ -11,8 +11,12 @@ import (
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/gin-gonic/gin"
+	"github.com/rs/zerolog/log"
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // loginMaxBody bounds the login request body: the form is one password field,
@@ -23,6 +27,12 @@ const (
 	loginThrottleAfter = 5
 	loginThrottleStep  = 30 * time.Second
 	loginThrottleMax   = 5 * time.Minute
+	// loginThrottleMaxEntries bounds the throttle map; cleanup evicts by
+	// last activity once it grows past this (R11).
+	loginThrottleMaxEntries = 4096
+	// loginThrottleIdle is how long an entry may sit untouched, with its
+	// lockout expired, before cleanup drops it ahead of fresher entries.
+	loginThrottleIdle = loginThrottleMax + loginThrottleStep
 )
 
 // loginBcryptSlots bounds concurrent bcrypt comparisons process-wide: the
@@ -37,6 +47,42 @@ type Handler struct {
 	throttle      *loginThrottle
 	refreshMu     sync.Mutex
 	usedRefresh   map[string]time.Time
+	// db, when set, persists used refresh JTIs; nil falls back to the
+	// package store, then to the in-memory map.
+	db *gorm.DB
+}
+
+var (
+	refreshStoreMu sync.RWMutex
+	refreshStore   *gorm.DB
+)
+
+// UseRefreshTokenStore enables durable used-refresh-token tracking (R11):
+// a consumed JTI is recorded in the database until the token expires, so
+// a restart cannot resurrect a rotated refresh token. It is a
+// package-level setter because the handler is constructed in wiring code
+// that does not pass the database to NewHandler; main calls this once
+// after opening the DB. Without it, Refresh keeps the in-memory behavior.
+func UseRefreshTokenStore(db *gorm.DB) error {
+	if db == nil {
+		return errors.New("auth: nil refresh token store")
+	}
+	if err := db.AutoMigrate(&model.UsedRefreshToken{}); err != nil {
+		return err
+	}
+	refreshStoreMu.Lock()
+	refreshStore = db
+	refreshStoreMu.Unlock()
+	return nil
+}
+
+func (h *Handler) refreshDB() *gorm.DB {
+	if h.db != nil {
+		return h.db
+	}
+	refreshStoreMu.RLock()
+	defer refreshStoreMu.RUnlock()
+	return refreshStore
 }
 
 // NewHandler creates an auth handler.
@@ -50,16 +96,25 @@ func NewHandler(adminPassword, jwtSecret string) *Handler {
 // endpoint answers 429 with a growing Retry-After window. It is memory-only
 // and clears on restart — acceptable for this single-node deployment, where
 // the goal is to slow an online guessing loop, not to persist state; a
-// multi-instance deployment would need a shared store. The map is bounded by
-// evicting expired entries when it grows past 4096.
+// multi-instance deployment would need a shared store. The map is bounded
+// by activity-time eviction once it grows past loginThrottleMaxEntries
+// (R11): the old cleanup only dropped entries whose lockout had expired,
+// so rotating-IP lockouts (until in the future) grew it without bound.
 type loginThrottle struct {
-	mu   sync.Mutex
-	seen map[string]*loginThrottleEntry
+	mu                sync.Mutex
+	seen              map[string]*loginThrottleEntry
+	nextReservationID uint64
 }
 
 type loginThrottleEntry struct {
 	fails int
 	until time.Time
+	// untilBy is the reservation that set the current lockout; only its
+	// release may clear the lock (R11).
+	untilBy uint64
+	// reservations holds outstanding (no verdict yet) reservation IDs.
+	reservations map[uint64]struct{}
+	lastActivity time.Time
 }
 
 func newLoginThrottle() *loginThrottle {
@@ -67,28 +122,25 @@ func newLoginThrottle() *loginThrottle {
 }
 
 // acquire reserves one failure slot BEFORE the password is checked and
-// returns how long the client is still locked out (0 = allowed). The old
-// blocked()+fail() split let a concurrent burst all pass the gate before
-// any failure landed (verify 9-S06). A successful login resets the entry;
-// a cancelled validation releases the reservation via release().
-func (t *loginThrottle) acquire(key string, now time.Time) time.Duration {
+// returns how long the client is still locked out (0 = allowed) plus the
+// reservation ID identifying this attempt (0 when locked out: no
+// reservation taken). The old blocked()+fail() split let a concurrent
+// burst all pass the gate before any failure landed (verify 9-S06). A
+// successful login resets the entry; a verdict settles the reservation
+// via settle(); a cancelled validation releases it via release().
+func (t *loginThrottle) acquire(key string, now time.Time) (time.Duration, uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if len(t.seen) > 4096 {
-		for k, v := range t.seen {
-			if !now.Before(v.until) {
-				delete(t.seen, k)
-			}
-		}
-	}
 	e := t.seen[key]
 	if e == nil {
-		e = &loginThrottleEntry{}
+		e = &loginThrottleEntry{reservations: make(map[uint64]struct{})}
 		t.seen[key] = e
 	}
+	e.lastActivity = now
+	t.cleanupLocked(key, now)
 	if !e.until.IsZero() {
 		if now.Before(e.until) {
-			return e.until.Sub(now)
+			return e.until.Sub(now), 0
 		}
 		// Lockout expired: keep the failure count instead of resetting
 		// it, so the next failure re-locks immediately with a grown
@@ -96,36 +148,119 @@ func (t *loginThrottle) acquire(key string, now time.Time) time.Duration {
 		// threshold-1 made every re-lock the same first-step window,
 		// R10.) A successful login still clears the entry via reset.
 		e.until = time.Time{}
+		e.untilBy = 0
 	}
 	e.fails++
+	t.nextReservationID++
+	if t.nextReservationID == 0 {
+		t.nextReservationID++
+	}
+	id := t.nextReservationID
+	if e.reservations == nil {
+		e.reservations = make(map[uint64]struct{})
+	}
+	e.reservations[id] = struct{}{}
 	if e.fails >= loginThrottleAfter {
 		backoff := time.Duration(e.fails-loginThrottleAfter+1) * loginThrottleStep
 		if backoff > loginThrottleMax {
 			backoff = loginThrottleMax
 		}
 		e.until = now.Add(backoff)
+		e.untilBy = id
 	}
-	return 0
+	return 0, id
+}
+
+// cleanupLocked bounds the throttle map by last activity (R11). Entries
+// idle past loginThrottleIdle whose lockout already expired go first; if
+// the map is still over cap, least-recently-active entries are evicted
+// down to the cap. The current key is never evicted. Caller holds t.mu.
+func (t *loginThrottle) cleanupLocked(current string, now time.Time) {
+	if len(t.seen) <= loginThrottleMaxEntries {
+		return
+	}
+	for k, v := range t.seen {
+		if k == current {
+			continue
+		}
+		if !now.Before(v.until) && now.Sub(v.lastActivity) > loginThrottleIdle {
+			delete(t.seen, k)
+		}
+	}
+	for len(t.seen) > loginThrottleMaxEntries {
+		// Prefer evicting entries with no live lockout and no unsettled
+		// reservation (cross-review R11): unconditional LRU eviction let
+		// key rotation flush a locked entry and reset its failure count.
+		// Only when every candidate is locked/reserved does the oldest
+		// go anyway, so the map stays bounded.
+		oldestKey, found := "", false
+		var oldest time.Time
+		for _, protected := range []bool{false, true} {
+			for k, v := range t.seen {
+				if k == current {
+					continue
+				}
+				if !protected && (now.Before(v.until) || len(v.reservations) > 0) {
+					continue
+				}
+				if !found || v.lastActivity.Before(oldest) {
+					oldestKey, oldest, found = k, v.lastActivity, true
+				}
+			}
+			if found {
+				break
+			}
+		}
+		if !found {
+			return
+		}
+		delete(t.seen, oldestKey)
+	}
 }
 
 // release returns a reservation whose validation never produced a
 // password verdict (client cancelled while queued for a bcrypt slot).
-func (t *loginThrottle) release(key string) {
+// The reservation ID is the identity check (R11): a stale, duplicate or
+// unknown ID — including one belonging to a concurrent attempt from the
+// same IP — is a no-op, and only the reservation that set the lockout
+// may clear it.
+func (t *loginThrottle) release(key string, reservation uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if reservation == 0 {
+		return
+	}
 	e := t.seen[key]
 	if e == nil {
 		return
 	}
+	if _, ok := e.reservations[reservation]; !ok {
+		return
+	}
+	delete(e.reservations, reservation)
 	e.fails--
 	// The released reservation produced no verdict, so it must not leave
 	// a lock behind — including a grown re-lock past the threshold,
 	// where fails stays >= loginThrottleAfter after the decrement.
-	// Clearing unconditionally grants at most one further attempt, and
-	// that attempt re-locks (grown) if it produces a failure verdict.
-	e.until = time.Time{}
-	if e.fails <= 0 {
+	// Clearing only its own lock grants at most one further attempt,
+	// and that attempt re-locks (grown) if it produces a failure.
+	if e.untilBy == reservation {
+		e.until = time.Time{}
+		e.untilBy = 0
+	}
+	if e.fails <= 0 && len(e.reservations) == 0 {
 		delete(t.seen, key)
+	}
+}
+
+// settle consumes a reservation that produced a password verdict: the
+// failure count and any lockout it set stand, only the outstanding-ID
+// bookkeeping is dropped so the set cannot grow per failed attempt.
+func (t *loginThrottle) settle(key string, reservation uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if e := t.seen[key]; e != nil {
+		delete(e.reservations, reservation)
 	}
 }
 
@@ -193,7 +328,8 @@ func (h *Handler) Login(c *gin.Context) {
 	if bindLimitedJSON(c, &req, loginMaxBody) {
 		return
 	}
-	if wait := h.throttle.acquire(key, time.Now()); wait > 0 {
+	wait, reservation := h.throttle.acquire(key, time.Now())
+	if wait > 0 {
 		c.Header("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
 		c.JSON(http.StatusTooManyRequests, gin.H{"error": "too many failed login attempts, try again later"})
 		return
@@ -207,15 +343,17 @@ func (h *Handler) Login(c *gin.Context) {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				// The client went away while queued; that is not a
 				// failed password and must not feed the throttle.
-				h.throttle.release(key)
+				h.throttle.release(key, reservation)
 				c.Status(http.StatusRequestTimeout)
 				return
 			}
+			h.throttle.settle(key, reservation)
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid password"})
 			return
 		}
 	} else if subtle.ConstantTimeCompare([]byte(req.Password), []byte(h.adminPassword)) != 1 {
 		// Plaintext config remains a development convenience only.
+		h.throttle.settle(key, reservation)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid password"})
 		return
 	}
@@ -250,13 +388,49 @@ func (h *Handler) pruneUsedRefreshLocked(now time.Time) {
 	}
 }
 
+// claimUsedRefresh consumes jti exactly once. With a database the
+// primary-key conflict is the atomic claim and expired rows are pruned
+// first, bounding the table by refreshes inside one token lifetime;
+// without one the in-memory map keeps the old behavior.
+func (h *Handler) claimUsedRefresh(ctx context.Context, jti string, expiresAt, now time.Time) (bool, error) {
+	if db := h.refreshDB(); db != nil {
+		db = db.WithContext(ctx)
+		if err := db.Where("expires_at <= ?", now).
+			Delete(&model.UsedRefreshToken{}).Error; err != nil {
+			return false, err
+		}
+		row := model.UsedRefreshToken{JTI: jti, ExpiresAt: expiresAt, CreatedAt: now}
+		res := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
+		if res.Error != nil {
+			return false, res.Error
+		}
+		return res.RowsAffected > 0, nil
+	}
+	h.refreshMu.Lock()
+	defer h.refreshMu.Unlock()
+	h.pruneUsedRefreshLocked(now)
+	if _, used := h.usedRefresh[jti]; used {
+		return false, nil
+	}
+	h.usedRefresh[jti] = expiresAt
+	return true, nil
+}
+
 // unmarkUsedRefresh rolls back the used-mark when issuing the replacement
 // tokens fails: no token reached the client, so the presented refresh
 // token must remain usable for a retry instead of being burned (R10).
 func (h *Handler) unmarkUsedRefresh(jti string) {
 	h.refreshMu.Lock()
-	defer h.refreshMu.Unlock()
 	delete(h.usedRefresh, jti)
+	h.refreshMu.Unlock()
+	if db := h.refreshDB(); db != nil {
+		// Background context: the request may already be cancelled, and
+		// that must not strand the rollback.
+		if err := db.WithContext(context.Background()).
+			Where("jti = ?", jti).Delete(&model.UsedRefreshToken{}).Error; err != nil {
+			log.Warn().Err(err).Msg("auth: failed to roll back used refresh token mark")
+		}
+	}
 }
 
 // Refresh handles POST /api/v1/auth/refresh.
@@ -271,15 +445,18 @@ func (h *Handler) Refresh(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired refresh token"})
 		return
 	}
-	h.refreshMu.Lock()
-	h.pruneUsedRefreshLocked(time.Now())
-	if _, used := h.usedRefresh[jti]; used {
-		h.refreshMu.Unlock()
+	claimed, err := h.claimUsedRefresh(c.Request.Context(), jti, expiresAt, time.Now())
+	if err != nil {
+		// Fail closed: issuing tokens without recording the consumed
+		// JTI would make the presented token replayable.
+		log.Error().Err(err).Msg("auth: failed to record used refresh token")
+		response.InternalError(c, "failed to record refresh token")
+		return
+	}
+	if !claimed {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired refresh token"})
 		return
 	}
-	h.usedRefresh[jti] = expiresAt
-	h.refreshMu.Unlock()
 
 	accessToken, err := IssueAccessToken(h.jwtSecret, h.adminPassword)
 	if err != nil {

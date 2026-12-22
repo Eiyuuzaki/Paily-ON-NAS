@@ -24,8 +24,27 @@ import (
 	"gorm.io/gorm"
 )
 
+// normalizeProxyType folds a proxy type name to the lowercase config
+// spelling the node table stores. Stock mihomo's /proxies reports
+// AdapterType.String() ("Vless", "Shadowsocks", "Selector"), not the
+// config name ("vless", "ss", "select"), so every comparison and key
+// must pass through here or the filter treats every individual proxy
+// as a group and no traffic is ever booked (R11 B-1). Unknown values
+// pass through lowercased, never collapsed into a known type.
+func normalizeProxyType(proxyType string) string {
+	switch normalized := strings.ToLower(strings.TrimSpace(proxyType)); normalized {
+	case "shadowsocks":
+		return "ss"
+	case "shadowsocksr":
+		return "ssr"
+	default:
+		return normalized
+	}
+}
+
 // individualProxyTypes are the proxy types that represent individual nodes
-// (not proxy groups). Proxy groups have types like "select", "url-test", etc.
+// (not proxy groups), keyed by normalizeProxyType output. Proxy groups
+// have types like "select"/"Selector", "url-test"/"URLTest", etc.
 var individualProxyTypes = map[string]bool{
 	"vless":     true,
 	"vmess":     true,
@@ -151,6 +170,37 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 		return
 	}
 
+	// Baselines are computed before any database work, and first-seen
+	// proxies are seeded into lastCounters immediately (R11 B-6): a
+	// first sighting books no delta this poll, so seeding early changes
+	// nothing on the success path, but a buildNodeMap / attribution /
+	// snapshot failure later in the poll no longer discards the new
+	// proxy's baseline — previously the next poll still read it as
+	// first-seen and the bytes moved meanwhile were never booked.
+	// Existing baselines still advance only on success, so their bytes
+	// re-derive next poll instead of being lost.
+	next := make(map[string][2]int64, len(proxies))
+	keyByName := make(map[string]string, len(proxies))
+	seenBefore := make(map[string]counterBaseline, len(r.lastCounters))
+	for key, baseline := range r.lastCounters {
+		seenBefore[key] = baseline
+	}
+	for name, proxy := range proxies {
+		if !individualProxyTypes[normalizeProxyType(proxy.Type)] {
+			continue // skip proxy groups
+		}
+		// The fingerprint field set grew (username/key), so every key
+		// changed once at deploy: baselines reset for one poll, then
+		// counting resumes. Accepted; the alternative is a dual-key
+		// transition for a 10-minute statistic.
+		key := observationKey(name, proxyKey(proxy.Server, proxy.Port, proxy.Type, proxy.fingerprint()))
+		keyByName[name] = key
+		next[key] = [2]int64{proxy.Upload, proxy.Download}
+		if _, seen := seenBefore[key]; !seen {
+			r.lastCounters[key] = counterBaseline{counters: next[key]}
+		}
+	}
+
 	// Build a map of server:port:protocol:fingerprint → node ID for alive nodes,
 	// plus the per-endpoint node lists the credential-less fallback needs.
 	nodeMap, endpointNodes, err := r.buildNodeMap(ctx)
@@ -159,10 +209,10 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 		return
 	}
 
-	// Baselines and deltas are computed without touching the database; the
-	// per-node source attribution then runs as ONE batched query. The old
-	// per-proxy Pluck turned a thousand-proxy poll into a thousand round trips.
-	next := make(map[string][2]int64, len(proxies))
+	// Deltas are computed without touching the database; the per-node
+	// source attribution then runs as ONE batched query. The old
+	// per-proxy Pluck turned a thousand-proxy poll into a thousand
+	// round trips.
 	type nodeDelta struct {
 		nodeID   uuid.UUID
 		key      string
@@ -182,19 +232,13 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 	// skip the bytes moved while unmatched once the node returns.
 	unbookedKeys := make(map[string]struct{})
 	for name, proxy := range proxies {
-		if !individualProxyTypes[proxy.Type] {
+		key, individual := keyByName[name]
+		if !individual {
 			continue // skip proxy groups
 		}
-
-		// The fingerprint field set grew (username/key), so every key
-		// changed once at deploy: baselines reset for one poll, then
-		// counting resumes. Accepted; the alternative is a dual-key
-		// transition for a 10-minute statistic.
-		key := observationKey(name, proxyKey(proxy.Server, proxy.Port, proxy.Type, proxy.fingerprint()))
-		// Baseline for the next poll, recorded before any filtering so a proxy
-		// whose node row is missing, or that moved nothing, still has one.
-		last, seen := r.lastCounters[key]
-		next[key] = [2]int64{proxy.Upload, proxy.Download}
+		// Seen-ness is judged against the pre-seeding snapshot: a proxy
+		// seeded above is still a first sighting and books no delta.
+		last, seen := seenBefore[key]
 		up, down, ok := periodBytes(seen, last.counters, proxy)
 		if !ok {
 			continue
@@ -437,9 +481,11 @@ func (r *Reporter) advanceBaselines(next map[string][2]int64) {
 	r.lastCounters = advanced
 }
 
-// proxyKey identifies one proxy endpoint including its credential fingerprint.
+// proxyKey identifies one proxy endpoint including its credential
+// fingerprint. The protocol is normalized here so the mihomo side
+// ("Shadowsocks") and the stored-node side ("ss") build the same key.
 func proxyKey(server string, port int, protocol, fingerprint string) string {
-	return fmt.Sprintf("%s:%d:%s:%s", server, port, protocol, fingerprint)
+	return fmt.Sprintf("%s:%d:%s:%s", server, port, normalizeProxyType(protocol), fingerprint)
 }
 
 // observationKey keeps independent mihomo proxy entries on separate counter
@@ -447,9 +493,10 @@ func proxyKey(server string, port int, protocol, fingerprint string) string {
 func observationKey(name, key string) string { return name + "\x00" + key }
 
 // endpointKey identifies one proxy endpoint without credentials; it keys the
-// fallback index used when mihomo omits credential fields.
+// fallback index used when mihomo omits credential fields. Protocol
+// normalization matches proxyKey.
 func endpointKey(server string, port int, protocol string) string {
-	return fmt.Sprintf("%s:%d:%s", server, port, protocol)
+	return fmt.Sprintf("%s:%d:%s", server, port, normalizeProxyType(protocol))
 }
 
 // credentialFingerprint hashes the credential fields that distinguish nodes

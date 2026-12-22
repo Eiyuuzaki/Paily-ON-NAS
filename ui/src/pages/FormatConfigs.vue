@@ -169,7 +169,7 @@ onMounted(() => { loadTab('clash'); loadExtToken() })
         </v-tab>
       </v-tabs>
 
-      <v-window v-model="activeTab">
+      <v-window v-model="activeTab" @update:model-value="onTabChange">
         <v-window-item v-for="fmt in formats" :key="fmt" :value="fmt">
           <v-card-text :loading="tabs[fmt].loading" style="min-height: 240px">
             <v-row density="compact">

@@ -83,8 +83,18 @@ type Node struct {
 	// measurement. Inferred or borrowed data must never advance it: freshness has
 	// to describe what was actually observed on this node.
 	LastDirectCheckAt *time.Time `gorm:"index"`
-	CreatedAt         time.Time
-	UpdatedAt         time.Time
+	// EverSucceeded is the non-prunable record that this node passed at
+	// least one initial check. Check history is retention-pruned, so
+	// "no success row" stops meaning "never succeeded" once the success
+	// ages out; the never-alive archive passes key on this marker
+	// instead (R11 B-2). Cleanup stamps it from surviving check rows
+	// (and from alive=true) before each pruning pass. LastSuccessAt is
+	// the newest success time cleanup has observed; it only moves
+	// forward and survives history pruning the same way.
+	EverSucceeded bool `gorm:"not null;default:false"`
+	LastSuccessAt *time.Time
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
 	// ArchivedAt marks a node retired from probing. The row is kept so the
 	// unique hash index keeps blocking re-ingestion: sources republish the
 	// same dead endpoints every round, and a hard delete would re-admit them

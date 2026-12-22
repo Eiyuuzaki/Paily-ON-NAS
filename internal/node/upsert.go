@@ -46,7 +46,12 @@ func (u *UpsertService) ensureMappingAfterConflict(ctx context.Context, sourceID
 		var existing model.Node
 		lock := tx
 		if tx.Dialector.Name() == "postgres" {
-			lock = lock.Clauses(clause.Locking{Strength: "KEY SHARE"})
+			// FOR SHARE, not KEY SHARE: KEY SHARE does not conflict with an
+			// UPDATE that only sets archived_at, so an archiver could commit
+			// between this read and the mapping insert, attaching the source
+			// to a tombstone. SHARE blocks that update until this
+			// transaction commits (audit R11/A11).
+			lock = lock.Clauses(clause.Locking{Strength: "SHARE"})
 		}
 		if err := lock.Select("id", "archived_at").Where("hash = ?", hash).First(&existing).Error; err != nil {
 			return err
@@ -220,7 +225,7 @@ func (u *UpsertService) UpsertFromFetchResult(
 		}
 		return errors.New("node upsert: no usable entries in non-empty snapshot")
 	}
-	incoming, err := u.gateIncoming(ctx, sourceID, src.Priority, inboxID, incoming)
+	incoming, rejected, err := u.gateIncoming(ctx, sourceID, src.Priority, inboxID, incoming)
 	if err != nil {
 		return err
 	}
@@ -234,9 +239,10 @@ func (u *UpsertService) UpsertFromFetchResult(
 	var oldMappings []struct {
 		NodeID uuid.UUID `gorm:"column:node_id"`
 		Host   string    `gorm:"column:host"`
+		Port   int       `gorm:"column:port"`
 	}
 	if err := u.db.WithContext(ctx).Raw(`
-		SELECT ns.node_id, n.server AS host
+		SELECT ns.node_id, n.server AS host, n.port AS port
 		FROM node_sources ns JOIN nodes n ON n.id = ns.node_id
 		WHERE ns.source_id = ?`, sourceID).Scan(&oldMappings).Error; err != nil {
 		return fmt.Errorf("node upsert: load old mappings: %w", err)
@@ -306,11 +312,35 @@ func (u *UpsertService) UpsertFromFetchResult(
 	// (and, once orphaned, its whole check history) would cost the node its
 	// accumulated measurements for a resolver hiccup. Reserved-resolving and
 	// feed-absent nodes prune as before.
+	// Endpoints whose replacement the gate rejected protect this source's
+	// existing mapping at that endpoint: a credential rotation at a
+	// saturated endpoint produces a new hash the gate caps out, and pruning
+	// the old mapping then orphaned its check history even though the feed
+	// still publishes the endpoint (audit R11/A4). The all-rejected case
+	// already returns early above; this covers partial rejection.
+	admittedEndpoints := make(map[string]struct{}, len(incoming))
+	for _, p := range incoming {
+		admittedEndpoints[endpointKey(p.server, p.port)] = struct{}{}
+	}
+	protectedEndpoints := make(map[string]struct{}, len(rejected))
+	for _, r := range rejected {
+		// An admitted replacement at the same endpoint supersedes the
+		// old mapping; protection only applies when nothing was
+		// admitted there (cross-review R11).
+		if _, admitted := admittedEndpoints[endpointKey(r.server, r.port)]; !admitted {
+			protectedEndpoints[endpointKey(r.server, r.port)] = struct{}{}
+		}
+	}
 	stale := make([]model.NodeSource, 0, len(oldMappings))
 	for _, m := range oldMappings {
 		if _, ok := newNodeIDs[m.NodeID]; !ok {
 			if reserved[strings.TrimSpace(m.Host)] == "failed" {
 				log.Info().Str("host", m.Host).Msg("node upsert: keeping mapping of DNS-failed node for retry")
+				continue
+			}
+			if _, protected := protectedEndpoints[endpointKey(m.Host, m.Port)]; protected {
+				log.Info().Str("host", m.Host).Int("port", m.Port).
+					Msg("node upsert: keeping mapping whose replacement was gate-rejected")
 				continue
 			}
 			stale = append(stale, model.NodeSource{NodeID: m.NodeID, SourceID: sourceID})
@@ -414,7 +444,10 @@ func (u *UpsertService) upsertOne(ctx context.Context, sourceID uuid.UUID, p par
 		var existing model.Node
 		lock := tx
 		if tx.Dialector.Name() == "postgres" {
-			lock = lock.Clauses(clause.Locking{Strength: "KEY SHARE"})
+			// FOR SHARE, not KEY SHARE (audit R11/A11, see
+			// ensureMappingAfterConflict): KEY SHARE lets an archived_at
+			// UPDATE commit between the read and the mapping insert.
+			lock = lock.Clauses(clause.Locking{Strength: "SHARE"})
 		}
 		err := lock.Select("id", "archived_at").Where("hash = ?", p.hash).First(&existing).Error
 		if err == nil {
@@ -532,17 +565,22 @@ func endpointKey(server string, port int) string {
 // budget for a ~10% yield, and the checker pool becomes its backlog
 // (2026-11-15: kooker-jp 469 nodes/round, 40 alive). Higher-priority
 // sources — paid airports (1) and self-built (2) — are exempt.
-func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, sourcePriority int, inboxID uuid.UUID, incoming []parsedNode) ([]parsedNode, error) {
+//
+// The second return value is the gate-rejected entries (quota/cap drops, not
+// duplicates or retired tombstones): their endpoints protect this source's
+// existing mappings from the prune pass (audit R11/A4).
+func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, sourcePriority int, inboxID uuid.UUID, incoming []parsedNode) ([]parsedNode, []parsedNode, error) {
 	// A8: a durable inbox row decides admission once. Retries reuse the
 	// persisted set, so nodes admitted (and written) by an earlier
 	// attempt cannot free quota for a second new endpoint.
 	if inboxID != uuid.Nil {
 		admitted, decided, err := u.loadAdmission(ctx, inboxID)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if decided {
 			out := make([]parsedNode, 0, len(incoming))
+			var rejected []parsedNode
 			seen := make(map[string]struct{}, len(incoming))
 			for _, p := range incoming {
 				if _, dup := seen[p.hash]; dup {
@@ -551,18 +589,27 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, so
 				seen[p.hash] = struct{}{}
 				if _, ok := admitted[p.hash]; ok {
 					out = append(out, p)
+				} else {
+					// Absent from the stored admission = rejected by the
+					// original gate; its endpoint protects the old mapping
+					// from prune on every retry (audit R11/A4).
+					rejected = append(rejected, p)
 				}
 			}
-			return out, nil
+			rejected, err = u.dropRetired(ctx, rejected)
+			if err != nil {
+				return nil, nil, err
+			}
+			return out, rejected, nil
 		}
-		out, err := u.gateIncomingFresh(ctx, sourceID, sourcePriority, incoming)
+		out, rejected, err := u.gateIncomingFresh(ctx, sourceID, sourcePriority, incoming)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := u.storeAdmission(ctx, inboxID, out); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return out, nil
+		return out, rejected, nil
 	}
 	return u.gateIncomingFresh(ctx, sourceID, sourcePriority, incoming)
 }
@@ -609,13 +656,53 @@ func (u *UpsertService) storeAdmission(ctx context.Context, inboxID uuid.UUID, a
 	return nil
 }
 
-func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUID, sourcePriority int, incoming []parsedNode) ([]parsedNode, error) {
+// dropRetired removes archived-tombstone hashes from a rejected set: a
+// retired entry is not a replacement attempt and must not protect an old
+// mapping from prune (audit R11/A4).
+func (u *UpsertService) dropRetired(ctx context.Context, rejected []parsedNode) ([]parsedNode, error) {
+	if len(rejected) == 0 {
+		return rejected, nil
+	}
+	retired := make(map[string]struct{})
+	for start := 0; start < len(rejected); start += 500 {
+		end := start + 500
+		if end > len(rejected) {
+			end = len(rejected)
+		}
+		hashes := make([]string, 0, end-start)
+		for _, r := range rejected[start:end] {
+			hashes = append(hashes, r.hash)
+		}
+		var rows []struct{ Hash string }
+		if err := u.db.WithContext(ctx).Model(&model.Node{}).
+			Select("hash").
+			Where("hash IN ? AND archived_at IS NOT NULL", hashes).
+			Scan(&rows).Error; err != nil {
+			return nil, fmt.Errorf("read retired hashes: %w", err)
+		}
+		for _, r := range rows {
+			retired[r.Hash] = struct{}{}
+		}
+	}
+	if len(retired) == 0 {
+		return rejected, nil
+	}
+	kept := rejected[:0]
+	for _, r := range rejected {
+		if _, ok := retired[r.hash]; !ok {
+			kept = append(kept, r)
+		}
+	}
+	return kept, nil
+}
+
+func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUID, sourcePriority int, incoming []parsedNode) ([]parsedNode, []parsedNode, error) {
 	limits, err := settings.Limits(ctx, u.db, map[string]int{
 		"ingress_max_per_endpoint": 3, "ingress_zero_yield_quota": 20, "ingress_max_new_per_source": 40,
 		"ingress_backlog_soft": 50, "ingress_backlog_hard": 200, "ingress_backlog_soft_cap": 30, "ingress_backlog_hard_cap": 10,
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	maxPerEndpoint := limits["ingress_max_per_endpoint"]
 	zeroQuota := limits["ingress_zero_yield_quota"]
@@ -650,7 +737,7 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 				" WHERE ns.source_id = ? AND n.archived_at IS NULL"+
 				" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c WHERE c.node_id = n.id)",
 			sourceID).Scan(&pending).Error; err != nil {
-			return nil, fmt.Errorf("read source backlog: %w", err)
+			return nil, nil, fmt.Errorf("read source backlog: %w", err)
 		}
 		backlog = pending
 	}
@@ -691,7 +778,7 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 		if err := u.db.WithContext(ctx).Model(&model.Node{}).
 			Select("hash, archived_at IS NOT NULL AS is_archived").
 			Where("hash IN ?", hashes[start:end]).Scan(&chunkRows).Error; err != nil {
-			return nil, fmt.Errorf("read existing node hashes: %w", err)
+			return nil, nil, fmt.Errorf("read existing node hashes: %w", err)
 		}
 		rows = append(rows, chunkRows...)
 	}
@@ -719,7 +806,7 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 	if err := u.db.WithContext(ctx).Model(&model.Node{}).
 		Where("archived_at IS NULL AND id NOT IN (SELECT node_id FROM node_sources WHERE source_id = ?)", sourceID).
 		Select("server, port, count(*) as n").Group("server, port").Scan(&epRows).Error; err != nil {
-		return nil, fmt.Errorf("read endpoint counts: %w", err)
+		return nil, nil, fmt.Errorf("read endpoint counts: %w", err)
 	}
 	epCount := make(map[string]int, len(epRows))
 	for _, r := range epRows {
@@ -732,7 +819,7 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 	if err := u.db.WithContext(ctx).Model(&model.Node{}).
 		Where("archived_at IS NULL").
 		Select("protocol, count(*) as n").Group("protocol").Scan(&protoRows).Error; err != nil {
-		return nil, fmt.Errorf("read protocol counts: %w", err)
+		return nil, nil, fmt.Errorf("read protocol counts: %w", err)
 	}
 	protoCount := make(map[string]int, len(protoRows))
 	for _, r := range protoRows {
@@ -740,6 +827,7 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 	}
 
 	out := make([]parsedNode, 0, len(incoming))
+	var rejected []parsedNode
 	seen := make(map[string]struct{}, len(incoming))
 	droppedEP, droppedProto, droppedDup, droppedRetired, droppedNewSrc := 0, 0, 0, 0, 0
 	newAdmitted := 0
@@ -754,21 +842,32 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 			continue
 		}
 		if _, ok := existing[p.hash]; ok {
+			// Existing hashes pass without the new-node checks, but they
+			// still occupy endpoint capacity: epRows excludes nodes mapped
+			// to THIS source, so without this increment a source's own
+			// existing entries left the endpoint looking empty and new
+			// hashes blew past maxPerEndpoint (audit R11/A12). A node
+			// mapped only to other sources is already in epRows and gets
+			// double-counted; that only makes the cap conservative.
+			epCount[endpointKey(p.server, p.port)]++
 			out = append(out, p)
 			continue
 		}
 		// Per-source throttle on brand-new nodes (priority-0 sources only).
 		if maxNewPerSource > 0 && newAdmitted >= maxNewPerSource {
 			droppedNewSrc++
+			rejected = append(rejected, p)
 			continue
 		}
 		if zeroYieldProtocols[p.protocol] && protoCount[p.protocol] >= zeroQuota {
 			droppedProto++
+			rejected = append(rejected, p)
 			continue
 		}
 		k := endpointKey(p.server, p.port)
 		if epCount[k] >= maxPerEndpoint {
 			droppedEP++
+			rejected = append(rejected, p)
 			continue
 		}
 		epCount[k]++
@@ -785,7 +884,7 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 			Int("new_cap_applied", maxNewPerSource).
 			Msg("node upsert: ingress gate filtered")
 	}
-	return out, nil
+	return out, rejected, nil
 }
 
 // lookupHost is the resolver seam for the hostname guard, mirroring
@@ -887,12 +986,18 @@ func IsUnroutableServer(srv string) bool {
 }
 
 // isReservedV4 reports IPv4 ranges the dialer must never reach beyond the
-// stdlib checks: the 240.0.0.0/4 reserved block (including 255.255.255.255
-// broadcast) and 198.18.0.0/15, the benchmark range some intranets route.
+// stdlib checks: 0.0.0.0/8 ("this network" — only 0.0.0.0 itself is caught by
+// IsUnspecified, so 0.1.2.3 slipped through, audit R11/A13; To4 also catches
+// the IPv4-mapped ::ffff:0.x form), the 240.0.0.0/4 reserved block
+// (including 255.255.255.255 broadcast) and 198.18.0.0/15, the benchmark
+// range some intranets route.
 func isReservedV4(ip net.IP) bool {
 	v4 := ip.To4()
 	if v4 == nil {
 		return false
+	}
+	if v4[0] == 0 {
+		return true
 	}
 	if v4[0] >= 240 {
 		return true

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 
 	"github.com/spf13/viper"
@@ -77,14 +78,26 @@ func Load(cfgFile string) (*Config, error) {
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AutomaticEnv()
 
-	// Config file
+	// Config file. Without an explicit path, probe only YAML files in a
+	// fixed order (R11): viper's name search tries extensions in its own
+	// order and finds config.json before config.yaml, so a stray JSON
+	// file hijacked the intended YAML config.
+	configFile := cfgFile
 	if cfgFile != "" {
 		v.SetConfigFile(cfgFile)
 	} else {
-		v.SetConfigName("config")
-		v.SetConfigType("yaml")
-		v.AddConfigPath(".")
-		v.AddConfigPath("./config")
+		for _, path := range []string{
+			"config.yaml", "config.yml",
+			"config/config.yaml", "config/config.yml",
+		} {
+			if _, err := os.Stat(path); err == nil {
+				configFile = path
+				v.SetConfigFile(path)
+				break
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("config: stat %q: %w", path, err)
+			}
+		}
 	}
 
 	// Defaults match the production deployment (PostgreSQL on :21380). Missing
@@ -118,18 +131,14 @@ func Load(cfgFile string) (*Config, error) {
 	// Same reason: keep the key known so PAILY_AUTH_SUBSCRIBE_REQUIRE_TOKEN works.
 	v.SetDefault("auth.subscribe_require_token", false)
 
-	if err := v.ReadInConfig(); err != nil {
-		// A config file that does not EXIST is only fatal when the path was
-		// specified explicitly; otherwise fall back to defaults + env vars. A
-		// file that exists but fails to parse or read must stop startup either
-		// way: silently continuing could point the service at the wrong
-		// database.
-		var nf viper.ConfigFileNotFoundError
-		if !errors.As(err, &nf) {
-			return nil, fmt.Errorf("config: %w", err)
-		}
-		if cfgFile != "" {
-			return nil, fmt.Errorf("config: read %q: %w", cfgFile, err)
+	if configFile != "" {
+		if err := v.ReadInConfig(); err != nil {
+			// A file that exists but fails to parse or read must stop
+			// startup: silently continuing could point the service at
+			// the wrong database. An explicit path that does not exist
+			// is fatal the same way; with no probed file at all we skip
+			// the read and fall back to defaults + env vars.
+			return nil, fmt.Errorf("config: read %q: %w", configFile, err)
 		}
 	}
 
