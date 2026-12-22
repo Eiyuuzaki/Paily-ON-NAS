@@ -73,19 +73,50 @@ const ignoreDeadSequences = new Map<string, number>()
 const ignoreDeadQueues = new Map<string, Promise<void>>()
 const lastSavedPriorities = new Map<string, number>()
 let requestVersion = 0
+// A detail GET that started before a write must not land after it: the
+// stale response would overwrite the saved display (and skip the
+// 'updated' emit via the identity guard). Writes bump detailChangeVersion;
+// a load that observes a change mid-flight discards its response and
+// reloads once the writes settle (R5).
+let detailLoadSequence = 0
+let detailChangeVersion = 0
+let detailWritesInFlight = 0
+let detailReloadNeeded = false
+
+function beginDetailWrite() {
+  detailChangeVersion++
+  detailWritesInFlight++
+}
+
+function finishDetailWrite() {
+  detailWritesInFlight--
+  if (detailWritesInFlight === 0 && detailReloadNeeded && props.modelValue) {
+    detailReloadNeeded = false
+    void loadDetail()
+  }
+}
 
 async function loadDetail() {
   const version = requestVersion
+  const sequence = ++detailLoadSequence
+  const changeVersion = detailChangeVersion
   const sourceId = props.sourceId
   loadingDetail.value = true
   try {
     const res = await getSource(sourceId)
-    if (version === requestVersion && sourceId === props.sourceId) {
-      detail.value = res.data
-      lastSavedPriorities.set(sourceId, res.data.priority ?? 0)
+    if (version !== requestVersion || sequence !== detailLoadSequence || sourceId !== props.sourceId) return
+    if (changeVersion !== detailChangeVersion) {
+      detailReloadNeeded = true
+      if (detailWritesInFlight === 0 && props.modelValue) {
+        detailReloadNeeded = false
+        void loadDetail()
+      }
+      return
     }
+    detail.value = res.data
+    lastSavedPriorities.set(sourceId, res.data.priority ?? 0)
   } finally {
-    if (version === requestVersion && sourceId === props.sourceId) loadingDetail.value = false
+    if (sequence === detailLoadSequence && sourceId === props.sourceId) loadingDetail.value = false
   }
 }
 
@@ -174,6 +205,7 @@ async function submitEdit() {
     return
   }
   editLoading.value = true
+  beginDetailWrite()
   try {
     const previous = priorityQueues.get(sourceId) ?? Promise.resolve()
     const operation = previous.catch(() => {}).then(() => updateSource(sourceId, payload)).then(() => {
@@ -193,6 +225,7 @@ async function submitEdit() {
     notify('保存失败：' + errMsg(e), 'error')
   } finally {
     editLoading.value = false
+    finishDetailWrite()
   }
 }
 
@@ -217,6 +250,7 @@ async function handleIgnoreDead(val: boolean) {
   const sourceId = props.sourceId
   const version = requestVersion
   const currentDetail = detail.value
+  beginDetailWrite()
   // Sequence guard (mirrors changePriority): rapid toggles must settle
   // on the last request's result, not whichever response lands last.
   const sequence = (ignoreDeadSequences.get(sourceId) ?? 0) + 1
@@ -239,7 +273,7 @@ async function handleIgnoreDead(val: boolean) {
         notify('保存失败：' + errMsg(e), 'error')
       }
     }
-  })
+  }).finally(() => finishDetailWrite())
   ignoreDeadQueues.set(sourceId, operation)
 }
 
@@ -248,6 +282,7 @@ async function changePriority(val: number) {
   const sourceId = props.sourceId
   const version = requestVersion
   const currentDetail = detail.value
+  beginDetailWrite()
   if (!lastSavedPriorities.has(sourceId)) {
     lastSavedPriorities.set(sourceId, currentDetail.priority ?? 0)
   }
@@ -274,7 +309,7 @@ async function changePriority(val: number) {
       }
       notify('保存失败：' + errMsg(e), 'error')
     }
-  })
+  }).finally(() => finishDetailWrite())
   priorityQueues.set(sourceId, operation)
 }
 

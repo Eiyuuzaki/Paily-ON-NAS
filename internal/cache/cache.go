@@ -31,6 +31,9 @@ type NodeCacheEntry struct {
 	Alive           bool
 	StreamingResult map[string]bool // decoded from latest deep_check.streaming_result for this tag
 	SpeedKbps       int             // from latest deep_check for this tag
+	// SpeedCheckedAt dates the speed reading itself; it can be far older
+	// than EvidenceCheckedAt (speed cadence is weekly, deep rounds are not).
+	SpeedCheckedAt time.Time
 	// EvidenceCheckedAt is the checked_at of the deep row supplying this
 	// entry's streaming/path evidence (zero when the tag has no deep row);
 	// mergeGlobal uses it to choose the freshest copy (audit A-09).

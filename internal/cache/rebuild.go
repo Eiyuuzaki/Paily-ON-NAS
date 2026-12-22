@@ -167,11 +167,12 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	speedCutoff := time.Now().UTC().Add(-2 * time.Duration(speedRefreshHours) * time.Hour)
 
 	type deepRow struct {
-		NodeID          uuid.UUID `gorm:"column:node_id"`
-		CheckerTag      string    `gorm:"column:checker_tag"`
-		StreamingResult string    `gorm:"column:streaming_result"`
-		SpeedKbps       int       `gorm:"column:speed_kbps"`
-		CheckedAt       time.Time `gorm:"column:checked_at"`
+		NodeID          uuid.UUID  `gorm:"column:node_id"`
+		CheckerTag      string     `gorm:"column:checker_tag"`
+		StreamingResult string     `gorm:"column:streaming_result"`
+		SpeedKbps       int        `gorm:"column:speed_kbps"`
+		SpeedCheckedAt  *time.Time `gorm:"column:speed_checked_at"`
+		CheckedAt       time.Time  `gorm:"column:checked_at"`
 		// Metadata carries path_ok from the checker's data-path verification.
 		// The JSON is read as text and probed for the one key distribution
 		// needs; the column holds unrelated keys too.
@@ -467,6 +468,9 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 				WorkerEntry:       workerEntryByNode[n.ID],
 				ProxyNode:         sharedProxy[n.ID],
 			}
+			if dc.SpeedCheckedAt != nil {
+				entry.SpeedCheckedAt = *dc.SpeedCheckedAt
+			}
 			entry.SponsorText = sponsorMatcher.Match(nodeEnv)
 			entry.ChainEntryOnly = chainEntryOnly
 			entry.TrustTier = n.TrustTier
@@ -568,7 +572,10 @@ func (s *globalEntrySources) consider(e *NodeCacheEntry) {
 	if e.PathChecked && globalEntryWins(s.path, e) {
 		s.path = e
 	}
-	if e.SpeedKbps > 0 && globalEntryWins(s.speed, e) {
+	// Speed is dated by its own reading, not the row's deep evidence:
+	// a tag that just ran a latency round must not let its week-old
+	// reading outrank another tag's fresher measurement (R5).
+	if e.SpeedKbps > 0 && (s.speed == nil || e.SpeedCheckedAt.After(s.speed.SpeedCheckedAt)) {
 		s.speed = e
 	}
 	if len(e.StreamingResult) > 0 && globalEntryWins(s.streaming, e) {
@@ -586,8 +593,10 @@ func (s globalEntrySources) entry(n *model.Node) *NodeCacheEntry {
 	merged.PathChecked = s.path != nil
 	merged.PathVerified = s.path != nil && s.path.PathVerified
 	merged.SpeedKbps = 0
+	merged.SpeedCheckedAt = time.Time{}
 	if s.speed != nil {
 		merged.SpeedKbps = s.speed.SpeedKbps
+		merged.SpeedCheckedAt = s.speed.SpeedCheckedAt
 	}
 	if s.streaming != nil {
 		merged.StreamingResult = s.streaming.StreamingResult

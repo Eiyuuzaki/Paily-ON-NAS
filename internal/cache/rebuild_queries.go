@@ -28,14 +28,15 @@ WITH latest AS (
 	FROM node_deep_checks
 	WHERE node_id IN ? AND source = 'direct'
 ), latest_speed AS (
-	SELECT node_id, checker_tag, speed_kbps,
+	SELECT node_id, checker_tag, speed_kbps, checked_at,
 	       ROW_NUMBER() OVER (PARTITION BY node_id, checker_tag ORDER BY checked_at DESC, id DESC) AS rn
 	FROM node_deep_checks
 	WHERE node_id IN ? AND source = 'direct' AND speed_kbps > 0 AND checked_at > ?
 )
 SELECT l.node_id, l.checker_tag, l.streaming_result, l.checked_at,
        COALESCE(l.metadata, '{}') AS metadata,
-       COALESCE(s.speed_kbps, 0) AS speed_kbps
+       COALESCE(s.speed_kbps, 0) AS speed_kbps,
+       s.checked_at AS speed_checked_at
 FROM latest l
 LEFT JOIN latest_speed s
        ON s.node_id = l.node_id AND s.checker_tag = l.checker_tag AND s.rn = 1
@@ -50,14 +51,15 @@ WITH latest AS (
 	ORDER BY node_id, checker_tag, checked_at DESC, id DESC
 ), latest_speed AS (
 	SELECT DISTINCT ON (node_id, checker_tag)
-	       node_id, checker_tag, speed_kbps
+	       node_id, checker_tag, speed_kbps, checked_at
 	FROM node_deep_checks
 	WHERE node_id IN ? AND source = 'direct' AND speed_kbps > 0 AND checked_at > ?
 	ORDER BY node_id, checker_tag, checked_at DESC, id DESC
 )
 SELECT l.node_id, l.checker_tag, l.streaming_result, l.checked_at,
        COALESCE(l.metadata, '{}') AS metadata,
-       COALESCE(s.speed_kbps, 0) AS speed_kbps
+       COALESCE(s.speed_kbps, 0) AS speed_kbps,
+       s.checked_at AS speed_checked_at
 FROM latest l
 LEFT JOIN latest_speed s
        ON s.node_id = l.node_id AND s.checker_tag = l.checker_tag`

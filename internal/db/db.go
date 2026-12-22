@@ -428,7 +428,9 @@ func patrolIndexes() []managedIndex {
 // scoped to the current schema and the index's own table, never by bare
 // name across schemas — and an invalid one is dropped (schema-qualified)
 // and rebuilt in the same start. A missing performance index never blocks
-// startup: it is logged and serving continues.
+// startup: it is logged and serving continues. The source unique index is
+// the exception: if it cannot be rebuilt and no duplicate groups explain
+// it, startup fails rather than serve without the dedup constraint.
 func createIndexes(db *gorm.DB) error {
 	if db.Dialector.Name() != "postgres" {
 		for _, ix := range managedIndexes("") {
@@ -489,11 +491,20 @@ func createIndexes(db *gorm.DB) error {
 				log.Warn().Err(err).Str("index", ix.name).Msg("db: rebuild of invalid index failed; will retry next start")
 				// An INVALID unique index does not enforce uniqueness: if
 				// duplicate rows appeared while it was invalid, the rebuild
-				// fails here. Dropping it makes the next start rerun
-				// ensureSourceUniqueIndex's duplicate precheck, which
-				// reports the rows for merging instead of leaving a
-				// permanently INVALID index (cross-review M3).
+				// fails here. Dropping it and rerunning
+				// ensureSourceUniqueIndex's duplicate precheck reports the
+				// rows for merging instead of leaving a permanently INVALID
+				// index (cross-review M3). With no duplicates the retry
+				// either rebuilds the constraint or fails startup: serving
+				// with the unique index silently missing lets a transient
+				// fault create the duplicates that then block it forever
+				// (R5). Performance indexes stay advisory.
 				dropManagedIndex(db, ix.name)
+				if ix.name == "idx_sources_type_content_hash" {
+					if err := ensureSourceUniqueIndex(db, " CONCURRENTLY"); err != nil {
+						return err
+					}
+				}
 			}
 		}
 	}

@@ -27,6 +27,13 @@ export function useListRequest() {
     return ++sequence
   }
 
+  // A local optimistic write invalidates any in-flight list response:
+  // applying it would paint pre-write rows over the write (R5).
+  function invalidate() {
+    sequence++
+    loading.value = false
+  }
+
   function isCurrent(token: number) {
     return token === sequence
   }
@@ -43,5 +50,5 @@ export function useListRequest() {
     if (token === sequence) loading.value = false
   }
 
-  return { loading, bindPage, begin, isCurrent, commit, fail, finish }
+  return { loading, bindPage, begin, invalidate, isCurrent, commit, fail, finish }
 }
