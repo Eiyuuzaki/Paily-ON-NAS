@@ -230,7 +230,7 @@ func TestMergeGlobalEvidenceByField(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := merge(t, map[string]*NodeCacheEntry{
-				"alpha": {SpeedKbps: 900, EvidenceCheckedAt: latest},
+				"alpha": {SpeedKbps: 900, SpeedCheckedAt: latest, EvidenceCheckedAt: latest},
 				"beta":  {PathChecked: true, PathVerified: tc.betaOK, EvidenceCheckedAt: oldest},
 				"gamma": {PathChecked: true, PathVerified: tc.gammaOK, EvidenceCheckedAt: tc.gammaAt},
 			})
@@ -250,13 +250,14 @@ func TestMergeGlobalEvidenceByField(t *testing.T) {
 			"alpha": {PathChecked: true, PathVerified: true, EvidenceCheckedAt: latest},
 			"beta": {
 				SpeedKbps:         900,
+				SpeedCheckedAt:    oldest,
 				StreamingResult:   map[string]bool{"netflix": true, "old": true},
 				EvidenceCheckedAt: oldest,
 			},
 			"delta":   {StreamingResult: streaming, EvidenceCheckedAt: middle},
 			"epsilon": {EvidenceCheckedAt: latest.Add(time.Minute)},
-			"gamma":   {SpeedKbps: 300, EvidenceCheckedAt: middle},
-			"omega":   {SpeedKbps: 500, StreamingResult: map[string]bool{"netflix": true}, EvidenceCheckedAt: middle},
+			"gamma":   {SpeedKbps: 300, SpeedCheckedAt: middle, EvidenceCheckedAt: middle},
+			"omega":   {SpeedKbps: 500, SpeedCheckedAt: middle, StreamingResult: map[string]bool{"netflix": true}, EvidenceCheckedAt: middle},
 		})
 		if got.SpeedKbps != 300 || !got.EvidenceCheckedAt.Equal(latest) {
 			t.Fatalf("speed=%d checked_at=%v, want 300 at %v", got.SpeedKbps, got.EvidenceCheckedAt, latest)
