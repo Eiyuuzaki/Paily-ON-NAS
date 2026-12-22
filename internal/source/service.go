@@ -588,6 +588,9 @@ func (s *Service) EvaluateFetchDead(ctx context.Context, sourceID uuid.UUID) (bo
 // AddFetchHistory inserts a fetch history record. When inboxID is provided,
 // the unique InboxID index makes retries of that inbox item a no-op.
 func (s *Service) AddFetchHistory(ctx context.Context, sourceID uuid.UUID, success bool, nodeCount int, inboxIDs ...uuid.UUID) error {
+	if nodeCount < 0 {
+		return errors.New("fetch history node count must be non-negative")
+	}
 	// Same per-source lock as the death paths: a success must not land
 	// between a death verdict's evidence read and its status flip (9-5).
 	unlock := sourcelock.Lock(sourceID)

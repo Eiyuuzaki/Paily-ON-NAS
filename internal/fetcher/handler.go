@@ -361,7 +361,7 @@ func validSnapshot(r api.FetchResult) bool {
 		return false
 	}
 	if !r.Success {
-		return true
+		return r.NodeCount == nil || *r.NodeCount >= 0
 	}
 	if r.Nodes == nil {
 		return r.NodeCount != nil && *r.NodeCount == 0
