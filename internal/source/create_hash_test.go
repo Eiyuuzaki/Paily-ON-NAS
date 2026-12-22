@@ -2,7 +2,9 @@ package source
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtest"
@@ -56,13 +58,17 @@ func TestCreateFreshSource(t *testing.T) {
 // reports a duplicate-content edit as a conflict instead of a 500.
 func TestUpdateRejectsEmptyContent(t *testing.T) {
 	id := uuid.New()
-	db := dbtest.Open(t, dbtest.Step{
-		SQL:     "sources",
-		Columns: sourceCols,
-		Rows: []dbtest.Row{
-			{id.String(), "subscribe", "", "", "https://example.invalid/feed", "hash", "active", false, "free-list", int64(0), int64(0), int64(0), int64(0), int64(0), nil, nil},
+	db := dbtest.Open(t,
+		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{
+			SQL:     "sources",
+			Columns: sourceCols,
+			Rows: []dbtest.Row{
+				{id.String(), "subscribe", "", "", "https://example.invalid/feed", "hash", "active", false, "free-list", int64(0), int64(0), int64(0), int64(0), int64(0), nil, nil},
+			},
 		},
-	})
+		dbtest.Step{SQL: "ROLLBACK", Write: true},
+	)
 	empty := ""
 	_, err := NewService(db, nil).Update(context.Background(), id, nil, nil, &empty, nil)
 	if !errors.Is(err, ErrEmptyContent) {
@@ -74,6 +80,7 @@ func TestUpdateContentConflict(t *testing.T) {
 	id := uuid.New()
 	content := "https://example.invalid/feed"
 	db := dbtest.Open(t,
+		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{
 			SQL:     "sources",
 			Columns: sourceCols,
@@ -85,7 +92,18 @@ func TestUpdateContentConflict(t *testing.T) {
 			SQL:     "content_hash",
 			Columns: "count",
 			Rows:    []dbtest.Row{{int64(1)}},
+			Args:    []driver.Value{"subscribe", model.ContentHashFor(content), id.String(), content},
+			Check: func(query string) {
+				for _, required := range []string{
+					"type = $1", "content_hash = $2", "id <> $3", "content = $4",
+				} {
+					if !strings.Contains(query, required) {
+						t.Errorf("content conflict lookup missing %q predicate: %s", required, query)
+					}
+				}
+			},
 		},
+		dbtest.Step{SQL: "ROLLBACK", Write: true},
 	)
 	_, err := NewService(db, nil).Update(context.Background(), id, nil, nil, &content, nil)
 	if !errors.Is(err, ErrContentConflict) {
