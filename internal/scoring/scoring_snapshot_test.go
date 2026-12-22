@@ -16,8 +16,15 @@ func TestScoringSnapshotIsOneGeneration(t *testing.T) {
 		UnmeasuredCap: 0.88, JitterMedian: false}
 	scoringSnap.Store(&a)
 	stop := make(chan struct{})
-	defer close(stop)
+	done := make(chan struct{})
+	// Cleanup runs in LIFO order: stop and join the writer before restoring the
+	// caller's snapshot, including when a later assertion calls t.Fatal.
+	t.Cleanup(func() {
+		close(stop)
+		<-done
+	})
 	go func() {
+		defer close(done)
 		for {
 			select {
 			case <-stop:
