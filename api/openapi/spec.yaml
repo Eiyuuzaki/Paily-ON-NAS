@@ -108,6 +108,7 @@ components:
         - type: object
           properties:
             content: { type: string }
+            content_hash: { type: string }
             priority: { type: integer }
             upload: { type: integer, format: int64 }
             download: { type: integer, format: int64 }
@@ -346,6 +347,11 @@ components:
       properties:
         source_id: { type: string, format: uuid }
         success: { type: boolean }
+        # Content version the fetcher actually fetched (echoed from
+        # SourceDetail.content_hash). Usage captured under a superseded
+        # version is discarded; absent means the server stamps the
+        # version current at admission (legacy fetchers).
+        content_hash: { type: string }
         node_count: { type: integer }
         nodes:
           type: array

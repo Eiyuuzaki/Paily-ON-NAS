@@ -14,7 +14,7 @@ func TestApplyRegionUpdatesPersistsMeasurementTime(t *testing.T) {
 	measuredAt := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
 	db := dbtest.Open(t,
 		dbtest.Step{
-			SQL: "COALESCE(paily_safe_jsonb(raw)", Columns: "id raw_server sni port protocol",
+			SQL: "COALESCE(nullif(paily_safe_jsonb(raw)", Columns: "id raw_server sni port protocol",
 			Rows: []dbtest.Row{{id.String(), "node.example", "node.example", int64(443), "vless"}},
 		},
 		dbtest.Step{
@@ -56,7 +56,7 @@ func TestApplyRegionUpdatesRejectsLateEqualRankMeasurement(t *testing.T) {
 	newer := older.Add(time.Hour)
 	db := dbtest.Open(t,
 		dbtest.Step{
-			SQL: "COALESCE(paily_safe_jsonb(raw)", Columns: "id raw_server sni port protocol",
+			SQL: "COALESCE(nullif(paily_safe_jsonb(raw)", Columns: "id raw_server sni port protocol",
 			Rows: []dbtest.Row{{id.String(), "node.example", "node.example", int64(443), "vless"}},
 		},
 		dbtest.Step{

@@ -175,6 +175,12 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 	// used to vanish silently, which is exactly how a mihomo build that
 	// omits credential fields would zero the whole attribution (M2).
 	fallbackMatched, ambiguous, unmatched := 0, 0, 0
+	// Proxies whose delta could not be booked this poll (no matching
+	// node — e.g. temporarily alive=false, so buildNodeMap omits it —
+	// or an ambiguous endpoint) keep their baseline, like matched
+	// nodes without a source below: advancing it would permanently
+	// skip the bytes moved while unmatched once the node returns.
+	unbookedKeys := make(map[string]struct{})
 	for name, proxy := range proxies {
 		if !individualProxyTypes[proxy.Type] {
 			continue // skip proxy groups
@@ -199,9 +205,11 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 			fallbackMatched++
 		case matchAmbiguousEndpoint:
 			ambiguous++
+			unbookedKeys[key] = struct{}{}
 			continue
 		case matchNone:
 			unmatched++
+			unbookedKeys[key] = struct{}{}
 			continue
 		}
 		deltas = append(deltas, nodeDelta{nodeID: nodeID, key: key, up: up, down: down})
@@ -275,6 +283,9 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 		log.Warn().Int("proxies", len(unattributedKeys)).
 			Msg("traffic reporter: matched proxies have no source this poll; keeping their baselines")
 		restoreUnattributedBaselines(next, r.lastCounters, unattributedKeys)
+	}
+	if len(unbookedKeys) > 0 {
+		restoreUnattributedBaselines(next, r.lastCounters, unbookedKeys)
 	}
 
 	if len(trafficBySource) == 0 {

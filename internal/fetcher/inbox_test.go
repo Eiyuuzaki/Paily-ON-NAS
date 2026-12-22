@@ -94,6 +94,8 @@ func TestPostResultsDiscardsRetryOfRecentlyProcessedPayload(t *testing.T) {
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
 		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
 		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{{existingID.String(), time.Now()}}},
+		// No intervening processed row for the source: still a retry.
+		dbtest.Step{SQL: "count(*)", Columns: "count", Rows: []dbtest.Row{{int64(0)}}},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
 	h := NewHandler(nil, nil, nil, nil, db)

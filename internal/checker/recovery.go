@@ -380,7 +380,13 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 	} else if _, err := cfhealth.RefreshAll(ctx, db); err != nil {
 		log.Warn().Err(err).Msg("checker: cf health refresh failed; finishing round without it")
 	}
-	h.cache.TriggerRebuild(ctx)
+	// Nil-guard like runDeadLetterTail and the DistributionSelection
+	// caller: production wiring always passes a cache, but a Handler
+	// built without one must finish the round, not panic after every
+	// other phase has committed (R10).
+	if h.cache != nil {
+		h.cache.TriggerRebuild(ctx)
+	}
 	res := db.Model(&model.CheckWork{}).Where("run_id = ? AND finished_at IS NULL", run.ID).Updates(map[string]any{"finished_at": time.Now(), "payload": nil, "last_error": ""})
 	if res.Error != nil {
 		return res.Error

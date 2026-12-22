@@ -21,19 +21,26 @@ type LogHandler struct {
 func (h *LogHandler) FetchList(c *gin.Context, params api.LogFetchListParams) {
 	page, limit := handlerNormalise(params.Page, params.Limit)
 
-	q := h.db.WithContext(c.Request.Context()).Model(&model.SourceFetchHistory{}).Order("fetched_at DESC, id DESC")
-	if params.SourceId != nil {
-		q = q.Where("source_id = ?", uuid.UUID(*params.SourceId))
+	// Build a fresh chain per finisher: Count rewrites the statement it
+	// runs on (SELECT/ORDER BY are swapped out and restored, Dest is
+	// replaced), so reusing q for Find relies on GORM restoring every
+	// clause it touched.
+	base := func() *gorm.DB {
+		q := h.db.WithContext(c.Request.Context()).Model(&model.SourceFetchHistory{}).Order("fetched_at DESC, id DESC")
+		if params.SourceId != nil {
+			q = q.Where("source_id = ?", uuid.UUID(*params.SourceId))
+		}
+		return q
 	}
 
 	var total int64
-	if err := q.Count(&total).Error; err != nil {
+	if err := base().Count(&total).Error; err != nil {
 		response.InternalError(c, "failed to count fetch logs")
 		return
 	}
 
 	var rows []model.SourceFetchHistory
-	if err := q.Offset((page - 1) * limit).Limit(limit).Find(&rows).Error; err != nil {
+	if err := base().Offset((page - 1) * limit).Limit(limit).Find(&rows).Error; err != nil {
 		response.InternalError(c, "failed to get fetch logs")
 		return
 	}
@@ -62,19 +69,22 @@ func (h *LogHandler) FetchList(c *gin.Context, params api.LogFetchListParams) {
 func (h *LogHandler) CheckList(c *gin.Context, params api.LogCheckListParams) {
 	page, limit := handlerNormalise(params.Page, params.Limit)
 
-	q := h.db.WithContext(c.Request.Context()).Model(&model.NodeInitialCheck{}).Order("checked_at DESC, id DESC")
-	if params.NodeId != nil {
-		q = q.Where("node_id = ?", uuid.UUID(*params.NodeId))
+	base := func() *gorm.DB {
+		q := h.db.WithContext(c.Request.Context()).Model(&model.NodeInitialCheck{}).Order("checked_at DESC, id DESC")
+		if params.NodeId != nil {
+			q = q.Where("node_id = ?", uuid.UUID(*params.NodeId))
+		}
+		return q
 	}
 
 	var total int64
-	if err := q.Count(&total).Error; err != nil {
+	if err := base().Count(&total).Error; err != nil {
 		response.InternalError(c, "failed to count check logs")
 		return
 	}
 
 	var rows []model.NodeInitialCheck
-	if err := q.Offset((page - 1) * limit).Limit(limit).Find(&rows).Error; err != nil {
+	if err := base().Offset((page - 1) * limit).Limit(limit).Find(&rows).Error; err != nil {
 		response.InternalError(c, "failed to get check logs")
 		return
 	}

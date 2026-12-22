@@ -86,6 +86,7 @@ func lookupFamily(parent context.Context, host string) (familyEntry, error) {
 		return ent, nil
 	}
 
+	started := time.Now()
 	ctx, cancel := context.WithTimeout(parent, familyTimeout)
 	defer cancel()
 	// Look up every address and filter here: an "ip4"-only query returns an
@@ -94,7 +95,7 @@ func lookupFamily(parent context.Context, host string) (familyEntry, error) {
 	ips, err := lookupIP(ctx, "ip", host)
 	if err != nil {
 		if parent.Err() == nil {
-			storeFamilyEntry(host, familyEntry{failed: true})
+			storeFamilyEntry(host, familyEntry{failed: true}, started)
 		}
 		return familyEntry{}, err
 	}
@@ -113,15 +114,31 @@ func lookupFamily(parent context.Context, host string) (familyEntry, error) {
 		return ent, nil
 	}
 
-	storeFamilyEntry(host, ent)
+	storeFamilyEntry(host, ent, started)
 	return ent, nil
 }
 
-func storeFamilyEntry(host string, ent familyEntry) {
+// storeFamilyEntry publishes one lookup result. started is when that
+// lookup began: a concurrent lookup that finished first already stored
+// a newer verdict, and this older result — above all a failure, which
+// would flip the host back to fail-open for the negative TTL despite
+// positive evidence (reserved / AAAA-only) already being cached —
+// must not overwrite it.
+func storeFamilyEntry(host string, ent familyEntry, started time.Time) {
 	familyMu.Lock()
 	defer familyMu.Unlock()
 
 	now := time.Now()
+	if existing, ok := familyCache[host]; ok {
+		if ent.failed && !existing.failed && familyEntryFresh(existing, now) {
+			return
+		}
+		// A success always displaces a failure entry; otherwise the
+		// verdict from the later-started lookup wins.
+		if !(!ent.failed && existing.failed) && existing.checked.After(started) {
+			return
+		}
+	}
 	if _, exists := familyCache[host]; !exists && len(familyCache) >= familyMaxEntries {
 		// Sweep expired entries first; only if the cache is still full of
 		// fresh entries evict the oldest batch. Both passes run at most

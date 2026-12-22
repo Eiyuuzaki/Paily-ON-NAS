@@ -90,11 +90,12 @@ func (t *loginThrottle) acquire(key string, now time.Time) time.Duration {
 		if now.Before(e.until) {
 			return e.until.Sub(now)
 		}
-		// Lockout expired: decay to one below the threshold instead of
-		// resetting to zero, so the next failure re-locks immediately
-		// with a grown backoff rather than granting a fresh burst.
+		// Lockout expired: keep the failure count instead of resetting
+		// it, so the next failure re-locks immediately with a grown
+		// backoff rather than granting a fresh burst. (Resetting to
+		// threshold-1 made every re-lock the same first-step window,
+		// R10.) A successful login still clears the entry via reset.
 		e.until = time.Time{}
-		e.fails = loginThrottleAfter - 1
 	}
 	e.fails++
 	if e.fails >= loginThrottleAfter {
@@ -117,9 +118,12 @@ func (t *loginThrottle) release(key string) {
 		return
 	}
 	e.fails--
-	if e.fails < loginThrottleAfter {
-		e.until = time.Time{}
-	}
+	// The released reservation produced no verdict, so it must not leave
+	// a lock behind — including a grown re-lock past the threshold,
+	// where fails stays >= loginThrottleAfter after the decrement.
+	// Clearing unconditionally grants at most one further attempt, and
+	// that attempt re-locks (grown) if it produces a failure verdict.
+	e.until = time.Time{}
 	if e.fails <= 0 {
 		delete(t.seen, key)
 	}
@@ -246,6 +250,15 @@ func (h *Handler) pruneUsedRefreshLocked(now time.Time) {
 	}
 }
 
+// unmarkUsedRefresh rolls back the used-mark when issuing the replacement
+// tokens fails: no token reached the client, so the presented refresh
+// token must remain usable for a retry instead of being burned (R10).
+func (h *Handler) unmarkUsedRefresh(jti string) {
+	h.refreshMu.Lock()
+	defer h.refreshMu.Unlock()
+	delete(h.usedRefresh, jti)
+}
+
 // Refresh handles POST /api/v1/auth/refresh.
 func (h *Handler) Refresh(c *gin.Context) {
 	var req refreshRequest
@@ -270,12 +283,14 @@ func (h *Handler) Refresh(c *gin.Context) {
 
 	accessToken, err := IssueAccessToken(h.jwtSecret, h.adminPassword)
 	if err != nil {
+		h.unmarkUsedRefresh(jti)
 		response.InternalError(c, "failed to issue token")
 		return
 	}
 
 	refreshToken, err := IssueRefreshToken(h.jwtSecret, h.adminPassword)
 	if err != nil {
+		h.unmarkUsedRefresh(jti)
 		response.InternalError(c, "failed to issue refresh token")
 		return
 	}

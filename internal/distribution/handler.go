@@ -627,7 +627,8 @@ func (h *Handler) Distribute(
 	// Off by default. Unlike pool nodes it is never checked, scored or deduped:
 	// it exists only so a subscription still has a working exit when every
 	// measured node is gone. See warp.go for the measured limits.
-	if cfgInt(values, "warp_enabled", 0) != 0 {
+	warpEnabled := cfgInt(values, "warp_enabled", 0) != 0
+	if warpEnabled {
 		pushWARP(values, takenNames, gen)
 	}
 
@@ -657,7 +658,11 @@ func (h *Handler) Distribute(
 	// means no usable output even when WARP is present. Return 500 to
 	// preserve the previous subscription. WARP provides a fallback in
 	// formats such as clash that can emit masque.
-	if string(formatName) == "singbox" && len(selected) > 0 && counter != nil && counter.EntryCount() == 0 {
+	// The warp fallback counts as something that was supposed to emit:
+	// with an empty selection it is the only entry, singbox drops its
+	// masque form, and a 200 empty config would overwrite the client's
+	// last good subscription exactly as in the selected-nodes case.
+	if string(formatName) == "singbox" && (len(selected) > 0 || warpEnabled) && counter != nil && counter.EntryCount() == 0 {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "no nodes could be rendered in the requested format"})
 		return
 	}

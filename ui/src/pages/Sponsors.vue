@@ -191,11 +191,11 @@ onMounted(fetchSponsors)
       <v-card flat rounded="xl" class="bg-surface-container-low">
         <v-card-title>{{ isEditing ? '编辑自建出口' : '新建自建出口' }}</v-card-title>
         <v-card-text>
-          <v-text-field v-model="form.name" label="名称" class="mb-2" />
-          <v-text-field v-model="form.text" label="出口标识（附加到节点名）" class="mb-2" />
-          <v-text-field v-model.number="form.priority" type="number" label="优先级" class="mb-2" />
+          <v-text-field v-model="form.name" label="名称" class="mb-2" :disabled="formLoading" />
+          <v-text-field v-model="form.text" label="出口标识（附加到节点名）" class="mb-2" :disabled="formLoading" />
+          <v-text-field v-model.number="form.priority" type="number" label="优先级" class="mb-2" :disabled="formLoading" />
           <div class="text-subtitle-2 mb-2">过滤表达式</div>
-          <ExprEditor v-model="form.filter_expr" placeholder="输入 expr-lang 过滤表达式…" />
+          <ExprEditor v-model="form.filter_expr" placeholder="输入 expr-lang 过滤表达式…" :disabled="formLoading" />
         </v-card-text>
         <v-card-actions>
           <v-btn variant="text" @click="handlePreview" prepend-icon="mdi-eye-outline">预览匹配节点</v-btn>

@@ -433,9 +433,11 @@ func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, contentHash str
 
 		// ── 额度差值 → source_traffic_daily ────────────────────────────────────────
 		// subscription-userinfo 是累计值；两次 fetch 的差值是来源上报的用量增量。
-		// 首次观测（旧值为全零）无法归因历史用量，跳过不记。
+		// 首次观测已在上方 epoch 分支只建基线不入账；走到这里基线必然已知
+		// （epoch 已建立或 legacy 行），哪怕基线全零——首报 0、次报 100 时
+		// 这 100 是真实增量，按旧值非零才入账会把它永久漏记。
 		// 同期回退报告已在上方整体忽略；新计费期（reset）按新累计值入账。
-		if baselineWasCorrupt || prev.Total > 0 || prev.Upload > 0 || prev.Download > 0 {
+		{
 			// Both operands are non-negative and new >= previous here,
 			// so the subtraction cannot overflow (verify 9-S07).
 			dUpload, dDownload := upload, download

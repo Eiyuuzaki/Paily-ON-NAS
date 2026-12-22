@@ -585,6 +585,7 @@ onMounted(fetchSources)
             :items="[{ title: '订阅（subscribe）', value: 'subscribe' }, { title: '节点（node）', value: 'node' }]"
             label="类型"
             class="mb-3"
+            :disabled="createLoading"
           />
 
           <template v-if="createForm.type === 'subscribe'">
@@ -594,6 +595,7 @@ onMounted(fetchSources)
               rows="6"
               class="mono"
               placeholder="每行一个订阅条目，支持 https:// / expr: / exprdate: / extract: 四种格式"
+              :disabled="createLoading"
             />
             <v-alert type="info" variant="tonal" density="compact" class="text-caption mt-2">
               <div><b>纯链接</b>：https://… 订阅链接或节点 URI</div>
@@ -613,16 +615,17 @@ onMounted(fetchSources)
               ]"
               label="格式"
               class="mb-3"
+              :disabled="createLoading"
             />
-            <v-textarea v-model="nodeForm.nodeContent" label="节点内容" rows="6" class="mono" placeholder="粘贴节点配置内容…" />
+            <v-textarea v-model="nodeForm.nodeContent" label="节点内容" rows="6" class="mono" placeholder="粘贴节点配置内容…" :disabled="createLoading" />
           </template>
 
           <v-row dense class="mt-1">
             <v-col cols="12" sm="6">
-              <v-text-field v-model="createForm.identifier" label="标识符（可选）" />
+              <v-text-field v-model="createForm.identifier" label="标识符（可选）" :disabled="createLoading" />
             </v-col>
             <v-col cols="12" sm="6">
-              <v-text-field v-model="createForm.info" label="描述（可选）" />
+              <v-text-field v-model="createForm.info" label="描述（可选）" :disabled="createLoading" />
             </v-col>
           </v-row>
         </v-card-text>
@@ -641,16 +644,16 @@ onMounted(fetchSources)
         <v-card-text>
           <v-row dense>
             <v-col cols="12" sm="6">
-              <v-text-field v-model="editForm.identifier" label="标识符" :disabled="editDetailLoading" />
+              <v-text-field v-model="editForm.identifier" label="标识符" :disabled="editDetailLoading || editLoading" />
             </v-col>
             <v-col cols="12" sm="6">
-              <v-text-field v-model="editForm.info" label="描述" :disabled="editDetailLoading" />
+              <v-text-field v-model="editForm.info" label="描述" :disabled="editDetailLoading || editLoading" />
             </v-col>
             <v-col cols="12">
               <v-select
                 v-model="editForm.priority"
                 :items="priorityItems"
-                :disabled="editDetailLoading"
+                :disabled="editDetailLoading || editLoading"
                 label="优先级"
                 hint="仅支持带额度头的机场自动识别；不带额度头的机场需手动切换"
                 persistent-hint
@@ -664,7 +667,7 @@ onMounted(fetchSources)
               label="内容（每行一个条目）"
               rows="6"
               class="mono mt-2"
-              :disabled="editDetailLoading"
+              :disabled="editDetailLoading || editLoading"
               :loading="editDetailLoading"
             />
             <v-alert type="info" variant="tonal" density="compact" class="text-caption mt-2">

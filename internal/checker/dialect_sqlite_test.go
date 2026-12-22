@@ -108,3 +108,43 @@ func TestSQLiteDialectQueries(t *testing.T) {
 		t.Fatalf("sibling SNIs did not return the raw servername: %+v", rows)
 	}
 }
+
+// R10: a present-but-empty raw.server falls back to the server column.
+func TestRawServerExprEmptyFallsBackToServerColumn(t *testing.T) {
+	db := openDialectSQLite(t)
+	emptyID := uuid.New()
+	nodes := []sqliteDialectNode{
+		{
+			ID:       emptyID.String(),
+			Raw:      `{"server":"","servername":"empty.example"}`,
+			Server:   "fallback.example",
+			Port:     443,
+			Protocol: "vless",
+		},
+	}
+	if err := db.Create(&nodes).Error; err != nil {
+		t.Fatal(err)
+	}
+	rows, err := (&Handler{db: db}).siblingSNIs(context.Background(), "fallback.example")
+	if err != nil {
+		t.Fatalf("sibling SNIs query: %v", err)
+	}
+	found := false
+	for _, row := range rows {
+		if row.ID == emptyID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("empty raw.server node not grouped under server column: %+v", rows)
+	}
+	rows, err = (&Handler{db: db}).siblingSNIs(context.Background(), "")
+	if err != nil {
+		t.Fatalf("sibling SNIs empty query: %v", err)
+	}
+	for _, row := range rows {
+		if row.ID == emptyID {
+			t.Fatalf("empty raw.server node grouped under empty backend: %+v", rows)
+		}
+	}
+}

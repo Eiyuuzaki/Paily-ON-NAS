@@ -55,3 +55,32 @@ func TestValidateAcceptsValidBcryptHash(t *testing.T) {
 		t.Fatalf("validate rejected a valid bcrypt hash: %v", err)
 	}
 }
+
+// R10: bcrypt.Cost parses only the prefix, so a hash truncated by one
+// character (59 chars) or carrying a non-alphabet salt character passed
+// startup validation yet could never match at login. Both must be refused
+// as malformed; the intact hash must still pass.
+func TestValidateRejectsTruncatedOrOffAlphabetBcryptHash(t *testing.T) {
+	hash, err := bcrypt.GenerateFromPassword([]byte("secret-password"), bcrypt.DefaultCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := string(hash)
+	badSalt := []byte(full)
+	badSalt[10] = '!'
+	cases := map[string]string{
+		"truncated by one":  full[:len(full)-1],
+		"off-alphabet salt": string(badSalt),
+	}
+	for name, admin := range cases {
+		t.Run(name, func(t *testing.T) {
+			auth := validAuth()
+			auth.AdminPassword = admin
+			cfg := validConfig()
+			cfg.Auth = auth
+			if err := cfg.validate(); err == nil || !strings.Contains(err.Error(), "auth.admin_password is a malformed bcrypt hash") {
+				t.Fatalf("validate() = %v, want malformed bcrypt hash error", err)
+			}
+		})
+	}
+}

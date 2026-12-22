@@ -79,11 +79,15 @@ func (h *Handler) GetSources(c *gin.Context) {
 			Identifier: s.Identifier,
 			Info:       s.Info,
 			Content:    &s.Content,
-			Status:     st,
-			Type:       tp,
-			IgnoreDead: &s.IgnoreDead,
-			CreatedAt:  &s.CreatedAt,
-			UpdatedAt:  &s.UpdatedAt,
+			// The fetcher echoes this back in FetchResult.content_hash
+			// so usage is versioned by what was fetched, not by what
+			// is current when the result is admitted.
+			ContentHash: &s.ContentHash,
+			Status:      st,
+			Type:        tp,
+			IgnoreDead:  &s.IgnoreDead,
+			CreatedAt:   &s.CreatedAt,
+			UpdatedAt:   &s.UpdatedAt,
 		})
 	}
 	c.JSON(http.StatusOK, api.FetchSourcesResponse{Sources: details})
@@ -138,14 +142,18 @@ func (h *Handler) PostResults(c *gin.Context) {
 		}
 		dedupeKey := inboxDedupeKey(payload)
 		sourceID := uuid.UUID(r.SourceId)
-		rows = append(rows, model.FetchInbox{
+		row := model.FetchInbox{
 			ID:            uuid.New(),
 			CreatedAt:     now,
 			SourceID:      &sourceID,
 			Payload:       payload,
 			DedupeKey:     &dedupeKey,
 			NextAttemptAt: now,
-		})
+		}
+		if r.ContentHash != nil {
+			row.ContentHash = *r.ContentHash
+		}
+		rows = append(rows, row)
 	}
 
 	inserted := 0
@@ -178,8 +186,12 @@ func (h *Handler) PostResults(c *gin.Context) {
 
 				// A5: capture the source content version at admission so
 				// a queued usage report from a superseded subscription
-				// can be discarded at consumption time.
-				if row.SourceID != nil {
+				// can be discarded at consumption time. A fetcher that
+				// echoes the version it fetched wins: stamping the
+				// current version onto a result fetched before a
+				// content switch would let its stale usage overwrite
+				// the new subscription's baseline.
+				if row.SourceID != nil && row.ContentHash == "" {
 					var sourceVersion model.Source
 					if err := tx.Select("content_hash").
 						Where("id = ?", *row.SourceID).Take(&sourceVersion).Error; err != nil {
@@ -202,7 +214,7 @@ func (h *Handler) PostResults(c *gin.Context) {
 				// concurrent requests; DoNothing treats that conflict as
 				// the duplicate pending request.
 				var existing model.FetchInbox
-				err := tx.Select("id", "processed_at").
+				err := tx.Select("id", "processed_at", "created_at").
 					Where("dedupe_key = ?", *row.DedupeKey).
 					Take(&existing).Error
 				if err == nil {
@@ -212,9 +224,23 @@ func (h *Handler) PostResults(c *gin.Context) {
 						continue
 					}
 					if existing.ProcessedAt.After(now.Add(-inboxTombstoneWindow)) {
-						log.Info().Str("fetch_inbox_id", existing.ID.String()).
-							Msg("fetcher: duplicate recently processed payload discarded")
-						continue
+						// The tombstone only proves a retry when nothing
+						// else for this source has been processed since:
+						// success A, then failure B, then success A again
+						// inside the window is a recovery snapshot, and
+						// discarding it leaves the source in B's state.
+						var intervening int64
+						if err := tx.Model(&model.FetchInbox{}).
+							Where("source_id = ? AND id <> ? AND processed_at IS NOT NULL AND (processed_at > ? OR (processed_at = ? AND created_at > ?))",
+								*row.SourceID, existing.ID, *existing.ProcessedAt, *existing.ProcessedAt, existing.CreatedAt).
+							Count(&intervening).Error; err != nil {
+							return err
+						}
+						if intervening == 0 {
+							log.Info().Str("fetch_inbox_id", existing.ID.String()).
+								Msg("fetcher: duplicate recently processed payload discarded")
+							continue
+						}
 					}
 					if err := tx.Model(&model.FetchInbox{}).
 						Where("id = ?", existing.ID).
@@ -358,6 +384,9 @@ func nodeCountOf(r api.FetchResult) int {
 
 func validSnapshot(r api.FetchResult) bool {
 	if r.SourceId == (openapi_types.UUID{}) {
+		return false
+	}
+	if r.ContentHash != nil && len(*r.ContentHash) > 128 {
 		return false
 	}
 	if !r.Success {
