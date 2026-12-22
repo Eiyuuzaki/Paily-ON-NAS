@@ -18,6 +18,7 @@ func TestAllReservedSnapshotPrunesOldMappings(t *testing.T) {
 		dbtest.Step{SQL: "sources", Columns: "status priority", Rows: []dbtest.Row{{"active", int64(1)}}},
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "node_sources", Columns: "node_id source_id", Rows: []dbtest.Row{{node.String(), src.String()}}},
+		dbtest.Step{SQL: "FOR UPDATE", Columns: "id", Rows: []dbtest.Row{{node.String()}}},
 		dbtest.Step{SQL: `DELETE FROM "node_sources"`, Write: true},
 		dbtest.Step{SQL: "DELETE FROM nodes", Write: true},
 		dbtest.Step{SQL: "node_initial_checks", Write: true},

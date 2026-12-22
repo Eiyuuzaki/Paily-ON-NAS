@@ -303,7 +303,14 @@ func insertRows[T any](dst *gorm.DB, rows []T) (int64, error) {
 	if len(rows) == 0 {
 		return 0, nil
 	}
-	result := dst.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(&rows, 100)
+	stmt := &gorm.Statement{DB: dst}
+	if err := stmt.Parse(new(T)); err != nil {
+		return 0, err
+	}
+	// Select every model column so GORM does not replace existing source
+	// zero values with model defaults during insertion (R9-01).
+	result := dst.Select(stmt.Schema.DBNames).
+		Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(&rows, 100)
 	return result.RowsAffected, result.Error
 }
 

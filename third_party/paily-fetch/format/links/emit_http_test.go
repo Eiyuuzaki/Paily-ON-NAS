@@ -74,3 +74,17 @@ func TestEmitHTTPRejectsUnrepresentableFields(t *testing.T) {
 		})
 	}
 }
+
+// R9-06: a legacy top-level ech config must not be silently dropped by
+// emitting a plain https:// link.
+func TestEmitHTTPRejectsLegacyECH(t *testing.T) {
+	link, ok := emitHTTP(map[string]any{
+		"server": "example.com",
+		"port":   443,
+		"tls":    true,
+		"ech":    "+/8=",
+	}, "legacy-ech")
+	if ok || link != "" {
+		t.Fatalf("emitHTTP() = (%q, %v), want empty link and false", link, ok)
+	}
+}

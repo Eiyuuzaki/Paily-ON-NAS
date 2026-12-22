@@ -5,6 +5,8 @@ import (
 	"net"
 	"net/url"
 	"strings"
+
+	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
 )
 
 // emitSOCKS generates a socks5:// link.
@@ -58,7 +60,7 @@ func emitHTTP(clash map[string]any, name string) (string, bool) {
 	if network := lStr(clash, "network"); network != "" && network != "tcp" {
 		return "", false
 	}
-	if lBool(lMap(clash, "ech-opts"), "enable") {
+	if ech, ok := node.ExplicitECH(clash); ok && (ech.Enabled || len(ech.Config) > 0) {
 		return "", false
 	}
 	if len(lStringSlice(clash, "alpn")) > 0 ||

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"sort"
@@ -670,7 +671,17 @@ func (h *Handler) Distribute(
 		c.Header("Profile-Update-Interval",
 			strconv.Itoa(cfgInt(values, "dist_profile_update_interval", 24)))
 	}
-	c.Data(http.StatusOK, contentType, output)
+	c.Header("Content-Type", contentType)
+	c.Status(http.StatusOK)
+	n, writeErr := c.Writer.Write(output)
+	if writeErr != nil || n != len(output) {
+		if writeErr == nil {
+			writeErr = io.ErrShortWrite
+		}
+		log.Warn().Err(writeErr).Int("written", n).Int("expected", len(output)).
+			Msg("distribution: response write failed; skipping generation publish")
+		return
+	}
 	// Publish only after the response is written (b07a-03): the served
 	// set must describe output the client actually received, and a
 	// request whose context already ended must not move it.

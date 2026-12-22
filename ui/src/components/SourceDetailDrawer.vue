@@ -72,6 +72,7 @@ const prioritySequences = new Map<string, number>()
 const ignoreDeadSequences = new Map<string, number>()
 const ignoreDeadQueues = new Map<string, Promise<void>>()
 const lastSavedPriorities = new Map<string, number>()
+const lastSavedIgnoreDead = new Map<string, boolean>()
 let requestVersion = 0
 // A detail GET that started before a write must not land after it: the
 // stale response would overwrite the saved display (and skip the
@@ -178,6 +179,7 @@ async function loadDetail() {
     }
     detail.value = res.data
     lastSavedPriorities.set(sourceId, res.data.priority ?? 0)
+    lastSavedIgnoreDead.set(sourceId, res.data.ignore_dead ?? false)
   } finally {
     if (sequence === detailLoadSequence && sourceId === props.sourceId) loadingDetail.value = false
   }
@@ -320,6 +322,7 @@ async function handleIgnoreDead(val: boolean) {
   const operation = enqueueIgnoreDeadOperation(sourceId, async () => {
     try {
       await ignoreDeadSource(sourceId, val)
+      lastSavedIgnoreDead.set(sourceId, val)
       if (
         ignoreDeadSequences.get(sourceId) === sequence &&
         version === requestVersion &&
@@ -331,6 +334,15 @@ async function handleIgnoreDead(val: boolean) {
       }
     } catch (e: unknown) {
       if (ignoreDeadSequences.get(sourceId) === sequence) {
+        // Settle on the last successful toggle, not the pre-queue
+        // display value (R9-10).
+        if (
+          version === requestVersion &&
+          sourceId === props.sourceId &&
+          detail.value === currentDetail
+        ) {
+          currentDetail.ignore_dead = lastSavedIgnoreDead.get(sourceId) ?? false
+        }
         notify('保存失败：' + errMsg(e), 'error')
       }
     }
