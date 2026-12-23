@@ -35,7 +35,10 @@ async function previewNodes() {
     const res = await previewFilter({ expr: nodeExpr.value.trim(), target: 'node' })
     if (seq !== previewNodesSeq) return
     nodeResults.value = res.data.nodes ?? []
-    notify(`匹配 ${nodeResults.value.length} 个节点`)
+    const truncated = (res.data as { truncated?: boolean }).truncated ?? nodeResults.value.length >= 100
+    notify(truncated
+      ? `仅显示前 ${nodeResults.value.length} 个节点，还有更多匹配结果`
+      : `匹配 ${nodeResults.value.length} 个节点`)
   } catch (e: unknown) {
     if (seq !== previewNodesSeq) return
     // Clearing the table on failure made a broken expression look like "no
@@ -58,7 +61,10 @@ async function previewSources() {
     const res = await previewFilter({ expr: sourceExpr.value.trim(), target: 'source' })
     if (seq !== previewSourcesSeq) return
     sourceResults.value = res.data.sources ?? []
-    notify(`匹配 ${sourceResults.value.length} 个来源`)
+    const truncated = (res.data as { truncated?: boolean }).truncated ?? sourceResults.value.length >= 100
+    notify(truncated
+      ? `仅显示前 ${sourceResults.value.length} 个来源，还有更多匹配结果`
+      : `匹配 ${sourceResults.value.length} 个来源`)
   } catch (e: unknown) {
     if (seq !== previewSourcesSeq) return
     notify(errMsg(e), 'error')

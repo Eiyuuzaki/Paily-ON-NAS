@@ -30,6 +30,7 @@ const form = reactive({ name: '', text: '', filter_expr: '', priority: 0 })
 const previewVisible = ref(false)
 const previewLoading = ref(false)
 const previewNodes = ref<NodeSummary[]>([])
+const previewTruncated = ref(false)
 let previewSeq = 0
 
 async function fetchSponsors() {
@@ -124,11 +125,13 @@ async function handlePreview() {
     const res = await previewFilter({ expr: form.filter_expr, target: 'node' })
     if (seq !== previewSeq) return
     previewNodes.value = res.data.nodes ?? []
+    previewTruncated.value = (res.data as { truncated?: boolean }).truncated ?? previewNodes.value.length >= 100
   } catch (e) {
     if (seq !== previewSeq) return
     // An empty list on its own reads as no match; say that the request failed.
     console.warn('[Sponsors] preview failed', e)
     previewNodes.value = []
+    previewTruncated.value = false
     notify('预览失败', 'error')
   } finally {
     if (seq === previewSeq) previewLoading.value = false
@@ -218,7 +221,7 @@ onMounted(fetchSponsors)
       <v-card flat rounded="xl" class="bg-surface-container-low">
         <v-card-title class="d-flex align-center">
           预览匹配节点
-          <v-chip size="small" variant="tonal" class="ml-2">{{ previewNodes.length }}</v-chip>
+          <v-chip size="small" variant="tonal" class="ml-2">{{ previewNodes.length }}{{ previewTruncated ? '（仅前 100 条，还有更多）' : '' }}</v-chip>
         </v-card-title>
         <v-card-text>
           <v-data-table :headers="previewHeaders" :items="previewNodes" :loading="previewLoading" density="compact"

@@ -54,8 +54,8 @@ export function rawToShareUri(raw: string | Record<string, unknown>): string {
   const u = new URLSearchParams()
   const host = validateShareHost(String(o.server ?? ''))
   const port = String(o.port ?? '').trim()
-  if (!host || (port && (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535))) return ''
-  const authority = host + (port ? `:${port}` : '')
+  if (!host || !/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) return ''
+  const authority = `${host}:${port}`
   const network = String(o.network || '')
   const supportedNetworks = new Set(['tcp', 'ws', 'http', 'httpupgrade', 'grpc', 'h2', 'xhttp'])
   // A transport the share link cannot express must not degrade into a
@@ -94,6 +94,21 @@ export function rawToShareUri(raw: string | Record<string, unknown>): string {
   const http = o['http-opts'] as Record<string, unknown> | undefined
   if (network === 'http' && http?.method !== undefined &&
       String(http.method).toUpperCase() !== 'GET') return ''
+
+  if (network === 'ws' || network === 'httpupgrade') {
+    const ws = o['ws-opts'] as Record<string, unknown> | undefined
+    const headers = ws?.headers
+    if (headers !== undefined && headers !== null) {
+      if (typeof headers !== 'object' || Array.isArray(headers)) return ''
+      if (Object.keys(headers).some(key => key.toLowerCase() !== 'host')) return ''
+    }
+  }
+  if (o.type === 'vless') {
+    if (!String(o.uuid ?? '').trim()) return ''
+    if (o.encryption && o.encryption !== 'none') return ''
+    if (o['packet-encoding']) return ''
+  }
+  if (o.type === 'trojan' && !String(o.password ?? '').trim()) return ''
 
   const setTransportParams = () => {
     if (network) u.set('type', network)

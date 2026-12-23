@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, onMounted, onUnmounted } from 'vue'
 import StatusTag from '../components/StatusTag.vue'
 import ExprEditor from '../components/ExprEditor.vue'
 import SourceDetailDrawer from '../components/SourceDetailDrawer.vue'
@@ -295,6 +295,12 @@ async function openEdit(row: SourceSummary) {
   try {
     const res = await getSource(sourceId)
     if (seq !== editSessionSeq || sourceId !== editingId.value) return
+    // 详情值刷新种子（R13/E-8）：列表行可能是旧值，全量提交会把别处
+    // 改过的优先级等写回去。字段缺失时保留列表种子。
+    if (res.data.identifier !== undefined) editForm.identifier = res.data.identifier
+    if (res.data.info !== undefined) editForm.info = res.data.info
+    if (res.data.type !== undefined) editForm.type = res.data.type
+    if (res.data.priority !== undefined) editForm.priority = res.data.priority ?? 0
     editContentBaseline.value = res.data.content ?? ''
     editForm.content = editContentBaseline.value
   } catch (e) {
@@ -366,6 +372,12 @@ function quotaPct(row: SourceSummary): number | null {
 }
 
 onMounted(fetchSources)
+// QuickOpen 抽屉删/改来源后广播刷新（R13/E-15）。
+function onEntityChanged(e: Event) {
+  if ((e as CustomEvent).detail?.kind === 'source') fetchSources()
+}
+onMounted(() => window.addEventListener('paily-entity-changed', onEntityChanged))
+onUnmounted(() => window.removeEventListener('paily-entity-changed', onEntityChanged))
 </script>
 
 <template>

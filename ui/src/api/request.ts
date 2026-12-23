@@ -1,6 +1,12 @@
 import axios, { type AxiosRequestConfig, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 import { useAuthStore } from '../stores/auth'
 
+declare module 'axios' {
+  interface AxiosRequestConfig {
+    suppressGlobalError?: boolean
+  }
+}
+
 const request = axios.create({
   // 空字符串 = 走相对路径，由 nginx 同源反代到 core（生产环境）
   baseURL: (import.meta.env.VITE_API_BASE as string) || '',
@@ -83,7 +89,9 @@ request.interceptors.response.use(
     }
     const msg = error.response?.data?.error || '请求失败'
     // 通过全局事件提示，避免依赖具体 UI 库（AdminLayout 里监听渲染 snackbar）
-    window.dispatchEvent(new CustomEvent('paily-api-error', { detail: msg }))
+    if (!cfg?.suppressGlobalError) {
+      window.dispatchEvent(new CustomEvent('paily-api-error', { detail: msg }))
+    }
     return Promise.reject(error)
   }
 )

@@ -36,16 +36,14 @@ watch(
   },
 )
 
-// 全局 API 错误提示（由 request.ts 派发）
-const apiError = ref<string | null>(null)
-// Separate one-shot timers own snackbar closing. Vuetify's :timeout
-// does not restart when a second message replaces the first while
-// model-value stays true, so the first message's timeout closed the
-// second one early (R12). useOneShot cancels the previous timer.
-const errorOneShot = useOneShot()
+// 全局 API 错误（request.ts 派发）与页面 notify 共用同一 snackbar 通道
+// （R13/E-6）：此前两个 snackbar 同位置叠放双弹。拦截器先派发、页面 catch
+// 随后以带上下文的 notify 覆盖同一条；页面不报时拦截器消息照常显示。
+// useOneShot 取消旧定时器，避免前一条的 timeout 提前关掉后一条（R12）。
 function onApiError(e: Event) {
-  apiError.value = (e as CustomEvent).detail || '请求失败'
-  errorOneShot(() => (apiError.value = null), 3000)
+  apiOk.value = (e as CustomEvent).detail || '请求失败'
+  apiOkColor.value = 'error'
+  oneShot(() => (apiOk.value = null), 3000)
 }
 onMounted(() => window.addEventListener('paily-api-error', onApiError))
 onUnmounted(() => window.removeEventListener('paily-api-error', onApiError))
@@ -205,12 +203,6 @@ const menuItems = [
     </v-container>
   </v-main>
 
-  <v-snackbar :model-value="apiError !== null" :timeout="-1" color="error" location="bottom" rounded="lg" @update:model-value="(v: boolean) => { if (!v) apiError = null }">
-    {{ apiError }}
-    <template #actions>
-      <v-btn variant="text" @click="apiError = null">关闭</v-btn>
-    </template>
-  </v-snackbar>
   <v-snackbar :model-value="apiOk !== null" :timeout="-1" :color="apiOkColor" location="bottom" rounded="lg" @update:model-value="(v: boolean) => { if (!v) apiOk = null }">
     {{ apiOk }}
   </v-snackbar>

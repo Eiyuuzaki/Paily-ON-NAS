@@ -39,6 +39,12 @@ function openSourceFromNode(id: string) {
   sourceDrawerVisible.value = true
 }
 
+// QuickOpen 挂在 AdminLayout，底层页面收不到抽屉 emit；删除/更新后广播
+// 全局事件，当前页监听刷新列表（R13/E-15）。
+function onEntityChanged(kind: 'node' | 'source') {
+  window.dispatchEvent(new CustomEvent('paily-entity-changed', { detail: { kind } }))
+}
+
 function openNodeFromSource(id: string) {
   activeNodeId.value = id
   nodeDrawerVisible.value = true
@@ -93,5 +99,7 @@ function openNodeFromSource(id: string) {
     v-model="sourceDrawerVisible"
     :source-id="activeSourceId"
     @open-node="openNodeFromSource"
+    @deleted="onEntityChanged('source')"
+    @updated="onEntityChanged('source')"
   />
 </template>
