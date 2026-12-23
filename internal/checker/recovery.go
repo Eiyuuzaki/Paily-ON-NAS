@@ -29,18 +29,20 @@ const (
 // Only the region evidence is not already available in the observation tables.
 // Keep it until processing succeeds, not the submitted JSON or any credentials.
 type regionEvidence struct {
-	Regions   map[uuid.UUID]string
-	Sources   map[uuid.UUID]string
-	Egress    map[uuid.UUID]string
-	CheckedAt map[uuid.UUID]time.Time
+	Regions    map[uuid.UUID]string
+	Sources    map[uuid.UUID]string
+	Egress     map[uuid.UUID]string
+	CheckedAt  map[uuid.UUID]time.Time
+	Identities map[uuid.UUID]RegionIdentity
 }
 
-func newWork(id uuid.UUID, at time.Time, results []api.CheckResult) (model.CheckWork, error) {
+func newWork(id uuid.UUID, at time.Time, results []api.CheckResult, identities map[uuid.UUID]RegionIdentity) (model.CheckWork, error) {
 	e := regionEvidence{
-		Regions:   make(map[uuid.UUID]string),
-		Sources:   make(map[uuid.UUID]string),
-		Egress:    collectEgressIPs(results),
-		CheckedAt: make(map[uuid.UUID]time.Time),
+		Regions:    make(map[uuid.UUID]string),
+		Sources:    make(map[uuid.UUID]string),
+		Egress:     collectEgressIPs(results),
+		CheckedAt:  make(map[uuid.UUID]time.Time),
+		Identities: identities,
 	}
 	for _, r := range results {
 		// All evidence derived from this result (deep, egress GeoIP, inbound
@@ -356,7 +358,7 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 	if err := h.overrideCFRegionFromEntryColo(ctx, ids, evidence.Regions, evidence.Sources); err != nil {
 		return err
 	}
-	if err := h.applyRegionUpdates(ctx, evidence.Regions, evidence.Sources, evidence.CheckedAt, run.CompletedAt); err != nil {
+	if err := h.applyRegionUpdates(ctx, evidence.Regions, evidence.Sources, evidence.CheckedAt, run.CompletedAt, evidence.Identities); err != nil {
 		return err
 	}
 	if !work.ScoringDone {

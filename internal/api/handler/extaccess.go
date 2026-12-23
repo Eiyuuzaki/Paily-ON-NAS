@@ -398,6 +398,9 @@ func dialProbeAddrs(ctx context.Context, network, port string, addrs []string, d
 }
 
 func pinnedProbeTransport(host string, addrs []string) *http.Transport {
+	tlsConfig := &tls.Config{
+		ServerName: host, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"},
+	}
 	return &http.Transport{
 		Proxy: nil,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -409,7 +412,29 @@ func pinnedProbeTransport(host string, addrs []string) *http.Transport {
 			// with its share of the remaining budget.
 			return dialProbeAddrs(ctx, network, port, addrs, (&net.Dialer{}).DialContext)
 		},
-		TLSClientConfig:     &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
+		// R15/A-4: the TLS handshake is part of each pinned-address attempt's
+		// budget. With only DialContext, an address that accepts TCP but
+		// fails or hangs the handshake consumed the whole probe and later
+		// verified addresses were never tried.
+		DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			_, port, err := net.SplitHostPort(addr)
+			if err != nil || port == "" {
+				port = "443"
+			}
+			return dialProbeAddrs(ctx, network, port, addrs, func(attemptCtx context.Context, network, address string) (net.Conn, error) {
+				conn, err := (&net.Dialer{}).DialContext(attemptCtx, network, address)
+				if err != nil {
+					return nil, err
+				}
+				tlsConn := tls.Client(conn, tlsConfig.Clone())
+				if err := tlsConn.HandshakeContext(attemptCtx); err != nil {
+					conn.Close()
+					return nil, err
+				}
+				return tlsConn, nil
+			})
+		},
+		TLSClientConfig:     tlsConfig,
 		DisableKeepAlives:   true,
 		TLSHandshakeTimeout: 20 * time.Second,
 	}

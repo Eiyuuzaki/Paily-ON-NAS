@@ -127,8 +127,10 @@ func (h *Handler) UrgentEnqueue(c *gin.Context) {
 		for _, batch := range chunkUUIDs(sourceIDs, maxUrgentNodeIDs) {
 			var nodeIDs []uuid.UUID
 			if err := h.db.WithContext(c.Request.Context()).Raw(
+				// R15/A-7: bound the expansion in SQL; loading a huge source
+				// in full before the cap check defeats the request bound.
 				"SELECT ns.node_id FROM node_sources ns JOIN nodes n ON n.id = ns.node_id"+
-					" WHERE ns.source_id IN ? AND n.archived_at IS NULL", batch).
+					" WHERE ns.source_id IN ? AND n.archived_at IS NULL LIMIT ?", batch, maxUrgentNodeIDs+1).
 				Scan(&nodeIDs).Error; err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "source lookup failed"})
 				log.Error().Err(err).Msg("check: urgent enqueue source lookup failed")
@@ -163,12 +165,11 @@ func (h *Handler) UrgentEnqueue(c *gin.Context) {
 	// Tell the operator up front what will be skipped, instead of queueing work
 	// that the round is going to discard: a node whose CF account has spent its
 	// quota is not probed at all (see getUrgentNodes).
-	var exhausted int64
+	var exhaustedIDs []uuid.UUID
 	dialect := h.db.Dialector.Name()
 	for _, batch := range chunkUUIDs(ids, maxUrgentNodeIDs) {
-		var count int64
 		query := `
-		SELECT count(*) FROM nodes n
+		SELECT n.id FROM nodes n
 		WHERE n.id IN ?
 		  AND n.cf_account_id IS NOT NULL
 		  AND EXISTS (
@@ -180,11 +181,39 @@ func (h *Handler) UrgentEnqueue(c *gin.Context) {
 		  )`
 		if err := h.db.WithContext(c.Request.Context()).Raw(
 			query, batch, time.Now().UTC().Format("2006-01-02"),
-		).Scan(&count).Error; err != nil {
+		).Scan(&exhaustedIDs).Error; err != nil {
 			checkDBError(c, "failed to read exhausted accounts", err)
 			return
 		}
-		exhausted += count
+	}
+	// R15/A-8: exhausted nodes are removed before enqueueing, not merely
+	// counted — queued, they would occupy MaxQueue slots and be deferred by
+	// Claim until the quota reset while the response called them skipped.
+	exhaustedSet := make(map[uuid.UUID]struct{}, len(exhaustedIDs))
+	for _, id := range exhaustedIDs {
+		exhaustedSet[id] = struct{}{}
+	}
+	filtered := ids[:0]
+	for _, id := range ids {
+		if _, ok := exhaustedSet[id]; ok {
+			continue
+		}
+		filtered = append(filtered, id)
+	}
+	exhausted := len(ids) - len(filtered)
+	ids = filtered
+	if len(ids) == 0 {
+		pending, err := checkqueue.Count(db)
+		if err != nil {
+			checkDBError(c, "failed to read urgent queue", err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"queued": 0, "pending": pending, "from_sources": expanded,
+			"skipped_exhausted": exhausted, "invalid": invalid,
+			"capped_at_max_queue": pending >= checkqueue.MaxQueue,
+		})
+		return
 	}
 
 	added, total, err := checkqueue.Enqueue(db, ids)

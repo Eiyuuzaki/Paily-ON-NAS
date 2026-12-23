@@ -69,8 +69,8 @@ func TestHandlerNodeEnvMatchesDistributionEnv(t *testing.T) {
 	if got.Latency != -1 || got.Region != "HK" || got.SourcePriority != 2 {
 		t.Fatalf("sentinel/region/priority = %d/%q/%d", got.Latency, got.Region, got.SourcePriority)
 	}
-	if len(got.Sources) != 2 || got.Sources[0].ID != "source-2" || got.Sources[1].ID != "source-1" {
-		t.Fatalf("mapping order changed: %+v", got.Sources)
+	if len(got.Sources) != 2 || got.Sources[0].ID != "source-1" || got.Sources[1].ID != "source-2" {
+		t.Fatalf("sorted source order changed: %+v", got.Sources)
 	}
 	// HK is AI-gated: preview must not report ChatGPT access distribution hides.
 	if got.Streaming["access-chatgpt"] {

@@ -37,6 +37,7 @@ func CacheKey(accountID uuid.UUID) string {
 // payload itself.
 type entry struct {
 	FetchedAt string          `json:"fetched_at"`
+	UsageDate string          `json:"usage_date"`
 	Payload   json.RawMessage `json:"payload"`
 }
 
@@ -101,7 +102,7 @@ func exhaustedAt(db *gorm.DB, now time.Time) (map[uuid.UUID]struct{}, error) {
 		return nil, err
 	}
 	out := make(map[uuid.UUID]struct{})
-	dayStart := utcDayStart(now)
+	today := now.UTC().Format("2006-01-02")
 	for _, r := range rows {
 		var e entry
 		if json.Unmarshal([]byte(r.Value), &e) != nil || len(e.Payload) == 0 {
@@ -111,7 +112,24 @@ func exhaustedAt(db *gorm.DB, now time.Time) (map[uuid.UUID]struct{}, error) {
 		// yesterday's spend, and a timestamp ahead of now (beyond a small
 		// clock-skew allowance) is a bad write that must not be republished
 		// as today's exhaustion for days (audit C3).
-		if ts, ok := parseFetchedAt(e.FetchedAt); !ok || ts.Before(dayStart) || ts.After(now.Add(5*time.Minute)) {
+		ts, ok := parseFetchedAt(e.FetchedAt)
+		if !ok || ts.After(now.Add(5*time.Minute)) {
+			continue
+		}
+		// R15/A-2: fetched_at alone cannot date the reading — a skew-fast
+		// clock stamps it just after UTC midnight for yesterday's total, and
+		// once real midnight passes it looks like today's. The writer's
+		// usage_date must agree with fetched_at and be today (legacy entries
+		// without usage_date fall back to the fetched date), matching the
+		// handler read side.
+		fetchedDate := ts.UTC().Format("2006-01-02")
+		effectiveDate := e.UsageDate
+		if effectiveDate == "" {
+			effectiveDate = fetchedDate
+		} else if effectiveDate != fetchedDate {
+			continue
+		}
+		if effectiveDate != today {
 			continue
 		}
 		var p payload

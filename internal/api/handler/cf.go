@@ -1272,20 +1272,27 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 	})
 	upsert := "INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) " +
 		"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at"
+	// R15/A-1: a cached fetched_at beyond the read side's now+5m skew bound is
+	// rejected as a miss, so the monotonic guard must not also block the fresh
+	// reading from overwriting it — otherwise the entry never self-heals and
+	// the exhausted set never publishes for that account.
 	switch h.db.Dialector.Name() {
 	case "sqlite":
 		upsert += " WHERE CASE WHEN json_valid(configs.value) " +
 			"AND json_type(configs.value, '$.fetched_at') = 'text' " +
 			"THEN COALESCE(julianday(json_extract(configs.value, '$.fetched_at')) <= " +
-			"julianday(json_extract(EXCLUDED.value, '$.fetched_at')), 1) ELSE 1 END"
+			"julianday(json_extract(EXCLUDED.value, '$.fetched_at')) OR " +
+			"julianday(json_extract(configs.value, '$.fetched_at')) > julianday(?), 1) ELSE 1 END"
 	case "postgres":
 		upsert += " WHERE CASE WHEN pg_input_is_valid(configs.value, 'jsonb') THEN " +
 			"CASE WHEN pg_input_is_valid(configs.value::jsonb ->> 'fetched_at', 'timestamptz') " +
 			"THEN (configs.value::jsonb ->> 'fetched_at')::timestamptz <= " +
-			"(EXCLUDED.value::jsonb ->> 'fetched_at')::timestamptz ELSE TRUE END ELSE TRUE END"
+			"(EXCLUDED.value::jsonb ->> 'fetched_at')::timestamptz OR " +
+			"(configs.value::jsonb ->> 'fetched_at')::timestamptz > ? ELSE TRUE END ELSE TRUE END"
 	}
+	now := time.Now()
 	if err := h.db.WithContext(ctx).Exec(
-		upsert, cacheKey, string(cb), time.Now()).Error; err != nil {
+		upsert, cacheKey, string(cb), now, now.UTC().Add(5*time.Minute)).Error; err != nil {
 		// The reading is real but unpersisted: return it WITH the failure
 		// so the background refresher logs it instead of publishing from a
 		// stale snapshot as if the refresh had landed (audit 6-6). The

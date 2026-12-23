@@ -58,7 +58,7 @@ func TestFailedCheckReadsNeverReportSuccessOrConsumeWork(t *testing.T) {
 	settings := dbtest.Step{SQL: "configs", Columns: "key value"}
 	nodes := dbtest.Step{SQL: "WITH eg AS", Columns: "id", Rows: []dbtest.Row{{sampleID}}}
 	fresh := dbtest.Step{SQL: "node_deep_checks", Columns: "node_id"}
-	count := dbtest.Step{SQL: "SELECT count(*) FROM nodes", Columns: "count", Rows: []dbtest.Row{{int64(0)}}}
+	count := dbtest.Step{SQL: "SELECT n.id FROM nodes", Columns: "id"}
 	enqueue := `{"node_ids":["` + sampleID + `"]}`
 	for _, tc := range []struct {
 		name, path, body string
@@ -66,7 +66,7 @@ func TestFailedCheckReadsNeverReportSuccessOrConsumeWork(t *testing.T) {
 	}{
 		{"pending", "/pending", "", []dbtest.Step{fail("urgent_checks")}},
 		{"empty enqueue", "/urgent", `{}`, []dbtest.Step{fail("urgent_checks")}},
-		{"quota count", "/urgent", enqueue, []dbtest.Step{fail("SELECT count(*) FROM nodes")}},
+		{"quota lookup", "/urgent", enqueue, []dbtest.Step{fail("SELECT n.id FROM nodes")}},
 		{"queue merge", "/urgent", enqueue, []dbtest.Step{count, begin, lock, fail("urgent_checks"), rollback}},
 		{"urgent queue", "/nodes?mode=urgent", "", []dbtest.Step{begin, lock, fail("urgent_checks"), rollback}},
 		{"urgent nodes", "/nodes?mode=urgent", "", []dbtest.Step{begin, lock, held, dropDead, fail("nodes"), rollback}},

@@ -44,6 +44,7 @@ func TestApplyRegionUpdatesPersistsMeasurementTime(t *testing.T) {
 		map[uuid.UUID]string{id: "native_egress"},
 		map[uuid.UUID]time.Time{id: measuredAt},
 		measuredAt.Add(time.Hour),
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -72,8 +73,43 @@ func TestApplyRegionUpdatesRejectsLateEqualRankMeasurement(t *testing.T) {
 		map[uuid.UUID]string{id: "native_egress"},
 		map[uuid.UUID]time.Time{id: older},
 		newer.Add(time.Hour),
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestApplyRegionUpdatesDropsChangedIdentityWithoutSource(t *testing.T) {
+	id := uuid.New()
+	measuredAt := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	db := dbtest.Open(t,
+		dbtest.Step{
+			SQL: "COALESCE(nullif(paily_safe_jsonb(raw)", Columns: "id raw_server sni port protocol",
+			Rows: []dbtest.Row{{id.String(), "changed.example", "changed.example", int64(443), "vless"}},
+		},
+		dbtest.Step{
+			SQL: "region_checked_at AS checked_at", Columns: "id source checked_at",
+			Rows: []dbtest.Row{{id.String(), "", nil}},
+		},
+	)
+
+	h := NewHandler(db, nil, nil, nil, nil, nil)
+	updates := map[uuid.UUID]string{id: "HK"}
+	err := h.applyRegionUpdates(
+		context.Background(),
+		updates,
+		map[uuid.UUID]string{},
+		map[uuid.UUID]time.Time{id: measuredAt},
+		measuredAt.Add(time.Hour),
+		map[uuid.UUID]RegionIdentity{
+			id: {RawServer: "measured.example", SNI: "measured.example", Port: 443, Protocol: "vless"},
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := updates[id]; ok {
+		t.Fatal("region update survived an identity mismatch (R15/A-11)")
 	}
 }

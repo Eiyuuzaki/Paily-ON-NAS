@@ -93,6 +93,7 @@ func TestApplyRegionUpdatesToleratesNullRegionSource(t *testing.T) {
 		map[uuid.UUID]string{id: "native_egress"},
 		map[uuid.UUID]time.Time{id: measuredAt},
 		measuredAt,
+		nil,
 	)
 	if err != nil {
 		t.Fatalf("applyRegionUpdates with NULL region_source: %v", err)
@@ -202,6 +203,7 @@ func TestSiblingPropagationChunksKeepList(t *testing.T) {
 		map[uuid.UUID]string{measuredID: "native_egress"},
 		map[uuid.UUID]time.Time{measuredID: measuredAt},
 		measuredAt,
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)

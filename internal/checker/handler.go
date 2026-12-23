@@ -179,9 +179,12 @@ func (h *Handler) runExists(ctx context.Context, id uuid.UUID) (model.CheckerRun
 // query can join and that cleanup only removes at the end of the retention
 // window. An unavailable node lookup must be retried, not treated as permission
 // to write an unvalidated batch.
-func (h *Handler) onlyKnownNodes(ctx context.Context, results []api.CheckResult) ([]api.CheckResult, error) {
+// It also returns each kept node's backend identity at submission time, so
+// region evidence can be dropped if the identity changes before it is
+// applied (R15/A-11) without a second query on the submission path.
+func (h *Handler) onlyKnownNodes(ctx context.Context, results []api.CheckResult) ([]api.CheckResult, map[uuid.UUID]RegionIdentity, error) {
 	if len(results) == 0 {
-		return results, nil
+		return results, nil, nil
 	}
 	ids := make([]uuid.UUID, 0, len(results))
 	seenIDs := make(map[uuid.UUID]struct{}, len(results))
@@ -197,13 +200,21 @@ func (h *Handler) onlyKnownNodes(ctx context.Context, results []api.CheckResult)
 		ids = append(ids, id)
 	}
 	known := make(map[uuid.UUID]struct{}, len(ids))
+	identities := make(map[uuid.UUID]RegionIdentity, len(ids))
+	dialect := h.db.Dialector.Name()
 	for _, batch := range chunkUUIDs(ids, 5000) {
-		var found []uuid.UUID
-		if err := h.db.WithContext(ctx).Model(&model.Node{}).Where("id IN ?", batch).Pluck("id", &found).Error; err != nil {
-			return nil, err
+		var found []regionProbeRow
+		if err := h.db.WithContext(ctx).Model(&model.Node{}).
+			Select(`id,
+				`+rawServerExpr("raw", "server", dialect)+` AS raw_server,
+				`+sniExpr("raw", dialect)+` AS sni,
+				port, protocol`).
+			Where("id IN ?", batch).Scan(&found).Error; err != nil {
+			return nil, nil, err
 		}
-		for _, id := range found {
-			known[id] = struct{}{}
+		for _, row := range found {
+			known[row.ID] = struct{}{}
+			identities[row.ID] = RegionIdentity{RawServer: row.RawServer, SNI: row.SNI, Port: row.Port, Protocol: row.Protocol}
 		}
 	}
 	kept := results[:0]
@@ -212,7 +223,7 @@ func (h *Handler) onlyKnownNodes(ctx context.Context, results []api.CheckResult)
 			kept = append(kept, r)
 		}
 	}
-	return kept, nil
+	return kept, identities, nil
 }
 
 // clampSpeedRefreshHours bounds check_speed_refresh_hours before it is
@@ -665,8 +676,9 @@ func (h *Handler) PostResults(c *gin.Context) {
 		runID = uuid.New()
 	}
 	results := req.Results
+	var identities map[uuid.UUID]RegionIdentity
 	if len(results) > 0 {
-		results, err = h.onlyKnownNodes(ctx, results)
+		results, identities, err = h.onlyKnownNodes(ctx, results)
 		if err != nil {
 			checkDBError(c, "failed to validate node ids", err)
 			return
@@ -677,7 +689,7 @@ func (h *Handler) PostResults(c *gin.Context) {
 	}
 	now := time.Now().UTC()
 	initial, deep, _, _, _ := h.buildCheckRecords(results, tag, runID, now)
-	work, err := newWork(runID, now, results)
+	work, err := newWork(runID, now, results, identities)
 	if err != nil {
 		checkDBError(c, "failed to prepare check work", err)
 		return
