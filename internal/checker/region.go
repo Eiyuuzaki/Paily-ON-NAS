@@ -611,11 +611,17 @@ func (h *Handler) applyRegionUpdates(
 			value.checkedAt,
 		)
 		for _, chunk := range chunkUUIDs(keep, 5000) {
+			// Re-verify the full backend identity at write time so a
+			// concurrent edit cannot let this sibling batch overwrite
+			// nodes that no longer share the backend (R14/A3-3).
 			query := `
 			UPDATE nodes
 			SET region = ?, region_source = ?, region_checked_at = ?, updated_at = ?
 			WHERE archived_at IS NULL
 			  AND ` + rawServerExpr("raw", "server", dialect) + ` = ?
+			  AND port = ?
+			  AND protocol = ?
+			  AND lower(trim(` + sniExpr("raw", dialect) + `)) = ?
 			  AND id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",") + `)
 			  AND (
 				region IS DISTINCT FROM ?
@@ -629,6 +635,9 @@ func (h *Handler) applyRegionUpdates(
 				value.checkedAt,
 				time.Now().UTC(),
 				backend.RawServer,
+				backend.Port,
+				backend.Protocol,
+				backend.SNI,
 			}
 			for _, id := range chunk {
 				args = append(args, id)

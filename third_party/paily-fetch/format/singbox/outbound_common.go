@@ -422,13 +422,17 @@ func sbMultiplex(clash map[string]any) (map[string]any, bool) {
 		return nil, true
 	}
 	mux := map[string]any{"enabled": true}
-	if protocol := clashStr(smux, "protocol"); protocol != "" {
-		switch protocol {
-		case "smux", "yamux", "h2mux":
-			mux["protocol"] = protocol
-		default:
-			return nil, false
-		}
+	// Mihomo defaults to smux while sing-box defaults to h2mux; make the
+	// default explicit so the framing matches the server.
+	protocol := clashStr(smux, "protocol")
+	if protocol == "" {
+		protocol = "smux"
+	}
+	switch protocol {
+	case "smux", "yamux", "h2mux":
+		mux["protocol"] = protocol
+	default:
+		return nil, false
 	}
 	if maxConnections := clashInt(smux, "max-connections"); maxConnections > 0 {
 		mux["max_connections"] = maxConnections

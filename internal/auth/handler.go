@@ -423,6 +423,12 @@ func (h *Handler) claimUsedRefresh(ctx context.Context, jti string, expiresAt, n
 	}
 	h.refreshMu.Lock()
 	defer h.refreshMu.Unlock()
+	// Re-evaluate expiry after taking the lock: the caller's now may be stale
+	// while waiting, and a used-mark must not outlive its token (R14/A2-1).
+	now = time.Now()
+	if !expiresAt.After(now) {
+		return false, nil
+	}
 	h.pruneUsedRefreshLocked(now)
 	if _, used := h.usedRefresh[jti]; used {
 		return false, nil

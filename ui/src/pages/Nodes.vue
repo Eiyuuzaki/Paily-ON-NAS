@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, onMounted, nextTick } from 'vue'
 import StatusTag from '../components/StatusTag.vue'
 import ExprEditor from '../components/ExprEditor.vue'
 import NodeDetailDrawer from '../components/NodeDetailDrawer.vue'
@@ -51,7 +51,28 @@ const selectedSourceId = ref<string | null>(null)
 
 function openSourceDrawer(id: string) {
   selectedSourceId.value = id
-  sourceDrawerVisible.value = true
+  // Re-toggle an already-open target so Vuetify raises its temporary drawer (E-3).
+  if (sourceDrawerVisible.value) {
+    sourceDrawerVisible.value = false
+    nextTick(() => {
+      sourceDrawerVisible.value = true
+    })
+  } else {
+    sourceDrawerVisible.value = true
+  }
+}
+
+function openNodeDrawer(id: string) {
+  selectedNodeId.value = id
+  // Re-toggle an already-open target so Vuetify raises its temporary drawer (E-3).
+  if (drawerVisible.value) {
+    drawerVisible.value = false
+    nextTick(() => {
+      drawerVisible.value = true
+    })
+  } else {
+    drawerVisible.value = true
+  }
 }
 
 
@@ -185,7 +206,7 @@ async function getShareUri(id: string, seq: number): Promise<{ uri: string; prot
     // The caller reads an empty link as "protocol not supported", which sent
     // people looking at the node when the request itself had failed.
     console.warn('[Nodes] share link: node detail failed', e)
-    notify('获取节点详情失败', 'error')
+    notify('获取节点详情失败：' + errMsg(e), 'error')
     return null
   }
 }
@@ -454,7 +475,7 @@ onMounted(async () => {
       v-if="selectedSourceId"
       v-model="sourceDrawerVisible"
       :source-id="selectedSourceId"
-      @open-node="(id: string) => { selectedNodeId = id; drawerVisible = true }"
+      @open-node="openNodeDrawer"
       @deleted="fetchNodes()"
     />
   </div>

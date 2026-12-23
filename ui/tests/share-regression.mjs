@@ -58,3 +58,67 @@ test('websocket headers must be representable without loss', () => {
     assert.match(uri, /host=example\.com/)
   }
 })
+
+test('http options must be representable without loss', () => {
+  assert.equal(rawToShareUri({
+    ...node,
+    network: 'http',
+    'http-opts': { headers: { Host: 'example.com', Authorization: 'secret' } },
+  }), '')
+  assert.equal(rawToShareUri({
+    ...node,
+    network: 'http',
+    'http-opts': { headers: [] },
+  }), '')
+  assert.equal(rawToShareUri({
+    ...node,
+    network: 'http',
+    'http-opts': { host: ['one.example', 'two.example'] },
+  }), '')
+  assert.equal(rawToShareUri({
+    ...node,
+    network: 'http',
+    'http-opts': { path: ['/one', '/two'] },
+  }), '')
+  // Host header values are lists in clash form: multi-value and
+  // duplicate-key shapes cannot collapse into one host parameter.
+  assert.equal(rawToShareUri({
+    ...node,
+    network: 'http',
+    'http-opts': { headers: { Host: ['one.example', 'two.example'] } },
+  }), '')
+  assert.equal(rawToShareUri({
+    ...node,
+    network: 'http',
+    'http-opts': { headers: { Host: 'one.example', host: 'two.example' } },
+  }), '')
+  // headers.Host conflicting with http.host is ambiguous, not droppable.
+  assert.equal(rawToShareUri({
+    ...node,
+    network: 'http',
+    'http-opts': {
+      headers: { hOsT: 'header.example' },
+      host: ['host.example'],
+      path: ['/one'],
+    },
+  }), '')
+  const uri = rawToShareUri({
+    ...node,
+    network: 'http',
+    'http-opts': {
+      headers: { hOsT: ['host.example'] },
+      host: ['host.example'],
+      path: ['/one'],
+    },
+  })
+  assert.match(uri, /path=%2Fone/)
+  assert.match(uri, /host=host\.example/)
+  // String host/path shapes are representable and must not be dropped.
+  const stringUri = rawToShareUri({
+    ...node,
+    network: 'http',
+    'http-opts': { host: 'host.example', path: '/one' },
+  })
+  assert.match(stringUri, /path=%2Fone/)
+  assert.match(stringUri, /host=host\.example/)
+})

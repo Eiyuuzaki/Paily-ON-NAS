@@ -94,6 +94,18 @@ router.beforeEach((to) => {
   }
 })
 
+router.afterEach((_to, _from, failure) => {
+  // Only a successful navigation proves the current entry/chunks work;
+  // a duplicated/aborted/cancelled one must not re-arm the reload guard
+  // (cross-review R14).
+  if (failure) return
+  try {
+    sessionStorage.removeItem('paily-chunk-reload')
+  } catch {
+    // Ignore storage failures; navigation has already completed.
+  }
+})
+
 // An old tab may still reference a chunk removed by a UI upgrade. Retry with
 // the new entry point once per tab; persistent failures must not reload forever.
 router.onError((error, to) => {

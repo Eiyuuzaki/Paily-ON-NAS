@@ -158,11 +158,20 @@ func pinRawServer(rawMap map[string]interface{}, pinnedIP, host string) {
 	}
 	// WS/HTTP transports without an explicit Host header fall back to the
 	// dialed server as Host; after pinning that would send the IP to the
-	// CDN edge and get the node rejected.
+	// CDN edge and get the node rejected. Nodes that omit the transport's
+	// opts block entirely still need the header, so synthesize the matching
+	// block from network before filling headers (R14/A3-1).
+	network, _ := rawMap["network"].(string)
 	for _, key := range []string{"ws-opts", "http-opts"} {
 		opts, _ := rawMap[key].(map[string]interface{})
 		if opts == nil {
-			continue
+			// Other transports (tcp, or a missing network) must not gain
+			// transport opts they never used (R14/A3-1).
+			if (key == "ws-opts" && network != "ws") || (key == "http-opts" && network != "http") {
+				continue
+			}
+			opts = map[string]interface{}{}
+			rawMap[key] = opts
 		}
 		headers, _ := opts["headers"].(map[string]interface{})
 		if headers == nil {

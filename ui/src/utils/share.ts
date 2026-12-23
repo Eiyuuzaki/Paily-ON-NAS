@@ -95,6 +95,41 @@ export function rawToShareUri(raw: string | Record<string, unknown>): string {
   if (network === 'http' && http?.method !== undefined &&
       String(http.method).toUpperCase() !== 'GET') return ''
 
+  if (network === 'http') {
+    // A share URI carries one host and one path. Reject every shape that
+    // would silently drop or merge values: multi-value Host headers
+    // (headers.Host is a list in clash form), duplicate Host keys with
+    // different values, and a headers.Host conflicting with http.host
+    // (cross-review R14: the new guard checked keys only, so
+    // Host: ['a', 'b'] emitted host=a%2Cb and a conflicting header was
+    // dropped in favour of http.host).
+    const singleValue = (value: unknown): string | null => {
+      if (value === undefined || value === null || value === '') return ''
+      if (typeof value === 'string') return value
+      if (Array.isArray(value)) {
+        if (value.length === 0) return ''
+        if (value.length === 1 && typeof value[0] === 'string') return value[0]
+      }
+      return null
+    }
+    const headerHosts = new Set<string>()
+    const headers = http?.headers
+    if (headers !== undefined && headers !== null) {
+      if (typeof headers !== 'object' || Array.isArray(headers)) return ''
+      for (const [key, value] of Object.entries(headers)) {
+        if (key.toLowerCase() !== 'host') return ''
+        const host = singleValue(value)
+        if (host === null) return ''
+        if (host) headerHosts.add(host)
+      }
+    }
+    if (headerHosts.size > 1) return ''
+    const optionHost = singleValue(http?.host)
+    if (optionHost === null) return ''
+    const headerHost = [...headerHosts][0] ?? ''
+    if (headerHost && optionHost && headerHost !== optionHost) return ''
+    if (singleValue(http?.path) === null) return ''
+  }
   if (network === 'ws' || network === 'httpupgrade') {
     const ws = o['ws-opts'] as Record<string, unknown> | undefined
     const headers = ws?.headers
@@ -116,7 +151,11 @@ export function rawToShareUri(raw: string | Record<string, unknown>): string {
       if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return ''
       const entry = Object.entries(headers as Record<string, unknown>)
         .find(([key]) => key.toLowerCase() === 'host')
-      return entry ? String(entry[1] ?? '') : ''
+      if (!entry) return ''
+      // clash headers.Host may be a one-element list; String(['a']) only
+      // worked by accident and String(['a', 'b']) merged values.
+      const value = Array.isArray(entry[1]) && entry[1].length === 1 ? entry[1][0] : entry[1]
+      return typeof value === 'string' ? value : ''
     }
     if (network === 'ws' || network === 'httpupgrade') {
       const ws = o['ws-opts'] as Record<string, unknown> | undefined
@@ -128,7 +167,9 @@ export function rawToShareUri(raw: string | Record<string, unknown>): string {
       const path = Array.isArray(http?.path) ? http.path[0] : http?.path
       if (typeof path === 'string' && path) u.set('path', path)
       const hosts = http?.host
-      const host = (Array.isArray(hosts) ? String(hosts[0] ?? '') : '') ||
+      const host = (Array.isArray(hosts)
+        ? (typeof hosts[0] === 'string' ? hosts[0] : '')
+        : (typeof hosts === 'string' ? hosts : '')) ||
         getHost(http?.headers)
       if (host) u.set('host', host)
     } else if (network === 'grpc') {

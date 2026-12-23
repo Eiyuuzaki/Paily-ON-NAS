@@ -327,18 +327,23 @@ jobs:
             # 2. 准备配置
             cp etc/core.yaml.example  etc/core.yaml
             cp etc/check.yaml.example etc/check.yaml
-            # 把 .env 里的 CHECKER_SECRET 同步填进这两个文件
+            # 生成一个测活密钥，手动填进这两个文件（.env 不会注入）
 
             # 3. 启动
             docker compose up -d
+
+            # 可选：启动管理界面（bundle 已预置 ui/dist）
+            docker compose --profile ui up -d
+            # 访问 http://<NAS-IP>:21381
 
             # 4. 灌入节点来源（可选，也可以用管理界面加）
             #    订阅地址：http://<NAS-IP>:21380/clash
             ```
 
-            > **三处密钥必须一致**：`.env` 的 `CHECKER_SECRET`、`etc/core.yaml` 的
-            > `checkers[0].secret`、`etc/check.yaml` 的 `core.secret`。
-            > 因为 `checkers` 是列表，viper 无法用环境变量覆盖，只能写死在配置文件里。
+            > **两处测活密钥必须一致**：生成一个值，手动写入 `etc/core.yaml` 的
+            > `checkers[0].secret` 和 `etc/check.yaml` 的 `core.secret`。
+            > `.env` 没有 `CHECKER_SECRET` 配置项，也不会向这两个服务注入该值。
+            > 因为 `checkers` 是列表，viper 无法用环境变量覆盖，只能写在配置文件里。
             > 不一致的表现是测活服务一直 401。
             >
             > **x86 用户注意**：`.env.example` 里的并发参数是按 ARM 8 核调的，

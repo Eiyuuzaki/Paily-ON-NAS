@@ -40,9 +40,9 @@ func TestOutboundFields(t *testing.T) {
 		{"tuic-heartbeat-bool", "tuic", map[string]any{"heartbeat-interval": true}, checkOutboundFields(nil, "heartbeat"), 1},
 		{"tuic-relay-invalid", "tuic", map[string]any{"udp-relay-mode": "bad"}, checkOutboundFields(nil, "udp_relay_mode"), 1},
 		{"ss-udp-null", "ss", map[string]any{"udp-over-tcp": true, "udp-over-tcp-version": nil}, checkOutboundFields(map[string]any{"udp_over_tcp": map[string]any{"enabled": true, "version": 1}}), 1},
-		{"ss-udp-v3", "ss", map[string]any{"udp-over-tcp": true, "udp-over-tcp-version": 3}, checkOutboundFields(nil, "udp_over_tcp"), 1},
-		{"ss-udp-invalid", "ss", map[string]any{"udp-over-tcp": true, "udp-over-tcp-version": "bad"}, checkOutboundFields(nil, "udp_over_tcp"), 1},
-		{"ss-udp-fraction", "ss", map[string]any{"udp-over-tcp": true, "udp-over-tcp-version": 1.5}, checkOutboundFields(nil, "udp_over_tcp"), 1},
+		{"ss-udp-v3", "ss", map[string]any{"udp-over-tcp": true, "udp-over-tcp-version": 3}, nil, 0},
+		{"ss-udp-invalid", "ss", map[string]any{"udp-over-tcp": true, "udp-over-tcp-version": "bad"}, nil, 0},
+		{"ss-udp-fraction", "ss", map[string]any{"udp-over-tcp": true, "udp-over-tcp-version": 1.5}, nil, 0},
 		{"ss-plugin-mode-null", "ss", map[string]any{"plugin": "obfs", "plugin-opts": map[string]any{"mode": nil}}, checkOutboundFields(map[string]any{"plugin": "obfs-local", "plugin_opts": ""}), 1},
 		{"http-headers-null", "http", map[string]any{"headers": nil}, checkOutboundFields(nil, "headers"), 1},
 		{"http-headers-nonmap", "http", map[string]any{"headers": "bad"}, checkOutboundFields(nil, "headers"), 1},
@@ -66,7 +66,7 @@ func TestOutboundFields(t *testing.T) {
 		{"ws-early-negative", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws?ed=2048", "max-early-data": -5}}, checkOutboundFields(map[string]any{"transport": map[string]any{"type": "ws", "path": "/ws", "max_early_data": 2048, "early_data_header_name": "Sec-WebSocket-Protocol"}}), 1},
 		{"ws-early-invalid", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws?ed=2048", "max-early-data": "bad"}}, checkOutboundFields(map[string]any{"transport": map[string]any{"type": "ws", "path": "/ws", "max_early_data": 2048, "early_data_header_name": "Sec-WebSocket-Protocol"}}), 1},
 		{"ws-early-fraction", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws?ed=2048", "max-early-data": 1.5}}, checkOutboundFields(map[string]any{"transport": map[string]any{"type": "ws", "path": "/ws", "max_early_data": 2048, "early_data_header_name": "Sec-WebSocket-Protocol"}}), 1},
-		{"smux-brutal-bandwidth", "trojan", map[string]any{"smux": map[string]any{"enabled": true, "brutal-opts": map[string]any{"enabled": true, "up": "50 Mbps", "down": 0.5}}}, checkOutboundFields(map[string]any{"multiplex": map[string]any{"enabled": true, "brutal": map[string]any{"enabled": true, "up_mbps": 50, "down_mbps": 1}}}), 1},
+		{"smux-brutal-bandwidth", "trojan", map[string]any{"smux": map[string]any{"enabled": true, "brutal-opts": map[string]any{"enabled": true, "up": "50 Mbps", "down": 0.5}}}, checkOutboundFields(map[string]any{"multiplex": map[string]any{"enabled": true, "protocol": "smux", "brutal": map[string]any{"enabled": true, "up_mbps": 50, "down_mbps": 1}}}), 1},
 		{"ws-headers-mixed", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"headers": map[string]any{"X-Good": []any{"a"}, "X-Bad": 1}}}, checkOutboundFields(map[string]any{"transport": map[string]any{"type": "ws", "headers": map[string]any{"X-Good": []string{"a"}}}}), 1},
 		{"http-transport-headers-mixed", "vmess", map[string]any{"network": "http", "http-opts": map[string]any{"headers": map[string]any{"Host": []any{"example.com", 1}, "X-Good": []any{"a"}, "X-Bad": 1}}}, checkOutboundFields(map[string]any{"transport": map[string]any{"type": "http", "headers": map[string]any{"X-Good": []string{"a"}}}}), 1},
 		{"http-transport-headers-invalid", "vmess", map[string]any{"network": "http", "http-opts": map[string]any{"headers": map[string]any{"Host": 1, "X-Bad": 1}}}, checkOutboundFields(map[string]any{"transport": map[string]any{"type": "http"}}), 1},
@@ -150,13 +150,21 @@ func TestOutboundFields(t *testing.T) {
 				t.Fatal(ob)
 			}
 		}, 1},
+		{"smux-no-protocol", "vmess", map[string]any{"smux": map[string]any{"enabled": true}}, func(t *testing.T, ob map[string]any) {
+			if clashMap(ob, "multiplex")["protocol"] != "smux" {
+				t.Fatal(ob)
+			}
+		}, 1},
+		{"vless-vision-no-tls", "vless", map[string]any{"flow": "xtls-rprx-vision"}, nil, 0},
+		{"vless-vision-tls", "vless", map[string]any{"flow": "xtls-rprx-vision", "tls": true}, checkOutboundFields(map[string]any{"flow": "xtls-rprx-vision"}), 1},
 		{"hy2-network-invalid", "hysteria2", map[string]any{"network": "ws"}, checkOutboundFields(nil, "network"), 1},
-		{"hy2-gecko", "hysteria2", map[string]any{"obfs": "gecko", "obfs-min-packet-size": 100, "obfs-max-packet-size": 200}, func(t *testing.T, ob map[string]any) {
-			if clashMap(ob, "obfs")["min_packet_size"] != 100 || clashMap(ob, "obfs")["max_packet_size"] != 200 {
+		{"hy2-gecko", "hysteria2", map[string]any{"obfs": "gecko", "obfs-password": "fixture", "obfs-min-packet-size": 100, "obfs-max-packet-size": 200}, func(t *testing.T, ob map[string]any) {
+			if clashMap(ob, "obfs")["min_packet_size"] != 100 || clashMap(ob, "obfs")["max_packet_size"] != 200 || clashMap(ob, "obfs")["password"] != "fixture" {
 				t.Fatal(ob)
 			}
 		}, 1},
 		{"hy2-obfs-invalid", "hysteria2", map[string]any{"obfs": "bad"}, nil, 0},
+		{"hy2-obfs-no-password", "hysteria2", map[string]any{"obfs": "salamander"}, nil, 0},
 		{"tuic-reduce-rtt", "tuic", map[string]any{"reduce-rtt": true, "heartbeat-interval": 250}, func(t *testing.T, ob map[string]any) {
 			if ob["zero_rtt_handshake"] != true || ob["heartbeat"] != "250ms" {
 				t.Fatal(ob)

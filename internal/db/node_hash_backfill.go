@@ -41,6 +41,8 @@ type nodeHashBackfillCandidate struct {
 // only rows whose hash is empty. Canonical hash revisions (C-04/C-05) are
 // therefore applied by the existing migration run without a separate version
 // gate; old and new hashes are merged through the same group/tombstone path.
+// Renamed hashes are recorded so historical tombstone compensation can follow
+// a winner whose hash changed under the revision (R14 C-08).
 func backfillNodeIdentityHashes(db *gorm.DB) error {
 	const batchSize = 500
 
@@ -48,6 +50,7 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 	archivedUnsupported := 0
 	compensationSkipped := 0
 	groups := make(map[string][]nodeHashBackfillCandidate)
+	renamedHashes := make(map[string]string)
 
 	var lastID string
 	for {
@@ -115,6 +118,11 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 				continue
 			}
 
+			// R14 C-08: remember pre-revision hashes so tombstone
+			// compensation can find a winner whose hash was rewritten.
+			if row.Hash != hash {
+				renamedHashes[row.Hash] = hash
+			}
 			groups[hash] = append(groups[hash], nodeHashBackfillCandidate{
 				ID:        row.ID,
 				Hash:      row.Hash,
@@ -253,8 +261,9 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 	}
 
 	// Compensate tombstones created before source mappings were merged
-	// into winners. Idempotent: once mappings have moved, re-running
-	// finds no loser mappings left to move.
+	// into winners, including tombstones whose base hash predates a
+	// canonical hash revision (R14 C-08). Idempotent: once mappings have
+	// moved, re-running finds no loser mappings left to move.
 	var tombstones []nodeHashTombstoneRow
 	if err := db.Raw(
 		"SELECT id, hash FROM nodes WHERE hash LIKE '%#m%' ORDER BY id",
@@ -273,6 +282,21 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 			base,
 		).Scan(&winners).Error; err != nil {
 			return fmt.Errorf("find active winner for tombstone %q: %w", tombstone.ID, err)
+		}
+		// The winner's stored hash may have been rewritten to the new
+		// canonical hash earlier in this run, leaving the tombstone base
+		// stale. Retry once with the recorded old-to-canonical mapping
+		// (R14 C-08).
+		if len(winners) != 1 {
+			if mapped, ok := renamedHashes[base]; ok {
+				winners = nil
+				if err := db.Raw(
+					"SELECT id FROM nodes WHERE hash = ? AND archived_at IS NULL",
+					mapped,
+				).Scan(&winners).Error; err != nil {
+					return fmt.Errorf("find active winner for tombstone %q via renamed hash: %w", tombstone.ID, err)
+				}
+			}
 		}
 		if len(winners) != 1 {
 			compensationSkipped++

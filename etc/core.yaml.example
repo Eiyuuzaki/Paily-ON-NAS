@@ -4,11 +4,11 @@
 #   cp etc/core.yaml.example etc/core.yaml
 #
 # 密钥（管理员密码 / 服务密钥 / JWT / 数据库 DSN）统一由 .env 经 docker compose
-# 注入，这里只留占位值。环境变量优先级高于本文件。
+# 注入，这里只留占位值。环境变量优先级高于本文件；测活密钥除外。
 #
 # 唯一必须写在这里的是 checkers[].secret —— 因为 viper 无法用环境变量覆盖列表，
-# 你必须手动把 .env 里的 CHECKER_SECRET 填进来，并保持与 etc/check.yaml 的
-# core.secret 完全一致。
+# 生成一个测活密钥，手动填入这里和 etc/check.yaml 的 core.secret。
+# .env 没有 CHECKER_SECRET 配置项，也不会向这里注入测活密钥。
 
 server:
   # HTTP 监听端口（容器内固定 21380，不要在容器里改）

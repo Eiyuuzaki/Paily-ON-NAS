@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, reactive, onMounted, onUnmounted } from 'vue'
+import { ref, reactive, onMounted, onUnmounted, nextTick } from 'vue'
 import StatusTag from '../components/StatusTag.vue'
 import ExprEditor from '../components/ExprEditor.vue'
 import SourceDetailDrawer from '../components/SourceDetailDrawer.vue'
@@ -42,7 +42,28 @@ const selectedNodeId = ref<string | null>(null)
 
 function openNodeDrawer(id: string) {
   selectedNodeId.value = id
-  nodeDrawerVisible.value = true
+  // Re-toggle an already-open target so Vuetify raises its temporary drawer (E-3).
+  if (nodeDrawerVisible.value) {
+    nodeDrawerVisible.value = false
+    nextTick(() => {
+      nodeDrawerVisible.value = true
+    })
+  } else {
+    nodeDrawerVisible.value = true
+  }
+}
+
+function openSourceDrawer(id: string) {
+  selectedSourceId.value = id
+  // Re-toggle an already-open target so Vuetify raises its temporary drawer (E-3).
+  if (drawerVisible.value) {
+    drawerVisible.value = false
+    nextTick(() => {
+      drawerVisible.value = true
+    })
+  } else {
+    drawerVisible.value = true
+  }
 }
 
 
@@ -170,7 +191,7 @@ async function handleIgnoreDead(row: SourceSummary, val: boolean) {
   } catch (e) {
     if (row.ignore_dead === val) row.ignore_dead = prev
     console.warn('[Sources] ignore-dead failed', e)
-    notify('修改失败', 'error')
+    notify('修改失败：' + errMsg(e), 'error')
   } finally {
     ignoreDeadInFlight.delete(id)
     void fetchSources().catch(() => {})
@@ -306,7 +327,7 @@ async function openEdit(row: SourceSummary) {
   } catch (e) {
     if (seq !== editSessionSeq || sourceId !== editingId.value) return
     console.warn('[Sources] load detail for edit failed', e)
-    notify('读取来源内容失败，未打开编辑', 'error')
+    notify('读取来源内容失败，未打开编辑：' + errMsg(e), 'error')
     closeEdit()
   } finally {
     if (seq === editSessionSeq && sourceId === editingId.value) editDetailLoading.value = false
@@ -719,7 +740,7 @@ onUnmounted(() => window.removeEventListener('paily-entity-changed', onEntityCha
       v-if="selectedNodeId"
       v-model="nodeDrawerVisible"
       :node-id="selectedNodeId"
-      @open-source="(id: string) => { selectedSourceId = id; drawerVisible = true }"
+      @open-source="openSourceDrawer"
     />
   </div>
 </template>

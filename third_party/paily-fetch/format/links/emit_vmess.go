@@ -69,7 +69,7 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 		network = "tcp"
 	}
 	switch network {
-	case "ws":
+	case "ws", "httpupgrade":
 		if wsOpts := lMap(clash, "ws-opts"); wsOpts != nil {
 			if upgrade, _ := wsOpts["v2ray-http-upgrade"].(bool); upgrade {
 				obj["net"] = "httpupgrade"
@@ -139,6 +139,8 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 		if key := lStr(clash, "key"); key != "" {
 			obj["path"] = key
 		}
+	default:
+		return "", false
 	}
 
 	// Reality opts

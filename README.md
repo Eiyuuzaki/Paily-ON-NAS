@@ -172,13 +172,14 @@ http://<NAS-IP>:21380/base64?token=<token>     通用 Base64
 
 **管理界面**（可选）
 
+发布 bundle 已包含预构建的 `ui/dist`，无需构建，直接启动并访问：
+
 ```bash
-cd ui && npm install && npm run build && cd ..
 docker compose --profile ui up -d
 # 访问 http://<NAS-IP>:21381
 ```
 
-> 需要 Node.js ≥ 22.5（见 `ui/package.json` 的 `engines`）。构建产物 `ui/dist/` 不入 git：clone 后必须先跑上面的构建命令，nginx 才有页面可挂。
+> clone 部署时 `ui/dist/` 不入 git，需先运行 `cd ui && npm install && npm run build && cd ..`，再启动 UI。需要 Node.js ≥ 22.12（见 `ui/package.json` 的 `engines`）。
 
 **常用运维命令**
 

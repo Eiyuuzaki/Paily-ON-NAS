@@ -13,7 +13,7 @@ func toSingboxVLESS(clash map[string]any, tag string) map[string]any {
 	tls := sbTLS(clash, "servername")
 	trans, ok := sbTransport(clash, tls != nil)
 	flow := clashStr(clash, "flow")
-	if !ok || (flow != "" && flow != "xtls-rprx-vision") || (flow == "xtls-rprx-vision" && trans != nil) {
+	if !ok || (flow != "" && flow != "xtls-rprx-vision") || (flow == "xtls-rprx-vision" && (trans != nil || tls == nil)) {
 		return nil
 	}
 	ob := map[string]any{

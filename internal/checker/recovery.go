@@ -364,7 +364,7 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 		for _, id := range deep {
 			deepSet[id] = struct{}{}
 		}
-		if err := retryPersistedScoringFailures(ctx, db, h.scoring, deepSet); err != nil {
+		if err := retryPersistedScoringFailures(ctx, db, h.scoring, run.CheckerTag, deepSet); err != nil {
 			log.Warn().Err(err).Msg("checker: persisted scoring retry failed; continuing round")
 		}
 		failedIDs := scoreDeepNodes(ctx, h.scoring, deep, run.CheckerTag)
@@ -388,7 +388,7 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 		// this checkpoint kept failing until dead-letter (R12/A-10).
 		// A failure here only leaves a duplicate that a later round
 		// retries and clears, so warn and continue.
-		if err := clearPersistedScoringFailuresForDeep(ctx, db, run.ID, deepSet); err != nil {
+		if err := clearPersistedScoringFailuresForDeep(ctx, db, run.ID, run.CheckerTag, deepSet); err != nil {
 			log.Warn().Err(err).Msg("checker: failed to clear superseded scoring failures; continuing round")
 		}
 	}
@@ -456,7 +456,7 @@ type failedScoringWork struct {
 // retryPersistedScoringFailures retries node scores that an earlier run
 // recorded as failed, under the tag that measured them, and clears the
 // ones that now succeed (B05-02).
-func retryPersistedScoringFailures(ctx context.Context, db *gorm.DB, scorer tagScoreUpdater, deepIDs map[uuid.UUID]struct{}) error {
+func retryPersistedScoringFailures(ctx context.Context, db *gorm.DB, scorer tagScoreUpdater, currentTag string, deepIDs map[uuid.UUID]struct{}) error {
 	var works []failedScoringWork
 	if err := db.WithContext(ctx).Raw(`
 		SELECT cw.run_id, cr.checker_tag, cw.scoring_failed_ids
@@ -466,7 +466,14 @@ func retryPersistedScoringFailures(ctx context.Context, db *gorm.DB, scorer tagS
 		return err
 	}
 	for _, work := range works {
-		remaining := retryFailedScoreIDs(ctx, scorer, work.CheckerTag, work.ScoringFailedIDs, deepIDs)
+		// Only the current tag's deep set supersedes that tag's retry record;
+		// a foreign tag's failure must be retried now under its own tag or it
+		// would be swallowed by the current round's deep list (R14/A3-2).
+		skipDeep := deepIDs
+		if work.CheckerTag != currentTag {
+			skipDeep = nil
+		}
+		remaining := retryFailedScoreIDs(ctx, scorer, work.CheckerTag, work.ScoringFailedIDs, skipDeep)
 		if remaining == work.ScoringFailedIDs {
 			continue
 		}
@@ -489,19 +496,25 @@ func retryPersistedScoringFailures(ctx context.Context, db *gorm.DB, scorer tagS
 // failed node is recorded on at least one round's list (R12/A-10). The
 // current run is excluded: its list, just checkpointed, is the record
 // that supersedes the old ones and may itself contain deep IDs.
-func clearPersistedScoringFailuresForDeep(ctx context.Context, db *gorm.DB, currentRunID uuid.UUID, deepIDs map[uuid.UUID]struct{}) error {
+func clearPersistedScoringFailuresForDeep(ctx context.Context, db *gorm.DB, currentRunID uuid.UUID, currentTag string, deepIDs map[uuid.UUID]struct{}) error {
 	if len(deepIDs) == 0 {
 		return nil
 	}
 	var works []failedScoringWork
 	if err := db.WithContext(ctx).Raw(`
-		SELECT run_id, scoring_failed_ids
-		FROM check_works
-		WHERE scoring_failed_ids <> '' AND run_id <> ?`, currentRunID).Scan(&works).Error; err != nil {
+		SELECT cw.run_id, cr.checker_tag, cw.scoring_failed_ids
+		FROM check_works AS cw
+		JOIN checker_runs AS cr ON cr.id = cw.run_id
+		WHERE cw.scoring_failed_ids <> '' AND cw.run_id <> ?`, currentRunID).Scan(&works).Error; err != nil {
 		return err
 	}
 	var firstErr error
 	for _, work := range works {
+		// Lists from other tags are not superseded by this round's deep
+		// set and must remain for that tag's retry pass (R14/A3-2).
+		if work.CheckerTag != currentTag {
+			continue
+		}
 		remaining := removeDeepScoreIDs(work.ScoringFailedIDs, deepIDs)
 		if remaining == work.ScoringFailedIDs {
 			continue
