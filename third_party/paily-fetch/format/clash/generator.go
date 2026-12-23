@@ -240,10 +240,22 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 		return nil, fmt.Errorf("clash generator: template proxy-groups must be a list")
 	}
 	regionGroupNames := g.regionGroupNames()
+	smartCodes := make([]string, 0, len(g.smartGroups))
+	for code, members := range g.smartGroups {
+		if len(members) >= 2 {
+			smartCodes = append(smartCodes, code)
+		}
+	}
+	sort.Strings(smartCodes)
+	smartNames := make([]string, 0, len(smartCodes))
+	for _, code := range smartCodes {
+		smartNames = append(smartNames, regionFlag(code)+" "+code+"·智能")
+	}
 	if groupsOK {
 		// Group and proxy names share a namespace, so validate all names before
 		// adding generated groups.
 		groupNames := make(map[string]bool, len(groups))
+		firstSelect := -1
 		for i, grp := range groups {
 			gm, ok := grp.(map[string]any)
 			if !ok {
@@ -263,6 +275,9 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 			if !ok || groupType == "" {
 				return nil, fmt.Errorf("clash generator: template proxy-group %d (%q) type must be a non-empty string", i, name)
 			}
+			if firstSelect < 0 && groupType == "select" {
+				firstSelect = i
+			}
 			groupNames[name] = true
 		}
 
@@ -279,16 +294,7 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 			}
 		}
 		generatedNames = append(generatedNames, regionGroupNames...)
-		codes := make([]string, 0, len(g.smartGroups))
-		for code := range g.smartGroups {
-			codes = append(codes, code)
-		}
-		sort.Strings(codes)
-		for _, code := range codes {
-			if len(g.smartGroups[code]) >= 2 {
-				generatedNames = append(generatedNames, regionFlag(code)+" "+code+"·智能")
-			}
-		}
+		generatedNames = append(generatedNames, smartNames...)
 		for _, name := range generatedNames {
 			if groupNames[name] {
 				return nil, fmt.Errorf("clash generator: generated proxy-group name %q collides with another proxy-group", name)
@@ -299,6 +305,24 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 			groupNames[name] = true
 		}
 
+		if g.regionMainEnabled && firstSelect < 0 {
+			return nil, fmt.Errorf("clash generator: region-main requires a select proxy-group in template")
+		}
+		if len(smartNames) > 0 && firstSelect < 0 {
+			return nil, fmt.Errorf("clash generator: generated smart proxy-groups require a select proxy-group in template")
+		}
+		exposedSet := make(map[string]bool, len(g.exposedNames))
+		for _, name := range g.exposedNames {
+			exposedSet[name] = true
+		}
+		builtinMembers := map[string]bool{
+			"DIRECT":      true,
+			"REJECT":      true,
+			"REJECT-DROP": true,
+			"PASS":        true,
+			"COMPATIBLE":  true,
+		}
+
 		for i, grp := range groups {
 			gm := grp.(map[string]any)
 			existing, ok := gm["proxies"].([]any)
@@ -306,18 +330,23 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 				return nil, fmt.Errorf("clash generator: template proxy-group %d (%q) proxies must be a list", i, gm["name"])
 			}
 			for j, member := range existing {
-				if _, ok := member.(string); !ok {
+				memberName, ok := member.(string)
+				if !ok {
 					return nil, fmt.Errorf("clash generator: template proxy-group %d (%q) proxies[%d] must be a string", i, gm["name"], j)
 				}
+				if !leafNames[memberName] && !exposedSet[memberName] && !groupNames[memberName] && !builtinMembers[memberName] {
+					return nil, fmt.Errorf("clash generator: template proxy-group %d (%q) proxies[%d] references unknown member %q", i, gm["name"], j, memberName)
+				}
 			}
-			if g.regionMainEnabled && i == 0 && gm["type"] == "select" {
-				gm["proxies"] = append(existing, namesToAny(regionGroupNames)...)
+			if g.regionMainEnabled && i == firstSelect {
+				gm["proxies"] = appendUniqueMembers(existing, regionGroupNames, smartNames)
 				continue
 			}
-			for _, n := range names {
-				existing = append(existing, n)
+			if i == firstSelect {
+				gm["proxies"] = appendUniqueMembers(existing, names, smartNames)
+				continue
 			}
-			gm["proxies"] = existing
+			gm["proxies"] = appendUniqueMembers(existing, names)
 		}
 		if g.regionMainEnabled {
 			groups = append(groups, map[string]any{
@@ -331,7 +360,7 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 				groups = append(groups, map[string]any{
 					"name":     fallback.name,
 					"type":     "fallback",
-					"url":      "https://www.gstatic.com/generate_204",
+					"url":      "https://cp.cloudflare.com/generate_204",
 					"interval": 3600,
 					"lazy":     true,
 					"proxies":  namesToAny(fallback.members),
@@ -388,12 +417,7 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 	// to no group.
 	if len(g.smartGroups) > 0 {
 		if groups, ok := doc["proxy-groups"].([]any); ok {
-			codes := make([]string, 0, len(g.smartGroups))
-			for code := range g.smartGroups {
-				codes = append(codes, code)
-			}
-			sort.Strings(codes)
-			for _, code := range codes {
+			for _, code := range smartCodes {
 				members := g.smartGroups[code]
 				if len(members) < 2 {
 					continue
@@ -443,6 +467,25 @@ func (g *Generator) regionGroupNames() []string {
 		}
 	}
 	return names
+}
+
+func appendUniqueMembers(existing []any, add ...[]string) []any {
+	seen := make(map[string]bool, len(existing))
+	for _, member := range existing {
+		if name, ok := member.(string); ok {
+			seen[name] = true
+		}
+	}
+	for _, names := range add {
+		for _, name := range names {
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			existing = append(existing, name)
+		}
+	}
+	return existing
 }
 
 func namesToAny(names []string) []any {

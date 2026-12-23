@@ -72,13 +72,15 @@ func toSingboxSS(clash map[string]any, tag string) map[string]any {
 		return nil
 	}
 	if udpOverTCP {
-		version, valid := 1, true
+		version := 1
 		if raw, exists := clash["udp-over-tcp-version"]; exists && raw != nil {
-			version, valid = integerValue(raw)
+			var ok bool
+			version, ok = integerValue(raw)
+			if !ok || (version != 1 && version != 2) {
+				return nil
+			}
 		}
-		if valid && (version == 1 || version == 2) {
-			ob["udp_over_tcp"] = map[string]any{"enabled": true, "version": version}
-		}
+		ob["udp_over_tcp"] = map[string]any{"enabled": true, "version": version}
 	}
 	if clashExplicitFalse(clash, "udp") {
 		ob["network"] = "tcp"

@@ -584,6 +584,40 @@ func TestEmitFieldDropsVMessHTTPUpgrade(t *testing.T) {
 	if !ok || got != want {
 		t.Fatalf("emitVMess() = (%q, %v), want (%q, true)", got, ok, want)
 	}
+	clash = map[string]any{
+		"server":  "example.com",
+		"port":    443,
+		"uuid":    "id",
+		"network": "httpupgrade",
+		"ws-opts": map[string]any{
+			"path":    "/upgrade",
+			"headers": map[string]any{"Host": "example.com"},
+		},
+	}
+	link, ok := emitVMess(clash, "node", "")
+	if !ok {
+		t.Fatal("emitVMess rejected httpupgrade with ws-opts")
+	}
+	payload, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(link, "vmess://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["net"] != "httpupgrade" || decoded["path"] != "/upgrade" || decoded["host"] != "example.com" {
+		t.Fatalf("emitVMess(httpupgrade) decoded = %v", decoded)
+	}
+	bogus := map[string]any{
+		"server":  "example.com",
+		"port":    443,
+		"uuid":    "id",
+		"network": "bogus",
+	}
+	if _, ok := emitVMess(bogus, "node", ""); ok {
+		t.Fatal("emitVMess accepted unknown network")
+	}
 }
 
 func TestEmitFieldDropsHysteria2Bandwidth(t *testing.T) {

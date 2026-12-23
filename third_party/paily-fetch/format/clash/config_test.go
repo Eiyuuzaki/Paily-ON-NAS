@@ -10,6 +10,205 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func TestGenerateSmartAndFallbackReachable(t *testing.T) {
+	g := &Generator{}
+	g.EnableRegionMainSelection()
+	g.PushWithRegion(clashTestProxy(t), "node-1", "US")
+	g.PushSmart("US", "node-1")
+	g.PushWithRegion(clashTestProxy(t), "node-2", "US")
+	g.PushSmart("US", "node-2")
+	g.PushFallback(clashTestProxy(t), "fallback", []string{"192.0.2.1", "192.0.2.2"})
+
+	template := `proxy-groups:
+  - name: 自动选择
+    type: select
+    proxies:
+      - DIRECT
+  - name: 其它
+    type: url-test
+    proxies:
+      - DIRECT
+`
+	raw, err := json.Marshal(map[string]string{"template": template})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := g.Generate(format.FormatConfig(raw))
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	var out struct {
+		Proxies     []map[string]any `yaml:"proxies"`
+		ProxyGroups []map[string]any `yaml:"proxy-groups"`
+	}
+	if err := yaml.Unmarshal(data, &out); err != nil {
+		t.Fatal(err)
+	}
+	first := out.ProxyGroups[0]
+	proxies, _ := first["proxies"].([]any)
+	wantRegion := regionFlag("US") + " US 节点"
+	wantSmart := regionFlag("US") + " US·智能"
+	foundRegion, foundSmart := false, false
+	for _, p := range proxies {
+		if s, _ := p.(string); s == wantRegion {
+			foundRegion = true
+		} else if s == wantSmart {
+			foundSmart = true
+		}
+	}
+	if !foundRegion || !foundSmart {
+		t.Fatalf("first select members %v missing region=%v smart=%v", proxies, foundRegion, foundSmart)
+	}
+	var fallback map[string]any
+	for _, grp := range out.ProxyGroups {
+		if grp["name"] == "fallback" {
+			fallback = grp
+			break
+		}
+	}
+	if fallback == nil {
+		t.Fatal("fallback group not generated")
+	}
+	if fallback["url"] != "https://cp.cloudflare.com/generate_204" {
+		t.Fatalf("fallback url = %v", fallback["url"])
+	}
+}
+
+func TestGenerateRegionMainSelectNotFirst(t *testing.T) {
+	g := &Generator{}
+	g.EnableRegionMainSelection()
+	g.PushWithRegion(clashTestProxy(t), "node-1", "US")
+
+	template := `proxy-groups:
+  - name: 其它
+    type: url-test
+    proxies:
+      - DIRECT
+  - name: 自动选择
+    type: select
+    proxies:
+      - DIRECT
+`
+	raw, err := json.Marshal(map[string]string{"template": template})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := g.Generate(format.FormatConfig(raw))
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	var out struct {
+		ProxyGroups []map[string]any `yaml:"proxy-groups"`
+	}
+	if err := yaml.Unmarshal(data, &out); err != nil {
+		t.Fatal(err)
+	}
+	want := regionFlag("US") + " US 节点"
+	has := func(idx int) bool {
+		proxies, _ := out.ProxyGroups[idx]["proxies"].([]any)
+		for _, p := range proxies {
+			if s, _ := p.(string); s == want {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(1) {
+		t.Fatalf("first select at index 1 missing region group %q", want)
+	}
+	if has(0) {
+		t.Fatalf("non-select group at index 0 unexpectedly has region group %q", want)
+	}
+}
+
+func TestGenerateRegionMainNoSelectErrors(t *testing.T) {
+	g := &Generator{}
+	g.EnableRegionMainSelection()
+	g.Push(clashTestProxy(t), "node-1")
+
+	template := `proxy-groups:
+  - name: 其它
+    type: url-test
+    proxies:
+      - DIRECT
+`
+	raw, err := json.Marshal(map[string]string{"template": template})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = g.Generate(format.FormatConfig(raw))
+	if err == nil || !strings.Contains(err.Error(), "region-main") || !strings.Contains(err.Error(), "select") {
+		t.Fatalf("expected region-main no-select error, got %v", err)
+	}
+}
+
+func TestGenerateDanglingExistingMemberErrors(t *testing.T) {
+	g := &Generator{}
+	g.Push(clashTestProxy(t), "node-1")
+
+	template := `proxy-groups:
+  - name: 自动选择
+    type: select
+    proxies:
+      - DIRECT
+      - does-not-exist
+`
+	raw, err := json.Marshal(map[string]string{"template": template})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = g.Generate(format.FormatConfig(raw))
+	if err == nil {
+		t.Fatal("expected dangling member error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "自动选择") || !strings.Contains(msg, "proxies[1]") || !strings.Contains(msg, "does-not-exist") {
+		t.Fatalf("error missing group/index/member: %v", err)
+	}
+}
+
+func TestGenerateExistingMembersAccepted(t *testing.T) {
+	g := &Generator{}
+	g.Push(clashTestProxy(t), "node-1")
+
+	template := `proxy-groups:
+  - name: 自动选择
+    type: select
+    proxies:
+      - DIRECT
+      - 备用组
+      - node-1
+  - name: 备用组
+    type: url-test
+    proxies:
+      - DIRECT
+`
+	raw, err := json.Marshal(map[string]string{"template": template})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := g.Generate(format.FormatConfig(raw))
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	var out struct {
+		ProxyGroups []map[string]any `yaml:"proxy-groups"`
+	}
+	if err := yaml.Unmarshal(data, &out); err != nil {
+		t.Fatal(err)
+	}
+	proxies, _ := out.ProxyGroups[0]["proxies"].([]any)
+	count := 0
+	for _, p := range proxies {
+		if s, _ := p.(string); s == "node-1" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("node-1 appears %d times in %v", count, proxies)
+	}
+}
+
 // A malformed stored config must be an error, not a silently empty Config.
 // Returning a zero value would drop the template and emit a bare document
 // without its proxy-groups and rules, and the subscription itself
