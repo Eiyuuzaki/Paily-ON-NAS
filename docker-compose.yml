@@ -78,12 +78,34 @@ services:
       # 一次性全量重算开关，默认关；改完评分参数临时启用一次即可。
       RESCORE_ALL_ON_START: ${RESCORE_ALL_ON_START:-0}
     volumes:
-      - ./bin/paily-core:/app/paily-core:ro
-      - ./etc/core.yaml:/app/config.yaml:ro
+      # 长语法 + create_host_path: false：源缺失时 compose 直接报错指明缺文件，
+      # 不在宿主把源路径建成目录（R13/E-11）。
+      - type: bind
+        source: ./bin/paily-core
+        target: /app/paily-core
+        read_only: true
+        bind:
+          create_host_path: false
+      # 长语法 + create_host_path: false：源缺失时 compose 直接报错指明缺文件，
+      # 不在宿主把源路径建成目录（R13/E-11）。
+      - type: bind
+        source: ./etc/core.yaml
+        target: /app/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
       - ./tokens:/app/tokens
       - ./data:/app/data
     ports:
       - "${CORE_PORT:-21380}:21380"
+    # /health 在 HTTP 起来时即已完成 DB 初始化；配套服务等 healthy 而非
+    # started，避免 core 慢启动/崩溃重启窗口里先起先报错（R13/E-13）。
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:21380/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
     networks:
       - paily
 
@@ -95,7 +117,8 @@ services:
     container_name: paily-fetch
     restart: unless-stopped
     depends_on:
-      - core
+      core:
+        condition: service_healthy
     command: ["/app/paily-fetch"]
     environment:
       TZ: ${TZ:-Asia/Shanghai}
@@ -113,7 +136,14 @@ services:
       - 223.5.5.5
       - 119.29.29.29
     volumes:
-      - ./bin/paily-fetch:/app/paily-fetch:ro
+      # 长语法 + create_host_path: false：源缺失时 compose 直接报错指明缺文件，
+      # 不在宿主把源路径建成目录（R13/E-11）。
+      - type: bind
+        source: ./bin/paily-fetch
+        target: /app/paily-fetch
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
       - paily
 
@@ -127,7 +157,8 @@ services:
     stop_grace_period: 75s
     restart: unless-stopped
     depends_on:
-      - core
+      core:
+        condition: service_healthy
     command: ["/app/paily-check", "--config", "/app/config.yaml"]
     # ！重要！容器默认 nofile 只有 1024，高并发测活会耗尽文件描述符，
     # 表现为进度卡死、CPU 掉到 0%。这里必须放宽，不要删。
@@ -163,16 +194,27 @@ services:
       DEEP_SCRIPT_NODE_CONCURRENCY: "12"
       DEEP_SCRIPT_CONCURRENCY: "64"  # config.go reads this exact variable; 12 nodes x 5 scripts = 60 demand
       PROGRESS_BAR: ${PROGRESS_BAR:-false}
-    # WireGuard/WARP 测试需要 NET_ADMIN 配置路由（即使用 gvisor 用户态栈）。
-    # 注意这是一项额外容器权限：不测 WARP 时删掉这两项更安全；
-    # 宿主没有 /dev/net/tun 时它们也会让 check 起不来。
-    cap_add:
-      - NET_ADMIN
-    devices:
-      - /dev/net/tun:/dev/net/tun
+    # WireGuard/WARP 测试需要的 NET_ADMIN + /dev/net/tun 不写死在主 compose：
+    # 无 tun 的宿主整栈会起不来（R13/E-12）。测 WARP/WireGuard 时启用：
+    #   cp docker-compose.override.yml.example docker-compose.override.yml
+    # compose 会自动叠加 override。
     volumes:
-      - ./bin/paily-check:/app/paily-check:ro
-      - ./etc/check.yaml:/app/config.yaml:ro
+      # 长语法 + create_host_path: false：源缺失时 compose 直接报错指明缺文件，
+      # 不在宿主把源路径建成目录（R13/E-11）。
+      - type: bind
+        source: ./bin/paily-check
+        target: /app/paily-check
+        read_only: true
+        bind:
+          create_host_path: false
+      # 长语法 + create_host_path: false：源缺失时 compose 直接报错指明缺文件，
+      # 不在宿主把源路径建成目录（R13/E-11）。
+      - type: bind
+        source: ./etc/check.yaml
+        target: /app/config.yaml
+        read_only: true
+        bind:
+          create_host_path: false
       - ./scripts:/app/scripts:ro
     networks:
       - paily
@@ -185,10 +227,25 @@ services:
     container_name: paily-ui
     restart: unless-stopped
     depends_on:
-      - core
+      core:
+        condition: service_healthy
     volumes:
-      - ./ui/dist:/usr/share/nginx/html:ro
-      - ./ui/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      # 长语法 + create_host_path: false：源缺失时 compose 直接报错指明缺文件，
+      # 不在宿主把源路径建成目录（R13/E-11）。
+      - type: bind
+        source: ./ui/dist
+        target: /usr/share/nginx/html
+        read_only: true
+        bind:
+          create_host_path: false
+      # 长语法 + create_host_path: false：源缺失时 compose 直接报错指明缺文件，
+      # 不在宿主把源路径建成目录（R13/E-11）。
+      - type: bind
+        source: ./ui/nginx.conf
+        target: /etc/nginx/conf.d/default.conf
+        read_only: true
+        bind:
+          create_host_path: false
     ports:
       - "${UI_PORT:-21381}:80"
     networks:
