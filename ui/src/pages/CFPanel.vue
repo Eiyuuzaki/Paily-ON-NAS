@@ -52,6 +52,15 @@ async function deactivate() {
 
 // ── accounts ─────────────────────────────────────────────────────────
 const accounts = ref<CFAccount[]>([])
+// R15 E-4/E-6: loadError lives here so a later successful account load
+// can clear the bootstrap banner; each refresh collects its own loader
+// reasons so overlapping refreshes cannot mix their warnings.
+const loadError = ref("")
+let reloadSeq = 0
+function noteLoadFailure(message: string, sink?: string[]) {
+  if (sink) sink.push(message)
+  notify(message, 'error')
+}
 const accountsLoaded = ref(false)
 const accountsError = ref("")
 const loading = ref(false)
@@ -73,7 +82,7 @@ const accountHealthVersions = new Map<string, number>()
 // (accountsError carries the reason), null when superseded — callers
 // that must warn about a failed refresh cannot use try/catch, since
 // the failure is swallowed here into state (R12).
-async function loadAccounts(isCurrent: () => boolean = () => true): Promise<boolean | null> {
+async function loadAccounts(isCurrent: () => boolean = () => true, sink?: string[]): Promise<boolean | null> {
   if (!isCurrent()) return null
   const seq = ++accountsSeq
   const healthVersions = new Map(accountHealthVersions)
@@ -95,12 +104,13 @@ async function loadAccounts(isCurrent: () => boolean = () => true): Promise<bool
     })
     accountsLoaded.value = true
     accountsError.value = ""
+    loadError.value = ""
     return true
   } catch (e) {
     if (seq !== accountsSeq) return null
     accountsLoaded.value = false
     accountsError.value = errMsg(e)
-    notify('加载账号失败：' + errMsg(e), 'error')
+    noteLoadFailure('加载账号失败：' + errMsg(e), sink)
     return false
   } finally {
     if (seq === accountsSeq) loading.value = false
@@ -111,11 +121,28 @@ async function loadAccounts(isCurrent: () => boolean = () => true): Promise<bool
 // /cf/summary 的 accounts 是带统计的精简投影。表格必须用完整记录，
 // 统计字段从 summary 按 id 合并进来，避免编辑对话框读到 undefined 后把原值清空。
 async function reloadAll() {
-  const results = await Promise.all([loadAccounts(), loadSummary(), loadExtToken()])
-  results.push(await loadUsages())
-  // Null means a newer refresh owns the state; only an actual loader failure
-  // makes the refresh fail (E-5).
-  return !results.some((result) => result === false)
+  const failures: string[] = []
+  const gen = ++reloadSeq
+  const isCurrent = () => gen === reloadSeq
+  const results = await Promise.all([
+    loadAccounts(isCurrent, failures),
+    loadSummary(isCurrent, failures),
+    loadExtToken(isCurrent, failures),
+  ])
+  results.push(await loadUsages(isCurrent, true, failures))
+  if (gen !== reloadSeq) return { ok: true, failures: [] }
+  // Null means a newer loader owns the state; only an actual failure fails this refresh (E-5).
+  return { ok: !results.some((result) => result === false), failures }
+}
+
+// R15 E-5: manual refresh must not discard the result; a single
+// failure (incl. usage-only) already notified its specific reason,
+// multiple failures merge into one final warning (E-4).
+async function handleReload() {
+  const { ok, failures } = await reloadAll()
+  if (!ok && failures.length > 1) {
+    notify('部分数据刷新失败：' + failures.join('；'), 'warning')
+  }
 }
 
 const saving = ref(false)
@@ -170,10 +197,10 @@ async function save() {
   }
   // Refresh outside the save's try: a refresh failure must not read
   // as a save failure and invite a duplicate create on retry.
-  const refreshed = await reloadAll()
+  const { ok: refreshed, failures } = await reloadAll()
   if (!refreshed && session === dialogSession) {
     // reloadAll also covers summary/ext-token/usages, not just the list.
-    notify("已保存，但部分数据刷新失败", "warning")
+    notify(`已保存，但部分数据刷新失败：${failures.join('；') || '未知原因'}`, "warning")
   }
 }
 
@@ -187,9 +214,9 @@ async function remove(a: CFAccount) {
     return
   }
   // Keep a successful delete distinct from a failed follow-up refresh (E-5).
-  const refreshed = await reloadAll()
+  const { ok: refreshed, failures } = await reloadAll()
   if (!refreshed) {
-    notify("已删除，但部分数据刷新失败", "warning")
+    notify(`已删除，但部分数据刷新失败：${failures.join('；') || '未知原因'}`, "warning")
   }
 }
 
@@ -240,7 +267,7 @@ const summaryLoaded = ref(false)
 
 let summarySeq = 0
 
-async function loadSummary(isCurrent: () => boolean = () => true): Promise<boolean | null> {
+async function loadSummary(isCurrent: () => boolean = () => true, sink?: string[]): Promise<boolean | null> {
   if (!isCurrent()) return null
   const seq = ++summarySeq
   summaryLoaded.value = false
@@ -255,7 +282,7 @@ async function loadSummary(isCurrent: () => boolean = () => true): Promise<boole
     summaryLoaded.value = false
     // The previous numbers stay on screen; say that they are no longer fresh.
     console.warn('[CFPanel] summary failed', e)
-    notify('加载 CF 统计失败：' + errMsg(e), 'error')
+    noteLoadFailure('加载 CF 统计失败：' + errMsg(e), sink)
     return false
   }
 }
@@ -370,7 +397,7 @@ const subUrl = computed(() => {
 
 let extAccessSeq = 0
 
-async function loadExtToken(isCurrent: () => boolean = () => true): Promise<boolean | null> {
+async function loadExtToken(isCurrent: () => boolean = () => true, sink?: string[]): Promise<boolean | null> {
   if (!isCurrent()) return null
   const seq = ++extAccessSeq
   extAccessReady.value = false
@@ -386,7 +413,7 @@ async function loadExtToken(isCurrent: () => boolean = () => true): Promise<bool
   } catch (e) {
     if (seq !== extAccessSeq) return null
     console.warn('[CFPanel] extaccess token failed')
-    notify('外部访问配置加载失败，订阅链接暂不可用', 'error')
+    noteLoadFailure('外部访问配置加载失败，订阅链接暂不可用', sink)
     return false
   }
 }
@@ -427,7 +454,7 @@ const usageMap = ref<Record<string, number>>({})
 
 let usagesSeq = 0
 
-async function loadUsages(isCurrent: () => boolean = () => true): Promise<boolean | null> {
+async function loadUsages(isCurrent: () => boolean = () => true, notifyFailure = true, sink?: string[]): Promise<boolean | null> {
   if (!isCurrent()) return null
   const seq = ++usagesSeq
   const listSeq = accountsSeq
@@ -440,6 +467,7 @@ async function loadUsages(isCurrent: () => boolean = () => true): Promise<boolea
     ids.length === enabledAccounts.value.length &&
     ids.every((id, i) => id === enabledAccounts.value[i]?.id)
   let failed = false
+  let firstError: unknown
 
   // 停用账号不拉用量，但用量列要落到「—」而不是永远停在加载中的「…」。
   for (const a of accounts.value) {
@@ -455,9 +483,16 @@ async function loadUsages(isCurrent: () => boolean = () => true): Promise<boolea
     } catch (e) {
       if (!stillCurrent()) return null
       usageMap.value[id] = -1
+      if (!failed) firstError = e
       failed = true
       console.warn('[CFPanel] usage failed', id, e)
     }
+  }
+  // R15 E-5: usage-only failure was silent (console.warn only).
+  if (failed) {
+    const m = '加载账号用量失败：' + errMsg(firstError)
+    if (sink) sink.push(m)
+    if (notifyFailure) notify(m, 'error')
   }
   return failed ? false : true
 }
@@ -506,18 +541,26 @@ async function saveToken() {
   } finally {
     if (session === tokenSession) tokenSaving.value = false
   }
+  // R15 E-4: merge list/usage refresh failures into one warning so
+  // neither overwrites the other in the single snackbar.
+  const refreshWarnings: string[] = []
   try {
     // loadAccounts swallows its failure into state, so the old
     // try/catch warning could never fire (R12).
     const refreshed = await loadAccounts()
-    if (refreshed === false && session === tokenSession) {
-      notify('Token 已保存，但列表刷新失败：' + accountsError.value, 'warning')
-    }
+    if (refreshed === false) refreshWarnings.push('列表刷新失败：' + accountsError.value)
   } finally {
     // loadAccounts invalidated any in-flight usage loop; restart it
     // even when the refresh failed, or unqueried accounts spin
-    // forever (R9-09).
-    await loadUsages()
+    // forever (R9-09). Suppress its own notify; the specific reason
+    // lands in refreshWarnings via the sink and is merged below.
+    const before = refreshWarnings.length
+    const usageOk = await loadUsages(undefined, false, refreshWarnings)
+    if (usageOk === false && refreshWarnings.length === before) refreshWarnings.push('用量刷新失败')
+  }
+  // R15 cross-review: report refresh failures even if the token dialog was reopened.
+  if (refreshWarnings.length) {
+    notify('Token 已保存，但' + refreshWarnings.join('；'), 'warning')
   }
 }
 const remainingQuota = computed(() => {
@@ -540,8 +583,6 @@ async function checkAll() {
 // 主体 v-if="activated === true" —— 两支都不成立，整页只剩页头，没有一个字说明发生了什么。
 // 这里显式记录失败并给出重试入口，而不是把 activated 置成 false（那会显示激活向导，
 // 诱导用户重新激活并覆盖掉已有的 repo_url）。
-const loadError = ref("")
-
 async function bootstrap() {
   const seq = ++bootstrapSeq
   const isCurrent = () => seq === bootstrapSeq
@@ -709,7 +750,7 @@ onMounted(bootstrap)
           </v-tooltip>
           <v-tooltip text="重新加载账号列表、统计与用量" location="bottom">
             <template #activator="{ props }">
-              <v-btn v-bind="props" size="small" variant="text" icon="mdi-refresh" :loading="loading" @click="reloadAll" />
+              <v-btn v-bind="props" size="small" variant="text" icon="mdi-refresh" :loading="loading" @click="handleReload" />
             </template>
           </v-tooltip>
           <v-btn color="primary" prepend-icon="mdi-plus" @click="openCreate">添加账号</v-btn>

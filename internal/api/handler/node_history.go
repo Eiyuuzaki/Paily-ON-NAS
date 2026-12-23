@@ -76,18 +76,21 @@ func (h *NodeHandler) GetDeepChecks(c *gin.Context, id openapi_types.UUID, param
 // parsing the JSON string fields StreamingResult and Metadata.
 func deepCheckToRecord(ch *model.NodeDeepCheck) api.DeepCheckRecord {
 	var streaming map[string]bool
+	corruptStreaming := false
 	if ch.StreamingResult != "" {
 		if err := json.Unmarshal([]byte(ch.StreamingResult), &streaming); err != nil {
 			// Corrupt stored JSON must not look like "no streaming data"
-			// (audit 7-9). Unmarshal may have filled part of the map
-			// before failing; drop it so the partial result is not
-			// served as valid data (R12/A-7).
+			// (audit 7-9, R15/A-5): keep the map nil so it serializes as
+			// null, distinct from the empty map absent data returns below.
+			// Unmarshal may have filled part of the map before failing;
+			// drop it so the partial result is not served (R12/A-7).
 			streaming = nil
+			corruptStreaming = true
 			log.Warn().Err(err).Interface("check_id", ch.ID).Str("node_id", ch.NodeID.String()).
-				Msg("deep check streaming_result is not valid JSON; returning empty")
+				Msg("deep check streaming_result is not valid JSON; returning null")
 		}
 	}
-	if streaming == nil {
+	if streaming == nil && !corruptStreaming {
 		streaming = map[string]bool{}
 	}
 

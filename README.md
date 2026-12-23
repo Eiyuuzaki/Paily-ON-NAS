@@ -179,7 +179,7 @@ docker compose --profile ui up -d
 # 访问 http://<NAS-IP>:21381
 ```
 
-> clone 部署时 `ui/dist/` 不入 git，需先运行 `cd ui && npm install && npm run build && cd ..`，再启动 UI。需要 Node.js ≥ 22.12（见 `ui/package.json` 的 `engines`）。
+> clone 部署时 `ui/dist/` 不入 git，需先运行 `cd ui && npm install && npm run build && cd ..`，再启动 UI。需要 Node.js ≥ 22.15（见 `ui/package.json` 的 `engines`）。
 
 **常用运维命令**
 

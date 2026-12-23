@@ -1,6 +1,7 @@
 package singbox
 
 import (
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -141,8 +142,9 @@ func wsPathAndEarlyData(path string) (string, int) {
 	edDefault := 0
 	if edCount == 1 {
 		if decoded, err := url.QueryUnescape(edValue); err == nil {
-			if n, err := strconv.Atoi(decoded); err == nil && n > 0 {
-				edDefault = n
+			// Keep the hint representable as int on 32-bit platforms.
+			if n, err := strconv.ParseUint(decoded, 10, 31); err == nil && n > 0 {
+				edDefault = int(n)
 			}
 		}
 	}
@@ -163,7 +165,7 @@ func applyWSEarlyData(t map[string]any, opts map[string]any, edDefault int) bool
 	max := edDefault
 	if raw, exists := opts["max-early-data"]; exists && raw != nil {
 		// Invalid optional overrides must not erase a valid path hint.
-		if value, ok := integerValue(raw); ok && value >= 0 {
+		if value, ok := integerValue(raw); ok && value >= 0 && value <= math.MaxInt32 {
 			max = value
 		}
 	}

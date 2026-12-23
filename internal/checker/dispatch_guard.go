@@ -178,15 +178,74 @@ func pinRawServer(rawMap map[string]interface{}, pinnedIP, host string) {
 			headers = map[string]interface{}{}
 			opts["headers"] = headers
 		}
-		hasHost := false
+		// R15/A-3: an empty/whitespace Host value is not a Host header — the
+		// dial would send the pinned IP (or nothing) and the CDN edge rejects
+		// it. Only a non-empty value counts as present; empty variants are
+		// backfilled or removed so exactly one usable Host remains.
+		var hostKeys, validHostKeys []string
 		for hk := range headers {
 			if strings.EqualFold(hk, "host") {
-				hasHost = true
-				break
+				hostKeys = append(hostKeys, hk)
+				if nonEmptyHostValue(headers[hk]) {
+					validHostKeys = append(validHostKeys, hk)
+				}
 			}
 		}
-		if !hasHost {
-			headers["Host"] = host
+		if len(validHostKeys) > 0 {
+			keep := ""
+			for _, hk := range validHostKeys {
+				if hk == "Host" {
+					keep = hk
+					break
+				}
+				if keep == "" || hk < keep {
+					keep = hk
+				}
+			}
+			for _, hk := range hostKeys {
+				if hk != keep {
+					delete(headers, hk)
+				}
+			}
+			continue
+		}
+		target := "Host"
+		for _, hk := range hostKeys {
+			if hk == "Host" {
+				target = hk
+				break
+			}
+			if target == "Host" {
+				target = hk
+			}
+		}
+		headers[target] = host
+		for _, hk := range hostKeys {
+			if hk != target {
+				delete(headers, hk)
+			}
 		}
 	}
+}
+
+// nonEmptyHostValue reports whether a transport Host value contains a usable
+// string (R15/A-3): feeds carry it as a string or a list of strings.
+func nonEmptyHostValue(value interface{}) bool {
+	switch value := value.(type) {
+	case string:
+		return strings.TrimSpace(value) != ""
+	case []interface{}:
+		for _, item := range value {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				return true
+			}
+		}
+	case []string:
+		for _, item := range value {
+			if strings.TrimSpace(item) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -76,6 +76,10 @@ func ConvergeAssignmentsTx(tx *gorm.DB) (int, error) {
 			continue
 		}
 		q := tx.Model(&model.Node{}).Where("id = ? AND archived_at IS NULL", r.ID)
+		// Revalidate the raw/server pair want was computed from (R15/A-6): a
+		// concurrent fetch upsert can change the host after the scan, and the
+		// advisory lock does not cover node upserts.
+		q = q.Where("raw = ? AND server = ?", r.Raw, r.Server)
 		// Do not overwrite ownership changed since the scan (audit D-21).
 		// PostgreSQL uses a NULL-safe comparison; the SQLite test path uses
 		// the equivalent explicit NULL/equality predicates.

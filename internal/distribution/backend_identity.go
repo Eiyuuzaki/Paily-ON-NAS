@@ -1,6 +1,7 @@
 package distribution
 
 import (
+	"encoding/json"
 	"sort"
 	"strings"
 
@@ -50,7 +51,7 @@ func entryBackendIdentity(e *cache.NodeCacheEntry) string {
 		"h2path:" + h2Path,
 		"h2host:" + backendHostList(h2["host"]),
 		"httpmethod:" + strings.ToUpper(httpMethod),
-		"httppath:" + strings.Join(backendStringList(http["path"]), ","),
+		"httppath:" + backendListIdentity(backendStringList(http["path"])),
 		"httphost:" + backendHTTPHost(http["headers"]),
 	}, "\x00")
 }
@@ -110,6 +111,16 @@ func backendStringList(v any) []string {
 	return nil
 }
 
+// backendListIdentity encodes list boundaries unambiguously; a comma join
+// would alias ["/a,/b"] with ["/a", "/b"].
+func backendListIdentity(values []string) string {
+	if values == nil {
+		values = []string{}
+	}
+	encoded, _ := json.Marshal(values)
+	return string(encoded)
+}
+
 func backendHostList(v any) string {
 	// F1-3: normalization must not sort or rewrite a config-owned slice.
 	hosts := append([]string(nil), backendStringList(v)...)
@@ -117,7 +128,7 @@ func backendHostList(v any) string {
 		hosts[i] = strings.ToLower(strings.TrimSpace(hosts[i]))
 	}
 	sort.Strings(hosts)
-	return strings.Join(hosts, ",")
+	return backendListIdentity(hosts)
 }
 
 // backendHTTPHost extracts the Host header values from http-opts headers,
@@ -143,5 +154,5 @@ func backendHTTPHost(headers any) string {
 			}
 		}
 	}
-	return ""
+	return backendHostList(nil)
 }

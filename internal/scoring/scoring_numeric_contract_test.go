@@ -112,6 +112,45 @@ func TestEffLatencyZeroPenalties(t *testing.T) {
 	}
 }
 
+// R15 D-01: a finite-but-huge penalty config (fail cost / jitter weight
+// accept any finite non-negative value) must clamp to the MaxInt32 cap
+// instead of overflowing int(eff) into a negative eff_latency_ms, which
+// downstream reads as the <= 0 "unknown" sentinel.
+func TestClampEffLatency(t *testing.T) {
+	const maxEffLatencyMs = float64(math.MaxInt32)
+
+	if got := clampEffLatency(effLatency(100, 0, 1, 2, 1, 1e19)); got != maxEffLatencyMs {
+		t.Fatalf("clamped fail-cost latency = %v, want %v", got, maxEffLatencyMs)
+	}
+	if got := clampEffLatency(effLatency(100, 10, 2, 2, 1e19, 0)); got != maxEffLatencyMs {
+		t.Fatalf("clamped jitter latency = %v, want %v", got, maxEffLatencyMs)
+	}
+	if got := int(clampEffLatency(effLatency(100, 0, 1, 2, 1, 1e19))); got != math.MaxInt32 {
+		t.Fatalf("persisted eff_latency_ms = %d, want %d (not negative)", got, math.MaxInt32)
+	}
+	if got := clampEffLatency(math.Inf(1)); got != maxEffLatencyMs {
+		t.Fatalf("clampEffLatency(+Inf) = %v, want %v", got, maxEffLatencyMs)
+	}
+	if got := clampEffLatency(math.Inf(-1)); got != 0 {
+		t.Fatalf("clampEffLatency(-Inf) = %v, want 0", got)
+	}
+	if got := clampEffLatency(effLatency(100, 10, 2, 2, 1e308, 0)); got != maxEffLatencyMs {
+		t.Fatalf("clamped overflow latency = %v, want %v", got, maxEffLatencyMs)
+	}
+	if got := clampEffLatency(math.NaN()); got != 0 {
+		t.Fatalf("clampEffLatency(NaN) = %v, want 0", got)
+	}
+	if got := clampEffLatency(-1); got != 0 {
+		t.Fatalf("clampEffLatency(-1) = %v, want 0 sentinel", got)
+	}
+	if got := clampEffLatency(0); got != 0 {
+		t.Fatalf("clampEffLatency(0) = %v, want 0 sentinel", got)
+	}
+	if got := clampEffLatency(123.5); got != 123.5 {
+		t.Fatalf("clampEffLatency(123.5) = %v, want unchanged 123.5", got)
+	}
+}
+
 // A18: a tiny latency-curve k must produce a finite score (Log1p), where
 // Log(1+k) rounded to 0 and yielded NaN.
 func TestScoreLatencyCurveTinyKFinite(t *testing.T) {

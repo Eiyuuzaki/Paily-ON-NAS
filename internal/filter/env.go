@@ -4,6 +4,7 @@ package filter
 
 import (
 	"net"
+	"sort"
 	"strings"
 )
 
@@ -151,6 +152,8 @@ func RewriteIPv6RawServer(raw map[string]any, server string) map[string]any {
 //   - Region: normalized to a two-letter upper-case code, "" otherwise.
 //   - Streaming: copied, then AI-gated (see ApplyAIGate).
 //   - RawConfig: server rewritten IPv6→node IPv4 (see RewriteIPv6RawServer).
+//   - SourceIDs/Sources: sorted copies (by ID), so index expressions mean
+//     the same thing on every loading path (R15/A-9).
 //   - Alive: the node's real alive flag, passed explicitly (rebuild's query
 //     already restricts to alive nodes, so it passes n.Alive like everyone).
 //
@@ -163,6 +166,20 @@ func NewNodeEnv(in NodeEnvInputs) NodeFilterEnv {
 		latency = in.Latency
 	}
 	region := normalizeRegion(in.Region)
+	sourceIDs := in.SourceIDs
+	if in.SourceIDs != nil {
+		sourceIDs = make([]string, len(in.SourceIDs))
+		copy(sourceIDs, in.SourceIDs)
+		sort.Strings(sourceIDs)
+	}
+	sources := in.Sources
+	if in.Sources != nil {
+		sources = make([]SourceInfo, len(in.Sources))
+		copy(sources, in.Sources)
+		sort.SliceStable(sources, func(i, j int) bool {
+			return sources[i].ID < sources[j].ID
+		})
+	}
 	var streaming map[string]bool
 	if in.Streaming != nil {
 		streaming = make(map[string]bool, len(in.Streaming))
@@ -180,8 +197,8 @@ func NewNodeEnv(in NodeEnvInputs) NodeFilterEnv {
 		Alive:          in.Alive,
 		Score:          in.Score,
 		Latency:        latency,
-		SourceIDs:      in.SourceIDs,
-		Sources:        in.Sources,
+		SourceIDs:      sourceIDs,
+		Sources:        sources,
 		SourcePriority: in.SourcePriority,
 		RawConfig:      RewriteIPv6RawServer(in.RawConfig, in.Server),
 		Streaming:      streaming,

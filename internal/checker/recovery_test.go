@@ -23,7 +23,11 @@ func TestNewWorkClampsRegionCheckedAt(t *testing.T) {
 		{NodeId: uuid.New(), Deep: &api.CheckDeepResult{Region: &region}},
 	}
 
-	work, err := newWork(uuid.New(), at, results)
+	identityID := results[0].NodeId
+	identities := map[uuid.UUID]RegionIdentity{
+		identityID: {RawServer: "node.example", SNI: "node.example", Port: 443, Protocol: "vless"},
+	}
+	work, err := newWork(uuid.New(), at, results, identities)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,6 +36,9 @@ func TestNewWorkClampsRegionCheckedAt(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if evidence.Identities[identityID] != identities[identityID] {
+		t.Errorf("identity round-trip = %+v, want %+v", evidence.Identities[identityID], identities[identityID])
+	}
 	want := []time.Time{at, at.Add(-maxCheckAge), at}
 	for i, result := range results {
 		got := evidence.CheckedAt[result.NodeId]

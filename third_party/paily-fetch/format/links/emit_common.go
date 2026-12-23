@@ -263,10 +263,12 @@ func setTLSParams(q url.Values, clash map[string]any, sniKey string) {
 }
 
 // setTransportParams appends network/transport query params to q.
-func setTransportParams(q url.Values, clash map[string]any) {
+// It reports false for a network links cannot express, so the caller
+// drops the node instead of emitting an unparseable type value.
+func setTransportParams(q url.Values, clash map[string]any) bool {
 	network := lStr(clash, "network")
 	if network == "" {
-		return
+		return true
 	}
 	q.Set("type", network)
 
@@ -362,7 +364,29 @@ func setTransportParams(q url.Values, clash map[string]any) {
 		if path != "" {
 			q.Set("path", path)
 		}
+	case "http":
+		httpOpts := lMap(clash, "http-opts")
+		path := lAnyString(httpOpts, "path")
+		if path == "" {
+			path = lStr(clash, "path")
+		}
+		if path != "" {
+			q.Set("path", path)
+		}
+		host := lHeaderHost(lMap(httpOpts, "headers"))
+		if host == "" {
+			host = lAnyString(httpOpts, "host")
+		}
+		if host == "" {
+			host = lStr(clash, "host")
+		}
+		if host != "" {
+			q.Set("host", host)
+		}
+	default:
+		return false
 	}
+	return true
 }
 
 // fragment returns the URL fragment encoding the node name.

@@ -456,10 +456,10 @@ func (u *UpsertService) upsertOne(ctx context.Context, sourceID uuid.UUID, p par
 		var existing model.Node
 		lock := tx
 		if tx.Dialector.Name() == "postgres" {
-			// FOR SHARE, not KEY SHARE (audit R11/A11, see
-			// ensureMappingAfterConflict): KEY SHARE lets an archived_at
-			// UPDATE commit between the read and the mapping insert.
-			lock = lock.Clauses(clause.Locking{Strength: "SHARE"})
+			// Use FOR UPDATE rather than FOR SHARE: upgrading a SHARE lock
+			// for the refresh UPDATE can deadlock with another process
+			// (40P01). UPDATE still blocks the archiver (audit R15/C-09).
+			lock = lock.Clauses(clause.Locking{Strength: "UPDATE"})
 		}
 		err := lock.Select("id", "archived_at").Where("hash = ?", p.hash).First(&existing).Error
 		if err == nil {
@@ -581,8 +581,8 @@ func endpointKey(server string, port int) string {
 }
 
 // gateIncoming applies the ingress cap described at the call site.
-// Ordering is preserved: nodes that already exist pass first, then new
-// entries are admitted until their endpoint or protocol quota is spent.
+// Existing nodes retain their occupancy, while new entries are admitted until
+// their endpoint or protocol quota is spent.
 // On top of that, sources at priority 0 (public/free lists) may introduce
 // at most ingress_max_new_per_source brand-new nodes per round: a firehose
 // source posting 400+ entries per round otherwise claims the whole probe
@@ -639,8 +639,13 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, so
 }
 
 type inboxAdmission struct {
+	Version  int      `json:"version,omitempty"`
 	Admitted []string `json:"admitted"`
 }
+
+// Bump this whenever node identity hashing changes incompatibly; legacy rows
+// have version 0 (audit R15/C-08).
+const admissionHashVersion = 1
 
 func (u *UpsertService) loadAdmission(ctx context.Context, inboxID uuid.UUID) (map[string]struct{}, bool, error) {
 	var row struct{ AdmissionJSON *string }
@@ -655,6 +660,9 @@ func (u *UpsertService) loadAdmission(ctx context.Context, inboxID uuid.UUID) (m
 	if err := json.Unmarshal([]byte(*row.AdmissionJSON), &adm); err != nil {
 		return nil, false, fmt.Errorf("decode inbox admission: %w", err)
 	}
+	if adm.Version != admissionHashVersion {
+		return nil, false, nil
+	}
 	set := make(map[string]struct{}, len(adm.Admitted))
 	for _, h := range adm.Admitted {
 		set[h] = struct{}{}
@@ -667,7 +675,7 @@ func (u *UpsertService) storeAdmission(ctx context.Context, inboxID uuid.UUID, a
 	for _, p := range admitted {
 		hashes = append(hashes, p.hash)
 	}
-	raw, err := json.Marshal(inboxAdmission{Admitted: hashes})
+	raw, err := json.Marshal(inboxAdmission{Version: admissionHashVersion, Admitted: hashes})
 	if err != nil {
 		return fmt.Errorf("encode inbox admission: %w", err)
 	}
@@ -859,6 +867,25 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 		protoCount[r.Protocol] = r.N
 	}
 
+	// Restore sole-source occupancy before admission so feed order cannot let a
+	// new node consume a slot before its retained replacement is seen (audit
+	// R15/C-01).
+	restored := make(map[string]struct{}, len(incoming))
+	for _, p := range incoming {
+		if _, ok := restored[p.hash]; ok {
+			continue
+		}
+		restored[p.hash] = struct{}{}
+		if _, ok := soleSource[p.hash]; !ok {
+			continue
+		}
+		if _, ok := existing[p.hash]; !ok {
+			continue
+		}
+		epCount[endpointKey(p.server, p.port)]++
+		protoCount[p.protocol]++
+	}
+
 	out := make([]parsedNode, 0, len(incoming))
 	var rejected []parsedNode
 	seen := make(map[string]struct{}, len(incoming))
@@ -875,15 +902,6 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 			continue
 		}
 		if _, ok := existing[p.hash]; ok {
-			// Existing hashes pass without the new-node checks. Base counts
-			// excluded nodes mapped solely to THIS source, so restore this
-			// node's endpoint and protocol occupancy when admitted; shared,
-			// other, and unmapped nodes are already in the base counts and
-			// must not be counted twice (audit R14/C-02/C-03).
-			if _, ok := soleSource[p.hash]; ok {
-				epCount[endpointKey(p.server, p.port)]++
-				protoCount[p.protocol]++
-			}
 			out = append(out, p)
 			continue
 		}

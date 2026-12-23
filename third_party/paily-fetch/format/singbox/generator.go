@@ -51,8 +51,8 @@ func (g *Generator) Push(n *node.ProxyNode, name string) {
 
 	// Hysteria V1 special modes
 	if ptype == "hysteria" {
-		if clashStr(clash, "obfs") == "wechat-video" {
-			// log.Printf("[SKIP][format/singbox] %q (%s): obfs=wechat-video not supported by sing-box", resolvedName, ptype)
+		if clashStr(clash, "protocol") == "wechat-video" {
+			// log.Printf("[SKIP][format/singbox] %q (%s): protocol=wechat-video not supported by sing-box", resolvedName, ptype)
 			return
 		}
 		if clashStr(clash, "protocol") == "faketcp" {

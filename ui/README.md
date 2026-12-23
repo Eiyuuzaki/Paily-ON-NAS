@@ -54,7 +54,7 @@ Paily 管理界面是 Paily Connect 平台的 Web 控制台。它通过 HTTP API
 
 ## 前置条件
 
-- Node.js 22.12 或更高版本（`package.json` 的 `engines` 要求）
+- Node.js 22.15 或更高版本（`package.json` 的 `engines` 要求）
 - 可访问的 Paily 主服务 API
 
 ## 快速开始

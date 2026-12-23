@@ -14,6 +14,7 @@ package checker
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/filter"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/naming"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 type regionProbeRow struct {
@@ -34,6 +36,16 @@ type regionProbeRow struct {
 
 // regionBackendKey identifies the backend behind an entry address. Nodes that
 // share an IP can still reach different backends through SNI, port or protocol.
+// RegionIdentity is the backend identity captured with submitted region
+// evidence, so a later identity change cannot inherit the old backend's
+// region (R15/A-11). Exported fields keep the queued payload JSON-safe.
+type RegionIdentity struct {
+	RawServer string
+	SNI       string
+	Port      int
+	Protocol  string
+}
+
 type regionBackendKey struct {
 	RawServer string
 	SNI       string
@@ -458,6 +470,7 @@ func (h *Handler) applyRegionUpdates(
 	regionSources map[uuid.UUID]string,
 	checkedAt map[uuid.UUID]time.Time,
 	defaultTime time.Time,
+	identities map[uuid.UUID]RegionIdentity,
 ) error {
 	if len(regionUpdates) == 0 {
 		return nil
@@ -507,8 +520,29 @@ func (h *Handler) applyRegionUpdates(
 	// bookkeeping from before the tightened gate (round 2 finding N4): its rank
 	// is zero, so a native measurement corrects it instead of being refused.
 	sniByID := make(map[uuid.UUID]string, len(probes))
+	probeByID := make(map[uuid.UUID]regionProbeRow, len(probes))
 	for _, p := range probes {
 		sniByID[p.ID] = p.SNI
+		probeByID[p.ID] = p
+	}
+
+	// Drop every update whose captured backend identity (dispatch snapshot,
+	// or submission-time fallback) no longer matches the row (R15/A-11). Legacy
+	// payloads carry no identities and keep the old behavior.
+	for id := range regionUpdates {
+		identity, captured := identities[id]
+		if !captured {
+			continue
+		}
+		probe := probeByID[id]
+		if probe.ID == uuid.Nil ||
+			identity.RawServer != probe.RawServer ||
+			normalizeSNI(identity.SNI) != normalizeSNI(probe.SNI) ||
+			identity.Port != probe.Port || identity.Protocol != probe.Protocol {
+			delete(regionUpdates, id)
+			delete(regionSources, id)
+			delete(evidenceTimes, id)
+		}
 	}
 
 	for id, next := range regionSources {
@@ -534,6 +568,7 @@ func (h *Handler) applyRegionUpdates(
 	//    Skipping the write here is what kept revived nodes region-less (round 2
 	//    finding N1): the node's own observation outranks whatever the group
 	//    disagreed about.
+	rejected := make(map[uuid.UUID]struct{})
 	for id, observation := range grouped.measured {
 		next, has := regionUpdates[id]
 		if !has {
@@ -559,7 +594,7 @@ func (h *Handler) applyRegionUpdates(
 			observation.checkedAt,
 		}
 		args = append(args, predicateArgs...)
-		if err := h.db.WithContext(ctx).Exec(`
+		result := h.db.WithContext(ctx).Exec(`
 			UPDATE nodes
 			SET region = ?, region_source = ?, region_checked_at = ?, updated_at = ?
 			WHERE id = ?
@@ -569,9 +604,48 @@ func (h *Handler) applyRegionUpdates(
 				OR region_checked_at IS DISTINCT FROM ?
 			  )`+predicate,
 			args...,
-		).Error; err != nil {
-			return err
+		)
+		if result.Error != nil {
+			return result.Error
 		}
+		if result.RowsAffected == 0 {
+			// R15/A-10: a predicate-rejected observation must not spread to
+			// siblings. The identical-triple IS DISTINCT no-op already
+			// carries this evidence and stays valid group evidence; a row
+			// holding a different region that blocked the write (or a
+			// vanished row) removes the observation from propagation.
+			var current struct {
+				Region    string     `gorm:"column:region"`
+				Source    string     `gorm:"column:region_source"`
+				CheckedAt *time.Time `gorm:"column:region_checked_at"`
+			}
+			read := h.db.WithContext(ctx).Model(&model.Node{}).
+				Select("COALESCE(region, '') AS region, COALESCE(region_source, '') AS region_source, region_checked_at").
+				Where("id = ?", id).Take(&current)
+			if read.Error != nil && !errors.Is(read.Error, gorm.ErrRecordNotFound) {
+				return read.Error
+			}
+			switch {
+			case errors.Is(read.Error, gorm.ErrRecordNotFound):
+				rejected[id] = struct{}{}
+			case current.Region == next && current.Source == observation.source &&
+				current.CheckedAt != nil && current.CheckedAt.Equal(observation.checkedAt):
+				// Identical triple: distinct-guard no-op, not a rejection.
+			case current.Region != next:
+				rejected[id] = struct{}{}
+			}
+		}
+	}
+
+	if len(rejected) > 0 {
+		for id := range rejected {
+			delete(regionUpdates, id)
+			delete(regionSources, id)
+			delete(evidenceTimes, id)
+		}
+		// Recompute winner and conflict without the losing observations so
+		// a rejected measured write cannot influence propagation (R15/A-10).
+		grouped = groupRegionObservations(probes, regionUpdates, regionSources, evidenceTimes)
 	}
 
 	// 2. Sibling propagation runs only for backend groups whose observations

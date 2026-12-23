@@ -34,21 +34,74 @@ func emitSS(clash map[string]any, name string) (string, bool) {
 	plugin := lStr(clash, "plugin")
 	if plugin != "" {
 		opts := lMap(clash, "plugin-opts")
-		pluginStr := plugin
-		if opts != nil {
-			keys := make([]string, 0, len(opts))
-			for k := range opts {
-				keys = append(keys, k)
+		rawMode, hasMode := opts["mode"]
+		hasMode = hasMode && rawMode != nil
+		mode := lStr(opts, "mode")
+		// Clash plugin names/options differ from SIP002/SIP003; map them
+		// the same way the sing-box emitter does, and drop plugins links
+		// cannot express instead of emitting an unrecognized plugin.
+		pluginName := plugin
+		switch plugin {
+		case "obfs", "obfs-local":
+			pluginName = "obfs-local"
+			if hasMode && mode != "http" && mode != "tls" {
+				return "", false
 			}
-			sort.Strings(keys)
-			escape := strings.NewReplacer(`\`, `\\`, `;`, `\;`, `=`, `\=`)
-			parts := []string{plugin}
-			for _, k := range keys {
-				parts = append(parts, escape.Replace(k)+"="+escape.Replace(pluginOptionValue(opts[k])))
+		case "v2ray-plugin":
+			if hasMode && mode != "websocket" && mode != "quic" {
+				return "", false
 			}
-			pluginStr = strings.Join(parts, ";")
+		default:
+			return "", false
 		}
-		q.Set("plugin", pluginStr)
+		escape := strings.NewReplacer(`\`, `\\`, `;`, `\;`, `=`, `\=`)
+		parts := []string{pluginName}
+		appendOption := func(key, value string) {
+			parts = append(parts, key+"="+escape.Replace(value))
+		}
+		switch plugin {
+		case "obfs", "obfs-local":
+			if mode != "" {
+				appendOption("obfs", mode)
+			}
+			if host := lStr(opts, "host"); host != "" {
+				appendOption("obfs-host", host)
+			}
+		case "v2ray-plugin":
+			if mode != "" {
+				appendOption("mode", mode)
+			}
+			if host := lStr(opts, "host"); host != "" {
+				appendOption("host", host)
+			}
+			if path := lStr(opts, "path"); path != "" {
+				appendOption("path", path)
+			}
+			if lBool(opts, "tls") {
+				parts = append(parts, "tls")
+			}
+			if lBool(opts, "mux") {
+				parts = append(parts, "mux=8")
+			}
+		}
+		// Preserve unmapped options rather than silently dropping them.
+		consumed := map[string]bool{"mode": true, "host": true}
+		if plugin == "v2ray-plugin" {
+			consumed["path"] = true
+			consumed["tls"] = true
+			consumed["mux"] = true
+		}
+		keys := make([]string, 0, len(opts))
+		for key := range opts {
+			if !consumed[key] {
+				keys = append(keys, key)
+			}
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			parts = append(parts, escape.Replace(key)+"="+escape.Replace(pluginOptionValue(opts[key])))
+		}
+		q.Set("plugin", strings.Join(parts, ";"))
 	}
 	if len(q) > 0 {
 		link += "?" + q.Encode()

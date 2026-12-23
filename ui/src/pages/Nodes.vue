@@ -90,8 +90,9 @@ async function fetchNodes() {
       if (filters.protocol) params.protocol = filters.protocol
       if (filters.server) params.server = filters.server
       if (filters.source_id) params.source_id = filters.source_id
-      if (filters.min_score !== null) params.min_score = filters.min_score
-      if (filters.max_score !== null) params.max_score = filters.max_score
+      // R15 E-7: manually clearing a number field yields '', not null.
+      if (typeof filters.min_score === 'number' && Number.isFinite(filters.min_score)) params.min_score = filters.min_score
+      if (typeof filters.max_score === 'number' && Number.isFinite(filters.max_score)) params.max_score = filters.max_score
       if (filters.has_streaming) params.has_streaming = filters.has_streaming
       if (filters.tag) params.tag = filters.tag
       if (filters.sort_by) params.sort_by = filters.sort_by

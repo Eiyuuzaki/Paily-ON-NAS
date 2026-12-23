@@ -75,6 +75,7 @@ func emitHysteria(clash map[string]any, name string) (string, bool) {
 		q.Set("insecure", "1")
 	}
 	if obfs := lStr(clash, "obfs"); obfs != "" {
+		q.Set("obfs", "xplus")
 		q.Set("obfsParam", obfs)
 	}
 	if alpn := lStringSlice(clash, "alpn"); len(alpn) > 0 {
@@ -110,6 +111,11 @@ func emitHysteria2(clash map[string]any, name, pref string) (string, bool) {
 	authority, ok := hostPort(server, port)
 	if !ok {
 		return "", false
+	}
+	if obfs := lStr(clash, "obfs"); obfs != "" {
+		if lStr(clash, "obfs-password") == "" || (obfs != "salamander" && obfs != "gecko") {
+			return "", false
+		}
 	}
 
 	q := url.Values{}
