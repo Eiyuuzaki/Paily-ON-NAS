@@ -244,6 +244,21 @@ func TestOutboundFields(t *testing.T) {
 				t.Fatal(tr)
 			}
 		}, 1},
+		{"ws-ed-over-int32-ignored", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws?ed=2147483648"}}, func(t *testing.T, ob map[string]any) {
+			if _, ok := clashMap(ob, "transport")["max_early_data"]; ok {
+				t.Fatal(ob)
+			}
+		}, 1},
+		{"ws-ed-uint32-ignored", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws?ed=4294967295"}}, func(t *testing.T, ob map[string]any) {
+			if _, ok := clashMap(ob, "transport")["max_early_data"]; ok {
+				t.Fatal(ob)
+			}
+		}, 1},
+		{"ws-max-early-over-int32-ignored", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws?ed=2048", "max-early-data": float64(3000000000)}}, func(t *testing.T, ob map[string]any) {
+			if clashMap(ob, "transport")["max_early_data"] != 2048 {
+				t.Fatal(ob)
+			}
+		}, 1},
 		{"ws-ed-multiple-ignored", "vmess", map[string]any{"network": "ws", "ws-opts": map[string]any{"path": "/ws?ed=2048&ed=1024"}}, func(t *testing.T, ob map[string]any) {
 			tr := clashMap(ob, "transport")
 			if tr["path"] != "/ws" {

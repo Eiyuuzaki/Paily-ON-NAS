@@ -128,8 +128,14 @@ func TestClampEffLatency(t *testing.T) {
 	if got := int(clampEffLatency(effLatency(100, 0, 1, 2, 1, 1e19))); got != math.MaxInt32 {
 		t.Fatalf("persisted eff_latency_ms = %d, want %d (not negative)", got, math.MaxInt32)
 	}
-	if got := clampEffLatency(math.Inf(1)); got != 0 {
-		t.Fatalf("clampEffLatency(+Inf) = %v, want 0", got)
+	if got := clampEffLatency(math.Inf(1)); got != maxEffLatencyMs {
+		t.Fatalf("clampEffLatency(+Inf) = %v, want %v", got, maxEffLatencyMs)
+	}
+	if got := clampEffLatency(math.Inf(-1)); got != 0 {
+		t.Fatalf("clampEffLatency(-Inf) = %v, want 0", got)
+	}
+	if got := clampEffLatency(effLatency(100, 10, 2, 2, 1e308, 0)); got != maxEffLatencyMs {
+		t.Fatalf("clamped overflow latency = %v, want %v", got, maxEffLatencyMs)
 	}
 	if got := clampEffLatency(math.NaN()); got != 0 {
 		t.Fatalf("clampEffLatency(NaN) = %v, want 0", got)

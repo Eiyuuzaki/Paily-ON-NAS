@@ -526,8 +526,8 @@ func (h *Handler) applyRegionUpdates(
 		probeByID[p.ID] = p
 	}
 
-	// Drop every update whose captured backend identity no longer matches
-	// the row, including updates without a source entry (R15/A-11). Legacy
+	// Drop every update whose captured backend identity (dispatch snapshot,
+	// or submission-time fallback) no longer matches the row (R15/A-11). Legacy
 	// payloads carry no identities and keep the old behavior.
 	for id := range regionUpdates {
 		identity, captured := identities[id]

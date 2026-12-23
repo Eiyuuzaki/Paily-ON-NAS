@@ -45,6 +45,16 @@ jobs:
       - name: go build
         run: go build ./...
 
+      # The release matrix ships linux/arm; amd64 cannot catch 32-bit
+      # constant and overflow errors (R15 cross-review).
+      - name: go build (linux/arm 32-bit)
+        env:
+          GOOS: linux
+          GOARCH: arm
+          GOARM: '7'
+          CGO_ENABLED: '0'
+        run: go build ./...
+
       - name: go vet
         run: go vet ./...
 

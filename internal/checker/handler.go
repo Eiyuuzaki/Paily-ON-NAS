@@ -30,18 +30,25 @@ import (
 
 // Handler implements /api/v1/check/* endpoints.
 type Handler struct {
-	db        *gorm.DB
-	sourceSvc *sourcePkg.Service
-	nodeSvc   *nodePkg.Service
-	scoring   ScoringPort
-	cache     CacheRebuildPort
-	wake      chan struct{}
-	ingestMu  sync.Map // short per-tag commit section, independent of scoring
+	db                 *gorm.DB
+	sourceSvc          *sourcePkg.Service
+	nodeSvc            *nodePkg.Service
+	scoring            ScoringPort
+	cache              CacheRebuildPort
+	wake               chan struct{}
+	dispatchMu         sync.Mutex
+	dispatchIdentities map[string]map[uuid.UUID]dispatchIdentity
+	ingestMu           sync.Map // short per-tag commit section, independent of scoring
 	// tasks tracks detached submission processing so shutdown can wait for it
 	// and so a panic inside it cannot take the process down.
 	tasks *safe.Group
 	// dedupe drops a byte-identical resubmission (checker-side timeout retry).
 	dedupe *batchDeduper
+}
+
+type dispatchIdentity struct {
+	identity RegionIdentity
+	at       time.Time
 }
 
 // NewHandler creates a checker Handler. tasks may be nil, in which case
@@ -179,10 +186,10 @@ func (h *Handler) runExists(ctx context.Context, id uuid.UUID) (model.CheckerRun
 // query can join and that cleanup only removes at the end of the retention
 // window. An unavailable node lookup must be retried, not treated as permission
 // to write an unvalidated batch.
-// It also returns each kept node's backend identity at submission time, so
-// region evidence can be dropped if the identity changes before it is
-// applied (R15/A-11) without a second query on the submission path.
-func (h *Handler) onlyKnownNodes(ctx context.Context, results []api.CheckResult) ([]api.CheckResult, map[uuid.UUID]RegionIdentity, error) {
+// It also returns each kept node's dispatch-time identity when available
+// (what was probed), with submission-time identity as fallback. The apply-time
+// gate in region.go then drops evidence if identity changed after dispatch.
+func (h *Handler) onlyKnownNodes(ctx context.Context, tag string, results []api.CheckResult) ([]api.CheckResult, map[uuid.UUID]RegionIdentity, error) {
 	if len(results) == 0 {
 		return results, nil, nil
 	}
@@ -217,6 +224,11 @@ func (h *Handler) onlyKnownNodes(ctx context.Context, results []api.CheckResult)
 			identities[row.ID] = RegionIdentity{RawServer: row.RawServer, SNI: row.SNI, Port: row.Port, Protocol: row.Protocol}
 		}
 	}
+	for id := range known {
+		if identity, ok := h.dispatchIdentityFor(tag, id); ok {
+			identities[id] = identity
+		}
+	}
 	kept := results[:0]
 	for _, r := range results {
 		if _, ok := known[uuid.UUID(r.NodeId)]; ok {
@@ -224,6 +236,65 @@ func (h *Handler) onlyKnownNodes(ctx context.Context, results []api.CheckResult)
 		}
 	}
 	return kept, identities, nil
+}
+
+// recordDispatchIdentities snapshots what the checker was actually told to
+// probe. Residual: same-tag overlapping rounds overwrite; restart loses
+// snapshots and falls back to submission-time identity (R15 cross-review).
+func (h *Handler) recordDispatchIdentities(tag string, nodes []model.Node) {
+	now := time.Now()
+	h.dispatchMu.Lock()
+	defer h.dispatchMu.Unlock()
+	if h.dispatchIdentities == nil {
+		h.dispatchIdentities = make(map[string]map[uuid.UUID]dispatchIdentity)
+	}
+	for existingTag, entries := range h.dispatchIdentities {
+		for id, entry := range entries {
+			if now.Sub(entry.at) > 48*time.Hour {
+				delete(entries, id)
+			}
+		}
+		if len(entries) == 0 {
+			delete(h.dispatchIdentities, existingTag)
+		}
+	}
+	entries := h.dispatchIdentities[tag]
+	if entries == nil {
+		entries = make(map[uuid.UUID]dispatchIdentity)
+		h.dispatchIdentities[tag] = entries
+	}
+	for _, node := range nodes {
+		var raw map[string]interface{}
+		_ = json.Unmarshal([]byte(node.Raw), &raw)
+		stringField := func(key string) string {
+			if value, ok := raw[key].(string); ok {
+				return value
+			}
+			return ""
+		}
+		rawServer := stringField("server")
+		if rawServer == "" {
+			rawServer = node.Server
+		}
+		sni := stringField("servername")
+		if sni == "" {
+			sni = stringField("sni")
+		}
+		entries[node.ID] = dispatchIdentity{
+			identity: RegionIdentity{RawServer: rawServer, SNI: sni, Port: node.Port, Protocol: node.Protocol},
+			at:       now,
+		}
+	}
+}
+
+func (h *Handler) dispatchIdentityFor(tag string, id uuid.UUID) (RegionIdentity, bool) {
+	h.dispatchMu.Lock()
+	defer h.dispatchMu.Unlock()
+	entry, ok := h.dispatchIdentities[tag][id]
+	if !ok || time.Since(entry.at) > 48*time.Hour {
+		return RegionIdentity{}, false
+	}
+	return entry.identity, true
 }
 
 // clampSpeedRefreshHours bounds check_speed_refresh_hours before it is
@@ -554,6 +625,9 @@ func (h *Handler) GetNodes(c *gin.Context) {
 		log.Warn().Str("tag", middleware.CheckerTagFromCtx(c)).Msg("checker: retest delivery without X-Check-Run-Id; consumption will use the legacy unbound path")
 	}
 	h.claimRoundRetest(ctx, middleware.CheckerTagFromCtx(c), retestRunID, retestTargets)
+	// Snapshot identities only once the dispatch is actually being sent:
+	// an earlier failure must not overwrite the previous round's snapshot.
+	h.recordDispatchIdentities(middleware.CheckerTagFromCtx(c), nodes)
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, gin.H{"nodes": entries})
 }
@@ -678,7 +752,7 @@ func (h *Handler) PostResults(c *gin.Context) {
 	results := req.Results
 	var identities map[uuid.UUID]RegionIdentity
 	if len(results) > 0 {
-		results, identities, err = h.onlyKnownNodes(ctx, results)
+		results, identities, err = h.onlyKnownNodes(ctx, tag, results)
 		if err != nil {
 			checkDBError(c, "failed to validate node ids", err)
 			return

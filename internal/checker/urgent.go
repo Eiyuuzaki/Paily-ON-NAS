@@ -43,6 +43,7 @@ func (h *Handler) getUrgentNodes(c *gin.Context) {
 	// releases unmeasured rows, so they are re-claimed later rather than
 	// failure-voted during a DNS outage.
 	nodes = dispatchableNodes(c.Request.Context(), nodes, nodePkg.ReservedHostClasses)
+	h.recordDispatchIdentities(middleware.CheckerTagFromCtx(c), nodes)
 	c.Header("Cache-Control", "no-store")
 	c.Header("X-Check-Run-Id", id.String())
 
@@ -95,11 +96,13 @@ func (h *Handler) UrgentEnqueue(c *gin.Context) {
 
 	ids := make([]uuid.UUID, 0, len(req.NodeIDs)+8)
 	seenIDs := make(map[uuid.UUID]struct{}, len(req.NodeIDs))
-	addID := func(id uuid.UUID) {
+	addID := func(id uuid.UUID) bool {
 		if _, ok := seenIDs[id]; !ok {
 			seenIDs[id] = struct{}{}
 			ids = append(ids, id)
+			return true
 		}
+		return false
 	}
 	var invalid int
 	for _, raw := range req.NodeIDs {
@@ -129,16 +132,17 @@ func (h *Handler) UrgentEnqueue(c *gin.Context) {
 			if err := h.db.WithContext(c.Request.Context()).Raw(
 				// R15/A-7: bound the expansion in SQL; loading a huge source
 				// in full before the cap check defeats the request bound.
-				"SELECT ns.node_id FROM node_sources ns JOIN nodes n ON n.id = ns.node_id"+
+				"SELECT DISTINCT ns.node_id FROM node_sources ns JOIN nodes n ON n.id = ns.node_id"+
 					" WHERE ns.source_id IN ? AND n.archived_at IS NULL LIMIT ?", batch, maxUrgentNodeIDs+1).
 				Scan(&nodeIDs).Error; err != nil {
 				c.JSON(http.StatusInternalServerError, gin.H{"error": "source lookup failed"})
 				log.Error().Err(err).Msg("check: urgent enqueue source lookup failed")
 				return
 			}
-			expanded += len(nodeIDs)
 			for _, nodeID := range nodeIDs {
-				addID(nodeID)
+				if addID(nodeID) {
+					expanded++
+				}
 			}
 			if len(ids) > maxUrgentNodeIDs {
 				break

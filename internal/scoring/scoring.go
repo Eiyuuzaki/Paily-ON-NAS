@@ -938,6 +938,9 @@ func finiteOrZero(f float64) float64 {
 // sentinel instead of "penalized, rank last" (R15 D-01). The MaxInt32 cap
 // also fits 32-bit DB columns; non-positive values keep the 0 sentinel.
 func clampEffLatency(f float64) float64 {
+	if math.IsInf(f, 1) {
+		return float64(math.MaxInt32)
+	}
 	f = finiteOrZero(f)
 	if f <= 0 {
 		return 0

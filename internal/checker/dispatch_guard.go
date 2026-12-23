@@ -192,12 +192,18 @@ func pinRawServer(rawMap map[string]interface{}, pinnedIP, host string) {
 			}
 		}
 		if len(validHostKeys) > 0 {
-			valid := make(map[string]bool, len(validHostKeys))
+			keep := ""
 			for _, hk := range validHostKeys {
-				valid[hk] = true
+				if hk == "Host" {
+					keep = hk
+					break
+				}
+				if keep == "" || hk < keep {
+					keep = hk
+				}
 			}
 			for _, hk := range hostKeys {
-				if !valid[hk] {
+				if hk != keep {
 					delete(headers, hk)
 				}
 			}
