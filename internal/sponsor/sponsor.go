@@ -60,6 +60,12 @@ type Matcher struct {
 	// recompiling) on every node match.
 	validationOnce sync.Once
 	invalidRules   map[int]bool
+
+	// runtimeErrSeen bounds runtime eval-error warnings to once per rule
+	// per snapshot (R13/D-04); compile-time validation cannot catch
+	// value-dependent errors, and per-node warnings flood rebuild logs.
+	runtimeErrMu   sync.Mutex
+	runtimeErrSeen map[int]bool
 }
 
 // Snapshot loads the sponsor rules and the default text once.
@@ -100,7 +106,7 @@ func (m *Matcher) Match(env filter.NodeFilterEnv) string {
 		}
 		ok, err := filter.EvalBool(sp.FilterExpr, env)
 		if err != nil {
-			log.Warn().Err(err).Str("sponsor_id", sp.ID.String()).Msg("sponsor: filter eval error")
+			m.warnRuntimeErrOnce(i, sp, err)
 			continue
 		}
 		if ok {
@@ -112,6 +118,22 @@ func (m *Matcher) Match(env filter.NodeFilterEnv) string {
 		return m.defaultText
 	}
 	return matched
+}
+
+// warnRuntimeErrOnce logs a rule's runtime evaluation error at most once
+// per snapshot. The rule stays enabled: the error may be env-dependent and
+// other nodes may still match it.
+func (m *Matcher) warnRuntimeErrOnce(ruleIndex int, sp model.Sponsor, err error) {
+	m.runtimeErrMu.Lock()
+	if m.runtimeErrSeen == nil {
+		m.runtimeErrSeen = make(map[int]bool)
+	}
+	seen := m.runtimeErrSeen[ruleIndex]
+	m.runtimeErrSeen[ruleIndex] = true
+	m.runtimeErrMu.Unlock()
+	if !seen {
+		log.Warn().Err(err).Str("sponsor_id", sp.ID.String()).Msg("sponsor: filter eval error")
+	}
 }
 
 // validateSponsorExpr rejects an empty or uncompilable filter expression at

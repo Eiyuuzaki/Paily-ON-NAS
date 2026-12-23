@@ -28,20 +28,20 @@ func TestDedupeSameServerKeepsDifferentBackends(t *testing.T) {
 	SetSameServerDedup(true)
 	t.Cleanup(func() { SetSameServerDedup(true) })
 
-	a := dedupeBackendEntry(t, "192.0.2.9", "a.example", "/a", 443)
-	b := dedupeBackendEntry(t, "192.0.2.9", "b.example", "/b", 443)
+	a := dedupeBackendEntry(t, "93.184.216.9", "a.example", "/a", 443)
+	b := dedupeBackendEntry(t, "93.184.216.9", "b.example", "/b", 443)
 	if got := dedupeSameServer(currentSelection(), []*cache.NodeCacheEntry{a, b}); len(got) != 2 {
 		t.Fatalf("different SNI backends must not collapse, got %d", len(got))
 	}
 
 	// Same server+SNI, different ws path = different backend.
-	c := dedupeBackendEntry(t, "192.0.2.9", "a.example", "/c", 443)
+	c := dedupeBackendEntry(t, "93.184.216.9", "a.example", "/c", 443)
 	if got := dedupeSameServer(currentSelection(), []*cache.NodeCacheEntry{a, c}); len(got) != 2 {
 		t.Fatalf("different ws path backends must not collapse, got %d", len(got))
 	}
 
 	// Identical backend → one survives.
-	a2 := dedupeBackendEntry(t, "192.0.2.9", "a.example", "/a", 8443)
+	a2 := dedupeBackendEntry(t, "93.184.216.9", "a.example", "/a", 8443)
 	if got := dedupeSameServer(currentSelection(), []*cache.NodeCacheEntry{a, a2}); len(got) != 1 {
 		t.Fatalf("same backend should collapse to one, got %d", len(got))
 	}
@@ -68,18 +68,18 @@ func TestDedupeSameServerKeepsDifferentProtocols(t *testing.T) {
 	SetSameServerDedup(true)
 	t.Cleanup(func() { SetSameServerDedup(true) })
 
-	vless := dedupeBackendEntry(t, "192.0.2.9", "shared.example", "/service", 443)
-	trojan := dedupeTrojanBackendEntry(t, "192.0.2.9", "shared.example", "/service", 443)
+	vless := dedupeBackendEntry(t, "93.184.216.9", "shared.example", "/service", 443)
+	trojan := dedupeTrojanBackendEntry(t, "93.184.216.9", "shared.example", "/service", 443)
 	if got := dedupeSameServer(currentSelection(), []*cache.NodeCacheEntry{vless, trojan}); len(got) != 2 {
 		t.Fatalf("different protocols on the same backend must not collapse, got %d", len(got))
 	}
 
-	vlessDuplicate := dedupeBackendEntry(t, "192.0.2.9", "shared.example", "/service", 443)
+	vlessDuplicate := dedupeBackendEntry(t, "93.184.216.9", "shared.example", "/service", 443)
 	if got := dedupeSameServer(currentSelection(), []*cache.NodeCacheEntry{vless, vlessDuplicate}); len(got) != 1 {
 		t.Fatalf("identical vless backends should collapse to one, got %d", len(got))
 	}
 
-	trojanDuplicate := dedupeTrojanBackendEntry(t, "192.0.2.9", "shared.example", "/service", 443)
+	trojanDuplicate := dedupeTrojanBackendEntry(t, "93.184.216.9", "shared.example", "/service", 443)
 	if got := dedupeSameServer(currentSelection(), []*cache.NodeCacheEntry{trojan, trojanDuplicate}); len(got) != 1 {
 		t.Fatalf("identical trojan backends should collapse to one, got %d", len(got))
 	}
@@ -88,7 +88,7 @@ func TestDedupeSameServerKeepsDifferentProtocols(t *testing.T) {
 func dedupeH2HTTPBackendEntry(t *testing.T, name, network string, opts map[string]any) *cache.NodeCacheEntry {
 	t.Helper()
 	raw := map[string]any{
-		"name": name, "type": "vless", "server": "192.0.2.9",
+		"name": name, "type": "vless", "server": "93.184.216.9",
 		"port": 443, "uuid": "00000000-0000-0000-0000-000000000001",
 		"tls": true, "network": network,
 	}
@@ -97,7 +97,7 @@ func dedupeH2HTTPBackendEntry(t *testing.T, name, network string, opts map[strin
 	if err != nil {
 		t.Fatalf("node.New: %v", err)
 	}
-	return &cache.NodeCacheEntry{ProxyNode: n, Raw: "", Region: "HK", Server: "192.0.2.9", Protocol: "vless"}
+	return &cache.NodeCacheEntry{ProxyNode: n, Raw: "", Region: "HK", Server: "93.184.216.9", Protocol: "vless"}
 }
 
 // F1-3: h2/http transport identity participates in same-server dedupe.

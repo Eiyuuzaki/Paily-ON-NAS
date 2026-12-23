@@ -37,6 +37,10 @@ func normalizeProxyType(proxyType string) string {
 		return "ss"
 	case "shadowsocksr":
 		return "ssr"
+	case "hy2":
+		return "hysteria2"
+	case "socks":
+		return "socks5"
 	default:
 		return normalized
 	}
@@ -53,6 +57,10 @@ var individualProxyTypes = map[string]bool{
 	"http":      true,
 	"socks5":    true,
 	"socks":     true,
+	"ssh":       true,
+	"naive":     true,
+	"mieru":     true,
+	"sudoku":    true,
 	"hysteria2": true,
 	"wireguard": true,
 	"tuic":      true,
@@ -586,7 +594,7 @@ func rawString(raw map[string]any, key string) string {
 func (r *Reporter) buildNodeMap(ctx context.Context) (map[string]uuid.UUID, map[string][]uuid.UUID, error) {
 	var nodes []model.Node
 	if err := r.db.WithContext(ctx).
-		Where("alive = ?", true).
+		Where("alive = ? AND archived_at IS NULL", true).
 		Find(&nodes).Error; err != nil {
 		return nil, nil, err
 	}

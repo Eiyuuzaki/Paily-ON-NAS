@@ -493,8 +493,8 @@ func (h *Handler) Distribute(
 	gen := factory.NewGenerator()
 	// Smart balance (C/D ·智能 load-balance groups). Config-gated, default off:
 	// dist_smart_regions="HK" + dist_smart_snis="relay.example.com,dcf1-example.pages.dev".
-	smartRegions := csvSet(cfgString(values, "dist_smart_regions", ""))
-	smartSNIs := csvSet(cfgString(values, "dist_smart_snis", ""))
+	smartRegions := csvSetUpper(cfgString(values, "dist_smart_regions", ""))
+	smartSNIs := csvSetLower(cfgString(values, "dist_smart_snis", ""))
 	type smartPick struct {
 		name  string
 		score float64

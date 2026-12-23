@@ -1,0 +1,65 @@
+package node
+
+import "testing"
+
+func TestNormalizeIngestProtocol(t *testing.T) {
+	cases := map[string]string{
+		" VMESS ": "vmess",
+		"hy2":     "hysteria2",
+		" SOCKS ": "socks5",
+		"direct":  "",
+		"reject":  "",
+		"dns":     "",
+		"pass":    "",
+	}
+	for in, want := range cases {
+		if got := normalizeIngestProtocol(in); got != want {
+			t.Fatalf("normalizeIngestProtocol(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestStripIdentityAliases(t *testing.T) {
+	fields := map[string]interface{}{
+		"server": "public.example", "Server": "127.0.0.1",
+		"type": "vless", "Type": "trojan",
+		"port": float64(443), "Port": float64(80),
+		"password": "x", "Password": "y",
+		"alterId": float64(0), "AlterId": float64(64),
+	}
+	stripIdentityAliases(fields)
+	for _, alias := range []string{"Server", "Type", "Port", "Password", "AlterId"} {
+		if _, ok := fields[alias]; ok {
+			t.Fatalf("alias key %q survived", alias)
+		}
+	}
+	for _, canonical := range []string{"server", "type", "port", "password", "alterId"} {
+		if _, ok := fields[canonical]; !ok {
+			t.Fatalf("canonical key %q was removed", canonical)
+		}
+	}
+}
+
+func TestEndpointKeyNormalizesServer(t *testing.T) {
+	if endpointKey("Example.COM.", 443) != endpointKey("example.com", 443) {
+		t.Fatal("endpointKey must normalize server spelling")
+	}
+}
+
+func TestIsUnroutableServerZonesAndDocumentationRanges(t *testing.T) {
+	for _, srv := range []string{
+		"fe80::1%eth0", "fd00::1%eth0", "::1%lo",
+		"192.0.2.1", "198.51.100.1", "203.0.113.1", "192.0.0.1",
+		"2001:db8::1", "100::1",
+	} {
+		if !IsUnroutableServer(srv) {
+			t.Fatalf("%s should be unroutable", srv)
+		}
+	}
+	if IsUnroutableServer("example.com") {
+		t.Fatal("hostnames are not judged by the literal-IP gate")
+	}
+	if IsUnroutableServer("93.184.216.34") {
+		t.Fatal("public IP should be routable")
+	}
+}

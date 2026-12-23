@@ -58,8 +58,8 @@ func TestPathCapKeepsRegionDiverse(t *testing.T) {
 	disableSameServerDedup(t)
 	var cands []*cache.NodeCacheEntry
 	for port := 10000; port < 10010; port++ {
-		cands = append(cands, pathEntry(t, "IT", "192.0.2.1", port))
-		cands = append(cands, pathEntry(t, "IT", "192.0.2.2", port))
+		cands = append(cands, pathEntry(t, "IT", "93.184.216.1", port))
+		cands = append(cands, pathEntry(t, "IT", "93.184.216.2", port))
 	}
 	got := SelectRegionQuota(cands, currentSelection(), "all", 4, 16, 2, true, false, "short")
 	if len(got) != 4 {
@@ -82,7 +82,7 @@ func TestPathCapDisabled(t *testing.T) {
 	disableSameServerDedup(t)
 	var cands []*cache.NodeCacheEntry
 	for port := 10000; port < 10005; port++ {
-		cands = append(cands, pathEntry(t, "IT", "192.0.2.1", port))
+		cands = append(cands, pathEntry(t, "IT", "93.184.216.1", port))
 	}
 	got := SelectRegionQuota(cands, currentSelection(), "all", 4, 16, 0, true, false, "short")
 	if len(got) != 5 {
@@ -96,12 +96,12 @@ func TestPathCapDisabled(t *testing.T) {
 func TestOtherScoreFloorDropsWeakEntries(t *testing.T) {
 	var cands []*cache.NodeCacheEntry
 	for i := 0; i < 6; i++ {
-		e := pathEntry(t, "SG", "192.0.2.3", 20000+i)
+		e := pathEntry(t, "SG", "93.184.216.3", 20000+i)
 		e.Score = 0.40
 		cands = append(cands, e)
 	}
 	for i := 0; i < 3; i++ {
-		e := pathEntry(t, "SG", "192.0.2.4", 21000+i)
+		e := pathEntry(t, "SG", "93.184.216.4", 21000+i)
 		e.Score = 0.90
 		cands = append(cands, e)
 	}
@@ -126,7 +126,7 @@ func TestOtherScoreFloorKeepsBestWhenAllBelow(t *testing.T) {
 	var cands []*cache.NodeCacheEntry
 	scores := []float64{0.31, 0.58, 0.44}
 	for i, sc := range scores {
-		e := pathEntry(t, "IT", "192.0.2.5", 22000+i)
+		e := pathEntry(t, "IT", "93.184.216.5", 22000+i)
 		e.Score = sc
 		cands = append(cands, e)
 	}
@@ -150,7 +150,7 @@ func TestOtherScoreFloorLeavesCFAlone(t *testing.T) {
 		raw := map[string]any{
 			"name":       fmt.Sprintf("CF-HK-%02d", i),
 			"type":       "vmess",
-			"server":     "192.0.2.6",
+			"server":     "93.184.216.6",
 			"port":       24000 + i,
 			"uuid":       fmt.Sprintf("00000000-0000-0000-0000-%012d", 24000+i),
 			"servername": "example.test",
@@ -164,7 +164,7 @@ func TestOtherScoreFloorLeavesCFAlone(t *testing.T) {
 		// name prefix is display text and no longer classifies a node).
 		b, _ := json.Marshal(n.ClashMap())
 		cands = append(cands, &cache.NodeCacheEntry{
-			ProxyNode: n, Raw: string(b), Region: "HK", Server: "192.0.2.6",
+			ProxyNode: n, Raw: string(b), Region: "HK", Server: "93.184.216.6",
 			Protocol: "vmess", Score: 0.20, WorkerEntry: true,
 		})
 	}
@@ -187,7 +187,7 @@ func TestOtherFallbackDropsHopelessRegion(t *testing.T) {
 		SetOtherMinScore(DefaultOtherMinScore)
 		SetOtherFallbackMin(DefaultOtherFallbackMin)
 	})
-	e := pathEntry(t, "EE", "192.0.2.7", 30000)
+	e := pathEntry(t, "EE", "93.184.216.7", 30000)
 	e.Score = 0.061
 	got := SelectRegionQuota([]*cache.NodeCacheEntry{e}, currentSelection(), "all", 4, 16, 0, true, false, "short")
 	if len(got) != 0 {
@@ -203,7 +203,7 @@ func TestOtherFallbackKeepsRegionAboveBar(t *testing.T) {
 		SetOtherMinScore(DefaultOtherMinScore)
 		SetOtherFallbackMin(DefaultOtherFallbackMin)
 	})
-	e := pathEntry(t, "DE", "192.0.2.8", 31000)
+	e := pathEntry(t, "DE", "93.184.216.8", 31000)
 	e.Score = 0.42
 	got := SelectRegionQuota([]*cache.NodeCacheEntry{e}, currentSelection(), "all", 4, 16, 0, true, false, "short")
 	if len(got) != 1 {
@@ -218,7 +218,7 @@ func TestOtherFallbackKeepsRegionAboveBar(t *testing.T) {
 func TestDedupeSameServerPrefers443(t *testing.T) {
 	disableScoreFloor(t)
 	mk := func(port int, ms int) *cache.NodeCacheEntry {
-		e := pathEntry(t, "VN", "192.0.2.9", port)
+		e := pathEntry(t, "VN", "93.184.216.9", port)
 		e.EffLatencyMs = ms
 		return e
 	}
@@ -252,9 +252,9 @@ func TestDedupeSameServerKeepsDistinctRegions(t *testing.T) {
 // With no 443 in the group the faster dial wins.
 func TestDedupeSameServerFallsBackToLatency(t *testing.T) {
 	disableScoreFloor(t)
-	slow := pathEntry(t, "RU", "192.0.2.10", 8443)
+	slow := pathEntry(t, "RU", "93.184.216.10", 8443)
 	slow.EffLatencyMs = 350
-	fast := pathEntry(t, "RU", "192.0.2.10", 9001)
+	fast := pathEntry(t, "RU", "93.184.216.10", 9001)
 	fast.EffLatencyMs = 120
 
 	got := dedupeSameServer(currentSelection(), []*cache.NodeCacheEntry{slow, fast})
@@ -300,16 +300,16 @@ func TestSelfSignedTopupBlockedWhenCFSurvives(t *testing.T) {
 		SetOtherFallbackMin(DefaultOtherFallbackMin)
 	})
 	cands := []*cache.NodeCacheEntry{
-		bucketEntry(t, "CF-HK-01", "192.0.2.11", false, 0.90),
-		bucketEntry(t, "secure-HK", "192.0.2.12", false, 0.50),
-		bucketEntry(t, "skip-HK", "192.0.2.13", true, 0.50),
+		bucketEntry(t, "CF-HK-01", "93.184.216.11", false, 0.90),
+		bucketEntry(t, "secure-HK", "93.184.216.12", false, 0.50),
+		bucketEntry(t, "skip-HK", "93.184.216.13", true, 0.50),
 	}
 	got := SelectRegionQuota(cands, currentSelection(), "all", 4, 16, 0, true, false, "short")
 	var shipped []string
 	for _, s := range got {
 		shipped = append(shipped, s.Entry.Server)
 	}
-	if len(shipped) != 1 || shipped[0] != "192.0.2.11" {
+	if len(shipped) != 1 || shipped[0] != "93.184.216.11" {
 		t.Fatalf("only the CF survivor may ship when secure and self-signed are sub-floor, got %v", shipped)
 	}
 }
@@ -325,11 +325,11 @@ func TestNoneFallbackKeepsSecureKeepOne(t *testing.T) {
 		SetOtherFallbackMin(DefaultOtherFallbackMin)
 	})
 	cands := []*cache.NodeCacheEntry{
-		bucketEntry(t, "secure-HK", "192.0.2.14", false, 0.50), // above fallback bar, below floor
-		bucketEntry(t, "skip-HK", "192.0.2.15", true, 0.90),    // would ship, but fallback is none
+		bucketEntry(t, "secure-HK", "93.184.216.14", false, 0.50), // above fallback bar, below floor
+		bucketEntry(t, "skip-HK", "93.184.216.15", true, 0.90),    // would ship, but fallback is none
 	}
 	got := SelectRegionQuota(cands, currentSelection(), "all", 4, 16, 0, true, false, "none")
-	if len(got) != 1 || got[0].Entry.Server != "192.0.2.14" {
+	if len(got) != 1 || got[0].Entry.Server != "93.184.216.14" {
 		t.Fatalf("none mode must keep the secure fallback entry and drop self-signed, got %d entries", len(got))
 	}
 }
@@ -339,10 +339,10 @@ func TestNoneFallbackKeepsSecureKeepOne(t *testing.T) {
 // host's duplicate dial, not to trade the subscriber down. Before 2026-12-02
 // 443 won unconditionally and a priority-2 / 0.95 entry lost to priority-0 / 0.75.
 func TestDedupeSameServerSourcePriorityBeats443(t *testing.T) {
-	paid8443 := pathEntry(t, "VN", "192.0.2.9", 8443)
+	paid8443 := pathEntry(t, "VN", "93.184.216.9", 8443)
 	paid8443.SourcePriority = 2
 	paid8443.Score = 0.95
-	free443 := pathEntry(t, "VN", "192.0.2.9", 443)
+	free443 := pathEntry(t, "VN", "93.184.216.9", 443)
 	free443.SourcePriority = 0
 	free443.Score = 0.75
 	got := dedupeSameServer(currentSelection(), []*cache.NodeCacheEntry{free443, paid8443})
@@ -357,30 +357,30 @@ func TestDedupeSameServerSourcePriorityBeats443(t *testing.T) {
 // lower-latency one. Throughput now goes first, latency remains second, and
 // neither may be replaced by address arithmetic.
 func TestRankPickBreaksScoreTieOnSpeed(t *testing.T) {
-	fast := pathEntry(t, "KR", "192.0.2.16", 443)
+	fast := pathEntry(t, "KR", "93.184.216.16", 443)
 	fast.Score, fast.EffLatencyMs, fast.SpeedKbps = 1.0, 90, 250000
 
-	slowLatency := pathEntry(t, "KR", "192.0.2.17", 443)
+	slowLatency := pathEntry(t, "KR", "93.184.216.17", 443)
 	slowLatency.Score, slowLatency.EffLatencyMs, slowLatency.SpeedKbps = 1.0, 71, 8000
 
 	xs := []*cache.NodeCacheEntry{slowLatency, fast}
 	rankPick(xs)
-	if xs[0].Server != "192.0.2.16" {
+	if xs[0].Server != "93.184.216.16" {
 		t.Fatalf("tie must break on throughput before latency, got first=%s", xs[0].Server)
 	}
 }
 
 // TestRankPickTieUsesSpeedWhenLatencyEqual: equal latency, higher throughput wins.
 func TestRankPickTieUsesSpeedWhenLatencyEqual(t *testing.T) {
-	slowNet := pathEntry(t, "KR", "192.0.2.18", 443)
+	slowNet := pathEntry(t, "KR", "93.184.216.18", 443)
 	slowNet.Score, slowNet.EffLatencyMs, slowNet.SpeedKbps = 1.0, 90, 8000
 
-	fastNet := pathEntry(t, "KR", "192.0.2.19", 443)
+	fastNet := pathEntry(t, "KR", "93.184.216.19", 443)
 	fastNet.Score, fastNet.EffLatencyMs, fastNet.SpeedKbps = 1.0, 90, 25000
 
 	xs := []*cache.NodeCacheEntry{slowNet, fastNet}
 	rankPick(xs)
-	if xs[0].Server != "192.0.2.19" {
+	if xs[0].Server != "93.184.216.19" {
 		t.Fatalf("equal latency must rank by throughput, got first=%s", xs[0].Server)
 	}
 }
@@ -389,15 +389,15 @@ func TestRankPickTieUsesSpeedWhenLatencyEqual(t *testing.T) {
 // tiebreak. Speed first must not turn an equal-throughput pair into an
 // unordered set.
 func TestRankPickTieUsesLatencyWhenSpeedEqual(t *testing.T) {
-	slower := pathEntry(t, "KR", "192.0.2.18", 443)
+	slower := pathEntry(t, "KR", "93.184.216.18", 443)
 	slower.Score, slower.EffLatencyMs, slower.SpeedKbps = 1.0, 180, 250000
 
-	faster := pathEntry(t, "KR", "192.0.2.19", 443)
+	faster := pathEntry(t, "KR", "93.184.216.19", 443)
 	faster.Score, faster.EffLatencyMs, faster.SpeedKbps = 1.0, 70, 250000
 
 	xs := []*cache.NodeCacheEntry{slower, faster}
 	rankPick(xs)
-	if xs[0].Server != "192.0.2.19" {
+	if xs[0].Server != "93.184.216.19" {
 		t.Fatalf("equal throughput must rank by latency, got first=%s", xs[0].Server)
 	}
 }
@@ -405,15 +405,15 @@ func TestRankPickTieUsesLatencyWhenSpeedEqual(t *testing.T) {
 // TestRankPickScoreStillDominates: the tiebreak must not override a score
 // difference, even when the worse-scoring node has the better raw metrics.
 func TestRankPickScoreStillDominates(t *testing.T) {
-	better := pathEntry(t, "KR", "192.0.2.19", 443)
+	better := pathEntry(t, "KR", "93.184.216.19", 443)
 	better.Score, better.EffLatencyMs = 0.95, 500
 
-	worse := pathEntry(t, "KR", "192.0.2.18", 443)
+	worse := pathEntry(t, "KR", "93.184.216.18", 443)
 	worse.Score, worse.EffLatencyMs = 0.80, 50
 
 	xs := []*cache.NodeCacheEntry{worse, better}
 	rankPick(xs)
-	if xs[0].Server != "192.0.2.19" {
+	if xs[0].Server != "93.184.216.19" {
 		t.Fatalf("score must dominate the tiebreak, got first=%s", xs[0].Server)
 	}
 }
@@ -421,15 +421,15 @@ func TestRankPickScoreStillDominates(t *testing.T) {
 // TestRankDisplaySharesTiebreak: rankDisplay is the other sort and must use
 // the same speed-first tiebreak as distribution.
 func TestRankDisplaySharesTiebreak(t *testing.T) {
-	fast := pathEntry(t, "KR", "192.0.2.16", 443)
+	fast := pathEntry(t, "KR", "93.184.216.16", 443)
 	fast.Score, fast.EffLatencyMs, fast.SpeedKbps = 1.0, 90, 250000
 
-	slowLatency := pathEntry(t, "KR", "192.0.2.17", 443)
+	slowLatency := pathEntry(t, "KR", "93.184.216.17", 443)
 	slowLatency.Score, slowLatency.EffLatencyMs, slowLatency.SpeedKbps = 1.0, 71, 8000
 
 	xs := []*cache.NodeCacheEntry{slowLatency, fast}
 	rankDisplay(xs)
-	if xs[0].Server != "192.0.2.16" {
+	if xs[0].Server != "93.184.216.16" {
 		t.Fatalf("rankDisplay must use the same tiebreak, got first=%s", xs[0].Server)
 	}
 }
@@ -438,8 +438,8 @@ func TestRankDisplaySharesTiebreak(t *testing.T) {
 // rename them (audit 3-1).
 func TestPresetOtherExcludesCommonRegions(t *testing.T) {
 	disableScoreFloor(t)
-	hk := pathEntry(t, "HK", "192.0.2.20", 443)
-	de := pathEntry(t, "DE", "192.0.2.21", 443)
+	hk := pathEntry(t, "HK", "93.184.216.20", 443)
+	de := pathEntry(t, "DE", "93.184.216.21", 443)
 
 	got := SelectRegionQuota(
 		[]*cache.NodeCacheEntry{hk, de},
@@ -454,9 +454,9 @@ func TestPresetOtherExcludesCommonRegions(t *testing.T) {
 // them, even when another region's aggregate score is higher (audit 3-1).
 func TestPresetCommonSortsCommonRegionsFirst(t *testing.T) {
 	disableScoreFloor(t)
-	hk := pathEntry(t, "HK", "192.0.2.22", 443)
+	hk := pathEntry(t, "HK", "93.184.216.22", 443)
 	hk.Score = 0.50
-	de := pathEntry(t, "DE", "192.0.2.23", 443)
+	de := pathEntry(t, "DE", "93.184.216.23", 443)
 	de.Score = 0.95
 
 	got := SelectRegionQuota(

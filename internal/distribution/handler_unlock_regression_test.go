@@ -59,7 +59,7 @@ func TestMF5FilterUnlockInputLimits(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			entry := bucketEntry(t, "HK-01", "192.0.2.81", false, 0.95)
+			entry := bucketEntry(t, "HK-01", "93.184.216.81", false, 0.95)
 			entry.StreamingResult = map[string]bool{
 				"netflix": true,
 				"disney":  true,
@@ -90,22 +90,22 @@ func TestMF5FilterUnlockInputLimits(t *testing.T) {
 }
 
 func TestMF5FilterUnlockMultipleValuesDefaultToIntersection(t *testing.T) {
-	both := bucketEntry(t, "HK-01", "192.0.2.91", false, 0.95)
+	both := bucketEntry(t, "HK-01", "93.184.216.91", false, 0.95)
 	both.StreamingResult = map[string]bool{
 		"netflix": true,
 		"disney":  true,
 	}
-	netflixOnly := bucketEntry(t, "HK-02", "192.0.2.92", false, 0.95)
+	netflixOnly := bucketEntry(t, "HK-02", "93.184.216.92", false, 0.95)
 	netflixOnly.StreamingResult = map[string]bool{
 		"netflix": true,
 		"disney":  false,
 	}
-	disneyOnly := bucketEntry(t, "HK-03", "192.0.2.93", false, 0.95)
+	disneyOnly := bucketEntry(t, "HK-03", "93.184.216.93", false, 0.95)
 	disneyOnly.StreamingResult = map[string]bool{
 		"netflix": false,
 		"disney":  true,
 	}
-	neither := bucketEntry(t, "HK-04", "192.0.2.94", false, 0.95)
+	neither := bucketEntry(t, "HK-04", "93.184.216.94", false, 0.95)
 	neither.StreamingResult = map[string]bool{
 		"netflix": false,
 		"disney":  false,

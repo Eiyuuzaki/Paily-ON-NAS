@@ -52,10 +52,10 @@ func TestEgressIdentityUsesServerWhenNotAnIP(t *testing.T) {
 
 // A node with no SNI is keyed by its server even when that server is an IP.
 func TestEgressIdentityFallsBackToServerWithoutSNI(t *testing.T) {
-	plain := mkEntry(t, "203.0.113.9", "HK", nil)
+	plain := mkEntry(t, "93.184.218.9", "HK", nil)
 	got := egressIdentity(plain)
-	if got != "srv:203.0.113.9" {
-		t.Fatalf("egressIdentity = %q, want srv:203.0.113.9", got)
+	if got != "srv:93.184.218.9" {
+		t.Fatalf("egressIdentity = %q, want srv:93.184.218.9", got)
 	}
 }
 
@@ -71,10 +71,10 @@ func TestCapByEgressKeepsBestPerEgress(t *testing.T) {
 		return e
 	}
 	entries := []*cache.NodeCacheEntry{
-		mk("203.0.113.1", 0.2),
-		mk("203.0.113.1", 0.9),
-		mk("203.0.113.1", 0.5),
-		mk("203.0.113.2", 0.7),
+		mk("93.184.218.1", 0.2),
+		mk("93.184.218.1", 0.9),
+		mk("93.184.218.1", 0.5),
+		mk("93.184.218.2", 0.7),
 	}
 	got := capByEgress(entries, currentSelection())
 	if len(got) != 3 {
@@ -98,9 +98,9 @@ func TestCapByEgressZeroDisablesLimit(t *testing.T) {
 	t.Cleanup(func() { SetPerEgressCap(DefaultPerEgressMax) })
 
 	entries := []*cache.NodeCacheEntry{
-		mkEntry(t, "203.0.113.1", "HK", nil),
-		mkEntry(t, "203.0.113.1", "HK", nil),
-		mkEntry(t, "203.0.113.1", "HK", nil),
+		mkEntry(t, "93.184.218.1", "HK", nil),
+		mkEntry(t, "93.184.218.1", "HK", nil),
+		mkEntry(t, "93.184.218.1", "HK", nil),
 	}
 	if got := capByEgress(entries, currentSelection()); len(got) != 3 {
 		t.Fatalf("cap 0 must not drop anything, kept %d of 3", len(got))
@@ -143,11 +143,11 @@ func TestApplyWorkerBreakerIsPerWorker(t *testing.T) {
 // entrySNI never falls back to the server: a node belongs to a Worker only when
 // it actually presents that SNI.
 func TestEntrySNIDoesNotFallBackToServer(t *testing.T) {
-	noSNI := mkEntry(t, "203.0.113.9", "HK", nil)
+	noSNI := mkEntry(t, "93.184.218.9", "HK", nil)
 	if got := entrySNI(noSNI); got != "" {
 		t.Fatalf("entrySNI = %q, want empty for a node with no servername", got)
 	}
-	withSNI := mkEntry(t, "203.0.113.9", "HK", map[string]any{"servername": "w.example"})
+	withSNI := mkEntry(t, "93.184.218.9", "HK", map[string]any{"servername": "w.example"})
 	if got := entrySNI(withSNI); got != "w.example" {
 		t.Fatalf("entrySNI = %q, want w.example", got)
 	}

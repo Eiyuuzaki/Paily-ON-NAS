@@ -61,7 +61,7 @@ func (h *FilterHandler) Preview(c *gin.Context) {
 
 	switch req.Target {
 	case api.FilterPreviewRequestTargetNode:
-		nodes, err := previewNodes(c.Request.Context(), h.db, req.Expr, maxPreview)
+		nodes, err := previewNodes(c.Request.Context(), h.db, req.Expr, maxPreview+1)
 		if err != nil {
 			if errors.Is(err, errPreviewExpr) {
 				response.BadRequest(c, err.Error())
@@ -72,9 +72,13 @@ func (h *FilterHandler) Preview(c *gin.Context) {
 			response.InternalError(c, "failed to load filter preview data")
 			return
 		}
+		truncated := len(nodes) > maxPreview
+		if truncated {
+			nodes = nodes[:maxPreview]
+		}
 		summaries := make([]api.NodeSummary, len(nodes))
-		for i, n := range nodes {
-			alive := n.Alive
+		for i := range nodes {
+			n := &nodes[i]
 			summaries[i] = api.NodeSummary{
 				Id:       n.ID,
 				Hash:     n.Hash,
@@ -82,13 +86,19 @@ func (h *FilterHandler) Preview(c *gin.Context) {
 				Protocol: n.Protocol,
 				Region:   n.Region,
 				Score:    n.Score,
-				Alive:    alive,
+				Alive:    n.Alive,
+			}
+			if n.RegionSource != "" {
+				summaries[i].RegionSource = &n.RegionSource
 			}
 		}
-		c.JSON(http.StatusOK, api.FilterPreviewResponse{Nodes: &summaries})
+		c.JSON(http.StatusOK, struct {
+			api.FilterPreviewResponse
+			Truncated bool `json:"truncated"`
+		}{FilterPreviewResponse: api.FilterPreviewResponse{Nodes: &summaries}, Truncated: truncated})
 
 	case api.FilterPreviewRequestTargetSource:
-		sources, err := previewSources(c.Request.Context(), h.db, req.Expr, maxPreview)
+		sources, err := previewSources(c.Request.Context(), h.db, req.Expr, maxPreview+1)
 		if err != nil {
 			if errors.Is(err, errPreviewExpr) {
 				response.BadRequest(c, err.Error())
@@ -97,12 +107,19 @@ func (h *FilterHandler) Preview(c *gin.Context) {
 			response.InternalError(c, "failed to load filter preview data")
 			return
 		}
+		truncated := len(sources) > maxPreview
+		if truncated {
+			sources = sources[:maxPreview]
+		}
 		summaries := make([]api.SourceSummary, len(sources))
 		for i, s := range sources {
 			// 预览接口只做匹配测试，不做节点统计。
 			summaries[i] = sourceToSummary(&s, nil, nil)
 		}
-		c.JSON(http.StatusOK, api.FilterPreviewResponse{Sources: &summaries})
+		c.JSON(http.StatusOK, struct {
+			api.FilterPreviewResponse
+			Truncated bool `json:"truncated"`
+		}{FilterPreviewResponse: api.FilterPreviewResponse{Sources: &summaries}, Truncated: truncated})
 	}
 }
 
@@ -113,7 +130,7 @@ func previewNodes(ctx context.Context, db *gorm.DB, expression string, max int) 
 	// 只取过滤器会用到的列；raw 现在用于 RawConfig，与分发口径一致。
 	var nodes []model.Node
 	if err := db.WithContext(ctx).Select(
-		"id, server, protocol, password, hash, region, alive, score, raw",
+		"id, server, protocol, password, hash, region, region_source, alive, score, raw",
 	).Where("archived_at IS NULL").Find(&nodes).Error; err != nil {
 		return nil, err
 	}

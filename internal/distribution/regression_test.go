@@ -17,7 +17,7 @@ func TestWorkerAttributionPolicy(t *testing.T) {
 	}{
 		{
 			name:   "unverified IP is not attributed by SNI",
-			server: "192.0.2.10",
+			server: "93.184.216.10",
 			sni:    "worker.example",
 		},
 		{
@@ -29,7 +29,7 @@ func TestWorkerAttributionPolicy(t *testing.T) {
 		},
 		{
 			name:        "verified Worker IP keeps SNI attribution",
-			server:      "192.0.2.11",
+			server:      "93.184.216.11",
 			workerEntry: true,
 			sni:         "worker.example",
 			wantSNI:     "worker.example",

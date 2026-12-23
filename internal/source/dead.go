@@ -73,21 +73,23 @@ func CheckFetchDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool,
 	// Path A: oldest record predates windowStart → at least window_days of history exist.
 	// Evaluate all records within [windowStart, now]; if every one failed → dead.
 	if oldestErr == nil && oldest.FetchedAt.Before(windowStart) {
-		var windowRecords []model.SourceFetchHistory
+		var windowCount int64
 		if err := db.WithContext(ctx).
+			Model(&model.SourceFetchHistory{}).
 			Where("source_id = ? AND fetched_at >= ?", sourceID, windowStart).
-			Find(&windowRecords).Error; err != nil {
+			Count(&windowCount).Error; err != nil {
 			return false, err
 		}
-		if len(windowRecords) > 0 {
-			allFailed := true
-			for _, r := range windowRecords {
-				if r.Success {
-					allFailed = false
-					break
-				}
+		if windowCount > 0 {
+			var successRow model.SourceFetchHistory
+			err := db.WithContext(ctx).
+				Select("id").
+				Where("source_id = ? AND fetched_at >= ? AND success = ?", sourceID, windowStart, true).
+				Take(&successRow).Error
+			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				return false, err
 			}
-			if allFailed {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return true, nil
 			}
 		}

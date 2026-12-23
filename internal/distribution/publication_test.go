@@ -22,7 +22,7 @@ func (r *selectionPublicationRecorder) RecordDistributionSelection(served map[uu
 }
 
 func TestRenderedSelectionExcludesSkippedEntries(t *testing.T) {
-	good := bucketEntry(t, "secure-HK", "192.0.2.101", false, 0.90)
+	good := bucketEntry(t, "secure-HK", "93.184.216.101", false, 0.90)
 	good.ID = uuid.MustParse("00000000-0000-0000-0000-000000000001")
 
 	echFailed := *good

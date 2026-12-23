@@ -581,10 +581,6 @@ func (h *Handler) PostResults(c *gin.Context) {
 		response.BadRequest(c, "invalid or duplicate check result")
 		return
 	}
-	if len(req.Results) == 0 {
-		c.Status(http.StatusNoContent)
-		return
-	}
 	// P2-2: hash the submitted content before unknown-node filtering; the
 	// stored pair (SubmittedCount, ResultsHash) is what a reused run id is
 	// checked against.
@@ -668,17 +664,16 @@ func (h *Handler) PostResults(c *gin.Context) {
 		}
 		runID = uuid.New()
 	}
-	results, err := h.onlyKnownNodes(ctx, req.Results)
-	if err != nil {
-		checkDBError(c, "failed to validate node ids", err)
-		return
-	}
-	if len(results) != len(req.Results) {
-		log.Warn().Str("tag", tag).Int("submitted", len(req.Results)).Int("known", len(results)).Msg("checker: dropped unknown nodes")
-	}
-	if len(results) == 0 {
-		c.Status(http.StatusNoContent)
-		return
+	results := req.Results
+	if len(results) > 0 {
+		results, err = h.onlyKnownNodes(ctx, results)
+		if err != nil {
+			checkDBError(c, "failed to validate node ids", err)
+			return
+		}
+		if len(results) != len(req.Results) {
+			log.Warn().Str("tag", tag).Int("submitted", len(req.Results)).Int("known", len(results)).Msg("checker: dropped unknown nodes")
+		}
 	}
 	now := time.Now().UTC()
 	initial, deep, _, _, _ := h.buildCheckRecords(results, tag, runID, now)

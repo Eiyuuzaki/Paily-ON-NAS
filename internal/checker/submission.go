@@ -209,6 +209,10 @@ func persistRound(db *gorm.DB, run model.CheckerRun, initial []model.NodeInitial
 				if err := checkqueue.Acknowledge(tx, run.CheckerTag, run.ID, ids); err != nil {
 					return err
 				}
+			} else if err := checkqueue.AcknowledgeRun(tx, run.CheckerTag, run.ID); err != nil {
+				// Empty / all-unknown urgent round: record the run (done
+				// above) and release the lease now (R13/A-6).
+				return err
 			}
 		}
 		return tx.Create(&work).Error

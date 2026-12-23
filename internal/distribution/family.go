@@ -28,7 +28,10 @@ type familyEntry struct {
 	// feeds the rebinding guard, so a host is resolved once per TTL.
 	reserved bool
 	// failed records a short-lived lookup failure, not a DNS verdict (F1-15).
-	failed  bool
+	failed bool
+	// started is when the lookup that produced this entry began; checked is
+	// when it finished. Ordering concurrent results uses started, not checked.
+	started time.Time
 	checked time.Time
 }
 
@@ -135,7 +138,7 @@ func storeFamilyEntry(host string, ent familyEntry, started time.Time) {
 		}
 		// A success always displaces a failure entry; otherwise the
 		// verdict from the later-started lookup wins.
-		if !(!ent.failed && existing.failed) && existing.checked.After(started) {
+		if !(!ent.failed && existing.failed) && existing.started.After(started) {
 			return
 		}
 	}
@@ -157,7 +160,8 @@ func storeFamilyEntry(host string, ent familyEntry, started time.Time) {
 		}
 		familyOrder = order
 		evicted := 0
-		for len(familyCache) >= familyMaxEntries && len(familyOrder) > 0 && evicted < familyEvictBatch {
+		target := familyMaxEntries - familyEvictBatch
+		for len(familyCache) > target && len(familyOrder) > 0 && evicted < familyEvictBatch {
 			oldest := familyOrder[0]
 			familyOrder = familyOrder[1:]
 			if _, exists := familyCache[oldest]; exists {
@@ -178,6 +182,7 @@ func storeFamilyEntry(host string, ent familyEntry, started time.Time) {
 			}
 		}
 	}
+	ent.started = started
 	ent.checked = now
 	familyCache[host] = ent
 }

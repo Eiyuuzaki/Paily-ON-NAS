@@ -54,8 +54,8 @@ func TestUniqueNameReservesClashFallbackMembers(t *testing.T) {
 
 	var generator clash.Generator
 	memberNames := generator.PushFallback(proxy, logicalName, []string{
-		"192.0.2.1",
-		"192.0.2.2",
+		"93.184.216.1",
+		"93.184.216.2",
 	})
 	for _, memberName := range memberNames {
 		taken[memberName] = struct{}{}

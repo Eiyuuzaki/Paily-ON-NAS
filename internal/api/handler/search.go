@@ -251,7 +251,8 @@ func (h *SearchHandler) SourceGetNodes(c *gin.Context, id openapi_types.UUID, pa
 	}
 
 	data := make([]api.NodeSummary, len(nodes))
-	for i, n := range nodes {
+	for i := range nodes {
+		n := &nodes[i]
 		data[i] = api.NodeSummary{
 			Id:       openapi_types.UUID(n.ID),
 			Hash:     n.Hash,
@@ -260,6 +261,9 @@ func (h *SearchHandler) SourceGetNodes(c *gin.Context, id openapi_types.UUID, pa
 			Region:   n.Region,
 			Score:    n.Score,
 			Alive:    n.Alive,
+		}
+		if n.RegionSource != "" {
+			data[i].RegionSource = &n.RegionSource
 		}
 	}
 

@@ -110,6 +110,20 @@ type ListFilter struct {
 	Limit      int
 }
 
+// escapeLikePattern escapes LIKE wildcards so identifier/info searches match
+// literally. It must be used with ESCAPE '\'.
+func escapeLikePattern(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch r {
+		case '\\', '%', '_':
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
 // List returns paginated sources matching the given filters.
 func (s *Service) List(ctx context.Context, f ListFilter) ([]model.Source, int64, error) {
 	page, limit := paging.Normalise(f.Page, f.Limit)
@@ -121,10 +135,10 @@ func (s *Service) List(ctx context.Context, f ListFilter) ([]model.Source, int64
 		q = q.Where("status = ?", f.Status)
 	}
 	if f.Identifier != "" {
-		q = q.Where("identifier LIKE ?", "%"+f.Identifier+"%")
+		q = q.Where("identifier LIKE ? ESCAPE '\\'", "%"+escapeLikePattern(f.Identifier)+"%")
 	}
 	if f.Info != "" {
-		q = q.Where("info LIKE ?", "%"+f.Info+"%")
+		q = q.Where("info LIKE ? ESCAPE '\\'", "%"+escapeLikePattern(f.Info)+"%")
 	}
 
 	var total int64

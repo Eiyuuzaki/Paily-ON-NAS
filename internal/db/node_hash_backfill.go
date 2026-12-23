@@ -36,10 +36,16 @@ type nodeHashBackfillCandidate struct {
 // backfillNodeIdentityHashes migrates legacy node hashes to the canonical
 // paily-fetch identity. Raw JSON is processed within each bounded batch;
 // only slim candidates are retained for grouping across batch boundaries.
+//
+// This pass intentionally recomputes every non-tombstone row from raw, not
+// only rows whose hash is empty. Canonical hash revisions (C-04/C-05) are
+// therefore applied by the existing migration run without a separate version
+// gate; old and new hashes are merged through the same group/tombstone path.
 func backfillNodeIdentityHashes(db *gorm.DB) error {
 	const batchSize = 500
 
 	scanned, updated, merged, tombstoned, skipped := 0, 0, 0, 0, 0
+	archivedUnsupported := 0
 	compensationSkipped := 0
 	groups := make(map[string][]nodeHashBackfillCandidate)
 
@@ -77,6 +83,30 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 			var raw map[string]any
 			if err := json.Unmarshal([]byte(row.Raw), &raw); err != nil || raw == nil {
 				skipped++
+				continue
+			}
+			// Legacy raw may carry case-variant identity keys the new
+			// ingest strips; normalize before judging/hashing and write
+			// the canonical form back so downstream never sees aliases.
+			if pailyfetchnode.NormalizeIdentityKeys(raw) {
+				if encoded, err := json.Marshal(raw); err == nil {
+					if err := db.Exec("UPDATE nodes SET raw = ? WHERE id = ?", string(encoded), row.ID).Error; err != nil {
+						return fmt.Errorf("normalize node raw identity keys: %w", err)
+					}
+				}
+			}
+			// Pre-allowlist rows with built-in types (direct/reject/...)
+			// must leave the pool, not just stop arriving (R13/C-01).
+			if rawType, _ := raw["type"].(string); rawType != "" && !pailyfetchnode.SupportedProtocol(pailyfetchnode.NormalizeProtocol(rawType)) {
+				if row.Archived == nil {
+					if err := db.Exec(
+						"UPDATE nodes SET archived_at = ?, alive = ? WHERE id = ?",
+						time.Now().UTC(), false, row.ID,
+					).Error; err != nil {
+						return fmt.Errorf("archive unsupported-protocol node: %w", err)
+					}
+					archivedUnsupported++
+				}
 				continue
 			}
 			hash := pailyfetchnode.Hash(raw)
@@ -276,7 +306,7 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 
 	log.Info().Int("scanned", scanned).Int("updated", updated).
 		Int("merged_groups", merged).Int("tombstoned", tombstoned).
-		Int("skipped", skipped).Msg("db: node identity hashes backfilled")
+		Int("skipped", skipped).Int("archived_unsupported_protocol", archivedUnsupported).Msg("db: node identity hashes backfilled")
 	if skipped > 0 {
 		log.Warn().Int("skipped", skipped).Msg("db: skipped nodes with invalid identity JSON")
 	}
