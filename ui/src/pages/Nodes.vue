@@ -78,6 +78,15 @@ async function fetchNodes() {
       res = await getNodes(params)
     }
     if (!isCurrent(token)) return
+    // Deleting the last row of the last page leaves page past the end:
+    // step back to the new last page instead of showing an empty one.
+    // total=0 steps back to page 1 too, or the pager length (1) and
+    // page disagree until the next successful fetch (R12).
+    const lastPage = Math.max(1, Math.ceil(res.data.pagination.total / pageSize.value))
+    if (res.data.data.length === 0 && page.value > lastPage) {
+      page.value = lastPage
+      return fetchNodes()
+    }
     tableData.value = res.data.data
     total.value = res.data.pagination.total
     commit(token)

@@ -106,7 +106,8 @@ const emit = defineEmits<{ (e: 'update:hours', value: number): void }>()
         <template v-else-if="failData && failData.reasons.length">
           <ObservabilityChart :option="failOption" />
         </template>
-        <div v-else class="obs-empty">暂无失败记录，测活轮次跑完自动出现</div>
+        <!-- A failed load is not confirmed-empty data (R12). -->
+        <div v-else-if="!obsError" class="obs-empty">暂无失败记录，测活轮次跑完自动出现</div>
       </div>
     </v-card>
 
@@ -124,7 +125,7 @@ const emit = defineEmits<{ (e: 'update:hours', value: number): void }>()
         <template v-else-if="trendData && trendData.runs.length">
           <ObservabilityChart :option="trendOption" />
         </template>
-        <div v-else class="obs-empty">还没有 check 轮次记录</div>
+        <div v-else-if="!obsError" class="obs-empty">还没有 check 轮次记录</div>
       </div>
     </v-card>
   </div>

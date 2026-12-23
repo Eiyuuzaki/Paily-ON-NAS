@@ -85,8 +85,20 @@ function clearTestResult() {
 
 let loadSequence = 0
 
-async function load() {
+// A reload resyncs the drafts from the server, but a draft the user has
+// edited and not saved yet is not the reload's to discard: saving the
+// host used to wipe an unsaved token draft (and a failed token save
+// wiped the very draft that failed) (R12). Dirty drafts survive the
+// reload unless the caller says that field was just written (or, for
+// rotation, deliberately replaced) and must resync.
+async function load(resync: { token?: boolean; host?: boolean } = {}) {
   const sequence = ++loadSequence
+  const keptTokenDraft =
+    !resync.token && info.value && tokenDraft.value !== info.value.token ? tokenDraft.value : null
+  const keptHostDraft =
+    !resync.host && info.value && hostDraft.value !== (info.value.public_host ?? '')
+      ? hostDraft.value
+      : null
   // Invalidate the parent's links until the fresh config lands, so a
   // rotation never leaves the old token copyable in between (A25).
   info.value = null
@@ -103,8 +115,8 @@ async function load() {
     if (testResultConfigKey.value !== null && testResultConfigKey.value !== configKey()) {
       clearTestResult()
     }
-    tokenDraft.value = info.value?.token ?? ''
-    hostDraft.value = info.value?.public_host ?? ''
+    tokenDraft.value = keptTokenDraft ?? info.value?.token ?? ''
+    hostDraft.value = keptHostDraft ?? info.value?.public_host ?? ''
     loadError.value = ''
     emit('updated', info.value)
   } catch (e) {
@@ -129,7 +141,7 @@ async function saveToken() {
   try {
     await setExtToken(tok)
     clearTestResult()
-    await load()
+    await load({ token: true })
   } catch (e) {
     await load()
     // Saving used to fail silently: the input kept the old value and nothing
@@ -147,10 +159,10 @@ async function doRotate() {
   try {
     await rotateExtToken()
     clearTestResult()
-    await load()
+    await load({ token: true })
     tokenDraft.value = info.value?.token ?? ''
   } catch (e) {
-    await load()
+    await load({ token: true })
     console.warn('[ExtAccessCard] rotate failed')
     window.dispatchEvent(new CustomEvent('paily-notify', { detail: { text: '生成令牌失败：' + errMsg(e), color: 'error' } }))
   } finally {
@@ -165,7 +177,7 @@ async function saveHost() {
   try {
     await setExtHost(hostDraft.value.trim())
     clearTestResult()
-    await load()
+    await load({ host: true })
   } catch (e: any) {
     // 后端会说明到底哪里不对（缺少点号、带了端口、是 IP 等），
     // 把它显示出来，否则用户只会觉得点了没反应。

@@ -51,7 +51,7 @@ async function loadFetchLogs(p = fetchPage.value) {
     const res = await getFetchLogs(params)
     if (mySeq !== fetchLogsSeq) return
     const lastPage = Math.max(1, Math.ceil(res.data.pagination.total / fetchPageSize.value))
-    if (res.data.data.length === 0 && res.data.pagination.total > 0 && p > lastPage) {
+    if (res.data.data.length === 0 && p > lastPage) {
       return loadFetchLogs(lastPage)
     }
     fetchLogs.value = res.data.data
@@ -91,7 +91,7 @@ async function loadCheckLogs(p = checkPage.value) {
     const res = await getCheckLogs(params)
     if (mySeq !== checkLogsSeq) return
     const lastPage = Math.max(1, Math.ceil(res.data.pagination.total / checkPageSize.value))
-    if (res.data.data.length === 0 && res.data.pagination.total > 0 && p > lastPage) {
+    if (res.data.data.length === 0 && p > lastPage) {
       return loadCheckLogs(lastPage)
     }
     checkLogs.value = res.data.data
@@ -114,17 +114,17 @@ function onTabChange(tab: unknown) {
 }
 
 const fetchHeaders = [
-  { title: 'ID', key: 'id', minWidth: 70 },
-  { title: '来源 ID', key: 'source_id', minWidth: 280 },
-  { title: '结果', key: 'success', minWidth: 90 },
-  { title: '节点数', key: 'node_count', minWidth: 90 },
-  { title: '抓取时间', key: 'fetched_at', minWidth: 170 },
+  { title: 'ID', key: 'id', minWidth: 70, sortable: false },
+  { title: '来源 ID', key: 'source_id', minWidth: 280, sortable: false },
+  { title: '结果', key: 'success', minWidth: 90, sortable: false },
+  { title: '节点数', key: 'node_count', minWidth: 90, sortable: false },
+  { title: '抓取时间', key: 'fetched_at', minWidth: 170, sortable: false },
 ]
 const checkHeaders = [
-  { title: 'ID', key: 'id', minWidth: 70 },
-  { title: '节点 ID', key: 'node_id', minWidth: 280 },
-  { title: '延迟 (ms)', key: 'latency_ms', minWidth: 110 },
-  { title: '检测时间', key: 'checked_at', minWidth: 170 },
+  { title: 'ID', key: 'id', minWidth: 70, sortable: false },
+  { title: '节点 ID', key: 'node_id', minWidth: 280, sortable: false },
+  { title: '延迟 (ms)', key: 'latency_ms', minWidth: 110, sortable: false },
+  { title: '检测时间', key: 'checked_at', minWidth: 170, sortable: false },
 ]
 
 onMounted(() => loadFetchLogs(1))

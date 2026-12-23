@@ -143,7 +143,12 @@ func (u *UpsertService) UpsertFromFetchResult(
 		var hosts []string
 		seenHost := make(map[string]struct{})
 		for _, p := range parsed {
-			s := strings.TrimSpace(strField(p.fields, "server"))
+			// Collect in the same normalized form the ingest loop stores
+			// and looks up below: keying verdicts by the feed's raw
+			// spelling let "EVIL.example" / "evil.example." resolve as
+			// reserved yet miss the normalized lookup, admitting the
+			// node past the fail-closed guard (R12/C-01).
+			s := pailyfetchnode.NormalizeIdentityServer(strField(p.fields, "server"))
 			if s == "" || net.ParseIP(s) != nil {
 				continue
 			}
@@ -334,7 +339,7 @@ func (u *UpsertService) UpsertFromFetchResult(
 	stale := make([]model.NodeSource, 0, len(oldMappings))
 	for _, m := range oldMappings {
 		if _, ok := newNodeIDs[m.NodeID]; !ok {
-			if reserved[strings.TrimSpace(m.Host)] == "failed" {
+			if reserved[pailyfetchnode.NormalizeIdentityServer(m.Host)] == "failed" {
 				log.Info().Str("host", m.Host).Msg("node upsert: keeping mapping of DNS-failed node for retry")
 				continue
 			}

@@ -17,7 +17,7 @@ const BASE = computed(
   () =>
     (import.meta.env.VITE_API_BASE as string) ||
     (typeof window !== 'undefined'
-      ? `${window.location.protocol}//${window.location.hostname}:${lanPort.value}`
+      ? `http://${window.location.hostname}:${lanPort.value}`
       : ''),
 )
 
@@ -115,9 +115,18 @@ async function saveTab(fmt: FormatName) {
   const t = tabs[fmt]
   if (!t.loaded || t.loading || t.saving) return
   t.saving = true
+  // Snapshot what is actually sent: the inputs stay enabled while the
+  // PUT is in flight, and edits made during it are not in the request.
+  // Claiming "已保存" for them lost them on page leave (R12, mirrors
+  // Config.vue's retained-edit warning).
+  const snapshot = JSON.parse(JSON.stringify(t.config)) as Record<string, unknown>
   try {
-    await updateFormatConfig(fmt, { config: t.config })
-    notify(`${formatLabels[fmt]} 配置已保存`)
+    await updateFormatConfig(fmt, { config: snapshot })
+    if (JSON.stringify(t.config) !== JSON.stringify(snapshot)) {
+      notify(`${formatLabels[fmt]} 配置已保存，但保存期间有新的未保存修改`, 'warning')
+    } else {
+      notify(`${formatLabels[fmt]} 配置已保存`)
+    }
   } catch (error) {
     console.warn('[FormatConfigs] save failed', error)
     notify('格式配置保存失败', 'error')

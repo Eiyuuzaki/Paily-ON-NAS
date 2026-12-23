@@ -38,7 +38,7 @@ async function fetchSponsors() {
     const res = await getSponsors({ page: page.value, limit: pageSize.value })
     if (!isCurrent(token)) return
     const lastPage = Math.max(1, Math.ceil(res.data.pagination.total / pageSize.value))
-    if (res.data.data.length === 0 && res.data.pagination.total > 0 && page.value > lastPage) {
+    if (res.data.data.length === 0 && page.value > lastPage) {
       page.value = lastPage
       return fetchSponsors()
     }
@@ -136,18 +136,18 @@ async function handlePreview() {
 }
 
 const headers = [
-  { title: '名称', key: 'name', minWidth: 130 },
-  { title: '出口标识', key: 'text', minWidth: 120 },
+  { title: '名称', key: 'name', minWidth: 130, sortable: false },
+  { title: '出口标识', key: 'text', minWidth: 120, sortable: false },
   { title: '过滤表达式', key: 'filter_expr', minWidth: 220, sortable: false },
-  { title: '优先级', key: 'priority', minWidth: 100 },
+  { title: '优先级', key: 'priority', minWidth: 100, sortable: false },
   { title: '操作', key: 'actions', minWidth: 120, sortable: false, align: 'end' as const },
 ]
 
 const previewHeaders = [
-  { title: '协议', key: 'protocol', minWidth: 90 },
-  { title: '服务器', key: 'server', minWidth: 160 },
-  { title: '区域', key: 'region', minWidth: 70 },
-  { title: '存活', key: 'alive', minWidth: 80 },
+  { title: '协议', key: 'protocol', minWidth: 90, sortable: false },
+  { title: '服务器', key: 'server', minWidth: 160, sortable: false },
+  { title: '区域', key: 'region', minWidth: 70, sortable: false },
+  { title: '存活', key: 'alive', minWidth: 80, sortable: false },
   { title: '分数', key: 'score', minWidth: 120, sortable: false },
 ]
 

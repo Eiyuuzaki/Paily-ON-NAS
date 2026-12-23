@@ -68,6 +68,9 @@ const hasQuota = computed(() => (detail.value?.total || 0) > 0)
 // Priority saves serialise per source; a late failure rolls back to
 // the last successfully saved value, never over a newer success (A19).
 const priorityQueues = new Map<string, Promise<void>>()
+// Reactive mirror of "a priority write for this source is unsettled",
+// so the edit button can disable itself; the queue map is not reactive.
+const priorityPendingSources = ref<Set<string>>(new Set())
 const prioritySequences = new Map<string, number>()
 const ignoreDeadSequences = new Map<string, number>()
 const ignoreDeadQueues = new Map<string, Promise<void>>()
@@ -191,30 +194,45 @@ async function loadDetail() {
   }
 }
 
+// Per-request sequences, not just the drawer version: switching away
+// and back while a tab load is in flight used to start a second
+// request whose fresher snapshot the first could then overwrite, and
+// the first request's finally cleared the second's loading flag (R12).
+let fetchLogsSequence = 0
+let sourceNodesSequence = 0
+
 async function loadFetchLogs() {
   const version = requestVersion
+  const sequence = ++fetchLogsSequence
   const sourceId = props.sourceId
   loadingLogs.value = true
   try {
     const res = await getFetchLogs({ source_id: sourceId, limit: 20 })
-    if (version === requestVersion && sourceId === props.sourceId) fetchLogs.value = res.data.data
+    if (sequence === fetchLogsSequence && version === requestVersion && sourceId === props.sourceId) {
+      fetchLogs.value = res.data.data
+    }
   } finally {
-    if (version === requestVersion && sourceId === props.sourceId) loadingLogs.value = false
+    if (sequence === fetchLogsSequence && version === requestVersion && sourceId === props.sourceId) {
+      loadingLogs.value = false
+    }
   }
 }
 
 async function loadSourceNodes() {
   const version = requestVersion
+  const sequence = ++sourceNodesSequence
   const sourceId = props.sourceId
   loadingNodes.value = true
   try {
     const res = await getSourceNodes(sourceId, { limit: 50 })
-    if (version === requestVersion && sourceId === props.sourceId) {
+    if (sequence === sourceNodesSequence && version === requestVersion && sourceId === props.sourceId) {
       sourceNodes.value = res.data.data
       nodesTotal.value = res.data.pagination.total
     }
   } finally {
-    if (version === requestVersion && sourceId === props.sourceId) loadingNodes.value = false
+    if (sequence === sourceNodesSequence && version === requestVersion && sourceId === props.sourceId) {
+      loadingNodes.value = false
+    }
   }
 }
 
@@ -230,6 +248,13 @@ watch(
       fetchLogs.value = []
       sourceNodes.value = []
       nodesTotal.value = 0
+      // Invalidate tab loads from the previous session and clear their
+      // flags: their finally guards no longer match, so nothing else
+      // would ever clear a stuck loading state (R12).
+      fetchLogsSequence++
+      sourceNodesSequence++
+      loadingLogs.value = false
+      loadingNodes.value = false
       loadDetail()
     } else {
       detailSessionSourceId.value = null
@@ -239,8 +264,8 @@ watch(
 )
 
 function onTabChange(tab: unknown) {
-  if (tab === 'logs' && fetchLogs.value.length === 0) loadFetchLogs()
-  if (tab === 'nodes' && sourceNodes.value.length === 0) loadSourceNodes()
+  if (tab === 'logs' && fetchLogs.value.length === 0 && !loadingLogs.value) loadFetchLogs()
+  if (tab === 'nodes' && sourceNodes.value.length === 0 && !loadingNodes.value) loadSourceNodes()
 }
 
 function openEdit() {
@@ -248,6 +273,14 @@ function openEdit() {
   // still hold pre-save values; seeding the form from them would let a
   // second save silently revert the first (R10).
   if (!editReady.value || !detail.value || editLoading.value) return
+  // detail.priority is optimistic while its PUT is unsettled. Seeding
+  // the form from it, then the PUT failing and rolling detail back,
+  // made the next unrelated edit save silently retry the failed
+  // priority (form value != detail value) (R12).
+  if (priorityQueues.has(props.sourceId)) {
+    notify('优先级保存中，请稍后再编辑', 'warning')
+    return
+  }
   editForm.value = {
     identifier: detail.value?.identifier ?? '',
     info: detail.value?.info ?? '',
@@ -346,6 +379,11 @@ async function handleIgnoreDead(val: boolean) {
     try {
       await ignoreDeadSource(sourceId, val)
       lastSavedIgnoreDead.set(sourceId, val)
+      // Every landed write notifies the parent, mirroring
+      // changePriority: emitting only for the latest sequence left the
+      // parent list stale when a queued first toggle landed and the
+      // second failed back to the first's value (R12).
+      emit('updated', sourceId)
       if (
         ignoreDeadSequences.get(sourceId) === sequence &&
         version === requestVersion &&
@@ -353,12 +391,10 @@ async function handleIgnoreDead(val: boolean) {
         detail.value === currentDetail
       ) {
         currentDetail.ignore_dead = val
-        emit('updated', sourceId)
       } else if (props.modelValue && sourceId === props.sourceId && detail.value !== currentDetail) {
         // Closed/reopened (or reloaded) while the write was in flight:
         // the visible detail can hold the pre-write value (R11, mirrors
         // changePriority).
-        emit('updated', sourceId)
         void loadDetail().catch(() => {})
       }
     } catch (e: unknown) {
@@ -390,6 +426,7 @@ async function changePriority(val: number) {
   }
   const sequence = (prioritySequences.get(sourceId) ?? 0) + 1
   prioritySequences.set(sourceId, sequence)
+  priorityPendingSources.value = new Set(priorityPendingSources.value).add(sourceId)
   currentDetail.priority = val
   const operation = enqueuePriorityOperation(sourceId, async () => {
     try {
@@ -416,7 +453,17 @@ async function changePriority(val: number) {
       notify('保存失败：' + errMsg(e), 'error')
     }
   }).finally(() => finishDetailWrite())
-  await operation
+  try {
+    await operation
+  } finally {
+    // A queued follow-up write keeps the source pending; only the last
+    // settler clears it.
+    if (!priorityQueues.has(sourceId)) {
+      const next = new Set(priorityPendingSources.value)
+      next.delete(sourceId)
+      priorityPendingSources.value = next
+    }
+  }
 }
 
 function close() {
@@ -424,18 +471,18 @@ function close() {
 }
 
 const nodeHeaders = [
-  { title: '协议', key: 'protocol', minWidth: 84 },
-  { title: '服务器', key: 'server', minWidth: 150 },
-  { title: '区域', key: 'region', minWidth: 70 },
-  { title: '存活', key: 'alive', minWidth: 80 },
+  { title: '协议', key: 'protocol', minWidth: 84, sortable: false },
+  { title: '服务器', key: 'server', minWidth: 150, sortable: false },
+  { title: '区域', key: 'region', minWidth: 70, sortable: false },
+  { title: '存活', key: 'alive', minWidth: 80, sortable: false },
   { title: '分数', key: 'score', minWidth: 110, sortable: false },
   { title: '', key: 'actions', minWidth: 64, sortable: false, align: 'end' as const },
 ]
 const logHeaders = [
-  { title: 'ID', key: 'id', minWidth: 64 },
-  { title: '结果', key: 'success', minWidth: 90 },
-  { title: '节点数', key: 'node_count', minWidth: 90 },
-  { title: '抓取时间', key: 'fetched_at', minWidth: 160 },
+  { title: 'ID', key: 'id', minWidth: 64, sortable: false },
+  { title: '结果', key: 'success', minWidth: 90, sortable: false },
+  { title: '节点数', key: 'node_count', minWidth: 90, sortable: false },
+  { title: '抓取时间', key: 'fetched_at', minWidth: 160, sortable: false },
 ]
 </script>
 
@@ -453,7 +500,7 @@ const logHeaders = [
         <div v-if="detail" class="text-caption text-disabled mono">{{ detail.id.slice(0, 8) }}…</div>
       </div>
       <v-spacer />
-      <v-btn icon="mdi-pencil-outline" variant="text" size="small" title="编辑" :disabled="!editReady || editLoading" @click="openEdit" />
+      <v-btn icon="mdi-pencil-outline" variant="text" size="small" title="编辑" :disabled="!editReady || editLoading || priorityPendingSources.has(sourceId)" @click="openEdit" />
       <v-btn icon="mdi-delete-outline" variant="text" size="small" color="error" title="删除" @click="handleDelete" />
       <v-btn icon="mdi-close" variant="text" size="small" @click="close" />
     </div>

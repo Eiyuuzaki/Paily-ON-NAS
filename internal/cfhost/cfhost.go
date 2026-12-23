@@ -13,11 +13,14 @@ import (
 )
 
 // NormalizeHost canonicalises a hostname for identity matching:
-// trimmed, lower-cased, trailing dot removed. Attribution (MatchHost)
-// and Worker-entry detection must agree on this form or a node can be
-// billed to an account without being capped as its Worker (audit 5-6).
+// trimmed, lower-cased, one leading dot and the trailing dot removed.
+// The leading-dot strip matches cfhealth's splitHosts, which accepts
+// ".example.com" in node_hosts: without it attribution matched such a
+// pattern while HostMatches built "..example.com" and never did, so a
+// custom-domain node was billed to an account without being capped as
+// its Worker (audit 5-6, R12/A-6).
 func NormalizeHost(host string) string {
-	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	return strings.TrimSuffix(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(host)), "."), ".")
 }
 
 // IsWorkerHost reports whether host is a workers.dev or pages.dev hostname.

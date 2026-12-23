@@ -97,7 +97,7 @@ async function fetchSources() {
     // Deleting the last row of the last page leaves page past the end:
     // step back to the new last page instead of showing an empty one (R11).
     const lastPage = Math.max(1, Math.ceil(res.data.pagination.total / pageSize.value))
-    if (res.data.data.length === 0 && res.data.pagination.total > 0 && page.value > lastPage) {
+    if (res.data.data.length === 0 && page.value > lastPage) {
       page.value = lastPage
       return fetchSources()
     }
@@ -335,7 +335,7 @@ async function submitEdit() {
 const headers = [
   { title: 'ID', key: 'id', minWidth: 96, sortable: false },
   { title: '类型', key: 'type', minWidth: 76, sortable: false },
-  { title: '标识符', key: 'identifier', minWidth: 160 },
+  { title: '标识符', key: 'identifier', minWidth: 160, sortable: false },
   { title: '优先级', key: 'priority', minWidth: 116, sortable: false },
   { title: '额度', key: 'quota', minWidth: 190, sortable: false },
   { title: '内容', key: 'content', minWidth: 160, sortable: false },
