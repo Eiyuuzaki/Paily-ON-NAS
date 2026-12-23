@@ -89,8 +89,8 @@ func TestDistributePublishesEmittedSelection(t *testing.T) {
 	for _, formatName := range []string{"links", "base64"} {
 		t.Run(formatName, func(t *testing.T) {
 			entries := []*cache.NodeCacheEntry{
-				bucketEntry(t, "HK-01", "192.0.2.11", false, 0.95),
-				bucketEntry(t, "HK-02", "192.0.2.12", false, 0.95),
+				bucketEntry(t, "HK-01", "93.184.216.11", false, 0.95),
+				bucketEntry(t, "HK-02", "93.184.216.12", false, 0.95),
 			}
 			h, fake := newDistributionE2EHandler(t, entries)
 			w := distributeE2ERequest(h, formatName)
@@ -118,7 +118,7 @@ func TestDistributePublishesVariantOnlySelection(t *testing.T) {
 	n, err := node.New(map[string]any{
 		"name":       "CF-HK-01",
 		"type":       "vmess",
-		"server":     "192.0.2.55",
+		"server":     "93.184.216.55",
 		"port":       float64(443.5),
 		"uuid":       "00000000-0000-0000-0000-000000000001",
 		"tls":        true,
@@ -131,7 +131,7 @@ func TestDistributePublishesVariantOnlySelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry := bucketEntry(t, "CF-HK-01", "192.0.2.55", false, 0.95)
+	entry := bucketEntry(t, "CF-HK-01", "93.184.216.55", false, 0.95)
 	entry.ProxyNode = n
 	entry.Raw = string(raw)
 	h, fake := newDistributionE2EHandler(t, []*cache.NodeCacheEntry{entry})

@@ -62,7 +62,7 @@ func TestDedupeKeepsDifferentSNIFieldBackends(t *testing.T) {
 	mk := func(name, sni string, port int) *cache.NodeCacheEntry {
 		t.Helper()
 		n, err := node.New(map[string]any{
-			"name": name, "type": "trojan", "server": "192.0.2.9",
+			"name": name, "type": "trojan", "server": "93.184.216.9",
 			"port": port, "password": "fixture-password",
 			"servername": "shared.example", "sni": sni, "tls": true,
 		})
@@ -70,7 +70,7 @@ func TestDedupeKeepsDifferentSNIFieldBackends(t *testing.T) {
 			t.Fatalf("node.New: %v", err)
 		}
 		return &cache.NodeCacheEntry{
-			ProxyNode: n, Region: "HK", Server: "192.0.2.9", Protocol: "trojan",
+			ProxyNode: n, Region: "HK", Server: "93.184.216.9", Protocol: "trojan",
 		}
 	}
 	a := mk("a", "a.example", 443)
@@ -92,11 +92,11 @@ func TestDistributeSingboxWarpOnlyEmptySelectionReturnsError(t *testing.T) {
 	t.Cleanup(resetWARPValidationCache)
 	h, _ := newDistributionE2EHandler(t, nil)
 	warp := warpConfig{
-		Server:     "192.0.2.1",
+		Server:     "93.184.216.1",
 		Port:       443,
 		PrivateKey: "MHcCAQEEIGh1tdfFW7GlS39wCwt0LewgL+YyISHBGmN8Lw1jF++YoAoGCCqGSM49AwEHoUQDQgAEbXicQL0rZGNGp6sjWFpYb1pla1MULLwZJctTu8/qhNr0SFVIPARmA5A7gNzrpxO2VRyQLlM21GqZSr30tbLJKg==",
 		PublicKey:  "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEbXicQL0rZGNGp6sjWFpYb1pla1MULLwZJctTu8/qhNr0SFVIPARmA5A7gNzrpxO2VRyQLlM21GqZSr30tbLJKg==",
-		IP:         "192.0.2.2/32",
+		IP:         "93.184.216.2/32",
 		Network:    "h3",
 		MTU:        1280,
 		Name:       "WARP",

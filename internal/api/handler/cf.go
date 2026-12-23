@@ -607,7 +607,7 @@ GROUP BY cf_account_id`).Scan(&counts).Error; err != nil {
 			") probe_checks JOIN nodes n ON n.id = probe_checks.node_id "+
 			"JOIN cf_accounts a ON a.id = n.cf_account_id "+
 			"WHERE a.enabled = true "+
-			"AND probe_checks.checked_at > ?", dayStart).Scan(&probes).Error; err != nil {
+			"AND probe_checks.checked_at >= ?", dayStart).Scan(&probes).Error; err != nil {
 		// A failed count would otherwise be reported as a quiet day: zero probes.
 		log.Warn().Err(err).Msg("cf summary: probe count failed")
 		response.InternalError(c, "failed to count probes")
@@ -1233,6 +1233,8 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 	// three carry errUsageCacheWrite: the background refresher must skip
 	// publishing the stale reading exactly as it does when the cache
 	// write itself fails (R10, R12/A-9).
+	tokenFileMu.Lock()
+	defer tokenFileMu.Unlock()
 	var latest model.CFAccount
 	if err := h.db.WithContext(ctx).Select("account_tag").First(&latest, "id = ?", id).Error; err != nil {
 		return payload, fmt.Errorf("%w: recheck account before cache write: %w", errUsageCacheWrite, err)

@@ -915,8 +915,12 @@ test('R12 ExtAccessCard reload preserves the other field draft and a failed draf
 test('R12 LAN subscription links are plain http and observability errors hide empty states', () => {
   for (const file of ['pages/Dashboard.vue', 'pages/FormatConfigs.vue', 'pages/CFPanel.vue'])
     assert.doesNotMatch(src(file), /window\.location\.protocol/, file)
-  assert.match(src('pages/Dashboard.vue'), /`http:\/\/\$\{window\.location\.hostname\}/)
-  assert.match(src('pages/FormatConfigs.vue'), /`http:\/\/\$\{window\.location\.hostname\}/)
+  // R13/E-17: link base derivation is shared via utils/apiBase (VITE_API_BASE
+  // first, else plain-http LAN listener); pages must use it, not re-derive.
+  for (const file of ['pages/Dashboard.vue', 'pages/FormatConfigs.vue', 'pages/CFPanel.vue', 'components/ExtAccessCard.vue'])
+    assert.match(src(file), /linkBase\(/, file)
+  assert.match(src('utils/apiBase.ts'), /`http:\/\/\$\{window\.location\.hostname/)
+  assert.match(src('utils/apiBase.ts'), /VITE_API_BASE/)
   const obs = src('components/DashboardObservability.vue')
   assert.equal((obs.match(/v-else-if="!obsError" class="obs-empty"/g) || []).length, 2)
 })
@@ -1092,11 +1096,15 @@ test('R12 CFPanel token save surfaces server reason and refresh failure', async 
   assert.ok(notices.some(([text, color]) => String(text).includes('列表刷新失败：list down') && color === 'warning'))
 })
 
-test('R12 AdminLayout snackbars are closed by one-shot timers, not Vuetify timeout', () => {
+test('R13 AdminLayout single snackbar channel, closed by one-shot timers (E-6)', () => {
   const s = src('layouts/AdminLayout.vue')
   assert.doesNotMatch(s, /:timeout="(3000|2500)"/)
-  assert.equal((s.match(/:timeout="-1"/g) || []).length, 2)
-  assert.match(s, /errorOneShot\(\(\) => \(apiError\.value = null\), 3000\)/)
+  // One snackbar only: interceptor errors and page notify share it, so a
+  // failure cannot double-toast in two stacked snackbars.
+  assert.equal((s.match(/<v-snackbar/g) || []).length, 1)
+  assert.equal((s.match(/:timeout="-1"/g) || []).length, 1)
+  assert.match(s, /function onApiError[\s\S]*?apiOk\.value =/)
+  assert.match(s, /oneShot\(\(\) => \(apiOk\.value = null\), 3000\)/)
   assert.match(s, /oneShot\(\(\) => \(apiOk\.value = null\), 2500\)/)
 })
 

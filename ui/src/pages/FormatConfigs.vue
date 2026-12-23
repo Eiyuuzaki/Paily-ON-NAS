@@ -7,19 +7,14 @@ import ExtAccessCard from '../components/ExtAccessCard.vue'
 import { copyText } from '../utils/clipboard'
 import { notify } from '../utils/notify'
 import { useOneShot } from '../utils/oneShot'
+import { linkBase } from '../utils/apiBase'
 
 const oneShot = useOneShot()
 
 // 未注入 VITE_API_BASE 时按当前访问地址推导，显示完整链接而不是相对路径
 // The port comes from the core, which reports the one it actually listens on.
 const lanPort = ref(21380)
-const BASE = computed(
-  () =>
-    (import.meta.env.VITE_API_BASE as string) ||
-    (typeof window !== 'undefined'
-      ? `http://${window.location.hostname}:${lanPort.value}`
-      : ''),
-)
+const BASE = computed(() => linkBase(lanPort.value))
 
 const formats: FormatName[] = ['clash', 'singbox', 'base64']
 const extToken = ref('')
@@ -41,7 +36,7 @@ async function loadExtToken() {
   const seq = ++extAccessSeq
   extAccessReady.value = false
   try {
-    const info = (await getExtAccess()).data
+    const info = (await getExtAccess({ suppressGlobalError: true })).data
     if (seq !== extAccessSeq) return
     extToken.value = info.token ?? ''
     lanPort.value = info.lan_port ?? lanPort.value

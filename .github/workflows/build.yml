@@ -16,9 +16,9 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.24'
           cache: true
@@ -54,15 +54,18 @@ jobs:
         continue-on-error: false
 
       # UI 回归套件此前未纳入 CI：CI 绿不代表 UI 测试绿。
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
 
-      - name: UI tests
+      # build 含 vue-tsc type-check + vite build：只跑 test 时模板类型错误/
+      # 缺失 import 能绿灯合并，直到用户在 NAS 上构建才暴露（R13/E-1）。
+      - name: UI tests + build
         working-directory: ui
         run: |
           npm ci
           npm test
+          npm run build
 
   # ── 2. 交叉编译 paily-core 多架构二进制 ─────────────────────────────────────
   build:
@@ -89,9 +92,9 @@ jobs:
             goarch: amd64
             suffix: darwin-amd64
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.24'
           cache: true
@@ -108,7 +111,7 @@ jobs:
             -o dist/paily-core-${{ matrix.suffix }} ./cmd/server
           ls -lh dist/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: paily-core-${{ matrix.suffix }}
           path: dist/paily-core-${{ matrix.suffix }}
@@ -139,9 +142,9 @@ jobs:
     steps:
       # 这个作业原本只 clone 两个外部仓库，没有 checkout 本仓；而 .github/companions.lock
       # 就在本仓里，漏了这一步会让下面的 `. .github/companions.lock` 直接报 file not found。
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.24'
 
@@ -189,7 +192,7 @@ jobs:
       - name: List built files
         run: ls -lh dist/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: companions-${{ matrix.suffix }}
           path: dist/*
@@ -203,12 +206,25 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: artifacts
           merge-multiple: true
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      # 一键包必须含构建好的 UI，否则包内 README 的构建指令无源码可执行、
+      # compose ui profile 挂的是不存在的 ./ui/dist（R13/E-2）。
+      - name: Build UI for release bundles
+        working-directory: ui
+        run: |
+          npm ci
+          npm run build
+          test -f dist/index.html
 
       - name: Prepare release files
         run: |
@@ -224,23 +240,25 @@ jobs:
           #     注意：GitHub 会把以 "." 开头的资产名改成 "default."，
           #     所以 .env.example 只放进压缩包，不放根目录。
           mkdir -p cfgs/etc cfgs/scripts cfgs/ui
-          cp docker-compose.yml config.example.yaml LICENSE README.md cfgs/
+          cp docker-compose.yml docker-compose.override.yml.example config.example.yaml LICENSE README.md cfgs/
           cp .env.example cfgs/
           cp etc/core.yaml.example etc/check.yaml.example cfgs/etc/
           cp scripts/.keep cfgs/scripts/
           cp ui/nginx.conf cfgs/ui/
+          mkdir -p cfgs/ui/dist && cp -r ui/dist/. cfgs/ui/dist/
           tar -czf release/paily-on-nas-configs.tar.gz -C cfgs .
 
           # ── 3. 各架构一键部署包（二进制 + 全部配置）─────────────
           for arch in arm64 amd64 armv7; do
             d="bundle-$arch/paily-on-nas"
             mkdir -p "$d/bin"
-            cp docker-compose.yml config.example.yaml LICENSE README.md "$d/"
+            cp docker-compose.yml docker-compose.override.yml.example config.example.yaml LICENSE README.md "$d/"
             cp .env.example "$d/.env.example"
             mkdir -p "$d/etc" "$d/scripts" "$d/ui"
             cp etc/core.yaml.example etc/check.yaml.example "$d/etc/"
             cp scripts/.keep "$d/scripts/"
             cp ui/nginx.conf "$d/ui/"
+            mkdir -p "$d/ui/dist" && cp -r ui/dist/. "$d/ui/dist/"
             cp "artifacts/paily-core-linux-$arch"  "$d/bin/paily-core"
             cp "artifacts/paily-fetch-linux-$arch" "$d/bin/paily-fetch"
             cp "artifacts/paily-check-linux-$arch" "$d/bin/paily-check"
@@ -261,7 +279,7 @@ jobs:
           ls -lh
           echo "--- 资产数量: $(find . -maxdepth 1 -type f | wc -l) ---"
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: release/*
           generate_release_notes: false

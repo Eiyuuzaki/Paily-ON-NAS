@@ -282,3 +282,26 @@ func Acknowledge(tx *gorm.DB, tag string, run uuid.UUID, ids []uuid.UUID) error 
 		"run_id": nil, "checker_tag": "", "lease_until": now.Add(time.Minute),
 	}).Error
 }
+
+// AcknowledgeRun releases every row leased to this run without deleting any:
+// an urgent submission that persisted no observations (empty, or every node
+// unknown) must still free its lease instead of holding it until expiry
+// (R13/A-6). A run holding no live lease is refused like Acknowledge.
+func AcknowledgeRun(tx *gorm.DB, tag string, run uuid.UUID) error {
+	now := time.Now().UTC()
+	if err := lock(tx); err != nil {
+		return err
+	}
+	var ours int64
+	if err := tx.Model(&model.UrgentCheck{}).
+		Where("run_id = ? AND checker_tag = ? AND lease_until > ?", run, tag, now).
+		Count(&ours).Error; err != nil {
+		return err
+	}
+	if ours == 0 {
+		return ErrLease
+	}
+	return tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ?", run, tag).Updates(map[string]any{
+		"run_id": nil, "checker_tag": "", "lease_until": now.Add(time.Minute),
+	}).Error
+}

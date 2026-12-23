@@ -1,4 +1,5 @@
 import request from './request'
+import type { AxiosRequestConfig } from 'axios'
 
 export interface ExtAccessInfo {
   token: string
@@ -15,8 +16,8 @@ export interface ExtTestResult {
   error?: string
 }
 
-export function getExtAccess(): Promise<{ data: ExtAccessInfo }> {
-  return request.get('/api/v1/extaccess')
+export function getExtAccess(config?: AxiosRequestConfig): Promise<{ data: ExtAccessInfo }> {
+  return request.get('/api/v1/extaccess', config)
 }
 
 export function setExtToken(token: string): Promise<{ data: { token: string } }> {
@@ -32,5 +33,5 @@ export function setExtHost(public_host: string): Promise<{ data: { public_host: 
 }
 
 export function testExtAccess(): Promise<{ data: ExtTestResult }> {
-  return request.post('/api/v1/extaccess/test')
+  return request.post('/api/v1/extaccess/test', null, { timeout: 30000 })
 }

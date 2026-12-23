@@ -1,0 +1,12 @@
+# 可选叠加：测 WARP/WireGuard 节点时启用（R13/E-12）。
+#   cp docker-compose.override.yml.example docker-compose.override.yml
+#   docker compose up -d
+# compose 自动叠加同目录的 docker-compose.override.yml。
+# NET_ADMIN 是额外容器权限；宿主没有 /dev/net/tun 时 check 会起不来，
+# 不测 WARP/WireGuard 就不要启用本文件。
+services:
+  check:
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun

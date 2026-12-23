@@ -4,6 +4,7 @@ import { getCFStatus, activateCF, deactivateCF, getCFAccounts, createCFAccount, 
 import { getExtAccess } from '../api/extaccess'
 import { errMsg } from '../utils/error'
 import { notify } from '../utils/notify'
+import { linkBase } from '../utils/apiBase'
 
 // ── activation ───────────────────────────────────────────────────────
 const activated = ref<boolean | null>(null) // null = loading
@@ -321,7 +322,10 @@ const barTone = computed(() => {
 const resetText = computed(() => {
   if (!summary.value) return ''
   const h = summary.value.quota_reset_hours
-  return h >= 1 ? `${Math.floor(h)} 小时 ${Math.round((h % 1) * 60)} 分` : `${Math.round(h * 60)} 分钟`
+  const totalMins = Math.round(h * 60)
+  return totalMins >= 60
+    ? `${Math.floor(totalMins / 60)} 小时 ${totalMins % 60} 分`
+    : `${totalMins} 分钟`
 })
 
 
@@ -349,12 +353,9 @@ function safeHref(value: string): string {
 
 const subUrl = computed(() => {
   if (!extAccessReady.value) return ''
-  const host = window.location.hostname
-  // LAN listener is plain http (see ExtAccessCard); the page protocol
-  // would make an https:// dead link behind a reverse proxy (R12).
-  const proto = 'http:'
+  const base = linkBase(lanPort.value)
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''
-  return `${proto}//${host}:${lanPort.value}/clash${q}`
+  return `${base}/clash${q}`
 })
 
 let extAccessSeq = 0
@@ -366,7 +367,7 @@ async function loadExtToken(isCurrent: () => boolean = () => true) {
   qrSession++
   qrDataUrl.value = ''
   try {
-    const info = (await getExtAccess()).data
+    const info = (await getExtAccess({ suppressGlobalError: true })).data
     if (seq !== extAccessSeq) return
     extToken.value = info.token ?? ''
     lanPort.value = info.lan_port ?? lanPort.value

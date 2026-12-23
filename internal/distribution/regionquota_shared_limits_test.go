@@ -28,16 +28,16 @@ func TestSelectRegionQuotaSharedLimits(t *testing.T) {
 		}
 	}
 
-	secure := node("192.0.2.1", 443, 0.96, false)
-	spare := node("192.0.2.1", 8443, 0.94, false)
-	twin := node("192.0.2.1", 9443, 0.99, true)
-	other := node("192.0.2.2", 443, 0.90, true)
-	worker := node("192.0.2.1", 2053, 0.93, false)
-	worker2 := node("192.0.2.1", 2083, 0.91, false)
+	secure := node("93.184.216.1", 443, 0.96, false)
+	spare := node("93.184.216.1", 8443, 0.94, false)
+	twin := node("93.184.216.1", 9443, 0.99, true)
+	other := node("93.184.216.2", 443, 0.90, true)
+	worker := node("93.184.216.1", 2053, 0.93, false)
+	worker2 := node("93.184.216.1", 2083, 0.91, false)
 	worker.WorkerEntry, worker2.WorkerEntry = true, true
-	jp := node("192.0.2.1", 2087, 0.95, false)
+	jp := node("93.184.216.1", 2087, 0.95, false)
 	jp.Region = "JP"
-	alternate := node("192.0.2.3", 443, 0.89, false)
+	alternate := node("93.184.216.3", 443, 0.89, false)
 
 	for _, tc := range []struct {
 		name                   string

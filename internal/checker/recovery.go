@@ -259,6 +259,11 @@ func bookkeepingContext(parent context.Context) (context.Context, context.Cancel
 // runDeadLetterTail preserves normal completion's final enrichment and cache
 // rebuild after a successful dead-letter transition (F1-7).
 func (h *Handler) runDeadLetterTail(ctx context.Context) {
+	defer func() {
+		if p := recover(); p != nil {
+			log.Error().Interface("panic", p).Msg("checker: dead-letter tail panicked")
+		}
+	}()
 	// CF ownership convergence returns changed rows (audit D-21); assignment
 	// and health refresh are local, final enrichment steps, not quota spends.
 	// Failure must not replay the completed breaker, alive, region, scoring,
@@ -272,6 +277,27 @@ func (h *Handler) runDeadLetterTail(ctx context.Context) {
 	if h.cache != nil {
 		h.cache.TriggerRebuild(ctx)
 	}
+}
+
+func (h *Handler) updateProbeClocks(ctx context.Context, runID uuid.UUID, updateProbe, updateDirect bool) error {
+	db := h.db.WithContext(ctx)
+	if updateProbe {
+		if err := db.Exec(`UPDATE nodes AS n SET last_probe_at = d.last
+		 FROM (SELECT node_id, max(checked_at) AS last FROM node_initial_checks
+		 WHERE check_run_id = ? GROUP BY node_id) d
+		 WHERE n.id = d.node_id AND (n.last_probe_at IS NULL OR n.last_probe_at < d.last)`, runID).Error; err != nil {
+			return err
+		}
+	}
+	if updateDirect {
+		if err := db.Exec(`UPDATE nodes AS n SET last_direct_check_at = d.last
+		 FROM (SELECT node_id, max(checked_at) AS last FROM node_deep_checks
+		 WHERE check_run_id = ? AND source = 'direct' GROUP BY node_id) d
+		 WHERE n.id = d.node_id AND (n.last_direct_check_at IS NULL OR n.last_direct_check_at < d.last)`, runID).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run model.CheckerRun) error {
@@ -301,22 +327,11 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 			return fmt.Errorf("breaker: %w", err)
 		}
 	}
-	if len(ids) > 0 {
+	if len(ids) > 0 || len(deep) > 0 {
 		// Advance the probe-attempt clock for every node this round actually
 		// probed, deep or not: rotation fairness must not keep reading an
 		// initial-only node as never-measured (audit 2-4).
-		if err := db.Exec(`UPDATE nodes n SET last_probe_at = d.last
-		 FROM (SELECT node_id, max(checked_at) AS last FROM node_initial_checks
-		 WHERE check_run_id = ? GROUP BY node_id) d
-		 WHERE n.id = d.node_id AND (n.last_probe_at IS NULL OR n.last_probe_at < d.last)`, run.ID).Error; err != nil {
-			return err
-		}
-	}
-	if len(deep) > 0 {
-		if err := db.Exec(`UPDATE nodes n SET last_direct_check_at = d.last
-		 FROM (SELECT node_id, max(checked_at) AS last FROM node_deep_checks
-		 WHERE check_run_id = ? AND source = 'direct' GROUP BY node_id) d
-		 WHERE n.id = d.node_id AND (n.last_direct_check_at IS NULL OR n.last_direct_check_at < d.last)`, run.ID).Error; err != nil {
+		if err := h.updateProbeClocks(ctx, run.ID, len(ids) > 0, len(deep) > 0); err != nil {
 			return err
 		}
 	}

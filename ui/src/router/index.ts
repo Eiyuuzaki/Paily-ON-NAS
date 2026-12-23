@@ -94,4 +94,26 @@ router.beforeEach((to) => {
   }
 })
 
+// An old tab may still reference a chunk removed by a UI upgrade. Retry with
+// the new entry point once per tab; persistent failures must not reload forever.
+router.onError((error, to) => {
+  if (!/Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|Loading chunk \S+ failed/i.test(String(error))) {
+    return
+  }
+  try {
+    const key = 'paily-chunk-reload'
+    if (sessionStorage.getItem(key)) return
+    sessionStorage.setItem(key, '1')
+  } catch {
+    // Without persistent storage there is no reliable reload-loop guard.
+    return
+  }
+  const href = router.resolve(to).href
+  if (new URL(href, window.location.href).href === window.location.href) {
+    window.location.reload()
+  } else {
+    window.location.replace(href)
+  }
+})
+
 export default router

@@ -109,5 +109,5 @@ export interface CFUsage {
 }
 
 export function getAccountUsage(accountId: string) {
-  return request.get("/api/v1/cf/accounts/" + accountId + "/usage")
+  return request.get("/api/v1/cf/accounts/" + accountId + "/usage", { timeout: 45000 })
 }

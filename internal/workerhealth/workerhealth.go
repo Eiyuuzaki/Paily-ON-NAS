@@ -106,6 +106,15 @@ func Classify(cfMed float64, cfValid, cfTotal, airMed, airValid int) RoundKind {
 // by an inconclusive round. This matches the rest of the system: absent evidence
 // must not punish (cfquota unknown=keep, path unprobed!=failed).
 func Next(state State, kind RoundKind, consBad, consGood, consIncon int, dwellExpired bool) (State, int, int, int) {
+	// Unknown/corrupt states (manual DB edits, old versions) used to persist
+	// forever and block inconclusive decay. Normalize to Healthy and clear
+	// streaks so the next round starts from a known state.
+	switch state {
+	case Healthy, Degraded, Open, HalfOpen:
+	default:
+		state = Healthy
+		consBad, consGood, consIncon = 0, 0, 0
+	}
 	if kind == RoundInconclusive {
 		if state == Healthy {
 			return Healthy, consBad, consGood, 0

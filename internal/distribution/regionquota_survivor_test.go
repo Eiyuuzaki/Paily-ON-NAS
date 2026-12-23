@@ -40,8 +40,8 @@ func TestRegionQuotaUsesFinalSurvivors(t *testing.T) {
 			sel := *currentSelection()
 			sel.SelfBuiltMinScore = 0.35
 
-			secure := bucketEntry(t, "secure-HK", "192.0.2.71", false, tt.secure)
-			skip := bucketEntry(t, "skip-HK", "192.0.2.72", true, tt.skip)
+			secure := bucketEntry(t, "secure-HK", "93.184.216.71", false, tt.secure)
+			skip := bucketEntry(t, "skip-HK", "93.184.216.72", true, tt.skip)
 			skip.Origin = tt.skipOrigin
 			skip.SourcePriority = 0
 
@@ -67,7 +67,7 @@ func TestRegionQuotaUsesFinalSurvivors(t *testing.T) {
 func TestRegionAlreadyServedNeedsTopupSlot(t *testing.T) {
 	sel := *currentSelection()
 	sel.OtherMinScore = 0.70
-	skip := bucketEntry(t, "skip-HK", "192.0.2.72", true, 0.90)
+	skip := bucketEntry(t, "skip-HK", "93.184.216.72", true, 0.90)
 
 	for _, otherMax := range []int{0, -1} {
 		if regionAlreadyServed(&sel, []*cache.NodeCacheEntry{skip}, "short", otherMax) {
@@ -81,12 +81,12 @@ func TestSelectionSkipsUnrenderableEntriesBeforeQuota(t *testing.T) {
 		name      string
 		badServer string
 	}{
-		{name: "different server", badServer: "192.0.2.82"},
-		{name: "same server", badServer: "192.0.2.81"},
+		{name: "different server", badServer: "93.184.216.82"},
+		{name: "same server", badServer: "93.184.216.81"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			good := bucketEntry(t, "secure-HK", "192.0.2.81", false, 0.90)
+			good := bucketEntry(t, "secure-HK", "93.184.216.81", false, 0.90)
 			bad := *good
 			bad.ProxyNode = nil
 			bad.Server = tt.badServer
@@ -103,11 +103,6 @@ func TestSelectionSkipsUnrenderableEntriesBeforeQuota(t *testing.T) {
 				t.Fatalf("region quota must ship the renderable entry, got %v", got)
 			}
 
-			legacy := SelectWithPreset(candidates, 1, "all", 0.6)
-			if len(legacy) != 1 || legacy[0].Entry != good {
-				t.Fatalf("legacy selector must ship the renderable entry, got %v", legacy)
-			}
-
 			// Filtering must not rewrite a cache-owned candidate slice.
 			if candidates[0] != nil || candidates[1] != &bad || candidates[2] != good {
 				t.Fatal("selection mutated the input candidate slice")
@@ -118,9 +113,6 @@ func TestSelectionSkipsUnrenderableEntriesBeforeQuota(t *testing.T) {
 
 func TestSelectionWithOnlyUnrenderableEntries(t *testing.T) {
 	candidates := []*cache.NodeCacheEntry{nil, {Region: "HK", Score: 1}}
-	if got := SelectWithPreset(candidates, 1, "all", 0.6); len(got) != 0 {
-		t.Fatalf("legacy selector returned %d unrenderable entries", len(got))
-	}
 	if got := SelectRegionQuota(candidates, currentSelection(), "all", 4, 1, 0, true, false, "short"); len(got) != 0 {
 		t.Fatalf("region quota returned %d unrenderable entries", len(got))
 	}

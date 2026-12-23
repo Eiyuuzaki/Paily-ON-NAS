@@ -1,0 +1,60 @@
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import test from 'node:test'
+import ts from 'typescript'
+
+const source = await readFile(new URL('../src/utils/share.ts', import.meta.url), 'utf8')
+const { outputText } = ts.transpileModule(source, {
+  compilerOptions: {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ES2022,
+  },
+})
+const { rawToShareUri } = await import(
+  `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
+)
+
+const node = {
+  type: 'vless',
+  server: 'example.com',
+  port: 443,
+  uuid: '00000000-0000-4000-8000-000000000001',
+}
+
+test('share links require a valid explicit port', () => {
+  for (const port of [undefined, null, '', ' ', 0, -1, 65536, '443x']) {
+    assert.equal(rawToShareUri({ ...node, port }), '')
+  }
+  assert.match(rawToShareUri(node), /^vless:\/\/.+@example\.com:443/)
+})
+
+test('share links require protocol credentials', () => {
+  for (const uuid of [undefined, null, '', ' ']) {
+    assert.equal(rawToShareUri({ ...node, uuid }), '')
+  }
+  for (const password of [undefined, null, '', ' ']) {
+    assert.equal(rawToShareUri({ ...node, type: 'trojan', password }), '')
+  }
+})
+
+test('share links reject unrepresentable vless options', () => {
+  assert.equal(rawToShareUri({ ...node, encryption: 'unsupported' }), '')
+  assert.equal(rawToShareUri({ ...node, 'packet-encoding': 'xudp' }), '')
+  assert.notEqual(rawToShareUri({ ...node, encryption: 'none' }), '')
+})
+
+test('websocket headers must be representable without loss', () => {
+  for (const network of ['ws', 'httpupgrade']) {
+    assert.equal(rawToShareUri({
+      ...node,
+      network,
+      'ws-opts': { headers: { Host: 'example.com', Authorization: 'secret' } },
+    }), '')
+    const uri = rawToShareUri({
+      ...node,
+      network,
+      'ws-opts': { headers: { hOsT: 'example.com' } },
+    })
+    assert.match(uri, /host=example\.com/)
+  }
+})

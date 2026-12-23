@@ -12,6 +12,9 @@ paily-core-*
 /etc/check.yaml
 /.env
 /data/
+/tokens/
+/ui/.env*
+!/ui/.env.example
 *.db
 *.session
 

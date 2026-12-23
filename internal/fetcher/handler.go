@@ -112,7 +112,14 @@ func int64Value(v *int64) int64 {
 // maxFetchResults bounds one submission: the body limit alone admits
 // far more rows than a fetch round can legitimately produce, and each
 // becomes an inbox row (verify 9-S05).
-const maxFetchResults = 20000
+const (
+	maxFetchResults = 20000
+	// maxNodesPerResult bounds one fetch result; the body limit alone still
+	// admits a huge number of tiny node objects (C-07).
+	maxNodesPerResult = 20000
+	// maxNodeBytes bounds one node after JSON encoding.
+	maxNodeBytes = 64 * 1024
+)
 
 func (h *Handler) PostResults(c *gin.Context) {
 	var req api.FetchResultsRequest
@@ -417,8 +424,17 @@ func validSnapshot(r api.FetchResult) bool {
 	if r.NodeCount != nil && *r.NodeCount != len(*r.Nodes) {
 		return false
 	}
+	if len(*r.Nodes) > maxNodesPerResult {
+		log.Warn().Int("nodes", len(*r.Nodes)).Msg("fetch result exceeds node count limit")
+		return false
+	}
 	for _, entry := range *r.Nodes {
 		if len(entry) == 0 {
+			return false
+		}
+		encoded, err := json.Marshal(entry)
+		if err != nil || len(encoded) > maxNodeBytes {
+			log.Warn().Err(err).Int("bytes", len(encoded)).Msg("fetch result node exceeds size limit")
 			return false
 		}
 	}

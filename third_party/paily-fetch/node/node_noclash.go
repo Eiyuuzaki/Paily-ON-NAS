@@ -21,7 +21,7 @@ type ProxyNode struct {
 func New(raw map[string]any) (*ProxyNode, error) {
 	name, ok := raw["name"].(string)
 	if !ok || name == "" {
-		return nil, errors.New("proxy map missing or empty \"name\" field")
+		name = "node"
 	}
 	ptype, ok := raw["type"].(string)
 	if !ok || ptype == "" {
@@ -29,6 +29,7 @@ func New(raw map[string]any) (*ProxyNode, error) {
 	}
 
 	copied := maps.Clone(raw)
+	copied["name"] = name
 
 	return &ProxyNode{
 		name:  name,

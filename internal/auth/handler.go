@@ -412,7 +412,14 @@ func (h *Handler) claimUsedRefresh(ctx context.Context, jti string, expiresAt, n
 		if res.Error != nil {
 			return false, res.Error
 		}
-		return res.RowsAffected > 0, nil
+		if res.RowsAffected == 0 {
+			return false, nil
+		}
+		if !expiresAt.After(time.Now()) {
+			h.unmarkUsedRefresh(jti)
+			return false, nil
+		}
+		return true, nil
 	}
 	h.refreshMu.Lock()
 	defer h.refreshMu.Unlock()

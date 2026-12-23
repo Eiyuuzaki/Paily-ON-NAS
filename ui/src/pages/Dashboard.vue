@@ -24,6 +24,7 @@ import { errMsg } from '../utils/error'
 import { notify } from '../utils/notify'
 import { buildFailOption, buildTrendOption } from '../utils/observabilityOptions'
 import { useOneShot } from '../utils/oneShot'
+import { linkBase } from '../utils/apiBase'
 
 const oneShot = useOneShot()
 
@@ -82,7 +83,7 @@ const subscriptions = computed(() => {
   const configured = publicHost.value.trim()
   // The LAN listener is plain http; inheriting the page protocol made
   // https://host:lan_port dead links behind an HTTPS reverse proxy (R12).
-  const lanBase = `http://${window.location.hostname}:${lanPort.value}`
+  const lanBase = linkBase(lanPort.value)
   const base = linkMode.value === 'public' && configured
     ? `https://${formatPublicHostForUrl(configured)}`
     : lanBase
@@ -99,7 +100,7 @@ async function loadExtToken() {
   const seq = ++extAccessSeq
   extAccessReady.value = false
   try {
-    const info = (await getExtAccess()).data
+    const info = (await getExtAccess({ suppressGlobalError: true })).data
     if (seq !== extAccessSeq) return
     extToken.value = info?.token ?? ''
     // 同一份响应里已经带了 public_host，之前只取了 token，公网链接便一直

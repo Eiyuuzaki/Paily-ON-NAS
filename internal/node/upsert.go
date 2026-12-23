@@ -163,10 +163,16 @@ func (u *UpsertService) UpsertFromFetchResult(
 
 	// Build incoming nodes from the same parsed fields.
 	incoming := make([]parsedNode, 0, len(parsed))
-	skippedReserved, skippedFailed, skippedIncomplete := 0, 0, 0
+	skippedReserved, skippedFailed, skippedIncomplete, skippedProtocol := 0, 0, 0, 0
 	for _, p := range parsed {
 		fields := p.fields
-		proto := strings.ToLower(strField(fields, "type"))
+		stripIdentityAliases(fields)
+		proto := normalizeIngestProtocol(strField(fields, "type"))
+		if proto == "" {
+			skippedProtocol++
+			continue
+		}
+		fields["type"] = proto
 		// The guard resolved the trimmed name, so the ingest must store
 		// and hash the same trimmed value: a whitespace-wrapped variant
 		// would read as a different node and slip the reserved-space gate
@@ -217,7 +223,7 @@ func (u *UpsertService) UpsertFromFetchResult(
 	// gate the pool grows without bound and the checker spends most of its
 	// budget re-probing nodes that have never once succeeded.
 	if len(incoming) == 0 {
-		if skippedReserved > 0 && skippedFailed == 0 && skippedIncomplete == 0 {
+		if skippedReserved > 0 && skippedFailed == 0 && skippedIncomplete == 0 && skippedProtocol == 0 {
 			// Every entry was refused because its address is reserved space —
 			// the feed now publishes junk only. Treat it like an empty snapshot
 			// and prune this source's old mappings instead of erroring, which
@@ -225,6 +231,7 @@ func (u *UpsertService) UpsertFromFetchResult(
 			log.Warn().
 				Int("skipped_reserved", skippedReserved).
 				Int("skipped_incomplete", skippedIncomplete).
+				Int("skipped_protocol", skippedProtocol).
 				Msg("node upsert: every entry refused as reserved; pruning old mappings")
 			return removeSourceMappings(ctx, u.db, sourceID)
 		}
@@ -557,8 +564,20 @@ var zeroYieldProtocols = map[string]bool{
 	"tuic": true, "anytls": true, "wireguard": true,
 }
 
+func normalizeIngestProtocol(raw string) string {
+	p := pailyfetchnode.NormalizeProtocol(raw)
+	if !pailyfetchnode.SupportedProtocol(p) {
+		return ""
+	}
+	return p
+}
+
+func stripIdentityAliases(fields map[string]interface{}) {
+	pailyfetchnode.NormalizeIdentityKeys(fields)
+}
+
 func endpointKey(server string, port int) string {
-	return server + ":" + strconv.Itoa(port)
+	return pailyfetchnode.NormalizeIdentityServer(server) + ":" + strconv.Itoa(port)
 }
 
 // gateIncoming applies the ingress cap described at the call site.
@@ -815,7 +834,7 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 	}
 	epCount := make(map[string]int, len(epRows))
 	for _, r := range epRows {
-		epCount[endpointKey(r.Server, r.Port)] = r.N
+		epCount[endpointKey(r.Server, r.Port)] += r.N
 	}
 	var protoRows []struct {
 		Protocol string
@@ -974,6 +993,12 @@ func IsUnroutableServer(srv string) bool {
 	if s == "" {
 		return false
 	}
+	// Strip an IPv6 zone (fe80::1%eth0): ParseIP rejects zones, which used
+	// to let zoned literals slip past every range check (R13/C-06). Only
+	// strip when the prefix really is an IP literal.
+	if i := strings.LastIndexByte(s, '%'); i >= 0 && net.ParseIP(s[:i]) != nil {
+		s = s[:i]
+	}
 	ip := net.ParseIP(s)
 	if ip == nil {
 		return false // hostname or something the parser will reject elsewhere
@@ -987,7 +1012,8 @@ func IsUnroutableServer(srv string) bool {
 		ip.IsMulticast() ||
 		isCGNAT(ip) ||
 		isReservedV4(ip) ||
-		isSiteLocalV6(ip)
+		isSiteLocalV6(ip) ||
+		isReservedV6(ip)
 }
 
 // isReservedV4 reports IPv4 ranges the dialer must never reach beyond the
@@ -1007,7 +1033,18 @@ func isReservedV4(ip net.IP) bool {
 	if v4[0] >= 240 {
 		return true
 	}
-	return v4[0] == 198 && (v4[1] == 18 || v4[1] == 19)
+	if v4[0] == 198 && (v4[1] == 18 || v4[1] == 19) {
+		return true
+	}
+	// Documentation / special-purpose ranges that can never be dialled:
+	// 192.0.0.0/24, TEST-NET-1/2/3 (R13/C-06).
+	if v4[0] == 192 && v4[1] == 0 && (v4[2] == 0 || v4[2] == 2) {
+		return true
+	}
+	if v4[0] == 198 && v4[1] == 51 && v4[2] == 100 {
+		return true
+	}
+	return v4[0] == 203 && v4[1] == 0 && v4[2] == 113
 }
 
 // isSiteLocalV6 reports fec0::/10, the IPv6 site-local range that was
@@ -1031,4 +1068,21 @@ func isCGNAT(ip net.IP) bool {
 		return false
 	}
 	return v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
+}
+
+// isReservedV6 reports IPv6 documentation (2001:db8::/32) and discard-only
+// (100::/64) ranges.
+func isReservedV6(ip net.IP) bool {
+	if ip.To4() != nil {
+		return false
+	}
+	v6 := ip.To16()
+	if v6 == nil {
+		return false
+	}
+	if v6[0] == 0x20 && v6[1] == 0x01 && v6[2] == 0x0d && v6[3] == 0xb8 {
+		return true
+	}
+	return v6[0] == 0x01 && v6[1] == 0x00 &&
+		v6[2] == 0 && v6[3] == 0 && v6[4] == 0 && v6[5] == 0 && v6[6] == 0 && v6[7] == 0
 }

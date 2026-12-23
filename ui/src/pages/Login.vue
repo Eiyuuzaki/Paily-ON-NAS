@@ -26,7 +26,17 @@ async function handleLogin() {
     await authStore.login(form.password)
     router.push('/dashboard')
   } catch (e: any) {
-    errorMsg.value = e?.response?.data?.error || '密码错误，请重试'
+    const status = e?.response?.status
+    if (status === 401) {
+      errorMsg.value = '密码错误，请重试'
+    } else if (!status) {
+      errorMsg.value = '无法连接服务，请检查网络和服务状态后重试'
+    } else if (status >= 500) {
+      errorMsg.value = '服务异常，请稍后重试'
+    } else {
+      errorMsg.value = e?.response?.data?.error ||
+        (status === 429 ? '请求过于频繁，请稍后重试' : '登录失败，请稍后重试')
+    }
   } finally {
     loading.value = false
   }

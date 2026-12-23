@@ -13,11 +13,11 @@ import (
 func singboxRejectedSSREntry(t *testing.T) *cache.NodeCacheEntry {
 	t.Helper()
 
-	entry := bucketEntry(t, "ssr-HK-01", "192.0.2.11", false, 0.95)
+	entry := bucketEntry(t, "ssr-HK-01", "93.184.216.11", false, 0.95)
 	n, err := node.New(map[string]any{
 		"name":     "ssr-HK-01",
 		"type":     "ssr",
-		"server":   "192.0.2.11",
+		"server":   "93.184.216.11",
 		"port":     443,
 		"cipher":   "aes-128-gcm",
 		"password": "fixture-password",
@@ -71,11 +71,11 @@ func TestDistributeSingboxWARPDoesNotMaskEmptyOutput(t *testing.T) {
 	h, _ := newDistributionE2EHandler(t, []*cache.NodeCacheEntry{entry})
 
 	warp := warpConfig{
-		Server:     "192.0.2.1",
+		Server:     "93.184.216.1",
 		Port:       443,
 		PrivateKey: "MHcCAQEEIGh1tdfFW7GlS39wCwt0LewgL+YyISHBGmN8Lw1jF++YoAoGCCqGSM49AwEHoUQDQgAEbXicQL0rZGNGp6sjWFpYb1pla1MULLwZJctTu8/qhNr0SFVIPARmA5A7gNzrpxO2VRyQLlM21GqZSr30tbLJKg==",
 		PublicKey:  "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEbXicQL0rZGNGp6sjWFpYb1pla1MULLwZJctTu8/qhNr0SFVIPARmA5A7gNzrpxO2VRyQLlM21GqZSr30tbLJKg==",
-		IP:         "192.0.2.2/32",
+		IP:         "93.184.216.2/32",
 		Network:    "h3",
 		MTU:        1280,
 		Name:       "WARP",
@@ -101,11 +101,11 @@ func TestDistributeClashIncludesWARPWithSSRSelection(t *testing.T) {
 	h, _ := newDistributionE2EHandler(t, []*cache.NodeCacheEntry{entry})
 
 	warp := warpConfig{
-		Server:     "192.0.2.1",
+		Server:     "93.184.216.1",
 		Port:       443,
 		PrivateKey: "MHcCAQEEIGh1tdfFW7GlS39wCwt0LewgL+YyISHBGmN8Lw1jF++YoAoGCCqGSM49AwEHoUQDQgAEbXicQL0rZGNGp6sjWFpYb1pla1MULLwZJctTu8/qhNr0SFVIPARmA5A7gNzrpxO2VRyQLlM21GqZSr30tbLJKg==",
 		PublicKey:  "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEbXicQL0rZGNGp6sjWFpYb1pla1MULLwZJctTu8/qhNr0SFVIPARmA5A7gNzrpxO2VRyQLlM21GqZSr30tbLJKg==",
-		IP:         "192.0.2.2/32",
+		IP:         "93.184.216.2/32",
 		Network:    "h3",
 		MTU:        1280,
 		Name:       "WARP",

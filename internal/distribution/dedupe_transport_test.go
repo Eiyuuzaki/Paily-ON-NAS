@@ -10,7 +10,7 @@ import (
 func transportBackendEntry(t *testing.T, network string, opts map[string]any, port int) *cache.NodeCacheEntry {
 	t.Helper()
 	raw := map[string]any{
-		"name": "backend", "type": "vless", "server": "192.0.2.91",
+		"name": "backend", "type": "vless", "server": "93.184.216.91",
 		"port": port, "uuid": "00000000-0000-0000-0000-000000000001",
 		"servername": "backend.example", "network": network, "tls": true,
 	}
@@ -22,7 +22,7 @@ func transportBackendEntry(t *testing.T, network string, opts map[string]any, po
 	return &cache.NodeCacheEntry{
 		ProxyNode: n,
 		Region:    "HK",
-		Server:    "192.0.2.91",
+		Server:    "93.184.216.91",
 		Protocol:  "vless",
 	}
 }
@@ -124,7 +124,7 @@ func TestDedupeSameServerKeepsUnreadablePorts(t *testing.T) {
 	sel := *currentSelection()
 	sel.SameServerDedup = true
 
-	good := dedupeBackendEntry(t, "192.0.2.92", "backend.example", "/a", 443)
+	good := dedupeBackendEntry(t, "93.184.216.92", "backend.example", "/a", 443)
 	bad := *good
 	bad.ProxyNode = nil
 	bad.Score = 1

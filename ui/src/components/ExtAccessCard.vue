@@ -13,6 +13,7 @@ import { copyText } from '../utils/clipboard'
 import { formatPublicHostForUrl } from '../utils/share'
 import { errMsg } from '../utils/error'
 import { useOneShot } from '../utils/oneShot'
+import { linkBase } from '../utils/apiBase'
 
 const oneShot = useOneShot()
 
@@ -51,7 +52,7 @@ const testError = ref('')
 // public source tree is an internal detail that does not belong in it. In a
 // browser window.location.hostname is always set, so the fallback only covers
 // non-browser contexts.
-const lanBase = computed(() => `http://${window.location.hostname || 'localhost'}:${info.value?.lan_port ?? 21380}`)
+const lanBase = computed(() => linkBase(info.value?.lan_port ?? 21380))
 
 const linkRows = computed(() => {
   if (!info.value || loadError.value) return []
