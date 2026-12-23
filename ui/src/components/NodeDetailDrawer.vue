@@ -131,6 +131,19 @@ watch(
       deepChecks.value = []
       initialTagFilter.value = ''
       deepTagFilter.value = ''
+      // Pagination belongs to the previous node until the new loads
+      // land; carrying it over showed the old node's page/total, and a
+      // failed fetch rolled this node's page back to the old node's
+      // displayed page (R12). Loading flags likewise: a superseded
+      // load's finally guard no longer matches to clear them.
+      initialTotal.value = 0
+      deepTotal.value = 0
+      initialPage.value = 1
+      deepPage.value = 1
+      displayedInitialPage.value = 1
+      displayedDeepPage.value = 1
+      loadingInitial.value = false
+      loadingDeep.value = false
       loadDetail()
       // Logged, not swallowed: this list drives both table filters below, so a
       // failure left two dropdowns permanently empty with nothing to explain why.
@@ -172,19 +185,19 @@ function close() {
 }
 
 const initialHeaders = [
-  { title: 'ID', key: 'id', minWidth: 64 },
-  { title: 'Checker', key: 'checker_tag', minWidth: 120 },
-  { title: '延迟 (ms)', key: 'latency_ms', minWidth: 110 },
-  { title: '检测时间', key: 'checked_at', minWidth: 160 },
+  { title: 'ID', key: 'id', minWidth: 64, sortable: false },
+  { title: 'Checker', key: 'checker_tag', minWidth: 120, sortable: false },
+  { title: '延迟 (ms)', key: 'latency_ms', minWidth: 110, sortable: false },
+  { title: '检测时间', key: 'checked_at', minWidth: 160, sortable: false },
 ]
 const deepHeaders = [
-  { title: 'ID', key: 'id', minWidth: 64 },
-  { title: 'Checker', key: 'checker_tag', minWidth: 110 },
-  { title: '平均延迟', key: 'avg_latency_ms', minWidth: 95 },
-  { title: '抖动', key: 'jitter_ms', minWidth: 80 },
-  { title: '速度', key: 'speed_kbps', minWidth: 100 },
+  { title: 'ID', key: 'id', minWidth: 64, sortable: false },
+  { title: 'Checker', key: 'checker_tag', minWidth: 110, sortable: false },
+  { title: '平均延迟', key: 'avg_latency_ms', minWidth: 95, sortable: false },
+  { title: '抖动', key: 'jitter_ms', minWidth: 80, sortable: false },
+  { title: '速度', key: 'speed_kbps', minWidth: 100, sortable: false },
   { title: '流媒体', key: 'streaming', minWidth: 150, sortable: false },
-  { title: '检测时间', key: 'checked_at', minWidth: 160 },
+  { title: '检测时间', key: 'checked_at', minWidth: 160, sortable: false },
 ]
 </script>
 

@@ -48,7 +48,6 @@ func probeSetQuery(dialect string) string {
 		    -- Decoded via jsonb->>'name', never a substring test on raw: the entry
 		    -- swap re-serialises the JSON with spaces (see egressIdentity).
 		    SELECT id, server, region, last_probe_at, last_direct_check_at, score,
-		           CASE
 		               -- Judge by "has a real SNI and the dial target is an IP", never by
 		               -- the node's name prefix: one Worker is published under several
 		               -- naming schemes (CF-US-58, HKG-013, ...), and keying on 'CF-%%'

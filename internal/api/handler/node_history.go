@@ -79,7 +79,10 @@ func deepCheckToRecord(ch *model.NodeDeepCheck) api.DeepCheckRecord {
 	if ch.StreamingResult != "" {
 		if err := json.Unmarshal([]byte(ch.StreamingResult), &streaming); err != nil {
 			// Corrupt stored JSON must not look like "no streaming data"
-			// (audit 7-9).
+			// (audit 7-9). Unmarshal may have filled part of the map
+			// before failing; drop it so the partial result is not
+			// served as valid data (R12/A-7).
+			streaming = nil
 			log.Warn().Err(err).Interface("check_id", ch.ID).Str("node_id", ch.NodeID.String()).
 				Msg("deep check streaming_result is not valid JSON; returning empty")
 		}

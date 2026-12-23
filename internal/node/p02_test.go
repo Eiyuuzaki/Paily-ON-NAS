@@ -38,6 +38,10 @@ func TestAllReservedSnapshotPrunesOldMappings(t *testing.T) {
 // A DNS-failure class snapshot is transient: the old mappings stay and the
 // call reports the snapshot as unusable.
 func TestDNSFailedSnapshotKeepsOldMappings(t *testing.T) {
+	// Stub DNS: a wildcard/fake-IP resolver may answer .invalid names
+	// with a reserved-range address, turning "failed" into "reserved"
+	// and pruning (R12).
+	stubLookupHost(t, nil, map[string]bool{"no-such-host.invalid": true})
 	src := uuid.New()
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "sources", Columns: "status priority", Rows: []dbtest.Row{{"active", int64(1)}}},

@@ -229,6 +229,23 @@ func clampSpeedRefreshHours(hours int) int {
 	return hours
 }
 
+// clampProbationHours bounds check_dead_probation_hours before it is
+// converted to a Duration, mirroring clampSpeedRefreshHours: an absurd
+// stored value (settings reads do not re-validate) overflowed
+// Duration(hours)*Hour past ~2.56e6 hours and produced a probation
+// cutoff on the wrong side of now (R12/A-5). Negative values mean no
+// probation window.
+func clampProbationHours(hours int) int {
+	const maxProbationHours = 24 * 365 * 5
+	if hours < 0 {
+		return 0
+	}
+	if hours > maxProbationHours {
+		return maxProbationHours
+	}
+	return hours
+}
+
 // clampIntRange bounds v into [lo, hi]. A measurement outside the range is a
 // checker bug; clamping keeps the ordering it asserts without letting the value
 // distort averages or alive decisions.
@@ -319,10 +336,7 @@ func (h *Handler) GetNodes(c *gin.Context) {
 	// went. Bounding the rule by age keeps the intent (a node that just entered
 	// the pool is checked until it has evidence) and drops the cost (a node that
 	// failed months ago waits for its rotation turn instead).
-	proofHours := cfg.Int("check_dead_probation_hours", 24)
-	if proofHours < 0 {
-		proofHours = 0
-	}
+	proofHours := clampProbationHours(cfg.Int("check_dead_probation_hours", 24))
 	// Dead-node probing is governed by rotation, not by a grace window: see the
 	// dead_due CTE below. A node is re-probed on a cadence that stretches with
 	// the time since its last success, so a fleet that has stopped working (a

@@ -393,6 +393,14 @@ func (h *Handler) pruneUsedRefreshLocked(now time.Time) {
 // first, bounding the table by refreshes inside one token lifetime;
 // without one the in-memory map keeps the old behavior.
 func (h *Handler) claimUsedRefresh(ctx context.Context, jti string, expiresAt, now time.Time) (bool, error) {
+	// A token that expired between parsing and claiming must not be
+	// consumed: its used-mark would itself already be expired, so a
+	// concurrent replay arriving after the prune would claim the same
+	// JTI a second time and rotation would issue two token pairs for
+	// one refresh token (R12/A-4).
+	if !expiresAt.After(now) {
+		return false, nil
+	}
 	if db := h.refreshDB(); db != nil {
 		db = db.WithContext(ctx)
 		if err := db.Where("expires_at <= ?", now).

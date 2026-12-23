@@ -49,7 +49,7 @@ func (h *SearchHandler) NodeSearch(c *gin.Context) {
 	// Retired nodes are kept as rows so their hash keeps blocking re-ingestion;
 	// without the archived_at condition they stay searchable and stay counted.
 	if err := h.db.WithContext(c.Request.Context()).
-		Select("id, server, protocol, password, hash, region, alive, score, raw").
+		Select("id, server, protocol, password, hash, region, region_source, alive, score, raw").
 		Where("archived_at IS NULL").
 		Order("id ASC"). // stable pagination order (audit 7-3)
 		Find(&nodes).Error; err != nil {

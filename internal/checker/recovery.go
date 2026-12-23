@@ -366,6 +366,16 @@ func (h *Handler) processRound(ctx context.Context, work model.CheckWork, run mo
 		}
 		// A zero-row update means another attempt already checkpointed scoring.
 		work.ScoringDone = true
+		// Only now that this round's checkpoint is durable may the deep
+		// IDs come off earlier rounds' failure lists: clearing them in
+		// retryPersistedScoringFailures (before scoring) lost the retry
+		// record entirely when scoring panicked deterministically or
+		// this checkpoint kept failing until dead-letter (R12/A-10).
+		// A failure here only leaves a duplicate that a later round
+		// retries and clears, so warn and continue.
+		if err := clearPersistedScoringFailuresForDeep(ctx, db, run.ID, deepSet); err != nil {
+			log.Warn().Err(err).Msg("checker: failed to clear superseded scoring failures; continuing round")
+		}
 	}
 	if err := h.handleDeadNodes(ctx, dead); err != nil {
 		return err
@@ -458,6 +468,68 @@ func retryPersistedScoringFailures(ctx context.Context, db *gorm.DB, scorer tagS
 	return nil
 }
 
+// clearPersistedScoringFailuresForDeep removes the current round's deep
+// IDs from earlier rounds' scoring_failed_ids. It runs only after the
+// current round's scoring checkpoint commits, so at every instant a
+// failed node is recorded on at least one round's list (R12/A-10). The
+// current run is excluded: its list, just checkpointed, is the record
+// that supersedes the old ones and may itself contain deep IDs.
+func clearPersistedScoringFailuresForDeep(ctx context.Context, db *gorm.DB, currentRunID uuid.UUID, deepIDs map[uuid.UUID]struct{}) error {
+	if len(deepIDs) == 0 {
+		return nil
+	}
+	var works []failedScoringWork
+	if err := db.WithContext(ctx).Raw(`
+		SELECT run_id, scoring_failed_ids
+		FROM check_works
+		WHERE scoring_failed_ids <> '' AND run_id <> ?`, currentRunID).Scan(&works).Error; err != nil {
+		return err
+	}
+	var firstErr error
+	for _, work := range works {
+		remaining := removeDeepScoreIDs(work.ScoringFailedIDs, deepIDs)
+		if remaining == work.ScoringFailedIDs {
+			continue
+		}
+		if err := db.WithContext(ctx).Model(&model.CheckWork{}).
+			Where("run_id = ? AND scoring_failed_ids = ?", work.RunID, work.ScoringFailedIDs).
+			Update("scoring_failed_ids", remaining).Error; err != nil {
+			log.Warn().
+				Err(err).
+				Str("run_id", work.RunID.String()).
+				Msg("checker: failed to clear superseded scoring failures")
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
+// removeDeepScoreIDs drops deep-set IDs from an encoded failure list,
+// keeping unparseable entries untouched for forensics.
+func removeDeepScoreIDs(encoded string, deepIDs map[uuid.UUID]struct{}) string {
+	if encoded == "" {
+		return ""
+	}
+	remaining := make([]string, 0)
+	for _, rawID := range strings.Split(encoded, ",") {
+		rawID = strings.TrimSpace(rawID)
+		if rawID == "" {
+			continue
+		}
+		if id, err := uuid.Parse(rawID); err == nil {
+			if _, inDeep := deepIDs[id]; inDeep {
+				continue
+			}
+			remaining = append(remaining, id.String())
+			continue
+		}
+		remaining = append(remaining, rawID)
+	}
+	return strings.Join(remaining, ",")
+}
+
 func retryFailedScoreIDs(ctx context.Context, scorer tagScoreUpdater, checkerTag, encoded string, deepIDs map[uuid.UUID]struct{}) string {
 	if encoded == "" {
 		return ""
@@ -475,7 +547,12 @@ func retryFailedScoreIDs(ctx context.Context, scorer tagScoreUpdater, checkerTag
 		}
 		// The current deep list owns these IDs: the main scoring loop will
 		// score them with this run's tag and record any remaining failures.
+		// Keep them on the old list until that round's checkpoint commits
+		// (clearPersistedScoringFailuresForDeep): dropping them here, before
+		// scoring, lost the retry record if scoring or the checkpoint
+		// never landed (R12/A-10).
 		if _, inDeep := deepIDs[id]; inDeep {
+			remaining = append(remaining, id.String())
 			continue
 		}
 		if err := scorer.ComputeAndUpdateTagScore(ctx, id, checkerTag); err != nil {

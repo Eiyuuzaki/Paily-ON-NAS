@@ -80,7 +80,9 @@ const subscriptions = computed(() => {
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''
   // 公网模式用后端配置的域名；没配就退回局域网地址，避免拼出死链
   const configured = publicHost.value.trim()
-  const lanBase = `${window.location.protocol}//${window.location.hostname}:${lanPort.value}`
+  // The LAN listener is plain http; inheriting the page protocol made
+  // https://host:lan_port dead links behind an HTTPS reverse proxy (R12).
+  const lanBase = `http://${window.location.hostname}:${lanPort.value}`
   const base = linkMode.value === 'public' && configured
     ? `https://${formatPublicHostForUrl(configured)}`
     : lanBase
@@ -192,6 +194,9 @@ async function copyUrl(key: string, url: string) {
   if (ok) {
     copiedKey.value = key
     oneShot(() => (copiedKey.value = null), 1600)
+  } else {
+    // Clipboard denied / insecure origin: silence read as success (R12).
+    notify('复制失败，请手动复制', 'error')
   }
 }
 

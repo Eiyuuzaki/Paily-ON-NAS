@@ -12,6 +12,10 @@ import (
 )
 
 func TestIncompleteReadDoesNotPruneMappings(t *testing.T) {
+	// Stub DNS: example.com must pass the hostname guard for the scripted
+	// DB steps to be reached; a fake-IP resolver answering 198.18.0.0/15
+	// would classify it reserved and prune instead (R12).
+	stubLookupHost(t, map[string][]string{"example.com": {"93.184.216.34"}}, nil)
 	id := uuid.New()
 	active := dbtest.Step{SQL: "sources", Columns: "status priority", Rows: []dbtest.Row{{"active", int64(1)}}}
 	for name, steps := range map[string][]dbtest.Step{

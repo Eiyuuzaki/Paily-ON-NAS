@@ -68,15 +68,19 @@ const roleText = (r: string) => ({ main: "主力", backup: "备用", asset: "资
 let accountsSeq = 0
 const accountHealthVersions = new Map<string, number>()
 
-async function loadAccounts(isCurrent: () => boolean = () => true) {
-  if (!isCurrent()) return
+// Returns true when this call's snapshot landed, false when it failed
+// (accountsError carries the reason), null when superseded — callers
+// that must warn about a failed refresh cannot use try/catch, since
+// the failure is swallowed here into state (R12).
+async function loadAccounts(isCurrent: () => boolean = () => true): Promise<boolean | null> {
+  if (!isCurrent()) return null
   const seq = ++accountsSeq
   const healthVersions = new Map(accountHealthVersions)
   accountsLoaded.value = false
   loading.value = true
   try {
     const res = await getCFAccounts()
-    if (seq !== accountsSeq) return
+    if (seq !== accountsSeq) return null
     // A check that landed while this list was in flight is newer than
     // the snapshot: keep its health fields (R9-08).
     accounts.value = res.data.data.map((account) => {
@@ -90,11 +94,13 @@ async function loadAccounts(isCurrent: () => boolean = () => true) {
     })
     accountsLoaded.value = true
     accountsError.value = ""
+    return true
   } catch (e) {
-    if (seq !== accountsSeq) return
+    if (seq !== accountsSeq) return null
     accountsLoaded.value = false
     accountsError.value = errMsg(e)
     notify('加载账号失败：' + errMsg(e), 'error')
+    return false
   } finally {
     if (seq === accountsSeq) loading.value = false
   }
@@ -180,7 +186,7 @@ async function remove(a: CFAccount) {
 
 const checking = ref<Set<string>>(new Set())
 const checkSequences = new Map<string, number>()
-async function check(a: CFAccount) {
+async function check(a: CFAccount, refreshSummary = true) {
   // The verdict describes the worker_url it probed; if the account was
   // edited mid-flight the result must not land on the new URL (R11).
   const probedUrl = a.worker_url
@@ -203,6 +209,11 @@ async function check(a: CFAccount) {
     t.last_check_at = res.data.checked_at
     accountHealthVersions.set(a.id, (accountHealthVersions.get(a.id) ?? 0) + 1)
     notify(`${a.name}: ${healthText(res.data.health)}`, res.data.health === "ok" ? "success" : "warning")
+    // The header aggregates (cf_alive / probes / remaining quota) are
+    // summary-derived; checkAll refreshed them after its loop but a
+    // single check left them contradicting the row (R12). checkAll
+    // passes false and refreshes once at the end instead.
+    if (refreshSummary) await loadSummary()
   } catch (e: unknown) {
     if (checkSequences.get(a.id) === sequence) notify("探活失败：" + errMsg(e), "error")
   } finally {
@@ -339,7 +350,9 @@ function safeHref(value: string): string {
 const subUrl = computed(() => {
   if (!extAccessReady.value) return ''
   const host = window.location.hostname
-  const proto = window.location.protocol
+  // LAN listener is plain http (see ExtAccessCard); the page protocol
+  // would make an https:// dead link behind a reverse proxy (R12).
+  const proto = 'http:'
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''
   return `${proto}//${host}:${lanPort.value}/clash${q}`
 })
@@ -468,16 +481,22 @@ async function saveToken() {
       tokenDialog.value = false
       notify(accountName + ' 号 Analytics Token 已保存', 'success')
     }
-  } catch (e: any) {
-    if (session === tokenSession) notify(e?.message || 'Token 保存失败', 'error')
+  } catch (e: unknown) {
+    // errMsg, like every other handler here: e.message is axios's
+    // "Request failed with status code 400", which swallows the
+    // server's actual reason (R12).
+    if (session === tokenSession) notify('Token 保存失败：' + errMsg(e), 'error')
     return
   } finally {
     if (session === tokenSession) tokenSaving.value = false
   }
   try {
-    await loadAccounts()
-  } catch (e: unknown) {
-    if (session === tokenSession) notify('Token 已保存，但列表刷新失败：' + errMsg(e), 'warning')
+    // loadAccounts swallows its failure into state, so the old
+    // try/catch warning could never fire (R12).
+    const refreshed = await loadAccounts()
+    if (refreshed === false && session === tokenSession) {
+      notify('Token 已保存，但列表刷新失败：' + accountsError.value, 'warning')
+    }
   } finally {
     // loadAccounts invalidated any in-flight usage loop; restart it
     // even when the refresh failed, or unqueried accounts spin
@@ -496,7 +515,7 @@ const remainingQuota = computed(() => {
 
 async function checkAll() {
   for (const a of accounts.value) {
-    await check(a)
+    await check(a, false)
   }
   await loadSummary()
 }
@@ -566,8 +585,9 @@ onMounted(bootstrap)
           </template>
         </v-tooltip>
         <v-chip v-if="activated === true" size="small" color="success" variant="tonal" prepend-icon="mdi-check-circle-outline">已启用</v-chip>
-        <v-chip v-if="activated === true" size="small" :color="summary?.ech_enabled ? 'success' : 'warning'" variant="tonal">
-          ECH {{ summary?.ech_enabled ? "已开启" : "已关闭" }}
+        <!-- summary null = not loaded / load failed: unknown, not "off" (R12). -->
+        <v-chip v-if="activated === true" size="small" :color="!summary ? 'grey' : summary.ech_enabled ? 'success' : 'warning'" variant="tonal">
+          ECH {{ !summary ? "—" : summary.ech_enabled ? "已开启" : "已关闭" }}
         </v-chip>
         <v-chip v-else-if="activated === false" size="small" color="grey" variant="tonal">未激活</v-chip>
         <v-btn

@@ -75,6 +75,9 @@ func scoringRecoverySteps(runID, nodeID uuid.UUID, created time.Time, payload []
 		steps = append(steps,
 			dbtest.Step{SQL: `scoring_failed_ids`, Columns: "run_id checker_tag scoring_failed_ids"},
 			dbtest.Step{SQL: `scoring_done`, Write: true},
+			// R12/A-10: after the checkpoint, deep IDs are cleared from
+			// earlier rounds' failure lists.
+			dbtest.Step{SQL: `scoring_failed_ids <> '' AND run_id`, Columns: "run_id scoring_failed_ids"},
 		)
 	}
 	if badVote {

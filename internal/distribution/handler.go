@@ -113,6 +113,10 @@ func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, *selec
 
 	h.cfgMu.Lock()
 	defer h.cfgMu.Unlock()
+	// Re-read the clock after acquiring the write lock: a waiter may have
+	// queued behind a slow refresh, and judging expiry by the pre-lock
+	// instant would serve (or re-query) against a stale deadline (R12/B-1).
+	now = time.Now()
 	if now.Before(h.cfgExpire) {
 		if h.cfgValues != nil {
 			return h.cfgValues, h.cfgSel, nil
@@ -137,7 +141,11 @@ func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, *selec
 			return nil, nil, err
 		}
 		log.Warn().Err(err).Msg("distribution: config snapshot failed, keeping previous values")
-		h.cfgExpire = now.Add(configFailBackoff)
+		// The backoff runs from when the failure landed, not from when the
+		// query started: a query slower than the backoff would otherwise
+		// write an already-expired deadline and every request would retry
+		// the DB under the write lock (R12/B-1).
+		h.cfgExpire = time.Now().Add(configFailBackoff)
 		if h.cfgValues != nil {
 			return h.cfgValues, h.cfgSel, nil
 		}
@@ -157,7 +165,9 @@ func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, *selec
 	h.cfgSel = sel
 	h.cfgErr = nil // clear any first-load failure (audit R11/A7)
 	selectionCfg.Store(sel)
-	h.cfgExpire = now.Add(configCacheTTL)
+	// TTL likewise runs from query completion, so a slow refresh does not
+	// publish an already-stale snapshot (R12/B-1).
+	h.cfgExpire = time.Now().Add(configCacheTTL)
 	return values, sel, nil
 }
 

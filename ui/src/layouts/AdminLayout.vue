@@ -38,8 +38,14 @@ watch(
 
 // 全局 API 错误提示（由 request.ts 派发）
 const apiError = ref<string | null>(null)
+// Separate one-shot timers own snackbar closing. Vuetify's :timeout
+// does not restart when a second message replaces the first while
+// model-value stays true, so the first message's timeout closed the
+// second one early (R12). useOneShot cancels the previous timer.
+const errorOneShot = useOneShot()
 function onApiError(e: Event) {
   apiError.value = (e as CustomEvent).detail || '请求失败'
+  errorOneShot(() => (apiError.value = null), 3000)
 }
 onMounted(() => window.addEventListener('paily-api-error', onApiError))
 onUnmounted(() => window.removeEventListener('paily-api-error', onApiError))
@@ -199,13 +205,13 @@ const menuItems = [
     </v-container>
   </v-main>
 
-  <v-snackbar :model-value="apiError !== null" :timeout="3000" color="error" location="bottom" rounded="lg" @update:model-value="(v: boolean) => { if (!v) apiError = null }">
+  <v-snackbar :model-value="apiError !== null" :timeout="-1" color="error" location="bottom" rounded="lg" @update:model-value="(v: boolean) => { if (!v) apiError = null }">
     {{ apiError }}
     <template #actions>
       <v-btn variant="text" @click="apiError = null">关闭</v-btn>
     </template>
   </v-snackbar>
-  <v-snackbar :model-value="apiOk !== null" :timeout="2500" :color="apiOkColor" location="bottom" rounded="lg" @update:model-value="(v: boolean) => { if (!v) apiOk = null }">
+  <v-snackbar :model-value="apiOk !== null" :timeout="-1" :color="apiOkColor" location="bottom" rounded="lg" @update:model-value="(v: boolean) => { if (!v) apiOk = null }">
     {{ apiOk }}
   </v-snackbar>
 </template>

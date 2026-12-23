@@ -814,6 +814,50 @@ func (h *CFHandler) TokenStatus(c *gin.Context) {
 	response.OK(c, gin.H{"account_id": id.String(), "has_token": statErr == nil})
 }
 
+type selfCheckResult struct {
+	Name    string `json:"name"`
+	OK      bool   `json:"ok"`
+	IP      string `json:"ip,omitempty"`
+	Loc     string `json:"loc,omitempty"`
+	Colo    string `json:"colo,omitempty"`
+	Latency int    `json:"latency_ms"`
+	Detail  string `json:"detail,omitempty"`
+}
+
+// applySelfCheckResponse folds one trace response into res. A body that
+// fails mid-read (timeout or reset after a 200 head) is a failed probe,
+// not an ok one with empty fields: this endpoint exists to diagnose
+// exactly that class of breakage (R12/A-8).
+func applySelfCheckResponse(res selfCheckResult, resp *http.Response) selfCheckResult {
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		res.OK = false
+		res.Detail = "read response body: " + err.Error()
+		return res
+	}
+	res.OK = resp.StatusCode == http.StatusOK
+	// cloudflare trace format: ip=..&loc=..&colo=..
+	for _, kv := range strings.Split(string(body), "\n") {
+		parts := strings.SplitN(strings.TrimSpace(kv), "=", 2)
+		if len(parts) == 2 {
+			switch parts[0] {
+			case "ip":
+				res.IP = parts[1]
+			case "loc":
+				res.Loc = parts[1]
+			case "colo":
+				res.Colo = parts[1]
+			}
+		}
+	}
+	if res.IP == "" && res.OK {
+		trimmed := strings.TrimSpace(string(body))
+		res.Detail = trimmed[:min(60, len(trimmed))]
+	}
+	return res
+}
+
 // SelfCheck handles POST /api/v1/cf/selfcheck.
 // Performs a 4-way egress self-test from the NAS host, mirroring the
 // edgetunnel panel pattern: direct-CN, direct-CF(landing), proxied, wall test.
@@ -827,21 +871,12 @@ func (h *CFHandler) SelfCheck(c *gin.Context) {
 	directTransport := &http.Transport{Proxy: nil, IdleConnTimeout: 30 * time.Second}
 	defer directTransport.CloseIdleConnections()
 	client := &http.Client{Timeout: 8 * time.Second, Transport: directTransport}
-	type checkResult struct {
-		Name    string `json:"name"`
-		OK      bool   `json:"ok"`
-		IP      string `json:"ip,omitempty"`
-		Loc     string `json:"loc,omitempty"`
-		Colo    string `json:"colo,omitempty"`
-		Latency int    `json:"latency_ms"`
-		Detail  string `json:"detail,omitempty"`
-	}
-	do := func(name, url string, useProxy bool) checkResult {
-		res := checkResult{Name: name}
+	do := func(name, url string, useProxy bool) selfCheckResult {
+		res := selfCheckResult{Name: name}
 		req, err := http.NewRequestWithContext(c.Request.Context(), "GET", url, nil)
 		if err != nil {
 			// A nil request would panic inside the client below.
-			return checkResult{Name: name, Detail: err.Error()}
+			return selfCheckResult{Name: name, Detail: err.Error()}
 		}
 		start := time.Now()
 		var resp *http.Response
@@ -867,46 +902,26 @@ func (h *CFHandler) SelfCheck(c *gin.Context) {
 			res.Detail = err.Error()
 			return res
 		}
-		defer resp.Body.Close()
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		res.OK = resp.StatusCode == http.StatusOK
-		// cloudflare trace format: ip=..&loc=..&colo=..
-		for _, kv := range strings.Split(string(body), "\n") {
-			parts := strings.SplitN(strings.TrimSpace(kv), "=", 2)
-			if len(parts) == 2 {
-				switch parts[0] {
-				case "ip":
-					res.IP = parts[1]
-				case "loc":
-					res.Loc = parts[1]
-				case "colo":
-					res.Colo = parts[1]
-				}
-			}
-		}
-		if res.IP == "" && res.OK {
-			res.Detail = strings.TrimSpace(string(body))[:min(60, len(strings.TrimSpace(string(body))))]
-		}
-		return res
+		return applySelfCheckResponse(res, resp)
 	}
 	// Each probe owns its channel slot and always publishes a result, so a panic
 	// inside one of them (recorded by safe.Go) cannot leave this handler waiting
 	// on a value that never arrives.
-	probe := func(ch chan checkResult, name, target string, useProxy bool) {
+	probe := func(ch chan selfCheckResult, name, target string, useProxy bool) {
 		safe.Go("cf-selfcheck-"+name, func() {
-			res := checkResult{Name: name, Detail: "probe aborted"}
+			res := selfCheckResult{Name: name, Detail: "probe aborted"}
 			defer func() { ch <- res }()
 			res = do(name, target, useProxy)
 		})
 	}
-	r1 := make(chan checkResult, 1)
-	r2 := make(chan checkResult, 1)
+	r1 := make(chan selfCheckResult, 1)
+	r2 := make(chan selfCheckResult, 1)
 	// Two probes, not three: the former "direct_cn" row requested the same URL
 	// over the same non-proxied path as "direct_cf", so the two rows could only
 	// ever agree — it looked like an independent measurement and was not one.
 	probe(r1, "direct_cf", "https://www.cloudflare.com/cdn-cgi/trace", false)
 	probe(r2, "proxied", "https://www.cloudflare.com/cdn-cgi/trace", true)
-	results := []checkResult{<-r1, <-r2}
+	results := []selfCheckResult{<-r1, <-r2}
 	response.OK(c, gin.H{"results": results, "checked_at": time.Now()})
 }
 
@@ -1214,16 +1229,20 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 	}
 	// Do not write a reading if the binding or credential changed while it
 	// was being fetched. The fresh result is still returned to this caller.
+	// Every failure here leaves the previous cache entry in place, so all
+	// three carry errUsageCacheWrite: the background refresher must skip
+	// publishing the stale reading exactly as it does when the cache
+	// write itself fails (R10, R12/A-9).
 	var latest model.CFAccount
 	if err := h.db.WithContext(ctx).Select("account_tag").First(&latest, "id = ?", id).Error; err != nil {
-		return payload, fmt.Errorf("recheck account before cache write: %w", err)
+		return payload, fmt.Errorf("%w: recheck account before cache write: %w", errUsageCacheWrite, err)
 	}
 	latestToken, err := os.ReadFile(cfTokenPath(id))
 	if err != nil {
-		return payload, fmt.Errorf("recheck token before cache write: %w", err)
+		return payload, fmt.Errorf("%w: recheck token before cache write: %w", errUsageCacheWrite, err)
 	}
 	if latest.AccountTag != current.AccountTag || sha256.Sum256(latestToken) != sha256.Sum256(currentToken) {
-		return nil, errors.New("account binding or token changed during usage lookup")
+		return nil, fmt.Errorf("%w: account binding or token changed during usage lookup", errUsageCacheWrite)
 	}
 	// cache
 	fetchedAt := queryStart.UTC().Format(time.RFC3339Nano)

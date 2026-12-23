@@ -71,6 +71,17 @@ func TestHostMatchesNormalisationAndSuffix(t *testing.T) {
 			t.Errorf("HostMatches(%q, %q) = %v, want %v", tc.host, tc.pattern, got, tc.want)
 		}
 	}
+	// R12/A-6: node_hosts entries written with a leading dot (accepted
+	// by cfhealth attribution) must match here too.
+	if got := NormalizeHost(" .Relay.Example.COM. "); got != "relay.example.com" {
+		t.Fatalf("NormalizeHost leading dot = %q", got)
+	}
+	if !HostMatches("relay.example.com", ".example.com") {
+		t.Error("leading-dot pattern must match its subdomains")
+	}
+	if !IsWorkerEntry("203.0.113.7", "relay.example.com", true, map[string]struct{}{".example.com": {}}) {
+		t.Error("leading-dot registered host must count as a Worker entry")
+	}
 	hosts := map[string]struct{}{"relay.example.com": {}}
 	if !IsWorkerEntry("203.0.113.7", "x.relay.example.com.", true, hosts) {
 		t.Error("subdomain of a registered host must count as a Worker entry")

@@ -590,7 +590,9 @@ test('F3 SourceDetailDrawer waits for and serializes ignore-dead writes',async()
   // R9-10: the first toggle succeeded server-side, so the display must
   // settle on that last successful value, not the pre-queue value.
   assert.equal(drawer.detail.value.ignore_dead,true)
-  assert.equal(events.length,0)
+  // R12: the first toggle landed server-side, so the parent must hear
+  // about it even though the queued second toggle failed.
+  assert.deepEqual(events,[['updated','s1']])
 })
 
 test('F3 SourceDetailDrawer serializes rapid priority writes and rolls back latest failure',async()=>{
@@ -779,4 +781,348 @@ test('R10 submit forms disable inputs while saving',async()=>{
   const expr=src('components/ExprEditor.vue')
   assert.match(expr,/disabled\?: boolean/)
   assert.match(expr,/:disabled="props\.disabled"/)
+})
+
+// ── R12 group E ────────────────────────────────────────────────────────
+
+const stubListRequest = () => ({
+  loading: ref(false), bindPage() {}, begin: () => 1, isCurrent: () => true,
+  commit() {}, fail() {}, finish() {}, invalidate() {},
+})
+const seqStub = responses => {
+  let i = 0
+  const calls = []
+  const fn = async params => { calls.push(params); return responses[i++] }
+  fn.calls = calls
+  return fn
+}
+const pageRes = (rows, total) => ({ data: { data: rows, pagination: { total } } })
+
+test('R12 nginx /api/ body limit matches core 8MiB', () => {
+  const conf = readFileSync(new URL('../nginx.conf', import.meta.url), 'utf8')
+  // Strip # comments first: a commented-out directive (or location)
+  // must not satisfy the assertion.
+  const active = conf.split('\n').map(l => l.replace(/#.*$/, '')).join('\n')
+  assert.match(active, /location \/api\/ \{[^}]*^\s*client_max_body_size 8m;/m)
+})
+
+test('R12 server-paged lists step back from an emptied last page, including total=0', async () => {
+  const lists = [
+    ['pages/Nodes.vue', 'fetchNodes', api => ({ getNodes: api, searchNodes: api })],
+    ['pages/Sources.vue', 'fetchSources', api => ({ getSources: api, searchSources: api })],
+    ['pages/Sponsors.vue', 'fetchSponsors', api => ({ getSponsors: api })],
+  ]
+  for (const [file, fetchName, wrap] of lists) {
+    const s = src(file)
+    const code = block(s, 'const tableData', file.includes('Sponsors') ? 'async function handleDelete' : 'function handleFilter')
+    for (const total of [5, 0]) {
+      const api = seqStub([pageRes([], total), pageRes(total ? [{ id: 'r1' }] : [], total)])
+      const page = setup(code, `tableData,total,page,${fetchName}`, {
+        useListRequest: stubListRequest, notify() {}, errMsg: e => String(e), ...wrap(api),
+      })
+      page.page.value = 3
+      await page[fetchName]()
+      assert.equal(page.page.value, 1, `${file} total=${total}`)
+      assert.equal(page.total.value, total, `${file} total=${total}`)
+      assert.equal(api.calls.length, 2, `${file} total=${total}`)
+      assert.equal(api.calls[1].page, 1, `${file} total=${total}`)
+    }
+  }
+  // Logs pages its two tabs independently.
+  const logs = src('pages/Logs.vue')
+  const code = block(logs, 'const fetchLogs', 'function onTabChange')
+  for (const total of [5, 0]) {
+    const fetchApi = seqStub([pageRes([], total), pageRes(total ? [{ id: 1 }] : [], total)])
+    const checkApi = seqStub([pageRes([], total), pageRes(total ? [{ id: 2 }] : [], total)])
+    const page = setup(code, 'loadFetchLogs,fetchPage,fetchTotal,loadCheckLogs,checkPage,checkTotal', {
+      getFetchLogs: fetchApi, getCheckLogs: checkApi,
+    })
+    await page.loadFetchLogs(3)
+    assert.deepEqual([page.fetchPage.value, page.fetchTotal.value], [1, total])
+    await page.loadCheckLogs(3)
+    assert.deepEqual([page.checkPage.value, page.checkTotal.value], [1, total])
+  }
+})
+
+test('R12 server-paged tables disable client-side sorting on every column', () => {
+  // Evaluate each *headers array literal instead of matching single
+  // lines, so a column written across multiple lines (or nested under
+  // children) cannot escape the assertion.
+  const arrayLiteral = (s, open) => {
+    let depth = 0, quote = null
+    for (let i = open; i < s.length; i++) {
+      const ch = s[i], next = s[i + 1]
+      if (quote) {
+        if (ch === '\\') i++
+        else if (ch === quote) quote = null
+      } else if (ch === "'" || ch === '"' || ch === '`') quote = ch
+      else if (ch === '/' && next === '/') { while (i < s.length && s[i] !== '\n') i++ }
+      else if (ch === '/' && next === '*') { i = s.indexOf('*/', i + 2); assert.ok(i >= 0); i++ }
+      else if (ch === '[') depth++
+      else if (ch === ']' && --depth === 0) return s.slice(open, i + 1)
+    }
+    assert.fail('unterminated headers array')
+  }
+  for (const file of ['pages/Sources.vue', 'pages/Sponsors.vue', 'pages/Logs.vue',
+    'components/NodeDetailDrawer.vue', 'components/SourceDetailDrawer.vue']) {
+    const s = src(file)
+    const decls = [...s.matchAll(/const\s+\w*[Hh]eaders\s*=\s*\[/g)]
+    assert.ok(decls.length > 0, file)
+    let columns = 0
+    const walk = cols => {
+      for (const col of cols) {
+        columns++
+        assert.equal(col.sortable, false, `${file}: column ${col.key}`)
+        if (col.children) walk(col.children)
+      }
+    }
+    for (const decl of decls) {
+      const literal = arrayLiteral(s, decl.index + decl[0].length - 1)
+      walk(setup(`const __headers = ${literal}`, '__headers').__headers)
+    }
+    assert.ok(columns > 0, file)
+  }
+})
+
+test('R12 ExtAccessCard reload preserves the other field draft and a failed draft', async () => {
+  const s = src('components/ExtAccessCard.vue')
+  const code = block(s, 'const emit = defineEmits', 'onMounted(load)')
+  let access = { token: 'old-token-123456', enabled: true, public_host: 'old.example.com', urls: {}, lan_port: 21380 }
+  const CustomEvent = class { constructor(type, init) { this.type = type; this.detail = init?.detail } }
+  const card = setup(code, 'load,saveToken,saveHost,tokenDraft,hostDraft,info', {
+    defineEmits: () => () => {},
+    useOneShot: () => () => {},
+    window: { location: { hostname: 'example.com' }, dispatchEvent() {} },
+    CustomEvent,
+    getExtAccess: async () => ({ data: { ...access } }),
+    setExtToken: async () => { throw new Error('write failed') },
+    setExtHost: async host => { access = { ...access, public_host: host } },
+    errMsg: e => e.message,
+  })
+  await card.load()
+  card.tokenDraft.value = 'unsaved-token-123456'
+  card.hostDraft.value = 'new.example.com'
+  await card.saveHost()
+  assert.equal(card.tokenDraft.value, 'unsaved-token-123456')
+  assert.equal(card.hostDraft.value, 'new.example.com')
+  card.hostDraft.value = 'other.example.com'
+  await card.saveToken()
+  assert.equal(card.tokenDraft.value, 'unsaved-token-123456')
+  assert.equal(card.hostDraft.value, 'other.example.com')
+  assert.equal(card.info.value.token, 'old-token-123456')
+})
+
+test('R12 LAN subscription links are plain http and observability errors hide empty states', () => {
+  for (const file of ['pages/Dashboard.vue', 'pages/FormatConfigs.vue', 'pages/CFPanel.vue'])
+    assert.doesNotMatch(src(file), /window\.location\.protocol/, file)
+  assert.match(src('pages/Dashboard.vue'), /`http:\/\/\$\{window\.location\.hostname\}/)
+  assert.match(src('pages/FormatConfigs.vue'), /`http:\/\/\$\{window\.location\.hostname\}/)
+  const obs = src('components/DashboardObservability.vue')
+  assert.equal((obs.match(/v-else-if="!obsError" class="obs-empty"/g) || []).length, 2)
+})
+
+test('R12 Dashboard copy failure notifies', async () => {
+  const notices = []
+  const { copyUrl } = setup(block(src('pages/Dashboard.vue'), 'async function copyUrl', '// Each of these'),
+    'copyUrl', {
+      copyText: async () => false, copiedKey: ref(null), oneShot: () => {},
+      notify: (...args) => notices.push(args),
+    })
+  await copyUrl('clash', 'http://example.com/clash')
+  assert.deepEqual(notices, [['复制失败，请手动复制', 'error']])
+})
+
+test('R12 SourceDetailDrawer tab loads are sequence-guarded and deduplicated', async () => {
+  const s = src('components/SourceDetailDrawer.vue')
+  const code = block(s, 'const detail = ref', 'const priorityItems') +
+    block(s, 'const priorityQueues', 'function openEdit')
+  const defer = () => { let resolve; const promise = new Promise(res => { resolve = res }); return { promise, resolve } }
+  const logReqs = [], nodeReqs = []
+  const drawer = setup(code, 'fetchLogs,loadingLogs,sourceNodes,nodesTotal,loadingNodes,loadFetchLogs,loadSourceNodes,onTabChange', {
+    props: { sourceId: 's1', modelValue: true },
+    emit: () => {}, watch: () => {},
+    getSource: async () => ({ data: { id: 's1' } }),
+    getFetchLogs: () => { const d = defer(); logReqs.push(d); return d.promise },
+    getSourceNodes: () => { const d = defer(); nodeReqs.push(d); return d.promise },
+    notify: () => {}, errMsg: e => e.message,
+  })
+  const first = drawer.loadFetchLogs()
+  drawer.onTabChange('logs') // already loading: no duplicate request
+  assert.equal(logReqs.length, 1)
+  const second = drawer.loadFetchLogs()
+  logReqs[0].resolve({ data: { data: [{ id: 'old' }] } })
+  await first
+  assert.equal(drawer.loadingLogs.value, true) // stale finally must not clear it
+  assert.deepEqual(drawer.fetchLogs.value, [])
+  logReqs[1].resolve({ data: { data: [{ id: 'new' }] } })
+  await second
+  assert.deepEqual([drawer.fetchLogs.value[0].id, drawer.loadingLogs.value], ['new', false])
+
+  const firstNodes = drawer.loadSourceNodes()
+  const secondNodes = drawer.loadSourceNodes()
+  nodeReqs[0].resolve({ data: { data: [{ id: 'old' }], pagination: { total: 1 } } })
+  await firstNodes
+  assert.equal(drawer.loadingNodes.value, true)
+  nodeReqs[1].resolve({ data: { data: [{ id: 'new' }], pagination: { total: 7 } } })
+  await secondNodes
+  assert.deepEqual([drawer.sourceNodes.value[0].id, drawer.nodesTotal.value, drawer.loadingNodes.value], ['new', 7, false])
+})
+
+test('R12 SourceDetailDrawer edit cannot open on an optimistic priority', async () => {
+  const s = src('components/SourceDetailDrawer.vue')
+  const code = block(s, 'const detail = ref', 'const priorityItems') +
+    block(s, 'const priorityQueues', 'async function loadFetchLogs') +
+    block(s, 'function openEdit', 'function close()')
+  const defer = () => { let resolve, reject; const promise = new Promise((res, rej) => { resolve = res; reject = rej }); return { promise, resolve, reject } }
+  const source = { id: 's1', type: 'subscribe', identifier: 's1', info: '', content: 'x', priority: 0, ignore_dead: false }
+  const put = defer()
+  const notices = []
+  const drawer = setup(code, 'detail,detailSessionSourceId,editForm,editDialogVisible,openEdit,changePriority,priorityPendingSources', {
+    props: { sourceId: 's1', modelValue: true },
+    emit: () => {},
+    getSource: async () => ({ data: { ...source } }),
+    updateSource: () => put.promise,
+    ignoreDeadSource: async () => {},
+    notify: (...args) => notices.push(args),
+    errMsg: e => e.message,
+  })
+  drawer.detail.value = { ...source }
+  drawer.detailSessionSourceId.value = 's1'
+  const saving = drawer.changePriority(2)
+  assert.equal(drawer.detail.value.priority, 2) // optimistic
+  assert.ok(drawer.priorityPendingSources.value.has('s1'))
+  drawer.openEdit()
+  assert.equal(drawer.editDialogVisible.value, false)
+  assert.ok(notices.some(([text, color]) => String(text).includes('优先级保存中') && color === 'warning'))
+  put.resolve({ data: {} })
+  await saving
+  assert.equal(drawer.priorityPendingSources.value.has('s1'), false)
+  drawer.openEdit()
+  assert.equal(drawer.editDialogVisible.value, true)
+  assert.equal(drawer.editForm.value.priority, 2)
+})
+
+test('R12 NodeDetailDrawer resets pagination when opening another node', async () => {
+  const s = src('components/NodeDetailDrawer.vue')
+  const code = block(s, 'const detail = ref', 'function onTabChange')
+  let watchCb
+  const drawer = setup(code,
+    'initialTotal,deepTotal,initialPage,deepPage,displayedInitialPage,displayedDeepPage,loadingInitial,loadingDeep', {
+      props: { nodeId: 'b', modelValue: true },
+      emit: () => {},
+      watch: (_source, cb) => { watchCb = cb },
+      getNode: async () => ({ data: { id: 'b' } }),
+      getInitialChecks: async () => ({ data: { data: [], pagination: { total: 0 } } }),
+      getDeepChecks: async () => ({ data: { data: [], pagination: { total: 0 } } }),
+      getCheckers: async () => ({ data: { checkers: [] } }),
+      notify: () => {}, errMsg: e => e.message,
+    })
+  drawer.initialTotal.value = 99; drawer.deepTotal.value = 88
+  drawer.initialPage.value = 3; drawer.deepPage.value = 4
+  drawer.displayedInitialPage.value = 3; drawer.displayedDeepPage.value = 4
+  drawer.loadingInitial.value = true; drawer.loadingDeep.value = true
+  watchCb([true])
+  assert.deepEqual(
+    [drawer.initialTotal.value, drawer.deepTotal.value, drawer.initialPage.value, drawer.deepPage.value,
+     drawer.displayedInitialPage.value, drawer.displayedDeepPage.value,
+     drawer.loadingInitial.value, drawer.loadingDeep.value],
+    [0, 0, 1, 1, 1, 1, false, false])
+})
+
+test('R12 CFPanel ECH unknown state and single-check summary refresh', async () => {
+  const s = src('pages/CFPanel.vue')
+  assert.match(s, /ECH \{\{ !summary \? "—" : summary\.ech_enabled \? "已开启" : "已关闭" \}\}/)
+  assert.match(s, /:color="!summary \? 'grey'/)
+  const code = block(s, 'const checking', '// ── summary') + block(s, 'async function checkAll', '// 加载失败时')
+  const accounts = ref([
+    { id: 'a', name: 'a', worker_url: 'https://a.example.com', health: 'down' },
+    { id: 'b', name: 'b', worker_url: 'https://b.example.com', health: 'down' },
+  ])
+  let summaryCalls = 0
+  const panel = setup(code, 'check,checkAll', {
+    accounts,
+    accountHealthVersions: new Map(),
+    checkCFAccount: async () => ({ data: { health: 'ok', checked_at: 't' } }),
+    loadSummary: async () => { summaryCalls++ },
+    notify: () => {}, errMsg: e => e.message, healthText: h => h,
+  })
+  await panel.check(accounts.value[0])
+  assert.equal(summaryCalls, 1)
+  await panel.checkAll()
+  assert.equal(summaryCalls, 2) // once for the whole loop, not per account
+})
+
+test('R12 CFPanel token save surfaces server reason and refresh failure', async () => {
+  const s = src('pages/CFPanel.vue')
+  // loadAccounts reports its outcome instead of only swallowing it.
+  const accountsCode = block(s, 'const accounts = ref', '// 账号的完整字段')
+  const outcomes = seqStub([{ data: { data: [] } }])
+  let failNext = false
+  const loader = setup(accountsCode, 'loadAccounts,accountsError', {
+    getCFAccounts: async () => { if (failNext) throw new Error('list down'); return outcomes() },
+    notify: () => {}, errMsg: e => e.message,
+  })
+  assert.equal(await loader.loadAccounts(), true)
+  failNext = true
+  assert.equal(await loader.loadAccounts(), false)
+  assert.equal(loader.accountsError.value, 'list down')
+
+  const code = block(s, 'const tokenDialog', 'const remainingQuota')
+  const notices = []
+  let tokenBehavior = async () => { throw { response: { data: { error: 'bad token reason' } }, message: 'Request failed with status code 400' } }
+  let refreshResult = true
+  const panel = setup(code, 'openTokenDialog,tokenInput,saveToken', {
+    setCFToken: (...args) => tokenBehavior(...args),
+    loadAccounts: async () => refreshResult,
+    loadUsages: async () => {},
+    accountsError: ref('list down'),
+    notify: (...args) => notices.push(args),
+    errMsg: e => e?.response?.data?.error || String(e),
+  })
+  panel.openTokenDialog({ id: 'a', name: 'a' })
+  panel.tokenInput.value = 'tok'
+  await panel.saveToken()
+  assert.ok(notices.some(([text]) => String(text).includes('bad token reason')))
+  assert.ok(!notices.some(([text]) => String(text).includes('Request failed')))
+  tokenBehavior = async () => ({ data: {} })
+  refreshResult = false
+  panel.openTokenDialog({ id: 'a', name: 'a' })
+  panel.tokenInput.value = 'tok'
+  await panel.saveToken()
+  assert.ok(notices.some(([text, color]) => String(text).includes('列表刷新失败：list down') && color === 'warning'))
+})
+
+test('R12 AdminLayout snackbars are closed by one-shot timers, not Vuetify timeout', () => {
+  const s = src('layouts/AdminLayout.vue')
+  assert.doesNotMatch(s, /:timeout="(3000|2500)"/)
+  assert.equal((s.match(/:timeout="-1"/g) || []).length, 2)
+  assert.match(s, /errorOneShot\(\(\) => \(apiError\.value = null\), 3000\)/)
+  assert.match(s, /oneShot\(\(\) => \(apiOk\.value = null\), 2500\)/)
+})
+
+test('R12 FormatConfigs save snapshots and warns about in-flight edits', async () => {
+  const s = src('pages/FormatConfigs.vue')
+  const code = block(s, 'async function saveTab', 'async function copyUrl')
+  const tabs = reactive({
+    clash: { config: { template: 'original' }, loading: false, saving: false, loaded: true },
+    singbox: { config: { template: 'clean' }, loading: false, saving: false, loaded: true },
+    base64: { config: {}, loading: false, saving: false, loaded: false },
+  })
+  const notices = []
+  let sent
+  const page = setup(code, 'saveTab', {
+    tabs,
+    formatLabels: { clash: 'Clash', singbox: 'Sing-box', base64: 'Base64' },
+    updateFormatConfig: async (fmt, payload) => {
+      sent = payload
+      if (fmt === 'clash') tabs.clash.config.template = 'edited during save'
+    },
+    notify: (...args) => notices.push(args),
+  })
+  await page.saveTab('clash')
+  assert.equal(sent.config.template, 'original')
+  assert.equal(tabs.clash.config.template, 'edited during save')
+  assert.ok(notices.some(([text, color]) => String(text).includes('新的未保存修改') && color === 'warning'))
+  await page.saveTab('singbox')
+  assert.ok(notices.some(([text, color]) => text === 'Sing-box 配置已保存' && color === undefined))
 })
