@@ -23,6 +23,7 @@ type nodeHashBackfillRow struct {
 type nodeHashTombstoneRow struct {
 	ID   string `gorm:"column:id"`
 	Hash string `gorm:"column:hash"`
+	Raw  string `gorm:"column:raw"`
 }
 
 type nodeHashBackfillCandidate struct {
@@ -260,13 +261,24 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 		}
 	}
 
+	if len(renamedHashes) > 0 && db.Migrator().HasTable("fetch_inbox") {
+		result := db.Exec(
+			"UPDATE fetch_inbox SET admission_json = NULL WHERE processed_at IS NULL AND admission_json IS NOT NULL",
+		)
+		if result.Error != nil {
+			return fmt.Errorf("clear pending fetch inbox admission decisions after node hash rename: %w", result.Error)
+		}
+		log.Info().Int64("cleared", result.RowsAffected).
+			Msg("db: cleared pending fetch inbox admission decisions after node hash rename")
+	}
+
 	// Compensate tombstones created before source mappings were merged
 	// into winners, including tombstones whose base hash predates a
 	// canonical hash revision (R14 C-08). Idempotent: once mappings have
 	// moved, re-running finds no loser mappings left to move.
 	var tombstones []nodeHashTombstoneRow
 	if err := db.Raw(
-		"SELECT id, hash FROM nodes WHERE hash LIKE '%#m%' ORDER BY id",
+		"SELECT id, hash, raw FROM nodes WHERE hash LIKE '%#m%' ORDER BY id",
 	).Scan(&tombstones).Error; err != nil {
 		return fmt.Errorf("read tombstones for node source compensation: %w", err)
 	}
@@ -276,11 +288,8 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 			continue
 		}
 		base := tombstone.Hash[:marker]
-		var winners []string
-		if err := db.Raw(
-			"SELECT id FROM nodes WHERE hash = ? AND archived_at IS NULL",
-			base,
-		).Scan(&winners).Error; err != nil {
+		winners, err := activeWinnerIDsByHash(db, base)
+		if err != nil {
 			return fmt.Errorf("find active winner for tombstone %q: %w", tombstone.ID, err)
 		}
 		// The winner's stored hash may have been rewritten to the new
@@ -289,12 +298,25 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 		// (R14 C-08).
 		if len(winners) != 1 {
 			if mapped, ok := renamedHashes[base]; ok {
-				winners = nil
-				if err := db.Raw(
-					"SELECT id FROM nodes WHERE hash = ? AND archived_at IS NULL",
-					mapped,
-				).Scan(&winners).Error; err != nil {
+				winners, err = activeWinnerIDsByHash(db, mapped)
+				if err != nil {
 					return fmt.Errorf("find active winner for tombstone %q via renamed hash: %w", tombstone.ID, err)
+				}
+			}
+		}
+		// A prior startup may already have renamed the winner, so this run
+		// has no old-to-canonical mapping. Derive that hash from tombstone raw.
+		if len(winners) != 1 {
+			var raw map[string]any
+			if err := json.Unmarshal([]byte(tombstone.Raw), &raw); err == nil && raw != nil {
+				pailyfetchnode.NormalizeIdentityKeys(raw)
+				canonical := pailyfetchnode.Hash(raw)
+				mapped, hasMapped := renamedHashes[base]
+				if canonical != "" && canonical != base && (!hasMapped || canonical != mapped) {
+					winners, err = activeWinnerIDsByHash(db, canonical)
+					if err != nil {
+						return fmt.Errorf("find active winner for tombstone %q via raw hash: %w", tombstone.ID, err)
+					}
 				}
 			}
 		}
@@ -339,4 +361,15 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 			Msg("db: skipped tombstones without exactly one active identity winner")
 	}
 	return nil
+}
+
+func activeWinnerIDsByHash(db *gorm.DB, hash string) ([]string, error) {
+	var winners []string
+	if err := db.Raw(
+		"SELECT id FROM nodes WHERE hash = ? AND archived_at IS NULL",
+		hash,
+	).Scan(&winners).Error; err != nil {
+		return nil, err
+	}
+	return winners, nil
 }

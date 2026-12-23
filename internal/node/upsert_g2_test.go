@@ -27,8 +27,8 @@ func TestUpsertOneFallsBackAfterZeroRowUpdate(t *testing.T) {
 			Columns: "id",
 			Rows:    []dbtest.Row{{existingID.String()}},
 			Check: func(sql string) {
-				if !strings.Contains(strings.ToUpper(sql), "FOR SHARE") || strings.Contains(strings.ToUpper(sql), "KEY SHARE") {
-					t.Fatalf("upsert did not lock existing node with FOR SHARE (R11/A11): %s", sql)
+				if !strings.Contains(strings.ToUpper(sql), "FOR UPDATE") {
+					t.Fatalf("upsert did not lock existing node with FOR UPDATE (R15/C-09): %s", sql)
 				}
 			},
 		},

@@ -52,18 +52,22 @@ func Hash(clash map[string]any) string {
 		}
 	} else {
 		switch rawSec {
-		case "", "false", "auto":
+		case "", "false", "auto", "none":
 			security = ""
-		case "true":
+		case "true", "tls":
 			security = "tls"
-		case "none":
-			// Explicit vmess "none" differs from its default "auto".
-			if ptype == "vmess" {
-				security = "none"
-			}
+		case "reality":
+			security = "tls"
 		default:
-			security = rawSec
+			if ptype != "vmess" {
+				security = rawSec
+			}
 		}
+	}
+	// Reality options build a TLS layer downstream even when tls is
+	// false or omitted, so they pin the transport security (R15/C-03).
+	if hasRealityOpts(clash) {
+		security = "tls"
 	}
 	ws, _ := clash["ws-opts"].(map[string]any)
 	reality, _ := clash["reality-opts"].(map[string]any)
@@ -83,7 +87,7 @@ func Hash(clash map[string]any) string {
 	// Transport-security spellings are already normalized into the
 	// security part above; copying them raw here would re-split
 	// equivalent vmess nodes (R14 cross-review).
-	if ptype == "vmess" && rawSec != "auto" && rawSec != "true" && rawSec != "false" && rawSec != "tls" {
+	if ptype == "vmess" && rawSec != "auto" && rawSec != "true" && rawSec != "false" && rawSec != "tls" && rawSec != "reality" {
 		vmessSecurity = rawSec
 	}
 	alterID := clashScalar(clash, "alterId")
@@ -93,6 +97,20 @@ func Hash(clash map[string]any) string {
 	encryption := strings.ToLower(strings.TrimSpace(clashString(clash, "encryption")))
 	if encryption == "none" {
 		encryption = ""
+	}
+	echPart := ""
+	if ech, ok := ExplicitECH(clash); ok {
+		digest := ""
+		if len(ech.Config) > 0 {
+			sum := sha256.Sum256(ech.Config)
+			digest = hex.EncodeToString(sum[:])
+		}
+		echPart = strconv.FormatBool(ech.Enabled) + ":" + digest
+	} else if rawSec != "reality" && !hasRealityOpts(clash) &&
+		(clash["ech"] != nil || clash["ech-opts"] != nil) {
+		// Malformed or empty explicit ECH still blocks distribution's
+		// ECH-proof attachment, unlike an absent key (R15/C-04).
+		echPart = "present"
 	}
 	parts := []string{
 		"type:" + ptype,
@@ -106,6 +124,8 @@ func Hash(clash map[string]any) string {
 		"sni:" + strings.ToLower(strings.TrimSpace(clashString(clash, "sni"))),
 		"servername:" + strings.ToLower(strings.TrimSpace(clashString(clash, "servername"))),
 		"reality-public-key:" + clashString(reality, "public-key"),
+		"reality-short-id:" + strings.ToLower(strings.TrimSpace(clashString(reality, "short-id"))),
+		"ech:" + echPart,
 		"flow:" + clashString(clash, "flow"),
 		"grpc-service-name:" + clashString(grpc, "grpc-service-name"),
 		"xhttp-path:" + clashString(xhttp, "path"),
@@ -149,6 +169,7 @@ var identityCanonicalKeys = map[string]string{
 	"sni": "sni", "servername": "servername", "network": "network",
 	"security": "security", "flow": "flow", "tls": "tls",
 	"auth": "auth", "auth-str": "auth-str",
+	"ech": "ech",
 }
 
 // identityOptsCanonicalKeys maps lower-cased transport option keys to their
@@ -158,6 +179,8 @@ var identityOptsCanonicalKeys = map[string]string{
 	"headers":                "headers",
 	"host":                   "host",
 	"method":                 "method",
+	"enable":                 "enable",
+	"config":                 "config",
 	"public-key":             "public-key",
 	"short-id":               "short-id",
 	"grpc-service-name":      "grpc-service-name",

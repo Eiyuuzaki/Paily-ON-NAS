@@ -42,8 +42,8 @@ func TestSourceConflicts(t *testing.T) {
 	}
 	cross := base
 	cross.ID = uuid.New()
-	if got := sourceConflicts([]model.Source{cross}, []model.Source{base}); !slices.Equal(got, []string{cross.ID.String()}) {
-		t.Fatalf("cross-ID conflicts = %v, want [%s]", got, cross.ID)
+	if conflicts, skipped := compareSources([]model.Source{cross}, []model.Source{base}); len(conflicts) != 0 || !slices.Equal(skipped, []string{cross.ID.String()}) {
+		t.Fatalf("equivalent cross-ID: conflicts=%v skipped=%v", conflicts, skipped)
 	}
 	if conflicts, skipped := compareSources([]model.Source{base}, []model.Source{base, cross}); !slices.Equal(conflicts, []string{base.ID.String()}) || len(skipped) != 0 {
 		t.Fatalf("ambiguous identity: conflicts=%v skipped=%v", conflicts, skipped)

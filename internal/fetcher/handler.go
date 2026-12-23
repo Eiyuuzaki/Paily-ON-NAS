@@ -421,7 +421,9 @@ func validSnapshot(r api.FetchResult) bool {
 		return false
 	}
 	if !r.Success {
-		if r.NodeCount != nil && *r.NodeCount < 0 {
+		// Failed result counts share the node-list cap so fetch history cannot
+		// be polluted by unbounded NodeCount values (audit R15/C-07).
+		if r.NodeCount != nil && (*r.NodeCount < 0 || *r.NodeCount > maxNodesPerResult) {
 			return false
 		}
 		if r.Nodes != nil && !validNodeList(r.Nodes) {

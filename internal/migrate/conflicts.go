@@ -24,8 +24,10 @@ func cfAccountConflicts(src, dst []model.CFAccount) []string {
 	return conflicts
 }
 
-// A-21: even an identical ID match is not safely skipped when another target
-// ID owns the same identity; importing must not preserve that collision.
+// A-21: conflict only on same-ID configuration mismatch, multiple target rows
+// sharing an identity, or a single cross-ID row with different portable
+// configuration (audit R15/C-06). An equivalent cross-ID row is skipped;
+// insertRows uses OnConflict DoNothing, so re-inserting it is harmless.
 func compareSources(src, dst []model.Source) (conflicts, skipped []string) {
 	existing := make(map[uuid.UUID]model.Source, len(dst))
 	identities := make(map[string][]uuid.UUID, len(dst))
@@ -37,15 +39,17 @@ func compareSources(src, dst []model.Source) (conflicts, skipped []string) {
 	for _, s := range src {
 		target, found := existing[s.ID]
 		conflict := found && !sameSourceContent(s, target)
-		for _, id := range identities[sourceIdentity(s)] {
-			if id != s.ID {
+		matches := identities[sourceIdentity(s)]
+		if len(matches) > 1 {
+			conflict = true
+		} else if len(matches) == 1 && matches[0] != s.ID {
+			if !sameSourceContent(s, existing[matches[0]]) {
 				conflict = true
-				break
 			}
 		}
 		if conflict {
 			conflicts = append(conflicts, s.ID.String())
-		} else if found {
+		} else if found || (len(matches) == 1 && matches[0] != s.ID) {
 			skipped = append(skipped, s.ID.String())
 		}
 	}
