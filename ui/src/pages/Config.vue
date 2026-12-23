@@ -3,6 +3,7 @@ import { ref, reactive, computed, onMounted } from 'vue'
 import ExprEditor from '../components/ExprEditor.vue'
 import { getConfig, getConfigDocs, updateConfig } from '../api/config'
 import type { ConfigMap } from '../types/api'
+import { errMsg } from '../utils/error'
 import { notify } from '../utils/notify'
 
 // Keys with friendly labels; all others rendered generically
@@ -204,7 +205,7 @@ async function loadConfig() {
     configLoaded.value = true
   } catch (err) {
     console.warn('加载配置失败', err)
-    notify('加载配置失败', 'error')
+    notify('加载配置失败：' + errMsg(err), 'error')
   } finally {
     loading.value = false
   }
@@ -267,7 +268,7 @@ async function saveConfig() {
     notify(messages.length ? messages.join('；') : '配置已保存', warnings.length || discarded.length ? 'warning' : 'success')
   } catch (err) {
     console.warn('保存配置失败', err)
-    notify('保存失败，请检查配置值', 'error')
+    notify('保存失败，请检查配置值：' + errMsg(err), 'error')
   } finally {
     saving.value = false
   }

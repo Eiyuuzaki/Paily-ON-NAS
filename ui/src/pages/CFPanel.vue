@@ -111,8 +111,11 @@ async function loadAccounts(isCurrent: () => boolean = () => true): Promise<bool
 // /cf/summary 的 accounts 是带统计的精简投影。表格必须用完整记录，
 // 统计字段从 summary 按 id 合并进来，避免编辑对话框读到 undefined 后把原值清空。
 async function reloadAll() {
-  await Promise.all([loadAccounts(), loadSummary(), loadExtToken()])
-  await loadUsages()
+  const results = await Promise.all([loadAccounts(), loadSummary(), loadExtToken()])
+  results.push(await loadUsages())
+  // Null means a newer refresh owns the state; only an actual loader failure
+  // makes the refresh fail (E-5).
+  return !results.some((result) => result === false)
 }
 
 const saving = ref(false)
@@ -167,10 +170,9 @@ async function save() {
   }
   // Refresh outside the save's try: a refresh failure must not read
   // as a save failure and invite a duplicate create on retry.
-  try {
-    await reloadAll()
-  } catch (e: unknown) {
-    if (session === dialogSession) notify("已保存，但列表刷新失败：" + errMsg(e), "warning")
+  const refreshed = await reloadAll()
+  if (!refreshed && session === dialogSession) {
+    notify("已保存，但列表刷新失败", "warning")
   }
 }
 
@@ -179,9 +181,14 @@ async function remove(a: CFAccount) {
   try {
     await deleteCFAccount(a.id)
     notify("已删除")
-    await reloadAll()
   } catch (e: unknown) {
     notify("删除失败：" + errMsg(e), "error")
+    return
+  }
+  // Keep a successful delete distinct from a failed follow-up refresh (E-5).
+  const refreshed = await reloadAll()
+  if (!refreshed) {
+    notify("已删除，但列表刷新失败", "warning")
   }
 }
 
@@ -232,21 +239,23 @@ const summaryLoaded = ref(false)
 
 let summarySeq = 0
 
-async function loadSummary(isCurrent: () => boolean = () => true) {
-  if (!isCurrent()) return
+async function loadSummary(isCurrent: () => boolean = () => true): Promise<boolean | null> {
+  if (!isCurrent()) return null
   const seq = ++summarySeq
   summaryLoaded.value = false
   try {
     const res = await getCFSummary()
-    if (seq !== summarySeq) return
+    if (seq !== summarySeq) return null
     summary.value = res.data
     summaryLoaded.value = true
+    return true
   } catch (e) {
-    if (seq !== summarySeq) return
+    if (seq !== summarySeq) return null
     summaryLoaded.value = false
     // The previous numbers stay on screen; say that they are no longer fresh.
     console.warn('[CFPanel] summary failed', e)
     notify('加载 CF 统计失败：' + errMsg(e), 'error')
+    return false
   }
 }
 
@@ -360,22 +369,24 @@ const subUrl = computed(() => {
 
 let extAccessSeq = 0
 
-async function loadExtToken(isCurrent: () => boolean = () => true) {
-  if (!isCurrent()) return
+async function loadExtToken(isCurrent: () => boolean = () => true): Promise<boolean | null> {
+  if (!isCurrent()) return null
   const seq = ++extAccessSeq
   extAccessReady.value = false
   qrSession++
   qrDataUrl.value = ''
   try {
     const info = (await getExtAccess({ suppressGlobalError: true })).data
-    if (seq !== extAccessSeq) return
+    if (seq !== extAccessSeq) return null
     extToken.value = info.token ?? ''
     lanPort.value = info.lan_port ?? lanPort.value
     extAccessReady.value = true
+    return true
   } catch (e) {
-    if (seq !== extAccessSeq) return
+    if (seq !== extAccessSeq) return null
     console.warn('[CFPanel] extaccess token failed')
     notify('外部访问配置加载失败，订阅链接暂不可用', 'error')
+    return false
   }
 }
 
@@ -415,8 +426,8 @@ const usageMap = ref<Record<string, number>>({})
 
 let usagesSeq = 0
 
-async function loadUsages(isCurrent: () => boolean = () => true) {
-  if (!isCurrent()) return
+async function loadUsages(isCurrent: () => boolean = () => true): Promise<boolean | null> {
+  if (!isCurrent()) return null
   const seq = ++usagesSeq
   const listSeq = accountsSeq
   const accountSnapshot = accounts.value
@@ -427,24 +438,27 @@ async function loadUsages(isCurrent: () => boolean = () => true) {
     seq === usagesSeq && listSeq === accountsSeq && accounts.value === accountSnapshot &&
     ids.length === enabledAccounts.value.length &&
     ids.every((id, i) => id === enabledAccounts.value[i]?.id)
+  let failed = false
 
   // 停用账号不拉用量，但用量列要落到「—」而不是永远停在加载中的「…」。
   for (const a of accounts.value) {
     if (!a.enabled) usageMap.value[a.id] = -1
   }
   for (const id of ids) {
-    if (!stillCurrent()) return
+    if (!stillCurrent()) return null
     try {
       const res = await getAccountUsage(id)
-      if (!stillCurrent()) return
+      if (!stillCurrent()) return null
       const value = (res.data as { total_today?: unknown } | null | undefined)?.total_today
       usageMap.value[id] = typeof value === 'number' && Number.isFinite(value) ? value : -1
     } catch (e) {
-      if (!stillCurrent()) return
+      if (!stillCurrent()) return null
       usageMap.value[id] = -1
+      failed = true
       console.warn('[CFPanel] usage failed', id, e)
     }
   }
+  return failed ? false : true
 }
 
 // ── Analytics Token（按账号）──
@@ -508,7 +522,7 @@ async function saveToken() {
 const remainingQuota = computed(() => {
   if (!(accountsLoaded.value && summaryLoaded.value)) return null
   if (zeroQuota.value) return 0
-  if (!summary.value || poolUsage.value.partial) return null
+  if (!summary.value || (poolUsage.value.partial && poolUsage.value.known > 0)) return null
   // 有 analytics 就用真实用量算剩余；没有时退回探针数，并已在条上标明口径。
   const used = haveUsage.value ? poolUsage.value.sum : (summary.value.probes_today ?? 0)
   return Math.max(0, quotaTotal.value - used)
@@ -537,15 +551,16 @@ async function bootstrap() {
     await loadStatus(isCurrent)
     if (!isCurrent()) return
     if (activated.value) {
-      await loadAccounts(isCurrent)
+      const accountsResult = await loadAccounts(isCurrent)
       if (!isCurrent()) return
-      if (!accountsLoaded.value) {
+      // Only a landed failure may create the banner; superseded loads are
+      // owned by the newer bootstrap (E-4).
+      if (accountsResult === false) {
         loadError.value = accountsError.value || '账号列表加载失败'
       }
       await loadSummary(isCurrent)
       if (!isCurrent()) return
-      if (!accountsLoaded.value) return
-      loadUsages(isCurrent)
+      if (accountsResult !== false && accountsLoaded.value) loadUsages(isCurrent)
     }
   } catch (e: unknown) {
     if (!isCurrent()) return

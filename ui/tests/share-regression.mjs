@@ -58,3 +58,37 @@ test('websocket headers must be representable without loss', () => {
     assert.match(uri, /host=example\.com/)
   }
 })
+
+test('http options must be representable without loss', () => {
+  assert.equal(rawToShareUri({
+    ...node,
+    network: 'http',
+    'http-opts': { headers: { Host: 'example.com', Authorization: 'secret' } },
+  }), '')
+  assert.equal(rawToShareUri({
+    ...node,
+    network: 'http',
+    'http-opts': { headers: [] },
+  }), '')
+  assert.equal(rawToShareUri({
+    ...node,
+    network: 'http',
+    'http-opts': { host: ['one.example', 'two.example'] },
+  }), '')
+  assert.equal(rawToShareUri({
+    ...node,
+    network: 'http',
+    'http-opts': { path: ['/one', '/two'] },
+  }), '')
+  const uri = rawToShareUri({
+    ...node,
+    network: 'http',
+    'http-opts': {
+      headers: { hOsT: 'header.example' },
+      host: ['host.example'],
+      path: ['/one'],
+    },
+  })
+  assert.match(uri, /path=%2Fone/)
+  assert.match(uri, /host=host\.example/)
+})

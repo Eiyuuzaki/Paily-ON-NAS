@@ -170,7 +170,7 @@ SourcePriority, SourceIDs, Sources, RawConfig, Streaming
 | 排除高延迟 | `Latency > 800` |
 | 排除低分节点 | `Score < 0.3` |
 | 只看这几个地区 | `!(["HK","TW","SG","JP","US"] contains Region)` |
-| 只保留机场节点 | `SourcePriority >= 1` |
+| 排除非机场节点（分发过滤，只保留机场） | `SourcePriority < 1` |
 | 组合 | `Region == "CN" \|\| Region == "UN" \|\| Latency > 800` |
 
 **来源可用字段**：`ID, Identifier, Info, Status, Type`

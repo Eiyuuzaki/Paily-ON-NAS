@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, nextTick } from 'vue'
 import NodeDetailDrawer from './NodeDetailDrawer.vue'
 import SourceDetailDrawer from './SourceDetailDrawer.vue'
 
@@ -36,7 +36,15 @@ function open() {
 
 function openSourceFromNode(id: string) {
   activeSourceId.value = id
-  sourceDrawerVisible.value = true
+  // Re-toggle an already-open target so Vuetify raises its temporary drawer (E-3).
+  if (sourceDrawerVisible.value) {
+    sourceDrawerVisible.value = false
+    nextTick(() => {
+      sourceDrawerVisible.value = true
+    })
+  } else {
+    sourceDrawerVisible.value = true
+  }
 }
 
 // QuickOpen 挂在 AdminLayout，底层页面收不到抽屉 emit；删除/更新后广播
@@ -47,7 +55,15 @@ function onEntityChanged(kind: 'node' | 'source') {
 
 function openNodeFromSource(id: string) {
   activeNodeId.value = id
-  nodeDrawerVisible.value = true
+  // Re-toggle an already-open target so Vuetify raises its temporary drawer (E-3).
+  if (nodeDrawerVisible.value) {
+    nodeDrawerVisible.value = false
+    nextTick(() => {
+      nodeDrawerVisible.value = true
+    })
+  } else {
+    nodeDrawerVisible.value = true
+  }
 }
 </script>
 

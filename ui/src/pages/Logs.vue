@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, onMounted, nextTick } from 'vue'
 import { getFetchLogs, getCheckLogs } from '../api/logs'
 import StatusTag from '../components/StatusTag.vue'
 import SourceDetailDrawer from '../components/SourceDetailDrawer.vue'
@@ -18,11 +18,27 @@ const selectedNodeId = ref<string | null>(null)
 
 function openSource(id: string) {
   selectedSourceId.value = id
-  sourceDrawerVisible.value = true
+  // Re-toggle an already-open target so Vuetify raises its temporary drawer (E-3).
+  if (sourceDrawerVisible.value) {
+    sourceDrawerVisible.value = false
+    nextTick(() => {
+      sourceDrawerVisible.value = true
+    })
+  } else {
+    sourceDrawerVisible.value = true
+  }
 }
 function openNode(id: string) {
   selectedNodeId.value = id
-  nodeDrawerVisible.value = true
+  // Re-toggle an already-open target so Vuetify raises its temporary drawer (E-3).
+  if (nodeDrawerVisible.value) {
+    nodeDrawerVisible.value = false
+    nextTick(() => {
+      nodeDrawerVisible.value = true
+    })
+  } else {
+    nodeDrawerVisible.value = true
+  }
 }
 
 // ── Fetch logs ────────────────────────────────────────────────────────

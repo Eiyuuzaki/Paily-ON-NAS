@@ -5,6 +5,7 @@ import type { FormatName } from '../api/formatConfigs'
 import { getExtAccess } from '../api/extaccess'
 import ExtAccessCard from '../components/ExtAccessCard.vue'
 import { copyText } from '../utils/clipboard'
+import { errMsg } from '../utils/error'
 import { notify } from '../utils/notify'
 import { useOneShot } from '../utils/oneShot'
 import { linkBase } from '../utils/apiBase'
@@ -94,7 +95,7 @@ async function loadTab(fmt: FormatName) {
     t.loaded = true
   } catch (error) {
     console.warn('[FormatConfigs] load failed', error)
-    notify('格式配置加载失败，请重新加载', 'error')
+    notify('格式配置加载失败，请重新加载：' + errMsg(error), 'error')
   } finally {
     t.loading = false
   }
@@ -124,7 +125,7 @@ async function saveTab(fmt: FormatName) {
     }
   } catch (error) {
     console.warn('[FormatConfigs] save failed', error)
-    notify('格式配置保存失败', 'error')
+    notify('格式配置保存失败：' + errMsg(error), 'error')
   } finally {
     t.saving = false
   }

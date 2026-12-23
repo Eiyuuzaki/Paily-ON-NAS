@@ -132,7 +132,7 @@ async function handlePreview() {
     console.warn('[Sponsors] preview failed', e)
     previewNodes.value = []
     previewTruncated.value = false
-    notify('预览失败', 'error')
+    notify('预览失败：' + errMsg(e), 'error')
   } finally {
     if (seq === previewSeq) previewLoading.value = false
   }

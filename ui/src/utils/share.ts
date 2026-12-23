@@ -95,6 +95,15 @@ export function rawToShareUri(raw: string | Record<string, unknown>): string {
   if (network === 'http' && http?.method !== undefined &&
       String(http.method).toUpperCase() !== 'GET') return ''
 
+  if (network === 'http') {
+    const headers = http?.headers
+    if (headers !== undefined && headers !== null) {
+      if (typeof headers !== 'object' || Array.isArray(headers)) return ''
+      if (Object.keys(headers).some(key => key.toLowerCase() !== 'host')) return ''
+    }
+    if (Array.isArray(http?.host) && http.host.length > 1) return ''
+    if (Array.isArray(http?.path) && http.path.length > 1) return ''
+  }
   if (network === 'ws' || network === 'httpupgrade') {
     const ws = o['ws-opts'] as Record<string, unknown> | undefined
     const headers = ws?.headers

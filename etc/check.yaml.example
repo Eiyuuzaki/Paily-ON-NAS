@@ -7,7 +7,7 @@
 # 这里只保留必须写文件的项（尤其是 core.secret）。
 #
 # 注意：core.secret 必须与 etc/core.yaml 的 checkers[tag=local].secret
-# 以及 .env 的 CHECKER_SECRET 三者完全一致。
+# 使用同一个手动生成的值。.env 没有 CHECKER_SECRET 配置项，也不会注入该值。
 
 core:
   # 容器网络内的主服务地址

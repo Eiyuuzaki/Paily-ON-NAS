@@ -22,6 +22,7 @@ let refreshInFlight: { session: number; promise: Promise<void> } | undefined
 
 request.interceptors.request.use(async (config: SessionRequest) => {
   const authStore = useAuthStore()
+  const sessionAtEntry = authStore.session
   if (config._session !== undefined && config._session !== authStore.session) {
     throw new axios.CanceledError('Session changed')
   }
@@ -36,6 +37,11 @@ request.interceptors.request.use(async (config: SessionRequest) => {
     } catch {
       // Refresh failed: fall through with whatever token remains; the
       // response interceptor decides logout vs transient failure.
+    }
+    // A request without a stamped session must not adopt a session created
+    // while it was waiting for refresh (audit E-2).
+    if (config._session === undefined && authStore.session !== sessionAtEntry) {
+      throw new axios.CanceledError('Session changed')
     }
     if (config._session !== undefined && config._session !== authStore.session) {
       throw new axios.CanceledError('Session changed')

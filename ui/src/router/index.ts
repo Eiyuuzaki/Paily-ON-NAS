@@ -94,6 +94,14 @@ router.beforeEach((to) => {
   }
 })
 
+router.afterEach(() => {
+  try {
+    sessionStorage.removeItem('paily-chunk-reload')
+  } catch {
+    // Ignore storage failures; navigation has already completed.
+  }
+})
+
 // An old tab may still reference a chunk removed by a UI upgrade. Retry with
 // the new entry point once per tab; persistent failures must not reload forever.
 router.onError((error, to) => {
