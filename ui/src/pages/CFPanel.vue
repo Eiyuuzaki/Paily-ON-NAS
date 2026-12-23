@@ -172,7 +172,8 @@ async function save() {
   // as a save failure and invite a duplicate create on retry.
   const refreshed = await reloadAll()
   if (!refreshed && session === dialogSession) {
-    notify("已保存，但列表刷新失败", "warning")
+    // reloadAll also covers summary/ext-token/usages, not just the list.
+    notify("已保存，但部分数据刷新失败", "warning")
   }
 }
 
@@ -188,7 +189,7 @@ async function remove(a: CFAccount) {
   // Keep a successful delete distinct from a failed follow-up refresh (E-5).
   const refreshed = await reloadAll()
   if (!refreshed) {
-    notify("已删除，但列表刷新失败", "warning")
+    notify("已删除，但部分数据刷新失败", "warning")
   }
 }
 

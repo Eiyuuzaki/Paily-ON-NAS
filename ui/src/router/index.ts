@@ -94,7 +94,11 @@ router.beforeEach((to) => {
   }
 })
 
-router.afterEach(() => {
+router.afterEach((_to, _from, failure) => {
+  // Only a successful navigation proves the current entry/chunks work;
+  // a duplicated/aborted/cancelled one must not re-arm the reload guard
+  // (cross-review R14).
+  if (failure) return
   try {
     sessionStorage.removeItem('paily-chunk-reload')
   } catch {
