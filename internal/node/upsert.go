@@ -112,11 +112,11 @@ func (u *UpsertService) UpsertFromFetchResult(
 		return removeSourceMappings(ctx, u.db, sourceID)
 	}
 
-	// Parse every node exactly once. The hostname guard below and the ingest
-	// loop MUST read the server from the same parsed map: a struct-based
-	// pre-scan matches JSON keys case-insensitively while the ingest map lookup
-	// is case-sensitive, so a feed carrying both "server" and "Server" could
-	// aim the guard at the public name while the ingest stored the private one.
+	// Parse every node exactly once and fold identity aliases here so the
+	// hostname pre-scan and ingest loop read the same folded map. Otherwise a
+	// feed carrying only "Server" would be invisible to the case-sensitive
+	// pre-scan but folded into "server" by ingest, bypassing the reserved-host
+	// guard (audit R14/C-01).
 	type parsedFields struct {
 		fields map[string]interface{}
 	}
@@ -127,6 +127,7 @@ func (u *UpsertService) UpsertFromFetchResult(
 			log.Warn().Err(err).Msg("node upsert: skipping unparseable node")
 			continue
 		}
+		stripIdentityAliases(fields)
 		parsed = append(parsed, parsedFields{fields: fields})
 	}
 
@@ -166,7 +167,6 @@ func (u *UpsertService) UpsertFromFetchResult(
 	skippedReserved, skippedFailed, skippedIncomplete, skippedProtocol := 0, 0, 0, 0
 	for _, p := range parsed {
 		fields := p.fields
-		stripIdentityAliases(fields)
 		proto := normalizeIngestProtocol(strField(fields, "type"))
 		if proto == "" {
 			skippedProtocol++
@@ -783,10 +783,12 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 		hashes = append(hashes, p.hash)
 	}
 	existing := make(map[string]struct{})
+	soleSource := make(map[string]struct{})
 	retired := make(map[string]struct{})
 	var rows []struct {
-		Hash       string
-		IsArchived bool
+		Hash         string
+		IsArchived   bool
+		IsSoleSource bool
 	}
 	// Chunked: an unbounded IN list can exceed PostgreSQL's 65535-parameter
 	// cap on a firehose snapshot (audit 1-7).
@@ -796,11 +798,12 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 			end = len(hashes)
 		}
 		var chunkRows []struct {
-			Hash       string
-			IsArchived bool
+			Hash         string
+			IsArchived   bool
+			IsSoleSource bool
 		}
 		if err := u.db.WithContext(ctx).Model(&model.Node{}).
-			Select("hash, archived_at IS NOT NULL AS is_archived").
+			Select("hash, archived_at IS NOT NULL AS is_archived, EXISTS (SELECT 1 FROM node_sources own_ns WHERE own_ns.node_id = nodes.id AND own_ns.source_id = ?) AND NOT EXISTS (SELECT 1 FROM node_sources other_ns WHERE other_ns.node_id = nodes.id AND other_ns.source_id <> ?) AS is_sole_source", sourceID, sourceID).
 			Where("hash IN ?", hashes[start:end]).Scan(&chunkRows).Error; err != nil {
 			return nil, nil, fmt.Errorf("read existing node hashes: %w", err)
 		}
@@ -812,14 +815,17 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 				retired[r.Hash] = struct{}{}
 			} else {
 				existing[r.Hash] = struct{}{}
+				if r.IsSoleSource {
+					soleSource[r.Hash] = struct{}{}
+				}
 			}
 		}
 	}
 
-	// Current pool pressure, keyed the way the rules reason about it. Nodes
-	// mapped to THIS source are excluded: their slots free up the moment the
-	// replacement snapshot passes the gate, and counting them made a
-	// self-replacing source trip its own endpoint cap (round 3 finding N3).
+	// Current pool pressure, keyed the way the rules reason about it. Exclude
+	// only nodes mapped solely to THIS source: their slots free up when the
+	// replacement snapshot passes, while shared nodes stay active and keep
+	// occupying capacity (audit R14/C-02).
 	var epRows []struct {
 		Server string
 		Port   int
@@ -828,7 +834,7 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 	// Retired nodes are not current pressure: counting them let dead entries
 	// hold endpoint slots against live nodes for good.
 	if err := u.db.WithContext(ctx).Model(&model.Node{}).
-		Where("archived_at IS NULL AND id NOT IN (SELECT node_id FROM node_sources WHERE source_id = ?)", sourceID).
+		Where("archived_at IS NULL AND id NOT IN (SELECT node_id FROM node_sources WHERE source_id = ? AND NOT EXISTS (SELECT 1 FROM node_sources other_ns WHERE other_ns.node_id = node_sources.node_id AND other_ns.source_id <> ?))", sourceID, sourceID).
 		Select("server, port, count(*) as n").Group("server, port").Scan(&epRows).Error; err != nil {
 		return nil, nil, fmt.Errorf("read endpoint counts: %w", err)
 	}
@@ -836,12 +842,15 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 	for _, r := range epRows {
 		epCount[endpointKey(r.Server, r.Port)] += r.N
 	}
+	// Protocol pressure uses the same sole-source exclusion so this source's
+	// own zero-yield nodes, which the replacement snapshot removes, do not
+	// count against the quota and deadlock rotation (audit R14/C-03).
 	var protoRows []struct {
 		Protocol string
 		N        int
 	}
 	if err := u.db.WithContext(ctx).Model(&model.Node{}).
-		Where("archived_at IS NULL").
+		Where("archived_at IS NULL AND id NOT IN (SELECT node_id FROM node_sources WHERE source_id = ? AND NOT EXISTS (SELECT 1 FROM node_sources other_ns WHERE other_ns.node_id = node_sources.node_id AND other_ns.source_id <> ?))", sourceID, sourceID).
 		Select("protocol, count(*) as n").Group("protocol").Scan(&protoRows).Error; err != nil {
 		return nil, nil, fmt.Errorf("read protocol counts: %w", err)
 	}
@@ -866,14 +875,15 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 			continue
 		}
 		if _, ok := existing[p.hash]; ok {
-			// Existing hashes pass without the new-node checks, but they
-			// still occupy endpoint capacity: epRows excludes nodes mapped
-			// to THIS source, so without this increment a source's own
-			// existing entries left the endpoint looking empty and new
-			// hashes blew past maxPerEndpoint (audit R11/A12). A node
-			// mapped only to other sources is already in epRows and gets
-			// double-counted; that only makes the cap conservative.
-			epCount[endpointKey(p.server, p.port)]++
+			// Existing hashes pass without the new-node checks. Base counts
+			// excluded nodes mapped solely to THIS source, so restore this
+			// node's endpoint and protocol occupancy when admitted; shared,
+			// other, and unmapped nodes are already in the base counts and
+			// must not be counted twice (audit R14/C-02/C-03).
+			if _, ok := soleSource[p.hash]; ok {
+				epCount[endpointKey(p.server, p.port)]++
+				protoCount[p.protocol]++
+			}
 			out = append(out, p)
 			continue
 		}

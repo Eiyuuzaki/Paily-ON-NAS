@@ -342,7 +342,12 @@ func (h *Handler) processOne(ctx context.Context, inboxID uuid.UUID, r api.Fetch
 	}
 
 	// 2. Upsert nodes.
-	rawNodes := marshalNodes(r.Nodes)
+	// Failed results must not marshal a potentially unbounded node list;
+	// the upsert path ignores nodes on failure (R14 C-04).
+	var rawNodes []json.RawMessage
+	if r.Success {
+		rawNodes = marshalNodes(r.Nodes)
+	}
 	if err := h.upsertPort.UpsertFromFetchResult(ctx, sourceID, inboxID, r.Success, rawNodes); err != nil {
 		if errors.Is(err, source.ErrSourceDeleted) || errors.Is(err, gorm.ErrRecordNotFound) {
 			log.Info().Str("source_id", sourceID.String()).
@@ -416,7 +421,13 @@ func validSnapshot(r api.FetchResult) bool {
 		return false
 	}
 	if !r.Success {
-		return r.NodeCount == nil || *r.NodeCount >= 0
+		if r.NodeCount != nil && *r.NodeCount < 0 {
+			return false
+		}
+		if r.Nodes != nil && !validNodeList(r.Nodes) {
+			return false
+		}
+		return true
 	}
 	if r.Nodes == nil {
 		return r.NodeCount != nil && *r.NodeCount == 0
@@ -424,11 +435,19 @@ func validSnapshot(r api.FetchResult) bool {
 	if r.NodeCount != nil && *r.NodeCount != len(*r.Nodes) {
 		return false
 	}
-	if len(*r.Nodes) > maxNodesPerResult {
-		log.Warn().Int("nodes", len(*r.Nodes)).Msg("fetch result exceeds node count limit")
+	return validNodeList(r.Nodes)
+}
+
+// validNodeList enforces the shared node-list limits for both success and
+// failure snapshots. Failed results can still carry nodes into the inbox
+// payload, so they must not bypass count, size, or empty-entry checks
+// (R14 C-04).
+func validNodeList(nodes *[]map[string]interface{}) bool {
+	if len(*nodes) > maxNodesPerResult {
+		log.Warn().Int("nodes", len(*nodes)).Msg("fetch result exceeds node count limit")
 		return false
 	}
-	for _, entry := range *r.Nodes {
+	for _, entry := range *nodes {
 		if len(entry) == 0 {
 			return false
 		}

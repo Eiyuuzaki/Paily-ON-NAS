@@ -43,11 +43,27 @@ func Hash(clash map[string]any) string {
 	if network == "" {
 		network = "tcp"
 	}
+	rawSec := strings.ToLower(strings.TrimSpace(clashString(clash, "security")))
 	security := ""
 	if v, ok := clash["tls"].(bool); ok {
-		security = strconv.FormatBool(v)
+		// tls bool takes precedence over the security string (R14/C-06).
+		if v {
+			security = "tls"
+		}
 	} else {
-		security = strings.ToLower(strings.TrimSpace(clashString(clash, "security")))
+		switch rawSec {
+		case "", "false", "auto":
+			security = ""
+		case "true":
+			security = "tls"
+		case "none":
+			// Explicit vmess "none" differs from its default "auto".
+			if ptype == "vmess" {
+				security = "none"
+			}
+		default:
+			security = rawSec
+		}
 	}
 	ws, _ := clash["ws-opts"].(map[string]any)
 	reality, _ := clash["reality-opts"].(map[string]any)
@@ -61,9 +77,11 @@ func Hash(clash map[string]any) string {
 	if ptype == "vmess" && cipher == "auto" {
 		cipher = ""
 	}
-	vmessSecurity := strings.ToLower(strings.TrimSpace(clashString(clash, "security")))
-	if vmessSecurity == "auto" {
-		vmessSecurity = ""
+	// vmess-security is vmess-only and must not duplicate raw security for
+	// other protocols (R14/C-06).
+	vmessSecurity := ""
+	if ptype == "vmess" && rawSec != "auto" {
+		vmessSecurity = rawSec
 	}
 	alterID := clashScalar(clash, "alterId")
 	if alterID == "0" {
@@ -130,13 +148,41 @@ var identityCanonicalKeys = map[string]string{
 	"auth": "auth", "auth-str": "auth-str",
 }
 
-// NormalizeIdentityKeys removes case-variant aliases of identity keys
-// (R13/C-02): a feed carrying both "server" and "Server" must not let a
-// case-insensitive downstream decoder pick the alias the guards never
-// judged. An alias beside the canonical key is dropped; an alias alone is
-// renamed. Multiple aliases resolve deterministically by sorted key.
-// Returns whether the map changed.
-func NormalizeIdentityKeys(fields map[string]any) bool {
+// identityOptsCanonicalKeys maps lower-cased transport option keys to their
+// canonical spelling (R14/C-07). Canonical forms are all lowercase.
+var identityOptsCanonicalKeys = map[string]string{
+	"path":                   "path",
+	"headers":                "headers",
+	"host":                   "host",
+	"method":                 "method",
+	"public-key":             "public-key",
+	"short-id":               "short-id",
+	"grpc-service-name":      "grpc-service-name",
+	"max-early-data":         "max-early-data",
+	"early-data-header-name": "early-data-header-name",
+	"v2ray-http-upgrade":     "v2ray-http-upgrade",
+}
+
+// identityCanonicalKey resolves both known identity keys and any *-opts key
+// (R14/C-07).
+func identityCanonicalKey(lower string) (string, bool) {
+	if canonical, ok := identityCanonicalKeys[lower]; ok {
+		return canonical, true
+	}
+	if strings.HasSuffix(lower, "-opts") {
+		return lower, true
+	}
+	return "", false
+}
+
+func identityOptsCanonicalKey(lower string) (string, bool) {
+	canonical, ok := identityOptsCanonicalKeys[lower]
+	return canonical, ok
+}
+
+// foldIdentityKeys folds case-variant aliases against resolve, keeping an
+// existing canonical key and resolving multiple aliases by sorted key.
+func foldIdentityKeys(fields map[string]any, resolve func(string) (string, bool)) bool {
 	keys := make([]string, 0, len(fields))
 	for k := range fields {
 		keys = append(keys, k)
@@ -144,7 +190,7 @@ func NormalizeIdentityKeys(fields map[string]any) bool {
 	sort.Strings(keys)
 	changed := false
 	for _, k := range keys {
-		canonical, known := identityCanonicalKeys[strings.ToLower(k)]
+		canonical, known := resolve(strings.ToLower(k))
 		if !known || k == canonical {
 			continue
 		}
@@ -153,6 +199,29 @@ func NormalizeIdentityKeys(fields map[string]any) bool {
 		}
 		delete(fields, k)
 		changed = true
+	}
+	return changed
+}
+
+// NormalizeIdentityKeys removes case-variant aliases of identity keys
+// (R13/C-02, R14/C-07): a feed carrying both "server" and "Server" must not
+// let a case-insensitive downstream decoder pick the alias the guards never
+// judged. An alias beside the canonical key is dropped; an alias alone is
+// renamed. Multiple aliases resolve deterministically by sorted key.
+// Returns whether the map changed.
+func NormalizeIdentityKeys(fields map[string]any) bool {
+	changed := foldIdentityKeys(fields, identityCanonicalKey)
+	for k, v := range fields {
+		if !strings.HasSuffix(strings.ToLower(k), "-opts") {
+			continue
+		}
+		opts, ok := v.(map[string]any)
+		if !ok {
+			continue
+		}
+		if foldIdentityKeys(opts, identityOptsCanonicalKey) {
+			changed = true
+		}
 	}
 	return changed
 }
@@ -313,9 +382,18 @@ func encodeStringList(list []string) string {
 }
 
 func joinedHostList(v any) string {
-	hosts := append([]string(nil), stringListValue(v)...)
-	for i := range hosts {
-		hosts[i] = strings.ToLower(strings.TrimSpace(hosts[i]))
+	raw := stringListValue(v)
+	hosts := make([]string, 0, len(raw))
+	for _, item := range raw {
+		host := strings.ToLower(strings.TrimSpace(item))
+		if host != "" {
+			hosts = append(hosts, host)
+		}
+	}
+	if len(hosts) == 0 {
+		// Empty host lists must be indistinguishable from missing Host so
+		// headerHostList keeps looking for a case-variant Host (R14/C-05).
+		return ""
 	}
 	sort.Strings(hosts)
 	return encodeStringList(hosts)
