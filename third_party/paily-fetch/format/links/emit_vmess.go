@@ -83,6 +83,25 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 				}
 			}
 		}
+	case "http":
+		httpOpts := lMap(clash, "http-opts")
+		path := lAnyString(httpOpts, "path")
+		if path == "" {
+			path = lStr(clash, "path")
+		}
+		if path != "" {
+			obj["path"] = path
+		}
+		host := lHeaderHost(lMap(httpOpts, "headers"))
+		if host == "" {
+			host = lAnyString(httpOpts, "host")
+		}
+		if host == "" {
+			host = lStr(clash, "host")
+		}
+		if host != "" {
+			obj["host"] = host
+		}
 	case "grpc":
 		if grpcOpts := lMap(clash, "grpc-opts"); grpcOpts != nil {
 			obj["path"] = lStr(grpcOpts, "grpc-service-name")
@@ -177,9 +196,20 @@ func emitVLESS(clash map[string]any, name string) (string, bool) {
 		return "", false
 	}
 
+	if flow := lStr(clash, "flow"); flow != "" {
+		if flow != "xtls-rprx-vision" {
+			return "", false
+		}
+		if !lBool(clash, "tls") && lStr(lMap(clash, "reality-opts"), "public-key") == "" {
+			return "", false
+		}
+	}
+
 	q := url.Values{}
 	setTLSParams(q, clash, "servername")
-	setTransportParams(q, clash)
+	if !setTransportParams(q, clash) {
+		return "", false
+	}
 	if flow := lStr(clash, "flow"); flow != "" {
 		q.Set("flow", flow)
 	}
@@ -216,7 +246,9 @@ func emitTrojan(clash map[string]any, name string) (string, bool) {
 
 	q := url.Values{}
 	setTLSParams(q, clash, "sni")
-	setTransportParams(q, clash)
+	if !setTransportParams(q, clash) {
+		return "", false
+	}
 	if q.Get("security") == "" {
 		q.Set("security", "tls")
 	}

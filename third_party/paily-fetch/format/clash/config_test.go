@@ -304,7 +304,7 @@ func TestRegionMainSelectionKeepsLogicalNodesOnly(t *testing.T) {
 	if !ok {
 		t.Fatal("missing Connect group")
 	}
-	if got := connect["proxies"].([]any); len(got) != 4 || got[0] != "自动选择" || got[1] != "故障转移" || got[2] != "🇯🇵 JP 节点" || got[3] != "🇺🇸 US 节点" {
+	if got := connect["proxies"].([]any); len(got) != 5 || got[0] != "自动选择" || got[1] != "故障转移" || got[2] != "🇯🇵 JP 节点" || got[3] != "🇺🇸 US 节点" || got[4] != "全部节点" {
 		t.Fatalf("Connect members = %#v", connect["proxies"])
 	}
 	all, ok := groups["全部节点"]

@@ -38,6 +38,8 @@ func emitSOCKS(clash map[string]any, name string) (string, bool) {
 		} else {
 			userpart = url.User(user).String() + "@"
 		}
+	} else if pass := lStr(clash, "password"); pass != "" {
+		userpart = url.UserPassword("", pass).String() + "@"
 	}
 
 	link := fmt.Sprintf("socks5://%s%s#%s",
@@ -96,6 +98,8 @@ func emitHTTP(clash map[string]any, name string) (string, bool) {
 		} else {
 			userpart = url.User(user).String() + "@"
 		}
+	} else if pass := lStr(clash, "password"); pass != "" {
+		userpart = url.UserPassword("", pass).String() + "@"
 	}
 
 	link := fmt.Sprintf("%s://%s%s#%s",

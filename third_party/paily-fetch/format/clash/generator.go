@@ -339,7 +339,7 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 				}
 			}
 			if g.regionMainEnabled && i == firstSelect {
-				gm["proxies"] = appendUniqueMembers(existing, regionGroupNames, smartNames)
+				gm["proxies"] = appendUniqueMembers(existing, regionGroupNames, smartNames, []string{"全部节点"})
 				continue
 			}
 			if i == firstSelect {

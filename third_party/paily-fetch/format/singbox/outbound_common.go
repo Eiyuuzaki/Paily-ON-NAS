@@ -360,7 +360,7 @@ func sbTransport(clash map[string]any, tlsEnabled bool) (map[string]any, bool) {
 					copied[k] = header
 				}
 
-				if len(copied) > 0 && t["type"] != "httpupgrade" {
+				if len(copied) > 0 {
 					t["headers"] = copied
 				}
 			}
@@ -396,7 +396,9 @@ func sbTransport(clash map[string]any, tlsEnabled bool) (map[string]any, bool) {
 			// grpc-mode can be "gun" or "multi". Emitting the field makes
 			// sing-box 1.14+ reject the whole config with
 			// `transport.mode: json: unknown field "mode"`.
-			_ = clashStr(grpcOpts, "grpc-mode")
+			if mode := clashStr(grpcOpts, "grpc-mode"); mode != "" && mode != "gun" {
+				return nil, false
+			}
 		}
 		return t, true
 

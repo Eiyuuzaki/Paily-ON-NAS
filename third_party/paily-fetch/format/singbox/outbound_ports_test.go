@@ -105,7 +105,7 @@ func TestOutboundGRPCAuthority(t *testing.T) {
 			raw["grpc-opts"] = map[string]any{
 				"grpc-service-name": "fixture-service",
 				"grpc-authority":    "192.0.2.1",
-				"grpc-mode":         "multi",
+				"grpc-mode":         "gun",
 			}
 			g := pushOutboundFixture(t, raw)
 			if g.EntryCount() != 1 {
