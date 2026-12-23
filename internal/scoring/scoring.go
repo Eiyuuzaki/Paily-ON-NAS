@@ -930,6 +930,24 @@ func finiteOrZero(f float64) float64 {
 	return f
 }
 
+// clampEffLatency bounds an effective latency before it is persisted via
+// int(eff). finiteOrZero alone does not stop a finite-but-huge penalty
+// (grade_fail_cost_ms / grade_jitter_weight accept any finite non-negative
+// config value, e.g. 1e19) from overflowing the float→int conversion into
+// a negative eff_latency_ms, which downstream reads as the <= 0 "unknown"
+// sentinel instead of "penalized, rank last" (R15 D-01). The MaxInt32 cap
+// also fits 32-bit DB columns; non-positive values keep the 0 sentinel.
+func clampEffLatency(f float64) float64 {
+	f = finiteOrZero(f)
+	if f <= 0 {
+		return 0
+	}
+	if f > float64(math.MaxInt32) {
+		return float64(math.MaxInt32)
+	}
+	return f
+}
+
 // recomputeNodeAggregate writes the materialized node aggregate from all
 // evidence-bearing tag scores and the newest direct observation.
 //
@@ -965,7 +983,8 @@ func recomputeNodeAggregate(tx *gorm.DB, nodeID uuid.UUID, params scoreParams) e
 		ok, tot := parsePingMeta(latest.Metadata)
 		eff = effLatency(latest.AvgLatencyMs, latest.JitterMs, ok, tot, params.jitterWeight, params.failCostMs)
 	}
-	eff = finiteOrZero(eff)
+	// Clamp once so both persistence paths below write a valid latency.
+	eff = clampEffLatency(eff)
 	grade := gradeForScore(avg, params.gradeSMin, params.gradeAMin, params.gradeBMin, params.gradeCMin)
 
 	// Never persist a non-finite score: a NaN would poison ordering and
