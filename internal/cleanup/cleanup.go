@@ -654,6 +654,11 @@ func archiveExhaustedNodes(ctx context.Context, db *gorm.DB, cutoff time.Time, m
 	// (B10#5). Same probe-evidence rule as the never-alive pass: an
 	// account out of quota is not probed, so its nodes carry no fresh
 	// evidence and must not be retired on the absence of it.
+	// R14 D-01: effective last_success is the later of the surviving-row
+	// aggregate and the persisted nodes.last_success_at — after a long
+	// unprobed stretch the success row is pruned, the aggregate goes
+	// NULL, and both the cutoff comparison and the failures lower bound
+	// would silently never fire.
 	// C-M1: the outer success guard covers a concurrent success moving
 	// last_success forward and resetting the failure count. Other concurrent
 	// checks only add failures; retention is serialized in this goroutine,
@@ -664,7 +669,10 @@ func archiveExhaustedNodes(ctx context.Context, db *gorm.DB, cutoff time.Time, m
 		"), failures AS (" +
 		"SELECT c.node_id, COUNT(*) AS checks FROM node_initial_checks c" +
 		" JOIN evidence e ON e.node_id = c.node_id" +
-		" WHERE c.latency_ms < 0 AND c.checked_at > e.last_success GROUP BY c.node_id" +
+		" JOIN nodes n ON n.id = c.node_id" +
+		" WHERE c.latency_ms < 0 AND c.checked_at > (" +
+		"CASE WHEN e.last_success IS NULL OR n.last_success_at > e.last_success" +
+		" THEN n.last_success_at ELSE e.last_success END) GROUP BY c.node_id" +
 		") UPDATE nodes SET archived_at = ? WHERE alive = false AND archived_at IS NULL" +
 		" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c" +
 		" WHERE c.node_id = nodes.id AND c.latency_ms >= 0 AND c.checked_at > ?)" +
@@ -674,7 +682,9 @@ func archiveExhaustedNodes(ctx context.Context, db *gorm.DB, cutoff time.Time, m
 		"SELECT n.id FROM nodes n JOIN evidence e ON e.node_id = n.id" +
 		" JOIN failures f ON f.node_id = n.id" +
 		" WHERE n.alive = false AND n.archived_at IS NULL" +
-		" AND f.checks >= ? AND e.last_success <= ?" +
+		" AND f.checks >= ? AND (" +
+		"CASE WHEN e.last_success IS NULL OR n.last_success_at > e.last_success" +
+		" THEN n.last_success_at ELSE e.last_success END) <= ?" +
 		" AND e.last_probe > ? LIMIT ?)"
 	var total int64
 	for {
@@ -700,6 +710,9 @@ func archiveStaleDeadNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) (
 	// it, a node whose probing stopped (quota, paused scheduler) was
 	// retired on an old alive=false alone, bypassing the protection the
 	// other passes apply.
+	// R14 D-01: same persisted last_success_at fallback as
+	// archiveExhaustedNodes — a pruned success row must not make the
+	// aggregate NULL and disable this rule for the node forever.
 	// C-M1: success and probe evidence must also be outer predicates;
 	// the candidate aggregate alone cannot provide EPQ predicate rechecks.
 	query := "UPDATE nodes SET archived_at = ? WHERE alive = false AND archived_at IS NULL" +
@@ -713,7 +726,9 @@ func archiveStaleDeadNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) (
 		" MAX(checked_at) AS last_probe FROM node_initial_checks GROUP BY node_id" +
 		") c ON c.node_id = n.id" +
 		" WHERE n.alive = false AND n.archived_at IS NULL" +
-		" AND c.last_success <= ? AND c.last_probe > ? LIMIT ?)"
+		" AND (CASE WHEN c.last_success IS NULL OR n.last_success_at > c.last_success" +
+		" THEN n.last_success_at ELSE c.last_success END) <= ?" +
+		" AND c.last_probe > ? LIMIT ?)"
 	var total int64
 	for {
 		now := time.Now().UTC()
