@@ -56,7 +56,7 @@ var numericConfigRules = []struct {
 	// without telling the operator.
 	{"node_max_stale_hours", true},
 	{"cf_account_min_alive", true},
-	{"cf_per_worker_max", false},
+	{"cf_per_worker_max", true},
 	{"node_alive_check_window_minutes", true},
 	{"node_alive_sparse_hours", true},
 	{"check_speed_refresh_hours", true},

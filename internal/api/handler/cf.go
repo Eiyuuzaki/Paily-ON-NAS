@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -177,6 +178,7 @@ type cfCreateAccountReq struct {
 	UUID       string `json:"uuid"`
 	RepoURL    string `json:"repo_url"`
 	Note       string `json:"note"`
+	AccountTag string `json:"account_tag"`
 	Enabled    *bool  `json:"enabled"`
 }
 
@@ -197,6 +199,7 @@ func (h *CFHandler) CreateAccount(c *gin.Context) {
 		UUID:       body.UUID,
 		RepoURL:    body.RepoURL,
 		Note:       body.Note,
+		AccountTag: strings.TrimSpace(body.AccountTag),
 		Enabled:    true, // default lives here, not in a DB default (audit 8-1)
 	}
 	if body.Enabled != nil {
@@ -762,7 +765,12 @@ func (h *CFHandler) SetToken(c *gin.Context) {
 	// A new token may resolve to a different CF account; the cached usage
 	// reading belongs to the old credential (audit 6-1).
 	if err := h.db.WithContext(c).Where("key = ?", cfquota.CacheKey(id)).Delete(&model.Config{}).Error; err != nil {
-		log.Warn().Err(err).Str("account", id.String()).Msg("cf: drop usage cache after token change failed")
+		// The token is already on disk. Leaving the old cache entry would
+		// serve a reading bound to the previous credential, so report the
+		// partial failure instead of claiming success (R14/A1-2).
+		log.Error().Err(err).Str("account", id.String()).Msg("cf: drop usage cache after token change failed")
+		response.InternalError(c, "token stored but usage cache cleanup failed; please retry")
+		return
 	}
 	// 记录 has_token 标记（不写 token 本体）。列级 SQL 一次算好：读 acc.Note 再
 	// 整串写回会覆盖并发写入的 note（P1-F）。
@@ -1012,6 +1020,8 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 		return nil, fmt.Errorf("read token file: %w", err)
 	}
 	token := strings.TrimSpace(string(tb))
+	tokenSum := sha256.Sum256(tb)
+	tokenHash := hex.EncodeToString(tokenSum[:])
 	// 5-min cache in configs table
 	var cached string
 	cacheKey := cfquota.CacheKey(id)
@@ -1026,13 +1036,19 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 			FetchedAt time.Time       `json:"fetched_at"`
 			UsageDate string          `json:"usage_date"`
 			Payload   json.RawMessage `json:"payload"`
+			TokenHash string          `json:"token_hash"`
 		}
 		// A cached entry we cannot decode is not a usable reading: fall through and
 		// refetch instead of handing back a nil payload. The entry must also
 		// describe TODAY: a reading fetched at 23:59 UTC is yesterday's
 		// total_today one minute later (audit 6-7).
+		// A missing token_hash predates credential binding and must miss;
+		// a fetched_at in the future would make time.Since negative and look
+		// fresh, so reject entries beyond now+5m (R14/A1-2, R14/A1-3).
 		if !force && json.Unmarshal([]byte(cached), &entry) == nil &&
+			entry.TokenHash == tokenHash &&
 			time.Since(entry.FetchedAt) < 5*time.Minute &&
+			!entry.FetchedAt.After(time.Now().Add(5*time.Minute)) &&
 			usageEntryDate(entry.UsageDate, entry.FetchedAt) == time.Now().UTC().Format("2006-01-02") {
 			var payload map[string]any
 			if json.Unmarshal(entry.Payload, &payload) == nil && payload != nil {
@@ -1252,6 +1268,7 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 		"fetched_at": fetchedAt,
 		"usage_date": queryStart.Format("2006-01-02"),
 		"payload":    payload,
+		"token_hash": tokenHash,
 	})
 	upsert := "INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) " +
 		"ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at"

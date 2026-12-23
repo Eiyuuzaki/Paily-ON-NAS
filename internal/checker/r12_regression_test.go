@@ -191,6 +191,10 @@ func TestScoringFailureDeepHandoffKeepsRecordUntilCheckpoint(t *testing.T) {
 		run_id text PRIMARY KEY, scoring_failed_ids text NOT NULL DEFAULT '')`).Error; err != nil {
 		t.Fatal(err)
 	}
+	if err := db.Exec(`CREATE TABLE checker_runs (
+		run_id text PRIMARY KEY, id text, checker_tag text NOT NULL DEFAULT '')`).Error; err != nil {
+		t.Fatal(err)
+	}
 	oldRun := uuid.New()
 	currentRun := uuid.New()
 	// Old round still records the deep ID plus an unrelated failure;
@@ -200,7 +204,12 @@ func TestScoringFailureDeepHandoffKeepsRecordUntilCheckpoint(t *testing.T) {
 		currentRun.String(), deepID.String()).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := clearPersistedScoringFailuresForDeep(context.Background(), db, currentRun, deepSet); err != nil {
+	if err := db.Exec(`INSERT INTO checker_runs (run_id, id, checker_tag) VALUES (?, ?, ?), (?, ?, ?)`,
+		oldRun.String(), oldRun.String(), "example",
+		currentRun.String(), currentRun.String(), "example").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := clearPersistedScoringFailuresForDeep(context.Background(), db, currentRun, "example", deepSet); err != nil {
 		t.Fatal(err)
 	}
 	got := map[string]string{}
