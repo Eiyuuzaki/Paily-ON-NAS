@@ -54,8 +54,14 @@ const testError = ref('')
 // non-browser contexts.
 const lanBase = computed(() => linkBase(info.value?.lan_port ?? 21380))
 
+// R15 E-2: public mode without a public host must not silently fall
+// back to LAN links under a 公网 label.
+const publicMissing = computed(() =>
+  mode.value === 'public' && !!info.value && !loadError.value && !(info.value.public_host || '').trim(),
+)
+
 const linkRows = computed(() => {
-  if (!info.value || loadError.value) return []
+  if (!info.value || loadError.value || publicMissing.value) return []
   const tok = info.value?.token ?? ''
   const q = tok ? `?token=${encodeURIComponent(tok)}` : ''
   // || not ??: an emptied public_host is '', which ?? passes through and turns
@@ -299,6 +305,7 @@ onMounted(load)
         </v-btn-toggle>
       </div>
       <div class="text-caption text-disabled mb-1">订阅链接</div>
+      <v-alert v-if="publicMissing" type="warning" density="compact" variant="tonal" class="mb-2">未配置公网域名，公网订阅链接不可用；请先填写并保存公网域名，或切换到局域网。</v-alert>
       <div
         v-for="row in linkRows"
         :key="row.key"

@@ -200,7 +200,8 @@ curl -X PUT http://127.0.0.1:21380/api/v1/config \
 
 | 身份 | 凭据 | 可访问范围 |
 | --- | --- | --- |
-| 终端用户 | 无 | `/health`、`/clash`、`/singbox`、`/base64`、登录和刷新。 |
+| 终端用户 | 无 | `/health`、登录和刷新。 |
+| 终端用户 | 订阅 token | `/clash`、`/singbox`、`/base64`；通过 `?token=<token>` 查询参数或 `Authorization: Bearer <token>` 携带。`subscribe_token` 非空时必须提供且匹配，否则返回 401；留空时允许匿名访问，除非 `auth.subscribe_require_token=true`，此时订阅被禁用并返回 401。 |
 | 管理员 | access JWT | 全部管理 API。 |
 | Paily Fetch / 源提交器 | `service_secret` | `/api/v1/fetch/*` 与 `POST /api/v1/sources`。 |
 | Paily 测活后端 | 专用测活密钥或 `service_secret` | `/api/v1/check/*`。专用密钥对应配置的 tag；`service_secret` 使用 `default` tag。 |

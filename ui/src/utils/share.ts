@@ -95,6 +95,17 @@ export function rawToShareUri(raw: string | Record<string, unknown>): string {
   if (network === 'http' && http?.method !== undefined &&
       String(http.method).toUpperCase() !== 'GET') return ''
 
+  // R15 E-1: ws/httpupgrade Host needs the same single-value/conflict
+  // validation as http; ambiguous values must refuse, not silently drop.
+  const singleValue = (value: unknown): string | null => {
+    if (value === undefined || value === null || value === '') return ''
+    if (typeof value === 'string') return value
+    if (Array.isArray(value)) {
+      if (value.length === 0) return ''
+      if (value.length === 1 && typeof value[0] === 'string') return value[0]
+    }
+    return null
+  }
   if (network === 'http') {
     // A share URI carries one host and one path. Reject every shape that
     // would silently drop or merge values: multi-value Host headers
@@ -103,15 +114,6 @@ export function rawToShareUri(raw: string | Record<string, unknown>): string {
     // (cross-review R14: the new guard checked keys only, so
     // Host: ['a', 'b'] emitted host=a%2Cb and a conflicting header was
     // dropped in favour of http.host).
-    const singleValue = (value: unknown): string | null => {
-      if (value === undefined || value === null || value === '') return ''
-      if (typeof value === 'string') return value
-      if (Array.isArray(value)) {
-        if (value.length === 0) return ''
-        if (value.length === 1 && typeof value[0] === 'string') return value[0]
-      }
-      return null
-    }
     const headerHosts = new Set<string>()
     const headers = http?.headers
     if (headers !== undefined && headers !== null) {
@@ -135,7 +137,14 @@ export function rawToShareUri(raw: string | Record<string, unknown>): string {
     const headers = ws?.headers
     if (headers !== undefined && headers !== null) {
       if (typeof headers !== 'object' || Array.isArray(headers)) return ''
-      if (Object.keys(headers).some(key => key.toLowerCase() !== 'host')) return ''
+      const headerHosts = new Set<string>()
+      for (const [key, value] of Object.entries(headers)) {
+        if (key.toLowerCase() !== 'host') return ''
+        const host = singleValue(value)
+        if (host === null) return ''
+        if (host) headerHosts.add(host)
+      }
+      if (headerHosts.size > 1) return ''
     }
   }
   if (o.type === 'vless') {
@@ -149,13 +158,14 @@ export function rawToShareUri(raw: string | Record<string, unknown>): string {
     if (network) u.set('type', network)
     const getHost = (headers: unknown): string => {
       if (!headers || typeof headers !== 'object' || Array.isArray(headers)) return ''
-      const entry = Object.entries(headers as Record<string, unknown>)
-        .find(([key]) => key.toLowerCase() === 'host')
-      if (!entry) return ''
-      // clash headers.Host may be a one-element list; String(['a']) only
-      // worked by accident and String(['a', 'b']) merged values.
-      const value = Array.isArray(entry[1]) && entry[1].length === 1 ? entry[1][0] : entry[1]
-      return typeof value === 'string' ? value : ''
+      // Validation above already rejected ambiguous values; take the
+      // first non-empty Host so {Host: '', host: 'a'} does not drop it.
+      for (const [key, raw] of Object.entries(headers as Record<string, unknown>)) {
+        if (key.toLowerCase() !== 'host') continue
+        const value = Array.isArray(raw) && raw.length === 1 ? raw[0] : raw
+        if (typeof value === 'string' && value) return value
+      }
+      return ''
     }
     if (network === 'ws' || network === 'httpupgrade') {
       const ws = o['ws-opts'] as Record<string, unknown> | undefined

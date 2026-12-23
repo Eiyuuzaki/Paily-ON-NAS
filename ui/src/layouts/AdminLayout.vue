@@ -20,6 +20,10 @@ const { mdAndUp } = useDisplay()
 const drawer = ref(mdAndUp.value)
 const rail = ref(false)
 const isDesktop = computed(() => mdAndUp.value)
+// R15 E-3: rail presentation is desktop-only; template must use the
+// same condition as the drawer's rail width or mobile gets icon-only
+// layout at full width.
+const railActive = computed(() => rail.value && isDesktop.value)
 const isDark = computed(() => settings.theme === 'dark')
 
 // 屏幕尺寸变化时同步：切到桌面自动展开，切到移动自动收起
@@ -94,20 +98,20 @@ const menuItems = [
 <template>
   <v-navigation-drawer
     v-model="drawer"
-    :rail="rail && isDesktop"
+    :rail="railActive"
     :permanent="isDesktop"
     :temporary="!isDesktop"
     width="228"
     rail-width="80"
     class="app-drawer"
-    :class="{ 'app-drawer--rail': rail }"
+    :class="{ 'app-drawer--rail': railActive }"
   >
     <!-- 品牌区 -->
-    <div class="brand" :class="{ 'brand--rail': rail }">
+    <div class="brand" :class="{ 'brand--rail': railActive }">
       <div class="brand-logo">
         <v-icon icon="mdi-hexagon-multiple" size="22" style="color: rgb(var(--v-theme-on-primary))" />
       </div>
-      <div v-if="!rail" class="brand-copy">
+      <div v-if="!railActive" class="brand-copy">
         <div class="brand-title">Paily</div>
         <div class="brand-sub">ON NAS</div>
       </div>
@@ -119,7 +123,7 @@ const menuItems = [
       图标 24px 在容器内绝对居中，未选中项仅显示图标。
       这里不用 v-list-item —— 它的 prepend/title 布局在 rail 下会把图标挤偏。
     -->
-    <div v-if="rail" class="rail">
+    <div v-if="railActive" class="rail">
       <router-link
         v-for="item in menuItems"
         :key="item.path"
@@ -148,15 +152,15 @@ const menuItems = [
     </v-list>
 
     <template #append>
-      <v-divider v-if="!rail" class="mx-3" />
-      <div v-if="rail" class="rail">
+      <v-divider v-if="isDesktop && !railActive" class="mx-3" />
+      <div v-if="isDesktop && railActive" class="rail">
         <div class="rail-item" title="展开侧栏" @click="rail = false">
           <span class="rail-indicator">
             <v-icon icon="mdi-chevron-right" size="24" />
           </span>
         </div>
       </div>
-      <v-list v-else nav class="py-2">
+      <v-list v-if="isDesktop && !railActive" nav class="py-2">
         <v-list-item
           prepend-icon="mdi-chevron-left"
           title="收起侧栏"

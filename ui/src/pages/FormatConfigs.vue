@@ -192,6 +192,7 @@ onMounted(() => { loadTab('clash'); loadExtToken() })
                     :placeholder="key"
                     rows="18"
                     class="mono"
+                    :disabled="tabs[fmt].loading"
                     @update:model-value="(v: string) => (tabs[fmt].config[key] = v)"
                   />
                 </template>
@@ -202,6 +203,7 @@ onMounted(() => { loadTab('clash'); loadExtToken() })
                   :model-value="strVal(tabs[fmt].config[key])"
                   :items="[{ title: 'v2rayn', value: 'v2rayn' }, { title: 'subconverter', value: 'subconverter' }]"
                   label="default"
+                  :disabled="tabs[fmt].loading"
                   @update:model-value="(v: string) => (tabs[fmt].config[key] = v)"
                 />
 
@@ -211,6 +213,7 @@ onMounted(() => { loadTab('clash'); loadExtToken() })
                   :model-value="strVal(tabs[fmt].config[key])"
                   :label="key"
                   :placeholder="key"
+                  :disabled="tabs[fmt].loading"
                   @update:model-value="(v: string) => (tabs[fmt].config[key] = v)"
                 />
               </v-col>
