@@ -80,7 +80,10 @@ func Hash(clash map[string]any) string {
 	// vmess-security is vmess-only and must not duplicate raw security for
 	// other protocols (R14/C-06).
 	vmessSecurity := ""
-	if ptype == "vmess" && rawSec != "auto" {
+	// Transport-security spellings are already normalized into the
+	// security part above; copying them raw here would re-split
+	// equivalent vmess nodes (R14 cross-review).
+	if ptype == "vmess" && rawSec != "auto" && rawSec != "true" && rawSec != "false" && rawSec != "tls" {
 		vmessSecurity = rawSec
 	}
 	alterID := clashScalar(clash, "alterId")

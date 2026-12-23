@@ -120,3 +120,26 @@ func TestNormalizeIdentityKeysOpts(t *testing.T) {
 		t.Fatal("variant opts spelling must hash like canonical after folding")
 	}
 }
+
+// R14 cross-review: vmess transport-security spellings normalize like
+// vless; cipher-class vmess security still distinguishes.
+func TestHashVmessSecurityNormalization(t *testing.T) {
+	base := map[string]any{"type": "vmess", "server": "example.com", "port": float64(443), "uuid": "u"}
+	withSecurity := func(value string) map[string]any {
+		node := cloneNodeMap(base)
+		node["security"] = value
+		return node
+	}
+	tlsTrue := cloneNodeMap(base)
+	tlsTrue["tls"] = true
+	if Hash(withSecurity("true")) != Hash(withSecurity("tls")) ||
+		Hash(withSecurity("true")) != Hash(tlsTrue) {
+		t.Fatal("vmess security true/tls and tls:true must hash equally")
+	}
+	if Hash(withSecurity("false")) != Hash(base) {
+		t.Fatal("vmess security:false must hash like omitted security")
+	}
+	mustDifferentHash(t, withSecurity("aes-128-gcm"), withSecurity("chacha20-poly1305"), "vmess cipher security aes vs chacha")
+	mustDifferentHash(t, withSecurity("chacha20-poly1305"), withSecurity("none"), "vmess cipher security chacha vs none")
+	mustDifferentHash(t, withSecurity("none"), base, "vmess security:none vs omitted")
+}
