@@ -82,8 +82,12 @@ func preferEntry(candidate, current *cache.NodeCacheEntry) bool {
 			return false
 		}
 	}
-	if candidate.EffLatencyMs > 0 && current.EffLatencyMs > 0 &&
-		candidate.EffLatencyMs != current.EffLatencyMs {
+	candidateLatencyKnown := candidate.EffLatencyMs > 0
+	currentLatencyKnown := current.EffLatencyMs > 0
+	if candidateLatencyKnown != currentLatencyKnown {
+		return candidateLatencyKnown
+	}
+	if candidateLatencyKnown && candidate.EffLatencyMs != current.EffLatencyMs {
 		return candidate.EffLatencyMs < current.EffLatencyMs
 	}
 	return candidate.Score > current.Score

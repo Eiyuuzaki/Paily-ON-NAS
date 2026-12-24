@@ -61,11 +61,15 @@ func emitHysteria(clash map[string]any, name string) (string, bool) {
 		if !ok || value == nil {
 			return "", false
 		}
-		bandwidth := trimMbps(fmt.Sprint(value))
-		n, err := strconv.ParseFloat(bandwidth, 64)
-		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+		raw := strings.TrimSpace(fmt.Sprint(value))
+			if raw == "" {
+				continue
+			}
+			n, ok := parseLinkMbps(raw)
+		if !ok {
 			return "", false
 		}
+		bandwidth := strconv.FormatFloat(n, 'f', -1, 64)
 		q.Set(param, bandwidth)
 	}
 	if sni := lSNI(clash, "sni"); sni != "" {
@@ -138,14 +142,12 @@ func emitHysteria2(clash map[string]any, name, pref string) (string, bool) {
 	for _, field := range []string{"up", "down"} {
 		switch value := clash[field].(type) {
 		case string, int, int64, float64:
-			if bandwidth := trimMbps(fmt.Sprint(value)); bandwidth != "" {
-				n, err := strconv.ParseFloat(bandwidth, 64)
-				if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n <= 0 {
-					// B-10: reject invalid bandwidths rather than emit an unusable hy2 link.
-					return "", false
-				}
-				q.Set(field, bandwidth)
+			n, ok := parseLinkMbps(fmt.Sprint(value))
+			if !ok {
+				// B-10: reject invalid bandwidths rather than emit an unusable hy2 link.
+				return "", false
 			}
+			q.Set(field, strconv.FormatFloat(n, 'f', -1, 64))
 		}
 	}
 	if ports := lStr(clash, "ports"); ports != "" {
@@ -297,9 +299,16 @@ func emitWireGuard(clash map[string]any, name string) (string, bool) {
 			}
 			q.Set("reserved", strings.Join(parts, ","))
 		case []any:
+			if len(v) != 3 {
+				return "", false
+			}
 			parts := make([]string, 0, len(v))
 			for _, item := range v {
-				parts = append(parts, fmt.Sprintf("%v", item))
+				n, ok := reservedByte(item)
+				if !ok {
+					return "", false
+				}
+				parts = append(parts, strconv.Itoa(n))
 			}
 			q.Set("reserved", strings.Join(parts, ","))
 		case string:
@@ -316,6 +325,73 @@ func emitWireGuard(clash map[string]any, name string) (string, bool) {
 		fragment(name),
 	)
 	return link, true
+}
+
+func parseLinkMbps(s string) (float64, bool) {
+	s = strings.TrimSpace(s)
+	numericEnd := 0
+	for i := 1; i <= len(s); i++ {
+		if _, err := strconv.ParseFloat(strings.TrimSpace(s[:i]), 64); err == nil {
+			numericEnd = i
+		}
+	}
+	if numericEnd == 0 {
+		return 0, false
+	}
+	value, err := strconv.ParseFloat(strings.TrimSpace(s[:numericEnd]), 64)
+	if err != nil || value <= 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, false
+	}
+	unit := strings.TrimSpace(s[numericEnd:])
+	if unit == "" {
+		return value, true
+	}
+	byteUnit := strings.HasSuffix(unit, "Bps")
+	lower := strings.ToLower(unit)
+	lower = strings.TrimSuffix(lower, "bps")
+	multiplier := 0.0
+	switch lower {
+	case "":
+		multiplier = 1
+	case "k":
+		multiplier = 1e3
+	case "m":
+		multiplier = 1e6
+	case "g":
+		multiplier = 1e9
+	case "t":
+		multiplier = 1e12
+	default:
+		return 0, false
+	}
+	if byteUnit {
+		multiplier *= 8
+	}
+	value = value * multiplier / 1e6
+	return value, value > 0 && !math.IsNaN(value) && !math.IsInf(value, 0)
+}
+
+func reservedByte(value any) (int, bool) {
+	switch v := value.(type) {
+	case int:
+		if v >= 0 && v <= 255 {
+			return v, true
+		}
+	case int64:
+		if v >= 0 && v <= 255 {
+			return int(v), true
+		}
+	case float64:
+		if v >= 0 && v <= 255 && math.Trunc(v) == v {
+			return int(v), true
+		}
+	case string:
+		n, err := strconv.Atoi(v)
+		if err == nil && n >= 0 && n <= 255 {
+			return n, true
+		}
+	}
+	return 0, false
 }
 
 // trimMbps strips " Mbps" or "Mbps" suffix from a bandwidth string.

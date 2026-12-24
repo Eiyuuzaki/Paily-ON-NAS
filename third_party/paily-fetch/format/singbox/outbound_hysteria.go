@@ -11,6 +11,11 @@ func toSingboxHysteria(clash map[string]any, tag string) map[string]any {
 	if !upOK || !downOK {
 		return nil
 	}
+	upMbps, upMbpsOK := roundedMbps(up)
+	downMbps, downMbpsOK := roundedMbps(down)
+	if !upMbpsOK || !downMbpsOK {
+		return nil
+	}
 	ob := map[string]any{
 		"type":        "hysteria",
 		"tag":         tag,
@@ -24,8 +29,8 @@ func toSingboxHysteria(clash map[string]any, tag string) map[string]any {
 
 	// up_mbps/down_mbps are required by sing-box; roundedMbps keeps a
 	// sub-1 Mbps value from rounding away to a missing field.
-	ob["up_mbps"] = roundedMbps(up)
-	ob["down_mbps"] = roundedMbps(down)
+	ob["up_mbps"] = upMbps
+	ob["down_mbps"] = downMbps
 	if raw, exists := clash["hop-interval"]; exists && raw != nil {
 		if interval, ok := durationValue(raw); ok {
 			ob["hop_interval"] = interval

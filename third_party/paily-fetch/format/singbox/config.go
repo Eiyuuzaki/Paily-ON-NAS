@@ -3,6 +3,7 @@ package singbox
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/internal/format"
@@ -38,7 +39,15 @@ func parseConfig(raw format.FormatConfig) (Config, error) {
 		return Config{}, fmt.Errorf("sing-box config must be a JSON object")
 	}
 	var c Config
-	if err := json.Unmarshal(raw, &c); err != nil {
+	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&c); err != nil {
+		return Config{}, err
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		if err == nil {
+			err = fmt.Errorf("multiple JSON values")
+		}
 		return Config{}, err
 	}
 	return c, nil

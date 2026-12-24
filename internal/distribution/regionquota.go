@@ -395,7 +395,9 @@ func SelectRegionQuota(candidates []*cache.NodeCacheEntry, sel *selectionConfig,
 		// 105 entries over 57 paths — fewer entries, MORE real redundancy, same
 		// median latency.
 		secureOther = capPerEgressAfter(secureOther, otherLimit, cf)
-		if otherMax > 0 && len(secureOther) > otherMax {
+		if otherMax <= 0 {
+			secureOther = nil
+		} else if len(secureOther) > otherMax {
 			secureOther = secureOther[:otherMax]
 		}
 		// A secure survivor, including keep-one, spends the region's fallback;

@@ -18,6 +18,10 @@ func toSingboxSOCKS(clash map[string]any, tag string) map[string]any {
 		"version":     "5",
 	}
 
+	if clashExplicitFalse(clash, "udp") {
+		ob["network"] = "tcp"
+	}
+
 	if user := clashStr(clash, "username"); user != "" {
 		ob["username"] = user
 	}

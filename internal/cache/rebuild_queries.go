@@ -32,14 +32,21 @@ WITH latest AS (
 	       ROW_NUMBER() OVER (PARTITION BY node_id, checker_tag ORDER BY checked_at DESC, id DESC) AS rn
 	FROM node_deep_checks
 	WHERE node_id IN ? AND source = 'direct' AND speed_kbps > 0 AND checked_at > ?
+), latest_path AS (
+	SELECT node_id, checker_tag, metadata,
+	       ROW_NUMBER() OVER (PARTITION BY node_id, checker_tag ORDER BY checked_at DESC, id DESC) AS rn
+	FROM node_deep_checks
+	WHERE node_id IN ? AND source = 'direct' AND json_type(metadata, '$.path_ok') IN ('true', 'false')
 )
 SELECT l.node_id, l.checker_tag, l.streaming_result, l.checked_at,
-       COALESCE(l.metadata, '{}') AS metadata,
+       COALESCE(p.metadata, l.metadata, '{}') AS metadata,
        COALESCE(s.speed_kbps, 0) AS speed_kbps,
        s.checked_at AS speed_checked_at
 FROM latest l
 LEFT JOIN latest_speed s
        ON s.node_id = l.node_id AND s.checker_tag = l.checker_tag AND s.rn = 1
+LEFT JOIN latest_path p
+       ON p.node_id = l.node_id AND p.checker_tag = l.checker_tag AND p.rn = 1
 WHERE l.rn = 1`
 	}
 	return `
@@ -55,12 +62,21 @@ WITH latest AS (
 	FROM node_deep_checks
 	WHERE node_id IN ? AND source = 'direct' AND speed_kbps > 0 AND checked_at > ?
 	ORDER BY node_id, checker_tag, checked_at DESC, id DESC
+), latest_path AS (
+	SELECT DISTINCT ON (node_id, checker_tag)
+	       node_id, checker_tag, metadata
+	FROM node_deep_checks
+	WHERE node_id IN ? AND source = 'direct'
+	  AND jsonb_typeof(metadata::jsonb->'path_ok') = 'boolean'
+	ORDER BY node_id, checker_tag, checked_at DESC, id DESC
 )
 SELECT l.node_id, l.checker_tag, l.streaming_result, l.checked_at,
-       COALESCE(l.metadata, '{}') AS metadata,
+       COALESCE(p.metadata, l.metadata, '{}') AS metadata,
        COALESCE(s.speed_kbps, 0) AS speed_kbps,
        s.checked_at AS speed_checked_at
 FROM latest l
 LEFT JOIN latest_speed s
-       ON s.node_id = l.node_id AND s.checker_tag = l.checker_tag`
+       ON s.node_id = l.node_id AND s.checker_tag = l.checker_tag
+LEFT JOIN latest_path p
+       ON p.node_id = l.node_id AND p.checker_tag = l.checker_tag`
 }

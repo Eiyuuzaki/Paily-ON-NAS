@@ -44,10 +44,18 @@ func toSingboxHysteria2(clash map[string]any, tag string) map[string]any {
 	}
 
 	if up, ok := clashMbps(clash, "up"); ok {
-		ob["up_mbps"] = roundedMbps(up)
+		upMbps, roundedOK := roundedMbps(up)
+		if !roundedOK {
+			return nil
+		}
+		ob["up_mbps"] = upMbps
 	}
 	if down, ok := clashMbps(clash, "down"); ok {
-		ob["down_mbps"] = roundedMbps(down)
+		downMbps, roundedOK := roundedMbps(down)
+		if !roundedOK {
+			return nil
+		}
+		ob["down_mbps"] = downMbps
 	}
 
 	// Port hopping is optional; keep the validated server_port if parsing fails.

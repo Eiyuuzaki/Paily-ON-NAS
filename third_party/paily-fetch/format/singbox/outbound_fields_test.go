@@ -101,7 +101,7 @@ func TestOutboundFields(t *testing.T) {
 		{"ss-chacha20-ietf", "ss", map[string]any{"cipher": "chacha20-ietf"}, nil, 1},
 		{"ss-rc4-md5", "ss", map[string]any{"cipher": "rc4-md5"}, nil, 1},
 		{"ss-chacha20-ietf-poly1305", "ss", map[string]any{"cipher": "chacha20-ietf-poly1305"}, checkOutboundFields(map[string]any{"method": "chacha20-ietf-poly1305"}), 1},
-		{"ss-2022-blake3-aes-128-gcm", "ss", map[string]any{"cipher": "2022-blake3-aes-128-gcm"}, checkOutboundFields(map[string]any{"method": "2022-blake3-aes-128-gcm"}), 1},
+		{"ss-2022-blake3-aes-128-gcm", "ss", map[string]any{"cipher": "2022-blake3-aes-128-gcm", "password": "AAAAAAAAAAAAAAAAAAAAAA=="}, checkOutboundFields(map[string]any{"method": "2022-blake3-aes-128-gcm"}), 1},
 		{"vless-encryption-reject", "vless", map[string]any{"encryption": "mlkem"}, nil, 0},
 		{"vless-encryption-none", "vless", map[string]any{"encryption": "none"}, func(t *testing.T, ob map[string]any) {
 			if _, ok := ob["encryption"]; ok {

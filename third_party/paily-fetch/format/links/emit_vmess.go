@@ -124,11 +124,19 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 		}
 	case "h2":
 		if h2Opts := lMap(clash, "h2-opts"); h2Opts != nil {
-			if path := lStr(h2Opts, "path"); path != "" {
+			path, ok := lSingleString(h2Opts, "path")
+			if !ok {
+				return "", false
+			}
+			if path != "" {
 				obj["path"] = path
 			}
-			if hosts := lStringSlice(h2Opts, "host"); len(hosts) > 0 {
-				obj["host"] = hosts[0]
+			host, ok := lSingleString(h2Opts, "host")
+			if !ok {
+				return "", false
+			}
+			if host != "" {
+				obj["host"] = host
 			}
 		}
 	case "xhttp":
@@ -184,12 +192,14 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 	// Reality opts
 	// Empty options are treated as absent; Reality without a public key cannot be expressed in a link.
 	if ro := lMap(clash, "reality-opts"); len(ro) > 0 {
-		if pbk := lStr(ro, "public-key"); pbk != "" {
-			obj["tls"] = "reality"
-			obj["pbk"] = pbk
-			if sid := lStr(ro, "short-id"); sid != "" {
-				obj["sid"] = sid
-			}
+		pbk := lStr(ro, "public-key")
+		if pbk == "" {
+			return "", false
+		}
+		obj["tls"] = "reality"
+		obj["pbk"] = pbk
+		if sid := lStr(ro, "short-id"); sid != "" {
+			obj["sid"] = sid
 		}
 	}
 

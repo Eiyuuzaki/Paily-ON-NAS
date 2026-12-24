@@ -105,6 +105,13 @@ func sbHTTPTransport(opts map[string]any) (map[string]any, bool) {
 		if !ok || len(hosts) == 0 {
 			continue
 		}
+		for _, host := range hosts {
+			for _, r := range host {
+				if r < 0x20 || r == 0x7f {
+					return nil, false
+				}
+			}
+		}
 		t["host"] = hosts
 		break
 	}
@@ -210,6 +217,9 @@ func applyWSEarlyData(t map[string]any, opts map[string]any, edDefault int) bool
 		name = "Sec-WebSocket-Protocol"
 	}
 	if name != "" {
+		if _, ok := normalizedHeaderEntry(name, ""); !ok {
+			return false
+		}
 		t["early_data_header_name"] = name
 	}
 	return true
