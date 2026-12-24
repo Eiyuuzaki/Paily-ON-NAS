@@ -737,7 +737,7 @@ func TestEmitFieldsTCPHeaderPrecedence(t *testing.T) {
 		{
 			"options-string",
 			map[string]any{"http-opts": map[string]any{"host": "opts.example", "path": "/opts"}},
-			"http", "opts.example", "/opts",
+			"http", "opts.example", "/opts", false,
 		},
 		{
 			"options-strings",
@@ -752,12 +752,12 @@ func TestEmitFieldsTCPHeaderPrecedence(t *testing.T) {
 		{
 			"top-level-fallback",
 			map[string]any{"http-opts": map[string]any{"headers": map[string]any{"User-Agent": ""}}},
-			"http", "top.example", "/top",
+			"http", "top.example", "/top", false,
 		},
 		{
 			"empty-options-fallback",
 			map[string]any{"http-opts": map[string]any{"headers": map[string]any{"Host": []any{}}, "host": []string{}, "path": []any{}}},
-			"http", "top.example", "/top",
+			"http", "top.example", "/top", false,
 		},
 		{
 			"explicit-http-header",
@@ -773,7 +773,7 @@ func TestEmitFieldsTCPHeaderPrecedence(t *testing.T) {
 		{
 			"explicit-http-without-options",
 			map[string]any{"header-type": "http"},
-			"http", "top.example", "/top",
+			"http", "top.example", "/top", false,
 		},
 		{
 			"explicit-none",
@@ -781,27 +781,27 @@ func TestEmitFieldsTCPHeaderPrecedence(t *testing.T) {
 				"header-type": "none",
 				"http-opts":   map[string]any{"headers": map[string]any{"Host": []string{"header.example"}}, "host": "opts.example", "path": "/opts"},
 			},
-			"none", "top.example", "",
+			"none", "top.example", "", false,
 		},
 		{
 			"explicit-srtp",
 			map[string]any{"header-type": "srtp", "http-opts": map[string]any{"host": "opts.example", "path": "/opts"}},
-			"srtp", "top.example", "",
+			"srtp", "top.example", "", false,
 		},
 		{
 			"explicit-none-without-options",
 			map[string]any{"header-type": "none"},
-			"none", "top.example", "",
+			"none", "top.example", "", false,
 		},
 		{
 			"no-header-and-no-options",
 			nil,
-			"", "top.example", "",
+			"", "top.example", "", false,
 		},
 		{
 			"no-host-and-no-options",
 			map[string]any{"host": ""},
-			"", "", "",
+			"", "", "", false,
 		},
 	}
 	for _, tc := range tests {
