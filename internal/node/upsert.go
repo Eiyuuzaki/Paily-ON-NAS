@@ -165,10 +165,24 @@ func (u *UpsertService) UpsertFromFetchResult(
 	// Build incoming nodes from the same parsed fields.
 	incoming := make([]parsedNode, 0, len(parsed))
 	skippedReserved, skippedFailed, skippedIncomplete, skippedProtocol := 0, 0, 0, 0
+	// Endpoints whose snapshot entry was skipped for an unsupported
+	// protocol or incomplete identity (audit R22/C-1): the feed still
+	// publishes the endpoint, so its existing mapping must not be pruned
+	// as feed-absent (sole-source pruning deletes the node and its whole
+	// check history). Merged into protectedEndpoints at the prune pass,
+	// where an admitted replacement at the same endpoint supersedes it.
+	// Entries without a parseable server:port cannot be located and keep
+	// the existing prune behaviour.
+	skippedProtectedEndpoints := make(map[string]struct{})
 	for _, p := range parsed {
 		fields := p.fields
 		proto := normalizeIngestProtocol(strField(fields, "type"))
 		if proto == "" {
+			if srv := pailyfetchnode.NormalizeIdentityServer(strField(fields, "server")); srv != "" {
+				if port := clashPort(fields); port != 0 {
+					skippedProtectedEndpoints[endpointKey(srv, port)] = struct{}{}
+				}
+			}
 			skippedProtocol++
 			continue
 		}
@@ -203,6 +217,11 @@ func (u *UpsertService) UpsertFromFetchResult(
 		hash := nodeHash(fields)
 		if hash == "" {
 			log.Warn().Msg("node upsert: skipping node with incomplete identity")
+			if srv != "" {
+				if port := clashPort(fields); port != 0 {
+					skippedProtectedEndpoints[endpointKey(srv, port)] = struct{}{}
+				}
+			}
 			skippedIncomplete++
 			continue
 		}
@@ -333,7 +352,12 @@ func (u *UpsertService) UpsertFromFetchResult(
 	// the old mapping then orphaned its check history even though the feed
 	// still publishes the endpoint (audit R11/A4). The all-rejected case
 	// already returns early above; this covers partial rejection.
-	protectedEndpoints := make(map[string]struct{}, len(rejected))
+	protectedEndpoints := make(map[string]struct{}, len(rejected)+len(skippedProtectedEndpoints))
+	for endpoint := range skippedProtectedEndpoints {
+		if _, admitted := admittedEndpoints[endpoint]; !admitted {
+			protectedEndpoints[endpoint] = struct{}{}
+		}
+	}
 	for _, r := range rejected {
 		// An admitted replacement at the same endpoint supersedes the
 		// old mapping; protection only applies when nothing was
