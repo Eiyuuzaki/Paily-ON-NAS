@@ -31,11 +31,40 @@ func transportStrings(value any) ([]string, bool) {
 	}
 }
 
+// normalizedHeaderEntry additionally requires a valid HTTP token header
+// name (R16 B-14); invalid entries drop only that header.
+func normalizedHeaderEntry(key string, value any) (any, bool) {
+	if key == "" {
+		return nil, false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c))) {
+			return nil, false
+		}
+	}
+	return normalizedHeaders(value)
+}
+
 func normalizedHeaders(value any) (any, bool) {
+	validValue := func(s string) bool {
+		for _, r := range s {
+			if (r < 0x20 && r != '\t') || r == 0x7f {
+				return false
+			}
+		}
+		return true
+	}
 	switch value := value.(type) {
 	case string:
-		return value, true
+		return value, validValue(value)
 	case []string:
+		for _, s := range value {
+			if !validValue(s) {
+				return nil, false
+			}
+		}
 		return value, true
 	case []any:
 		result := make([]string, 0, len(value))
@@ -44,8 +73,12 @@ func normalizedHeaders(value any) (any, bool) {
 			if !ok {
 				return nil, false
 			}
+			if !validValue(s) {
+				return nil, false
+			}
 			result = append(result, s)
 		}
+
 		return result, true
 	default:
 		return nil, false
@@ -85,7 +118,7 @@ func sbHTTPTransport(opts map[string]any) (map[string]any, bool) {
 	if len(headers) > 0 {
 		normalizedHeadersMap := map[string]any{}
 		for key, value := range headers {
-			normalized, ok := normalizedHeaders(value)
+			normalized, ok := normalizedHeaderEntry(key, value)
 			if !ok {
 				continue
 			}

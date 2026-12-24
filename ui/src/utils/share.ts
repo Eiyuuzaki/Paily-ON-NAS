@@ -203,13 +203,19 @@ export function rawToShareUri(raw: string | Record<string, unknown>): string {
     }
   }
 
+  // R16 E-1: trojan carries ech too, matching the backend emitter.
+  const setECHParam = () => {
+    const ech = o['ech-opts'] as Record<string, unknown> | undefined
+    // X-5: Reality takes precedence over ECH, matching the backend emitter.
+    if (!reality && ech?.enable && ech.config) u.set('ech', String(ech.config))
+  }
+
   if (o.type === 'vless') {
     if (!network) u.set('type', 'tcp')
     setTLSParams('servername')
     setTransportParams()
     if (o.flow) u.set('flow', String(o.flow))
-    const ech = o['ech-opts'] as Record<string, unknown> | undefined
-    if (ech?.enable && ech.config) u.set('ech', String(ech.config))
+    setECHParam()
     return `vless://${encodeURIComponent(String(o.uuid ?? ''))}@${authority}${frag(u)}`
   }
   if (o.type === 'trojan') {
@@ -218,6 +224,7 @@ export function rawToShareUri(raw: string | Record<string, unknown>): string {
     // when the clash entry carries no explicit tls flag.
     if (!u.get('security') || u.get('security') === 'none') u.set('security', 'tls')
     setTransportParams()
+    setECHParam()
     return `trojan://${encodeURIComponent(String(o.password ?? ''))}@${authority}${frag(u)}`
   }
   return ''

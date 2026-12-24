@@ -56,6 +56,12 @@ func cfPortVariants(values map[string]string) []int {
 			log.Warn().Str("value", field).Msg("distribution: dist_cf_port_variants entry is not a valid port")
 			continue
 		}
+		// R16 B-4: variants keep TLS settings, so only CF HTTPS ports
+		// can ever handshake; an HTTP port (80 etc.) is a config typo.
+		if port != 443 && port != 8443 && port != 2053 && port != 2083 && port != 2087 && port != 2096 {
+			log.Warn().Str("value", field).Msg("distribution: dist_cf_port_variants entry is not a known Cloudflare HTTPS port")
+			continue
+		}
 		if seen[port] {
 			continue
 		}

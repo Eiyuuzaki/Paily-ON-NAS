@@ -327,7 +327,7 @@ func sbTransport(clash map[string]any, tlsEnabled bool) (map[string]any, bool) {
 				if finalType == "httpupgrade" {
 				hostCandidates:
 					for _, key := range sbHostHeaderKeys(hdrs) {
-						header, ok := normalizedHeaders(hdrs[key])
+						header, ok := normalizedHeaderEntry(key, hdrs[key])
 						if !ok {
 							continue
 						}
@@ -352,7 +352,7 @@ func sbTransport(clash map[string]any, tlsEnabled bool) (map[string]any, bool) {
 						continue
 					}
 
-					header, ok := normalizedHeaders(v)
+					header, ok := normalizedHeaderEntry(k, v)
 					if !ok {
 						// Drop only this optional header, not the transport.
 						continue

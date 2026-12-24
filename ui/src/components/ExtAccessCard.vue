@@ -32,6 +32,9 @@ const hostDraft = ref('')
 // 后端返回 400 用户完全看不到，随便填什么都像保存成功了。
 const hostError = ref('')
 const saving = ref(false)
+// R16 E-3: inputs disable while load() runs so typing during the
+// first GET is not overwritten when it lands.
+const loading = ref(false)
 const testing = ref(false)
 const testResult = ref<ExtTestResult | null>(null)
 // The reachability verdict belongs to the config it tested; a config
@@ -100,6 +103,7 @@ let loadSequence = 0
 // rotation, deliberately replaced) and must resync.
 async function load(resync: { token?: boolean; host?: boolean } = {}) {
   const sequence = ++loadSequence
+  loading.value = true
   const keptTokenDraft =
     !resync.token && info.value && tokenDraft.value !== info.value.token ? tokenDraft.value : null
   const keptHostDraft =
@@ -130,8 +134,13 @@ async function load(resync: { token?: boolean; host?: boolean } = {}) {
     if (sequence !== loadSequence) return
     // Without this the card rendered empty inputs, which reads as "never
     // configured" rather than "the read failed".
+    // R16 E-3: dirty drafts survive a failed reload too.
+    tokenDraft.value = keptTokenDraft ?? ''
+    hostDraft.value = keptHostDraft ?? ''
     loadError.value = errMsg(e)
     console.warn('[ExtAccessCard] load failed')
+  } finally {
+    if (sequence === loadSequence) loading.value = false
   }
 }
 
@@ -265,6 +274,7 @@ onMounted(load)
           <v-text-field
             v-model="tokenDraft"
             label="订阅 Token"
+            :disabled="loading"
             :type="showToken ? 'text' : 'password'"
             density="comfortable"
             hide-details
@@ -284,6 +294,7 @@ onMounted(load)
           <v-text-field
             v-model="hostDraft"
             label="公网域名"
+            :disabled="loading"
             density="comfortable"
             :error-messages="hostError"
             :hint="'只填域名，例如 sub.example.com；不要带 https://、路径或端口'"

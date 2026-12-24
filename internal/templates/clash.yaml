@@ -435,7 +435,7 @@ rules:
     - "DOMAIN-SUFFIX,sharethis.com,Paily Connect"
     - "DOMAIN-SUFFIX,shazam.com,Paily Connect"
     - "DOMAIN-SUFFIX,skype.com,Paily Connect"
-    - "DOMAIN-SUFFIX,smartdnsPaily Connect.com,Paily Connect"
+    - "DOMAIN-SUFFIX,smartdns.com,Paily Connect"
     - "DOMAIN-SUFFIX,smartmailcloud.com,Paily Connect"
     - "DOMAIN-SUFFIX,sndcdn.com,Paily Connect"
     - "DOMAIN-SUFFIX,sony.com,Paily Connect"

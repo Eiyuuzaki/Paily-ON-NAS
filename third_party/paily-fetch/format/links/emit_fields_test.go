@@ -744,7 +744,7 @@ func TestEmitFieldsTCPHeaderPrecedence(t *testing.T) {
 		},
 		{
 			"top-level-fallback",
-			map[string]any{"http-opts": map[string]any{"headers": map[string]any{"User-Agent": "test"}}},
+			map[string]any{"http-opts": map[string]any{"headers": map[string]any{"User-Agent": ""}}},
 			"http", "top.example", "/top",
 		},
 		{

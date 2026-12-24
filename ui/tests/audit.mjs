@@ -623,7 +623,7 @@ test('F3 SourceDetailDrawer serializes rapid priority writes and rolls back late
   assert.equal(events.filter(([name])=>name==='updated').length,1)
 })
 
-test('F3 ExtAccessCard resyncs failed token mutations and clears stale drafts on reload failure',async()=>{
+test('F3 ExtAccessCard resyncs failed token mutations and keeps dirty drafts on reload failure',async()=>{
   const s=src('components/ExtAccessCard.vue')
   const code=block(s,'const emit = defineEmits','onMounted(load)')
   const notifications=[],updates=[]
@@ -665,11 +665,37 @@ test('F3 ExtAccessCard resyncs failed token mutations and clears stale drafts on
   failing.tokenDraft.value='stale-draft-123456'
   await failing.saveToken()
   assert.equal(failing.info.value,null)
-  assert.equal(failing.tokenDraft.value,'')
+  assert.equal(failing.tokenDraft.value,'stale-draft-123456')
   assert.equal(failing.saving.value,false)
   assert.equal(failing.loadError.value,'read timeout')
   assert.ok(notifications.some(item=>item?.text?.includes('保存令牌失败')))
   assert.ok(updates.some(([event,info])=>event==='updated'&&info===null))
+})
+
+test('R16 E-3 ExtAccessCard keeps dirty drafts on reload failure and disables inputs while loading',async()=>{
+  const s=src('components/ExtAccessCard.vue')
+  const code=block(s,'const emit = defineEmits','onMounted(load)')
+  let reads=0
+  const card=setup(code,'load,tokenDraft,hostDraft,loadError,loading',{
+    ref,computed,
+    defineEmits:()=>()=>{},
+    useOneShot:()=>()=>{},
+    window:{location:{hostname:'example.com'},dispatchEvent:()=>{}},
+    CustomEvent:class {},
+    getExtAccess:async()=>{if(++reads===1)return{data:{token:'old-token-123456',enabled:true,public_host:'example.com',urls:{clash:'',singbox:'',base64:''},lan_port:21380}};throw new Error('read timeout')},
+    setExtToken:async()=>{},
+    errMsg:e=>e.message,
+  })
+  await card.load()
+  card.tokenDraft.value='dirty-token-123456'
+  card.hostDraft.value='dirty.example.com'
+  await card.load()
+  assert.equal(card.tokenDraft.value,'dirty-token-123456')
+  assert.equal(card.hostDraft.value,'dirty.example.com')
+  assert.equal(card.loadError.value,'read timeout')
+  assert.equal(card.loading.value,false)
+  assert.match(s,/<v-text-field[^>]*v-model="tokenDraft"[^>]*:disabled="loading"/)
+  assert.match(s,/<v-text-field[^>]*v-model="hostDraft"[^>]*:disabled="loading"/)
 })
 
 test('R10 drawer edit cannot reopen on stale detail during/after save reload',async()=>{
@@ -1133,4 +1159,59 @@ test('R12 FormatConfigs save snapshots and warns about in-flight edits', async (
   assert.ok(notices.some(([text, color]) => String(text).includes('新的未保存修改') && color === 'warning'))
   await page.saveTab('singbox')
   assert.ok(notices.some(([text, color]) => text === 'Sing-box 配置已保存' && color === undefined))
+})
+
+test('R16 E-4 refuses editing while a post-write detail refresh is pending', async () => {
+  const s = src('components/SourceDetailDrawer.vue')
+  const code = block(s, 'const detail = ref', 'const priorityItems') +
+    block(s, 'const priorityQueues', 'async function loadFetchLogs') +
+    block(s, 'function openEdit', 'function close()')
+  assert.match(s, /if \(loadingDetail\.value\) \{\s*notify\('详情刷新中，请稍后再编辑', 'warning'\)/)
+  assert.match(s, /:disabled="[^"]*loadingDetail[^"]*"/)
+  const defer = () => { let resolve, reject; const promise = new Promise((res, rej) => { resolve = res; reject = rej }); return { promise, resolve, reject } }
+  const source = { id: 's1', type: 'subscribe', identifier: 's1', info: '', content: 'x', priority: 0, ignore_dead: false }
+  const get = defer()
+  const put = defer()
+  const notices = []
+  const drawer = setup(code, 'detail,detailSessionSourceId,editForm,editDialogVisible,openEdit,changePriority,priorityPendingSources,loadingDetail', {
+    props: { sourceId: 's1', modelValue: true },
+    emit: () => {},
+    getSource: () => get.promise,
+    updateSource: () => put.promise,
+    ignoreDeadSource: async () => {},
+    notify: (...args) => notices.push(args),
+    errMsg: e => e.message,
+  })
+  drawer.detail.value = { ...source, priority: 0 }
+  drawer.detailSessionSourceId.value = 's1'
+  const saving = drawer.changePriority(2)
+  drawer.detail.value = { ...source, priority: 0 }
+  put.resolve({ data: {} })
+  await saving
+  for (let i = 0; i < 8; i++) await Promise.resolve()
+  assert.equal(drawer.loadingDetail.value, true)
+  assert.equal(drawer.priorityPendingSources.value.has('s1'), false)
+  drawer.openEdit()
+  assert.equal(drawer.editDialogVisible.value, false)
+  assert.ok(notices.some(([text, color]) => String(text).includes('详情刷新中') && color === 'warning'))
+  get.resolve({ data: { ...source, priority: 2 } })
+  for (let i = 0; i < 8; i++) await Promise.resolve()
+  assert.equal(drawer.loadingDetail.value, false)
+  drawer.openEdit()
+  assert.equal(drawer.editDialogVisible.value, true)
+  assert.equal(drawer.editForm.value.priority, 2)
+})
+
+test('R16 E-2 Dashboard warns when public subscriptions have no configured host', async () => {
+  const dashboard = await (await import('node:fs/promises')).readFile(
+    new URL('../src/pages/Dashboard.vue', import.meta.url), 'utf8',
+  )
+  const subscriptions = await (await import('node:fs/promises')).readFile(
+    new URL('../src/components/DashboardSubscriptions.vue', import.meta.url), 'utf8',
+  )
+  assert.match(dashboard, /computed\(\(\) => linkMode\.value === 'public' && extAccessReady\.value && !publicHost\.value\.trim\(\)\)/)
+  assert.match(dashboard, /:public-missing="publicMissing"/)
+  assert.match(subscriptions, /publicMissing\?: boolean/)
+  assert.match(subscriptions, /<v-alert v-if="publicMissing"[^>]*>[\s\S]*?未配置公网域名，公网订阅链接不可用；请先填写并保存公网域名，或切换到局域网。/)
+  assert.match(subscriptions, /:disabled="exportReady === false \|\| publicMissing"/)
 })

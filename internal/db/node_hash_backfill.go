@@ -11,6 +11,10 @@ import (
 	"gorm.io/gorm"
 )
 
+// Bump whenever Hash canonicalization changes; stored in configs KV like other internal keys.
+const nodeIdentityHashRevision = "r16"
+const nodeIdentityHashRevisionConfigKey = "identity_hash_revision"
+
 type nodeHashBackfillRow struct {
 	ID        string     `gorm:"column:id"`
 	Hash      string     `gorm:"column:hash"`
@@ -261,15 +265,41 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 		}
 	}
 
-	if len(renamedHashes) > 0 && db.Migrator().HasTable("fetch_inbox") {
+	configsExists := db.Migrator().HasTable("configs")
+	revisionChanged := false
+	if configsExists {
+		var storedRevision []string
+		if err := db.Raw(
+			"SELECT value FROM configs WHERE key = ?",
+			nodeIdentityHashRevisionConfigKey,
+		).Scan(&storedRevision).Error; err != nil {
+			return fmt.Errorf("read node identity hash revision: %w", err)
+		}
+		stored := ""
+		if len(storedRevision) > 0 {
+			stored = storedRevision[0]
+		}
+		revisionChanged = stored != nodeIdentityHashRevision
+	}
+
+	if (len(renamedHashes) > 0 || revisionChanged) && db.Migrator().HasTable("fetch_inbox") {
 		result := db.Exec(
 			"UPDATE fetch_inbox SET admission_json = NULL WHERE processed_at IS NULL AND admission_json IS NOT NULL",
 		)
 		if result.Error != nil {
-			return fmt.Errorf("clear pending fetch inbox admission decisions after node hash rename: %w", result.Error)
+			return fmt.Errorf("clear pending fetch inbox admission decisions after node hash rename or revision change: %w", result.Error)
 		}
 		log.Info().Int64("cleared", result.RowsAffected).
-			Msg("db: cleared pending fetch inbox admission decisions after node hash rename")
+			Msg("db: cleared pending fetch inbox admission decisions after node hash rename or revision change")
+	}
+	if configsExists && revisionChanged {
+		if err := db.Exec(
+			`INSERT INTO configs (key, value, description, updated_at) VALUES (?, ?, '', ?)
+			ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+			nodeIdentityHashRevisionConfigKey, nodeIdentityHashRevision, time.Now().UTC(),
+		).Error; err != nil {
+			return fmt.Errorf("write node identity hash revision: %w", err)
+		}
 	}
 
 	// Compensate tombstones created before source mappings were merged
@@ -288,34 +318,39 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 			continue
 		}
 		base := tombstone.Hash[:marker]
-		winners, err := activeWinnerIDsByHash(db, base)
-		if err != nil {
-			return fmt.Errorf("find active winner for tombstone %q: %w", tombstone.ID, err)
+		var raw map[string]any
+		canonical := ""
+		if err := json.Unmarshal([]byte(tombstone.Raw), &raw); err == nil && raw != nil {
+			pailyfetchnode.NormalizeIdentityKeys(raw)
+			canonical = pailyfetchnode.Hash(raw)
 		}
-		// The winner's stored hash may have been rewritten to the new
-		// canonical hash earlier in this run, leaving the tombstone base
-		// stale. Retry once with the recorded old-to-canonical mapping
-		// (R14 C-08).
-		if len(winners) != 1 {
-			if mapped, ok := renamedHashes[base]; ok {
-				winners, err = activeWinnerIDsByHash(db, mapped)
-				if err != nil {
-					return fmt.Errorf("find active winner for tombstone %q via renamed hash: %w", tombstone.ID, err)
-				}
+		var winners []string
+		var err error
+		if canonical != "" {
+			// R16/C-01: raw identity is authoritative; never fall back to
+			// the tombstone base when its canonical winner is absent/ambiguous.
+			winners, err = activeWinnerIDsByHash(db, canonical)
+			if err != nil {
+				return fmt.Errorf("find active winner for tombstone %q via raw hash: %w", tombstone.ID, err)
 			}
-		}
-		// A prior startup may already have renamed the winner, so this run
-		// has no old-to-canonical mapping. Derive that hash from tombstone raw.
-		if len(winners) != 1 {
-			var raw map[string]any
-			if err := json.Unmarshal([]byte(tombstone.Raw), &raw); err == nil && raw != nil {
-				pailyfetchnode.NormalizeIdentityKeys(raw)
-				canonical := pailyfetchnode.Hash(raw)
-				mapped, hasMapped := renamedHashes[base]
-				if canonical != "" && canonical != base && (!hasMapped || canonical != mapped) {
-					winners, err = activeWinnerIDsByHash(db, canonical)
+			if len(winners) != 1 {
+				compensationSkipped++
+				continue
+			}
+		} else {
+			winners, err = activeWinnerIDsByHash(db, base)
+			if err != nil {
+				return fmt.Errorf("find active winner for tombstone %q: %w", tombstone.ID, err)
+			}
+			// The winner's stored hash may have been rewritten to the new
+			// canonical hash earlier in this run, leaving the tombstone base
+			// stale. Retry once with the recorded old-to-canonical mapping
+			// (R14 C-08).
+			if len(winners) != 1 {
+				if mapped, ok := renamedHashes[base]; ok {
+					winners, err = activeWinnerIDsByHash(db, mapped)
 					if err != nil {
-						return fmt.Errorf("find active winner for tombstone %q via raw hash: %w", tombstone.ID, err)
+						return fmt.Errorf("find active winner for tombstone %q via renamed hash: %w", tombstone.ID, err)
 					}
 				}
 			}

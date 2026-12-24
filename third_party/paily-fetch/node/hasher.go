@@ -64,9 +64,9 @@ func Hash(clash map[string]any) string {
 			}
 		}
 	}
-	// Reality options build a TLS layer downstream even when tls is
-	// false or omitted, so they pin the transport security (R15/C-03).
-	if hasRealityOpts(clash) {
+	// Reality builds a TLS layer downstream even when tls is false or omitted,
+	// so it pins the transport security (R16/C-04).
+	if rawSec == "reality" || hasRealityOpts(clash) {
 		security = "tls"
 	}
 	ws, _ := clash["ws-opts"].(map[string]any)
@@ -101,7 +101,8 @@ func Hash(clash map[string]any) string {
 	echPart := ""
 	if ech, ok := ExplicitECH(clash); ok {
 		digest := ""
-		if len(ech.Config) > 0 {
+		// Disabled ECH has no config identity (R16/C-03).
+		if ech.Enabled && len(ech.Config) > 0 {
 			sum := sha256.Sum256(ech.Config)
 			digest = hex.EncodeToString(sum[:])
 		}

@@ -68,6 +68,10 @@ func (g *Generator) Push(n *node.ProxyNode, name string) {
 func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 	pref := prefV2rayN
 	if len(cfg) > 0 {
+		if !strings.HasPrefix(strings.TrimSpace(string(cfg)), "{") {
+			// B-11: reject non-object configs instead of silently using defaults.
+			return nil, fmt.Errorf("links generator: config must be an object")
+		}
 		var conf struct {
 			Default string `json:"default"`
 		}
@@ -78,6 +82,9 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 			return nil, fmt.Errorf("links generator: parse config: %w", err)
 		}
 		if conf.Default != "" {
+			if conf.Default != prefV2rayN && conf.Default != prefSubconverter {
+				return nil, fmt.Errorf("links generator: invalid default preference %q", conf.Default)
+			}
 			pref = conf.Default
 		}
 	}
