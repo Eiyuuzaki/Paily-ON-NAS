@@ -741,7 +741,8 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 		maxPerEndpoint = 3
 	}
 	maxNewPerSource := limits["ingress_max_new_per_source"]
-	if sourcePriority > 0 {
+	exempt := sourcePriority > 0
+	if exempt {
 		maxNewPerSource = 0
 	}
 
@@ -779,7 +780,7 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 	case backlogSoft > 0 && capSoft > 0 && backlog >= backlogSoft:
 		dynamicCap = capSoft
 	}
-	if dynamicCap > 0 && (maxNewPerSource == 0 || dynamicCap < maxNewPerSource) {
+	if !exempt && dynamicCap > 0 && (maxNewPerSource == 0 || dynamicCap < maxNewPerSource) {
 		maxNewPerSource = dynamicCap
 	}
 

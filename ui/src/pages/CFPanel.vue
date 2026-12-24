@@ -715,19 +715,23 @@ onMounted(bootstrap)
             <template v-if="zeroQuota">
               <b>全池</b> 0（无可用额度）
             </template>
-            <template v-else-if="haveUsage">
+            <template v-else-if="summary && summaryLoaded && haveUsage">
               <b>全池</b> {{ poolUsage.sum.toLocaleString() }}{{ poolUsage.partial ? '+' : '' }} / {{ quotaTotalK }}k（{{ poolUsagePct.toFixed(1) }}%）
               · 其中探针 {{ summary?.probes_today?.toLocaleString() ?? 0 }}（斜纹段 {{ probeSharePct.toFixed(1) }}%）
             </template>
-            <template v-else>
+            <template v-else-if="summary && summaryLoaded">
               <b>全池探针</b> {{ summary?.probes_today?.toLocaleString() ?? 0 }} / {{ quotaTotalK }}k（{{ probeSharePct.toFixed(1) }}%）
             </template>
-            · {{ resetText }}后重置
+            <template v-else>
+              <b>全池</b> —
+            </template>
+            <template v-if="summary && summaryLoaded"> · {{ resetText }}后重置</template>
           </span>
         </div>
         <!-- 一根条两个量：底色段=全池真实用量，斜纹叠加段=其中属于我们的探针。
              探针本身也经过 Worker、会被配额计数，所以是子集而非并列指标。 -->
         <div
+          v-if="summary && summaryLoaded"
           class="quota-track"
           role="img"
           :aria-label="zeroQuota ? '全池无可用额度' : `全池额度 ${quotaTotalK}k，已用 ${barUsagePct.toFixed(1)}%，其中探针 ${probeSharePct.toFixed(1)}%`"

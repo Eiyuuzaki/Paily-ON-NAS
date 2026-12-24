@@ -147,6 +147,10 @@ export function rawToShareUri(raw: string | Record<string, unknown>): string {
       if (headerHosts.size > 1) return ''
     }
   }
+  if (network === 'h2') {
+    const h2 = o['h2-opts'] as Record<string, unknown> | undefined
+    if (singleValue(h2?.host) === null) return ''
+  }
   if (o.type === 'vless') {
     if (!String(o.uuid ?? '').trim()) return ''
     if (o.encryption && o.encryption !== 'none') return ''
@@ -190,8 +194,8 @@ export function rawToShareUri(raw: string | Record<string, unknown>): string {
     } else if (network === 'h2') {
       const h2 = o['h2-opts'] as Record<string, unknown> | undefined
       if (h2?.path) u.set('path', String(h2.path))
-      const hosts = h2?.host
-      if (Array.isArray(hosts) && hosts.length) u.set('host', String(hosts[0]))
+      const host = singleValue(h2?.host)
+      if (host) u.set('host', host)
     } else if (network === 'xhttp') {
       const xhttp = o['xhttp-opts'] as Record<string, unknown> | undefined
       if (xhttp?.path) u.set('path', String(xhttp.path))
