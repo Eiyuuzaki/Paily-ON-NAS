@@ -36,7 +36,7 @@ WITH latest AS (
 	SELECT node_id, checker_tag, metadata,
 	       ROW_NUMBER() OVER (PARTITION BY node_id, checker_tag ORDER BY checked_at DESC, id DESC) AS rn
 	FROM node_deep_checks
-	WHERE node_id IN ? AND source = 'direct' AND json_type(metadata, '$.path_ok') IN ('true', 'false')
+	WHERE node_id IN ? AND source = 'direct' AND CASE WHEN json_valid(metadata) THEN json_type(metadata, '$.path_ok') END IN ('true', 'false')
 )
 SELECT l.node_id, l.checker_tag, l.streaming_result, l.checked_at,
        COALESCE(p.metadata, l.metadata, '{}') AS metadata,
@@ -67,7 +67,7 @@ WITH latest AS (
 	       node_id, checker_tag, metadata
 	FROM node_deep_checks
 	WHERE node_id IN ? AND source = 'direct'
-	  AND jsonb_typeof(metadata::jsonb->'path_ok') = 'boolean'
+	  AND CASE WHEN metadata IS JSON THEN jsonb_typeof(metadata::jsonb->'path_ok') END = 'boolean'
 	ORDER BY node_id, checker_tag, checked_at DESC, id DESC
 )
 SELECT l.node_id, l.checker_tag, l.streaming_result, l.checked_at,
