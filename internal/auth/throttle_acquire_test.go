@@ -94,6 +94,36 @@ func TestLoginThrottleBackoffGrowsAfterExpiry(t *testing.T) {
 	}
 }
 
+func TestLoginThrottleReleaseClearsLockSetByAnotherReservation(t *testing.T) {
+	th := newLoginThrottle()
+	now := time.Unix(1700000000, 0)
+	reservations := make([]uint64, loginThrottleAfter)
+
+	for i := range reservations {
+		wait, id := th.acquire("k", now)
+		if wait != 0 {
+			t.Fatalf("acquire %d: wait=%v, want 0", i, wait)
+		}
+		reservations[i] = id
+	}
+
+	th.settle("k", reservations[loginThrottleAfter-1])
+	if wait, id := th.acquire("k", now); wait <= 0 || id != 0 {
+		t.Fatalf("acquire while fifth failure lock is active: wait=%v, id=%d, want wait > 0 and no reservation", wait, id)
+	}
+
+	th.release("k", reservations[0])
+	wait, id := th.acquire("k", now)
+	if wait != 0 || id == 0 {
+		t.Fatalf("acquire after release below threshold: wait=%v, id=%d, want wait 0 and reservation", wait, id)
+	}
+
+	th.settle("k", id)
+	if wait, nextID := th.acquire("k", now); wait <= 0 || nextID != 0 {
+		t.Fatalf("acquire after new failure: wait=%v, id=%d, want wait > 0 and no reservation", wait, nextID)
+	}
+}
+
 func TestLoginThrottleCleanupKeepsReservedIdleEntry(t *testing.T) {
 	th := newLoginThrottle()
 	now := time.Now()

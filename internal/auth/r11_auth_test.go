@@ -171,8 +171,8 @@ func TestLoginThrottleReleaseIdentity(t *testing.T) {
 		t.Fatalf("blocked acquire: wait=%v id=%d, want wait>0 id=0", wait, id)
 	}
 
-	// The last reservation set the lockout. Releasing the first
-	// (non-lock-setting) reservation must decrement once, not clear until.
+	// The last reservation set the lockout. Releasing ids[0] decrements
+	// fails to 4, below the threshold, and clears the lockout.
 	th.release("k", ids[0])
 	e := th.seen["k"]
 	if e == nil {
@@ -181,8 +181,8 @@ func TestLoginThrottleReleaseIdentity(t *testing.T) {
 	if e.fails != loginThrottleAfter-1 {
 		t.Fatalf("fails=%d, want %d", e.fails, loginThrottleAfter-1)
 	}
-	if e.until.IsZero() {
-		t.Fatal("non-lock-setting release cleared lockout")
+	if !e.until.IsZero() || e.untilBy != 0 {
+		t.Fatalf("release left until=%v untilBy=%d", e.until, e.untilBy)
 	}
 
 	// Duplicate and unknown reservation IDs are no-ops.
@@ -191,8 +191,8 @@ func TestLoginThrottleReleaseIdentity(t *testing.T) {
 	if e.fails != loginThrottleAfter-1 {
 		t.Fatalf("stale/unknown release changed fails to %d", e.fails)
 	}
-	if e.until.IsZero() {
-		t.Fatal("stale/unknown release cleared lockout")
+	if !e.until.IsZero() || e.untilBy != 0 {
+		t.Fatalf("stale/unknown release changed until=%v untilBy=%d", e.until, e.untilBy)
 	}
 
 	// Releasing the reservation that set the lockout clears it.

@@ -647,11 +647,6 @@ func (h *Handler) Distribute(
 			recordRenderedEntry(renderedIDs, sn.Entry, counterAccepted(counter, before))
 		}
 	}
-	if rendered == 0 && len(selected) > 0 {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ECH policy render failed for every selected node"})
-		return
-	}
-
 	// Register the per-(region,SNI) winners into each region's ·智能 group.
 	if sg, ok := gen.(interface {
 		PushSmart(region, name string)
@@ -670,8 +665,23 @@ func (h *Handler) Distribute(
 	// it exists only so a subscription still has a working exit when every
 	// measured node is gone. See warp.go for the measured limits.
 	warpEnabled := cfgInt(values, "warp_enabled", 0) != 0
+	warpAccepted := false
 	if warpEnabled {
+		// Entry relays were already pushed before the render loop.
+		// EntryCount's total cannot prove that an exit exists; only the
+		// delta proves the generator accepted WARP. Clash accepts masque,
+		// while singbox/links skip masque in Push and therefore produce a
+		// zero delta. Enabling WARP alone is not success.
+		before := 0
+		if counter != nil {
+			before = counter.EntryCount()
+		}
 		pushWARP(values, takenNames, gen)
+		warpAccepted = counter != nil && counter.EntryCount() > before
+	}
+	if rendered == 0 && len(selected) > 0 && !warpAccepted {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ECH policy render failed for every selected node"})
+		return
 	}
 
 	// ── 4. Load format config and generate output ─────────────────────────────
