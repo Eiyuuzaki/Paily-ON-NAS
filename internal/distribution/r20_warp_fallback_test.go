@@ -10,6 +10,7 @@ import (
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cache"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	clashformat "github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/format/clash"
 	"github.com/google/uuid"
 )
 
@@ -17,11 +18,11 @@ func allECHRenderFailureHandler(t *testing.T, warp bool) *Handler {
 	t.Helper()
 
 	entry := bucketEntry(t, "HK-ECH-01", "93.184.216.11", false, 0.95)
-	clash := entry.ProxyNode.ClashMap()
-	clash["network"] = "ws"
-	clash["ws-opts"] = map[string]any{"path": "/ws"}
-	clash["servername"] = "example.com"
-	clash["x-unmarshalable"] = func() {}
+	raw := entry.ProxyNode.ClashMap()
+	raw["network"] = "ws"
+	raw["ws-opts"] = map[string]any{"path": "/ws"}
+	raw["servername"] = "example.com"
+	raw["x-unmarshalable"] = func() {}
 
 	h, _ := newDistributionE2EHandler(t, []*cache.NodeCacheEntry{entry})
 	if err := h.db.AutoMigrate(&model.NodeInitialCheck{}, &model.NodeDeepCheck{}); err != nil {
@@ -83,6 +84,14 @@ func allECHRenderFailureHandler(t *testing.T, warp bool) *Handler {
 		}
 		h.cfgValues["warp_enabled"] = "1"
 		h.cfgValues["warp_config"] = string(warpJSON)
+		if loadWARPNode(h.cfgValues) == nil {
+			t.Fatal("loadWARPNode returned nil")
+		}
+		gen := &clashformat.Generator{}
+		pushWARP(h.cfgValues, map[string]struct{}{}, gen)
+		if gen.EntryCount() != 1 {
+			t.Fatalf("WARP entry count = %d, want 1", gen.EntryCount())
+		}
 	}
 	return h
 }
