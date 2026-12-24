@@ -13,6 +13,9 @@ import (
 
 // emitHysteria generates a hysteria:// link (Hysteria V1).
 func emitHysteria(clash map[string]any, name string) (string, bool) {
+	if realityOptsPresent(clash) { // R19
+		return "", false
+	}
 	server := lStr(clash, "server")
 	port := lInt(clash, "port")
 	if server == "" || port == 0 {
@@ -100,6 +103,9 @@ func emitHysteria(clash map[string]any, name string) (string, bool) {
 // emitHysteria2 generates a hy2:// link.
 // v2rayn preference → uses mport= param; subconverter preference → uses ports= param.
 func emitHysteria2(clash map[string]any, name, pref string) (string, bool) {
+	if realityOptsPresent(clash) { // R19
+		return "", false
+	}
 	server := lStr(clash, "server")
 	port := lInt(clash, "port")
 	password := lStr(clash, "password")
@@ -167,6 +173,9 @@ func emitHysteria2(clash map[string]any, name, pref string) (string, bool) {
 
 // emitTUIC generates a tuic:// link (V5 only).
 func emitTUIC(clash map[string]any, name string) (string, bool) {
+	if realityOptsPresent(clash) { // R19
+		return "", false
+	}
 	server := lStr(clash, "server")
 	port := lInt(clash, "port")
 	uuid := lStr(clash, "uuid")

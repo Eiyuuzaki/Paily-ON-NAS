@@ -14,7 +14,7 @@ func emitSOCKS(clash map[string]any, name string) (string, bool) {
 	// socks5:// cannot express TLS or Reality; emitting one would silently
 	// downgrade the node's transport security. A non-TCP network field is
 	// likewise inexpressible (socks5 has no transport layer).
-	if lBool(clash, "tls") || len(lMap(clash, "reality-opts")) > 0 {
+	if lBool(clash, "tls") || realityOptsPresent(clash) { // R19
 		return "", false
 	}
 	if network := lStr(clash, "network"); network != "" && network != "tcp" {
@@ -56,7 +56,7 @@ func emitHTTP(clash map[string]any, name string) (string, bool) {
 	// SNI different from the dial host. Emitting one anyway would ship
 	// a node that silently connects with weaker (or wrong) security
 	// than its source configuration (B08-S1).
-	if len(lMap(clash, "reality-opts")) > 0 {
+	if realityOptsPresent(clash) { // R19
 		return "", false
 	}
 	if network := lStr(clash, "network"); network != "" && network != "tcp" {

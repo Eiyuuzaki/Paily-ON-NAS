@@ -8,6 +8,9 @@ import (
 // emitAnyTLS generates an anytls:// link.
 // Format: anytls://password@host:port/?sni=&insecure=#name
 func emitAnyTLS(clash map[string]any, name string) (string, bool) {
+	if realityOptsPresent(clash) { // R19
+		return "", false
+	}
 	server := lStr(clash, "server")
 	port := lInt(clash, "port")
 	password := lStr(clash, "password")

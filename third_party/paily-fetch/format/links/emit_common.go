@@ -91,6 +91,38 @@ func lMap(m map[string]any, key string) map[string]any {
 	return sub
 }
 
+// realityOptsPresent reports whether reality-opts is meaningfully present (R19).
+func realityOptsPresent(clash map[string]any) bool {
+	v, ok := clash["reality-opts"]
+	if !ok || v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		return len(x) > 0
+	case string:
+		return strings.TrimSpace(x) != ""
+	default:
+		return true
+	}
+}
+
+// realityOptsMalformed reports malformed reality-opts values (R19).
+func realityOptsMalformed(clash map[string]any) bool {
+	v, ok := clash["reality-opts"]
+	if !ok || v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		return false
+	case string:
+		return strings.TrimSpace(x) != ""
+	default:
+		return true
+	}
+}
+
 func lAnyString(m map[string]any, key string) string {
 	v, ok := m[key]
 	if !ok {
@@ -373,6 +405,9 @@ func setTLSParams(q url.Values, clash map[string]any, sniKey string) bool {
 	// Empty options are absent; non-empty Reality without a public key
 	// cannot be expressed in a link, so drop the node instead of emitting
 	// ordinary TLS parameters (R18 B-1).
+	if realityOptsMalformed(clash) {
+		return false
+	}
 	if ro := lMap(clash, "reality-opts"); len(ro) > 0 {
 		pbk := lStr(ro, "public-key")
 		if pbk == "" {

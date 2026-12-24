@@ -194,7 +194,11 @@ func refreshEntryColo(db *gorm.DB) {
 	m := make(map[string]string, len(rows))
 	for _, r := range rows {
 		if r.Colo != "" {
-			m[r.IP] = strings.ToUpper(r.Colo)
+			ip, ok := canonicalColoIP(r.IP)
+			if !ok {
+				continue
+			}
+			m[ip] = strings.ToUpper(r.Colo)
 		}
 	}
 	coloMu.Lock()
@@ -326,10 +330,22 @@ func speedLabel(kbps int) string {
 
 // entryColo returns the measured colo for an entry IP, if known.
 func entryColo(ip string) (string, bool) {
+	ip, ok := canonicalColoIP(ip)
+	if !ok {
+		return "", false
+	}
 	coloMu.RLock()
 	defer coloMu.RUnlock()
 	c, ok := coloMap[ip]
 	return c, ok
+}
+
+func canonicalColoIP(s string) (string, bool) {
+	ip := net.ParseIP(strings.TrimSpace(s))
+	if ip == nil {
+		return "", false
+	}
+	return ip.String(), true
 }
 
 // ColoCandidates returns the /24 CIDRs known to have landed on a fast edge from
