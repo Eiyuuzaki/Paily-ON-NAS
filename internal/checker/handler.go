@@ -780,6 +780,17 @@ func (h *Handler) PostResults(c *gin.Context) {
 		CompletedAt:    now,
 	}
 	if err := persistRound(h.db.WithContext(ctx), run, initial, deep, work, urgent == "1"); err != nil {
+		if hasID {
+			_, exists, checkErr := h.runExists(ctx, runID)
+			if checkErr != nil {
+				checkDBError(c, "failed to check run id after persistence failure", checkErr)
+				return
+			}
+			if exists {
+				c.JSON(http.StatusConflict, gin.H{"error": "check run id conflicts with committed submission"})
+				return
+			}
+		}
 		if errors.Is(err, checkqueue.ErrLease) {
 			c.Status(http.StatusConflict)
 			return

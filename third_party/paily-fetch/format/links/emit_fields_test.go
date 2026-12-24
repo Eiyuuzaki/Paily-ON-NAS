@@ -486,6 +486,12 @@ func TestEmitFieldsVMessTransports(t *testing.T) {
 			for key, value := range tc.fields {
 				clash[key] = value
 			}
+			if tc.name == "tcp" {
+				if _, ok := emitVMess(clash, "fields", ""); ok {
+					t.Fatal("expected multi-value http-opts host/path rejection")
+				}
+				return
+			}
 			fieldsWantVMess(t, fieldsVMess(t, clash), tc.want)
 		})
 	}
@@ -726,31 +732,32 @@ func TestEmitFieldsTCPHeaderPrecedence(t *testing.T) {
 		name                   string
 		fields                 map[string]any
 		headerType, host, path string
+		reject                 bool
 	}{
 		{
 			"options-string",
 			map[string]any{"http-opts": map[string]any{"host": "opts.example", "path": "/opts"}},
-			"http", "opts.example", "/opts",
+			"http", "opts.example", "/opts", false,
 		},
 		{
 			"options-strings",
 			map[string]any{"http-opts": map[string]any{"host": []string{"opts.example", "second.example"}, "path": []string{"/opts", "/second"}}},
-			"http", "opts.example", "/opts",
+			"", "", "", true,
 		},
 		{
 			"options-any",
 			map[string]any{"http-opts": map[string]any{"host": []any{"opts.example", "second.example"}, "path": []any{"/opts", "/second"}}},
-			"http", "opts.example", "/opts",
+			"", "", "", true,
 		},
 		{
 			"top-level-fallback",
 			map[string]any{"http-opts": map[string]any{"headers": map[string]any{"User-Agent": ""}}},
-			"http", "top.example", "/top",
+			"http", "top.example", "/top", false,
 		},
 		{
 			"empty-options-fallback",
 			map[string]any{"http-opts": map[string]any{"headers": map[string]any{"Host": []any{}}, "host": []string{}, "path": []any{}}},
-			"http", "top.example", "/top",
+			"http", "top.example", "/top", false,
 		},
 		{
 			"explicit-http-header",
@@ -761,12 +768,12 @@ func TestEmitFieldsTCPHeaderPrecedence(t *testing.T) {
 					"host":    "opts.example", "path": "/opts",
 				},
 			},
-			"http", "header.example", "/opts",
+			"", "", "", true,
 		},
 		{
 			"explicit-http-without-options",
 			map[string]any{"header-type": "http"},
-			"http", "top.example", "/top",
+			"http", "top.example", "/top", false,
 		},
 		{
 			"explicit-none",
@@ -774,27 +781,27 @@ func TestEmitFieldsTCPHeaderPrecedence(t *testing.T) {
 				"header-type": "none",
 				"http-opts":   map[string]any{"headers": map[string]any{"Host": []string{"header.example"}}, "host": "opts.example", "path": "/opts"},
 			},
-			"none", "top.example", "",
+			"none", "top.example", "", false,
 		},
 		{
 			"explicit-srtp",
 			map[string]any{"header-type": "srtp", "http-opts": map[string]any{"host": "opts.example", "path": "/opts"}},
-			"srtp", "top.example", "",
+			"srtp", "top.example", "", false,
 		},
 		{
 			"explicit-none-without-options",
 			map[string]any{"header-type": "none"},
-			"none", "top.example", "",
+			"none", "top.example", "", false,
 		},
 		{
 			"no-header-and-no-options",
 			nil,
-			"", "top.example", "",
+			"", "top.example", "", false,
 		},
 		{
 			"no-host-and-no-options",
 			map[string]any{"host": ""},
-			"", "", "",
+			"", "", "", false,
 		},
 	}
 	for _, tc := range tests {
@@ -805,6 +812,12 @@ func TestEmitFieldsTCPHeaderPrecedence(t *testing.T) {
 			clash["path"] = "/top"
 			for key, value := range tc.fields {
 				clash[key] = value
+			}
+			if tc.reject {
+				if _, ok := emitVMess(clash, "fields", ""); ok {
+					t.Fatal("expected multi-value rejection")
+				}
+				return
 			}
 			fieldsWantTransport(t, clash, tc.headerType, tc.host, tc.path)
 		})
@@ -836,7 +849,21 @@ func TestEmitFieldsHostHeaderShapes(t *testing.T) {
 					} else {
 						clash["ws-opts"] = opts
 					}
-					fieldsWantTransport(t, clash, headerType, "header.example", "/opts")
+					if network == "tcp" {
+					if _, isList := host.([]string); isList {
+						if _, ok := emitVMess(clash, "fields", ""); ok {
+							t.Fatal("expected multi-value Host rejection")
+						}
+						return
+					}
+					if _, isList := host.([]any); isList {
+						if _, ok := emitVMess(clash, "fields", ""); ok {
+							t.Fatal("expected multi-value Host rejection")
+						}
+						return
+					}
+				}
+				fieldsWantTransport(t, clash, headerType, "header.example", "/opts")
 				})
 			}
 		}

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"strconv"
 	"testing"
 	"time"
 )
@@ -90,5 +91,25 @@ func TestLoginThrottleBackoffGrowsAfterExpiry(t *testing.T) {
 	}
 	if wait, _ := th.acquire("k", t3); wait <= 3*loginThrottleStep {
 		t.Fatalf("lockout after release+failure wait=%v, want > %v (still grown)", wait, 3*loginThrottleStep)
+	}
+}
+
+func TestLoginThrottleCleanupKeepsReservedIdleEntry(t *testing.T) {
+	th := newLoginThrottle()
+	now := time.Now()
+	reservation := uint64(1)
+	th.seen["reserved"] = &loginThrottleEntry{
+		until:        now.Add(-time.Second),
+		reservations: map[uint64]struct{}{reservation: {}},
+		lastActivity: now.Add(-loginThrottleIdle - time.Second),
+	}
+	for i := 0; i < loginThrottleMaxEntries-1; i++ {
+		th.seen[strconv.Itoa(i)] = &loginThrottleEntry{lastActivity: now}
+	}
+
+	th.acquire("current", now)
+
+	if _, ok := th.seen["reserved"]; !ok {
+		t.Fatal("cleanup removed an entry with an unsettled reservation")
 	}
 }

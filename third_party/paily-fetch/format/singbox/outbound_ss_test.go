@@ -21,6 +21,12 @@ func TestSingboxSSMethodAllowlistMatchesSagernetRegistry(t *testing.T) {
 		t.Run(method, func(t *testing.T) {
 			clash := outboundFixture("ss")
 			clash["cipher"] = method
+			switch method {
+			case "2022-blake3-aes-128-gcm":
+				clash["password"] = "AAAAAAAAAAAAAAAAAAAAAA=="
+			case "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305":
+				clash["password"] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+			}
 
 			ob := toSingboxSS(clash, "fixture")
 			if ob == nil {

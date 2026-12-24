@@ -12,7 +12,7 @@ import (
 )
 
 // Bump whenever Hash canonicalization changes; stored in configs KV like other internal keys.
-const nodeIdentityHashRevision = "r16"
+const nodeIdentityHashRevision = "r17"
 const nodeIdentityHashRevisionConfigKey = "identity_hash_revision"
 
 type nodeHashBackfillRow struct {

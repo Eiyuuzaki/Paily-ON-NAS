@@ -109,7 +109,7 @@ router.afterEach((_to, _from, failure) => {
 // An old tab may still reference a chunk removed by a UI upgrade. Retry with
 // the new entry point once per tab; persistent failures must not reload forever.
 router.onError((error, to) => {
-  if (!/Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|Loading chunk \S+ failed/i.test(String(error))) {
+  if (!/Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|Loading chunk \S+ failed|Unable to preload CSS for \S+/i.test(String(error))) {
     return
   }
   try {

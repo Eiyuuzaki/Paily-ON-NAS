@@ -7,7 +7,7 @@ import './style.css'
 import App from './App.vue'
 import router from './router'
 import { useAuthStore } from './stores/auth'
-import { THEME_KEY } from './stores/settings'
+import { readTheme } from './stores/settings'
 import { mdiIcons } from './plugins/mdi-svg'
 import { md3Light, md3Dark } from './plugins/md3-theme'
 
@@ -74,7 +74,7 @@ const vuetify = createVuetify({
     },
   },
   theme: {
-    defaultTheme: localStorage.getItem(THEME_KEY) || 'light',
+    defaultTheme: readTheme(),
     themes: {
       light: md3Light,
       dark: md3Dark,

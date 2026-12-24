@@ -454,7 +454,12 @@ func sbMultiplex(clash map[string]any) (map[string]any, bool) {
 		if !upOK || !downOK {
 			return nil, false
 		}
-		mux["brutal"] = map[string]any{"enabled": true, "up_mbps": roundedMbps(up), "down_mbps": roundedMbps(down)}
+		upMbps, upMbpsOK := roundedMbps(up)
+		downMbps, downMbpsOK := roundedMbps(down)
+		if !upMbpsOK || !downMbpsOK {
+			return nil, false
+		}
+		mux["brutal"] = map[string]any{"enabled": true, "up_mbps": upMbps, "down_mbps": downMbps}
 	}
 	return mux, true
 }
@@ -524,12 +529,17 @@ func clashMbps(clash map[string]any, key string) (float64, bool) {
 	return parsed, parsed > 0 && !math.IsInf(parsed, 0) && !math.IsNaN(parsed)
 }
 
-func roundedMbps(value float64) int {
-	n := int(math.Round(value))
-	if value > 0 && n < 1 {
-		return 1
+func roundedMbps(value float64) (int, bool) {
+	rounded := math.Round(value)
+	if math.IsNaN(rounded) || math.IsInf(rounded, 0) ||
+		rounded < 0 || rounded >= float64(uint64(^uint(0)>>1)+1) {
+		return 0, false
 	}
-	return n
+	n := int(rounded)
+	if value > 0 && n < 1 {
+		return 1, true
+	}
+	return n, true
 }
 
 // integerValue accepts integer scalars without truncating fractional values.

@@ -7,7 +7,7 @@
 #   cp etc/check.yaml.example etc/check.yaml
 #   # 测活后端密钥不在 .env 生效：同一个值手工写进
 #   #   etc/core.yaml 的 checkers[0].secret
-#   #   etc/check.yaml 的 secret
+#   #   etc/check.yaml 的 core.secret
 #   docker compose up -d
 #
 # 订阅地址（CORE_PORT 默认 21380）：

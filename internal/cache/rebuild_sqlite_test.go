@@ -82,7 +82,7 @@ func TestRebuildQueriesSQLite(t *testing.T) {
 		t.Fatal(err)
 	}
 	var results []rebuildDeepCheckFixture
-	if err := db.Raw(rebuildDeepSQL(db.Dialector.Name()), []uuid.UUID{node}, []uuid.UUID{node}, cutoff).
+	if err := db.Raw(rebuildDeepSQL(db.Dialector.Name()), []uuid.UUID{node}, []uuid.UUID{node}, cutoff, []uuid.UUID{node}).
 		Scan(&results).Error; err != nil {
 		t.Fatal(err)
 	}

@@ -98,7 +98,10 @@ func lookupFamily(parent context.Context, host string) (familyEntry, error) {
 	ips, err := lookupIP(ctx, "ip", host)
 	if err != nil {
 		if parent.Err() == nil {
-			storeFamilyEntry(host, familyEntry{failed: true}, started)
+			ent = storeFamilyEntry(host, familyEntry{failed: true}, started)
+			if familyEntryFresh(ent, time.Now()) && !ent.failed {
+				return ent, nil
+			}
 		}
 		return familyEntry{}, err
 	}
@@ -117,7 +120,10 @@ func lookupFamily(parent context.Context, host string) (familyEntry, error) {
 		return ent, nil
 	}
 
-	storeFamilyEntry(host, ent, started)
+	ent = storeFamilyEntry(host, ent, started)
+	if !familyEntryFresh(ent, time.Now()) || ent.failed {
+		return familyEntry{}, errFamilyLookupFailed
+	}
 	return ent, nil
 }
 
@@ -127,19 +133,19 @@ func lookupFamily(parent context.Context, host string) (familyEntry, error) {
 // would flip the host back to fail-open for the negative TTL despite
 // positive evidence (reserved / AAAA-only) already being cached —
 // must not overwrite it.
-func storeFamilyEntry(host string, ent familyEntry, started time.Time) {
+func storeFamilyEntry(host string, ent familyEntry, started time.Time) familyEntry {
 	familyMu.Lock()
 	defer familyMu.Unlock()
 
 	now := time.Now()
 	if existing, ok := familyCache[host]; ok {
 		if ent.failed && !existing.failed && familyEntryFresh(existing, now) {
-			return
+			return existing
 		}
 		// A success always displaces a failure entry; otherwise the
 		// verdict from the later-started lookup wins.
 		if !(!ent.failed && existing.failed) && existing.started.After(started) {
-			return
+			return existing
 		}
 	}
 	if _, exists := familyCache[host]; !exists && len(familyCache) >= familyMaxEntries {
@@ -185,6 +191,7 @@ func storeFamilyEntry(host string, ent familyEntry, started time.Time) {
 	ent.started = started
 	ent.checked = now
 	familyCache[host] = ent
+	return ent
 }
 
 // hasIPv4 reports whether a domain server publishes an A record.

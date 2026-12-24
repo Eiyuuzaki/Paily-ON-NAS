@@ -183,7 +183,7 @@ func (t *loginThrottle) cleanupLocked(current string, now time.Time) {
 		if k == current {
 			continue
 		}
-		if !now.Before(v.until) && now.Sub(v.lastActivity) > loginThrottleIdle {
+		if !now.Before(v.until) && now.Sub(v.lastActivity) > loginThrottleIdle && len(v.reservations) == 0 {
 			delete(t.seen, k)
 		}
 	}

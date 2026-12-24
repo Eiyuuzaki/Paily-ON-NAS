@@ -97,6 +97,8 @@ func lAnyString(m map[string]any, key string) string {
 		return ""
 	}
 	switch val := v.(type) {
+	case nil:
+		return ""
 	case string:
 		return val
 	case []any:
@@ -112,6 +114,47 @@ func lAnyString(m map[string]any, key string) string {
 		return val[0]
 	}
 	return ""
+}
+
+func lSingleString(m map[string]any, key string) (string, bool) {
+	v, ok := m[key]
+	if !ok {
+		return "", true
+	}
+	switch val := v.(type) {
+	case string:
+		return val, true
+	case []string:
+		result := ""
+		for _, s := range val {
+			if s == "" {
+				continue
+			}
+			if result != "" && result != s {
+				return "", false
+			}
+			result = s
+		}
+		return result, true
+	case []any:
+		result := ""
+		for _, item := range val {
+			s, ok := item.(string)
+			if !ok {
+				return "", false
+			}
+			if s == "" {
+				continue
+			}
+			if result != "" && result != s {
+				return "", false
+			}
+			result = s
+		}
+		return result, true
+	default:
+		return "", false
+	}
 }
 
 // lHeaderHost accepts string and list values and checks header names in a stable order.
@@ -134,6 +177,31 @@ func lHeaderHost(headers map[string]any) string {
 		}
 	}
 	return ""
+}
+
+func lHeaderHostSingle(headers map[string]any) (string, bool) {
+	keys := make([]string, 0, len(headers))
+	for key := range headers {
+		if strings.EqualFold(key, "Host") {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	host := ""
+	for _, key := range keys {
+		value, ok := lSingleString(headers, key)
+		if !ok {
+			return "", false
+		}
+		if value == "" {
+			continue
+		}
+		if host != "" && host != value {
+			return "", false
+		}
+		host = value
+	}
+	return host, true
 }
 
 // lHasUnrepresentableHeader detects non-Host headers that links cannot encode (R16 B-8).
@@ -181,16 +249,30 @@ func lTCPParams(clash map[string]any) (headerType, host, path string, representa
 	if lHasUnrepresentableHeader(lMap(httpOpts, "headers")) {
 		return headerType, host, path, false // R16 cross-review X-1: HTTP camouflage links carry only Host.
 	}
-	if method := lStr(httpOpts, "method"); method != "" && !strings.EqualFold(method, "GET") {
+	if method := lStr(httpOpts, "method"); method != "" && method != "GET" {
 		return headerType, host, path, false // R16 cross-review X-2: HTTP camouflage links cannot represent a method.
 	}
 	// HTTP headers win over legacy option fields; empty values fall back.
-	if h := lHeaderHost(lMap(httpOpts, "headers")); h != "" {
-		host = h
-	} else if h := lAnyString(httpOpts, "host"); h != "" {
-		host = h
+	headerHost, ok := lHeaderHostSingle(lMap(httpOpts, "headers"))
+	if !ok {
+		return headerType, host, path, false
 	}
-	path = lAnyString(httpOpts, "path")
+	optionPath, ok := lSingleString(httpOpts, "path")
+	if !ok {
+		return headerType, host, path, false
+	}
+	if h := headerHost; h != "" {
+		host = h
+	} else {
+		optionHost, ok := lSingleString(httpOpts, "host")
+		if !ok {
+			return headerType, host, path, false
+		}
+		if optionHost != "" {
+			host = optionHost
+		}
+	}
+	path = optionPath
 	if path == "" {
 		path = lStr(clash, "path")
 	}
@@ -360,11 +442,19 @@ func setTransportParams(q url.Values, clash map[string]any) bool {
 		}
 	case "h2":
 		if h2Opts := lMap(clash, "h2-opts"); h2Opts != nil {
-			if path := lStr(h2Opts, "path"); path != "" {
+			path, ok := lSingleString(h2Opts, "path")
+			if !ok {
+				return false
+			}
+			if path != "" {
 				q.Set("path", path)
 			}
-			if hosts := lStringSlice(h2Opts, "host"); len(hosts) > 0 {
-				q.Set("host", hosts[0])
+			host, ok := lSingleString(h2Opts, "host")
+			if !ok {
+				return false
+			}
+			if host != "" {
+				q.Set("host", host)
 			}
 		}
 	case "xhttp":
@@ -420,22 +510,33 @@ func setTransportParams(q url.Values, clash map[string]any) bool {
 		}
 	case "http":
 		httpOpts := lMap(clash, "http-opts")
-		if method := lStr(httpOpts, "method"); method != "" && !strings.EqualFold(method, "GET") {
+		if method := lStr(httpOpts, "method"); method != "" && method != "GET" {
 			return false // R16 B-9: links' HTTP transport cannot represent a method.
 		}
 		if lHasUnrepresentableHeader(lMap(httpOpts, "headers")) {
 			return false // R16 cross-review X-1: links' HTTP transport can carry only Host.
 		}
-		path := lAnyString(httpOpts, "path")
+		headerHost, ok := lHeaderHostSingle(lMap(httpOpts, "headers"))
+		if !ok {
+			return false
+		}
+		path, ok := lSingleString(httpOpts, "path")
+		if !ok {
+			return false
+		}
 		if path == "" {
 			path = lStr(clash, "path")
 		}
 		if path != "" {
 			q.Set("path", path)
 		}
-		host := lHeaderHost(lMap(httpOpts, "headers"))
+		host := headerHost
 		if host == "" {
-			host = lAnyString(httpOpts, "host")
+			optionHost, ok := lSingleString(httpOpts, "host")
+			if !ok {
+				return false
+			}
+			host = optionHost
 		}
 		if host == "" {
 			host = lStr(clash, "host")

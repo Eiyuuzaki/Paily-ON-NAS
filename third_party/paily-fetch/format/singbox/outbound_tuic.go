@@ -78,5 +78,9 @@ func tuicHeartbeat(raw any) string {
 	if ms <= 0 {
 		return ""
 	}
-	return strconv.FormatInt(ms, 10) + "ms"
+	heartbeat := strconv.FormatInt(ms, 10) + "ms"
+	if _, err := time.ParseDuration(heartbeat); err != nil {
+		return ""
+	}
+	return heartbeat
 }

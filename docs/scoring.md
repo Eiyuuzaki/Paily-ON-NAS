@@ -104,9 +104,9 @@ mult    = lo + spread × pos(speed_kbps)
 
 在曲线之上还有**三条硬规则**：
 
-1. `speed_kbps < score_speed_unusable_kbps`（默认 `400`）→ 倍率直接为 `0`。
+1. **已测速且** `speed_kbps < score_speed_unusable_kbps`（默认 `400`）→ 倍率直接为 `0`。
 2. **已测速且** `speed_kbps < score_speed_gate_kbps`（默认 `8000`）→ 倍率再乘 `score_speed_gate_penalty`（默认 `0.75`）。
-3. `speed_kbps = 0` 表示**本次未测速**，按中性点计分，且**不触发规则 2**。
+3. `speed_kbps = 0` 表示**本次未测速**，按中性点计分，且**不触发规则 1 或规则 2**。
 
 > 规则 2 是 2026-12-07 加的：质量分只由延迟和抖动决定，所以一个 4.4 Mbps/45ms 的节点能在质量上压过一个 512 Mbps/120ms 的节点。实测 872 个 alive 节点，加门控前 S 级（≥0.85）有 169 个、吞吐中位数 10.2 Mbps、最低 0.5 Mbps；加门控后 S 级 101 个、中位数 51.1 Mbps、最低 8.5 Mbps，其余参数与等级阈值都未改。门槛取 8000 是为了让 1 MB/s 的节点仍能过 0.70 分发线（`TestSpeedAnchorSeparatesUsableFromUnusable` 守着这条）。
 

@@ -176,6 +176,11 @@ func (h *Handler) PostResults(c *gin.Context) {
 					return err
 				}
 			}
+			now = time.Now()
+			for i := range rows {
+				rows[i].CreatedAt = now
+				rows[i].NextAttemptAt = now
+			}
 			var pending struct {
 				Count        int64
 				LastPosition int64

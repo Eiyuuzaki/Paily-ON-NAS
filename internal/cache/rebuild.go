@@ -63,6 +63,22 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	if err != nil {
 		return err // keep the previous snapshot, including its distribution filter
 	}
+	// A7. Distribution filter expression (empty = no filter). Compile it
+	// once up front: a broken expression aborts the rebuild and keeps
+	// the previous snapshot (with its working filter) instead of
+	// failing open per node (audit 5-5).
+	distributeFilterExpr := values["node_distribute_filter"]
+	// Legacy rows may hold a whitespace-only filter written before the
+	// handler normalised it; treat that as "no filter" (audit A13).
+	if strings.TrimSpace(distributeFilterExpr) == "" {
+		distributeFilterExpr = ""
+	}
+	if distributeFilterExpr != "" {
+		if err := filter.ValidateBool(distributeFilterExpr, filter.NodeFilterEnv{}); err != nil {
+			log.Warn().Err(err).Msg("cache rebuild: distribute filter does not compile; keeping previous snapshot")
+			return fmt.Errorf("cache rebuild: invalid node_distribute_filter: %w", err)
+		}
+	}
 	maxStaleHours := values.Int("node_max_stale_hours", defaultMaxStaleHours)
 	if !settings.ValidLimit("node_max_stale_hours", maxStaleHours) {
 		log.Warn().Msg("cache: invalid stale window; using default")
@@ -178,7 +194,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	var deepRows []deepRow
 	for _, batch := range chunkUUIDs(nodeIDs, batchSize) {
 		var batchRows []deepRow
-		// Two separate latest-row lookups, because the two fields have different
+		// Separate latest-row lookups, because the fields have different
 		// cadences. Streaming results are refreshed every deep round; a throughput
 		// reading is taken once per check_speed_refresh_hours. Taking one row by
 		// MAX(checked_at) therefore always returned speed_kbps = 0 — the newest
@@ -186,7 +202,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 		// Measured 2026-12-05: 478 alive nodes carried a reading, but only 5 of the
 		// 120 distributed nodes showed one in their name.
 		if err := db.WithContext(ctx).
-			Raw(rebuildDeepSQL(db.Dialector.Name()), batch, batch, speedCutoff).Scan(&batchRows).Error; err != nil {
+			Raw(rebuildDeepSQL(db.Dialector.Name()), batch, batch, speedCutoff, batch).Scan(&batchRows).Error; err != nil {
 			return fmt.Errorf("cache rebuild: query latest deep checks: %w", err)
 		}
 		deepRows = append(deepRows, batchRows...)
@@ -236,18 +252,6 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	// once up front: a broken expression aborts the rebuild and keeps
 	// the previous snapshot (with its working filter) instead of
 	// failing open per node (audit 5-5).
-	distributeFilterExpr := values["node_distribute_filter"]
-	// Legacy rows may hold a whitespace-only filter written before the
-	// handler normalised it; treat that as "no filter" (audit A13).
-	if strings.TrimSpace(distributeFilterExpr) == "" {
-		distributeFilterExpr = ""
-	}
-	if distributeFilterExpr != "" {
-		if err := filter.ValidateBool(distributeFilterExpr, filter.NodeFilterEnv{}); err != nil {
-			log.Warn().Err(err).Msg("cache rebuild: distribute filter does not compile; keeping previous snapshot")
-			return fmt.Errorf("cache rebuild: invalid node_distribute_filter: %w", err)
-		}
-	}
 	// Hard ban: a filter hit excludes the node from every role,
 	// including chain entry (audit 5-3). Default off preserves the
 	// documented relay exception for plaintext CN entries.

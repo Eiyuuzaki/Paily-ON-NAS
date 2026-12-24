@@ -1,6 +1,7 @@
 package singbox
 
 import (
+	"encoding/base64"
 	"fmt"
 	"sort"
 	"strconv"
@@ -36,6 +37,9 @@ func toSingboxSS(clash map[string]any, tag string) map[string]any {
 	if !outboundUsable(clash) || (method != "none" && clashStr(clash, "password") == "") {
 		return nil
 	}
+	if !ss2022PasswordValid(method, clashStr(clash, "password")) {
+		return nil
+	}
 	plugin := clashStr(clash, "plugin")
 	opts := clashMap(clash, "plugin-opts")
 	mode := clashStr(opts, "mode")
@@ -52,6 +56,9 @@ func toSingboxSS(clash map[string]any, tag string) map[string]any {
 			return nil
 		}
 	default:
+		return nil
+	}
+	if plugin == "v2ray-plugin" && clashBool(opts, "v2ray-http-upgrade") {
 		return nil
 	}
 	ob := map[string]any{
@@ -106,6 +113,28 @@ func toSingboxSS(clash map[string]any, tag string) map[string]any {
 	}
 
 	return ob
+}
+
+func ss2022PasswordValid(method, password string) bool {
+	keySize := 0
+	switch method {
+	case "2022-blake3-aes-128-gcm":
+		keySize = 16
+	case "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305":
+		keySize = 32
+	default:
+		return true
+	}
+	for _, part := range strings.Split(password, ":") {
+		key, err := base64.StdEncoding.DecodeString(part)
+		if err != nil {
+			key, err = base64.RawStdEncoding.DecodeString(part)
+		}
+		if err != nil || len(key) != keySize {
+			return false
+		}
+	}
+	return true
 }
 
 // ssPluginOptsString converts clash plugin-opts map to the option string expected by sing-box.

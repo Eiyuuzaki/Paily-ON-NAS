@@ -40,7 +40,7 @@
 - 🧭 **分区分源配额** —— 每地区按「CF 每 Worker ≤4 + 非 CF ≤16」配额取点，保持地区与入口 IP 多样性，
   不被单一后端刷屏；地区成块、按质量排序（节点多 + 分数高的靠前），区内按分数，好用的在前；
   配额与自签 / 明文策略均可在 Web「配置」页实时调整
-- 🛡️ **安全分发** —— 明文 HTTP/SOCKS 永不进订阅；自签节点只在安全节点不足时按来源策略补齐
+- 🛡️ **安全分发** —— 默认排除明文 HTTP/SOCKS；开启 `dist_allow_plaintext` 并二次确认后，明文节点进入 Clash / Sing-box / Base64 订阅；自签节点只在安全节点不足时按来源策略补齐
   （付费 / 最高来源优先，可自签），其余默认排除
 - ☁️ **Cloudflare 号池** —— 内置 `/cf` 号池管理：多账号 CRUD、服务端探活、每号独立 Analytics Token、
   每日 Workers 调用量水位（避免超额 429）
@@ -113,7 +113,7 @@
 | --- | --- |
 | 地区配额 | 每个地区：**CF 每 Worker ≤ 4 个**（`cf_per_worker_max`）+ **非 CF ≤ 16 个**（`dist_region_other_max`） |
 | 来源优先 | 付费机场 / 最高来源 > 公益机场 > 免费一手 / 聚合 |
-| 安全 | 明文 HTTP/SOCKS 永不进；自签节点仅在安全节点不足时按来源策略补齐（付费/最高来源可自签） |
+| 安全 | 默认排除明文 HTTP/SOCKS；开启 `dist_allow_plaintext` 并二次确认后，明文节点进入 Clash / Sing-box / Base64 订阅；自签节点仅在安全节点不足时按来源策略补齐（付费/最高来源可自签） |
 | 地区 | 无地区 / UN 的节点不进（保证每条都有国旗地区） |
 | 排序 | 地区成块 → 地区按「节点数 × 质量（总分）」降序 → 区内按分数降序，好用的在前 |
 
@@ -194,7 +194,31 @@ docker compose restart check           # 立刻触发一轮测活
 docker compose restart core            # 改了运行时配置后重启重建缓存
 
 # 备份数据库
-docker compose exec postgres pg_dump -U paily paily | gzip > paily-$(date +%F).sql.gz
+(
+  set -o pipefail
+  backup="paily-$(date +%F).sql.gz"
+  if [ -e "$backup" ]; then
+    echo "当天备份已存在，不覆盖：$backup" >&2
+    exit 1
+  fi
+  tmp="$(mktemp "${backup}.tmp.XXXXXX")" || {
+    echo "无法创建备份临时文件" >&2
+    exit 1
+  }
+  trap 'rm -f "$tmp"' EXIT
+  if docker compose exec -T postgres pg_dump -U paily paily | gzip > "$tmp"; then
+    if ln "$tmp" "$backup"; then
+      rm -f "$tmp"
+      trap - EXIT
+    else
+      echo "备份文件已存在或发布失败：$backup" >&2
+      exit 1
+    fi
+  else
+    echo "数据库备份失败" >&2
+    exit 1
+  fi
+)
 
 docker compose down                    # 停止（保留数据）
 docker compose down && rm -rf data/    # 彻底重置（连数据库一起删）

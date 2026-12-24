@@ -65,15 +65,57 @@
 
 ```python
 # 逻辑示意
+import json
+import time
+from pathlib import Path
+
+# zero_since 和 pending_delete 通过文件跨进程重启持久化。
+STATE_FILE = Path("source_cleanup_state.json")
+if STATE_FILE.exists():
+    state = json.loads(STATE_FILE.read_text())
+else:
+    state = {"zero_since": {}, "pending_delete": []}
+zero_since = state["zero_since"]
+pending_delete = set(state["pending_delete"])
+
 for source in sources:
-    total, alive = stats(source.id)
-    if total > 0 and alive == 0:
-        zero_days[source.id] += 1
-        if zero_days[source.id] >= 7:   # 连续 7 轮都没存活
-            delete(source.id)
+    now = time.time()
+    result = stats(source.id)
+    if result is None:
+        zero_since.pop(source.id, None)
+        continue
+    total, alive = result
+    if total is None or alive is None or total == 0:
+        zero_since.pop(source.id, None)
+        continue
+
+    if alive > 0:
+        if source.id in pending_delete:
+            enable(source.id)
+            pending_delete.remove(source.id)
+        zero_since.pop(source.id, None)
+        continue
+
+    if source.id not in zero_since:
+        zero_since[source.id] = now
+    if source.id in pending_delete:
+        delete(source.id)
+        zero_since.pop(source.id, None)
+        pending_delete.remove(source.id)
+        continue
+
+    if now - zero_since[source.id] >= 7 * 24 * 60 * 60:
+        archive_or_export(source.id)
+        disable(source.id)
+        pending_delete.add(source.id)
+
+STATE_FILE.write_text(json.dumps({
+    "zero_since": zero_since,
+    "pending_delete": sorted(pending_delete),
+}))
 ```
 
-**频率**：每周一次足够。
+**频率**：每日运行一次；只有连续 7 天存活率为 0 才会进入待删除流程。
 
 ---
 

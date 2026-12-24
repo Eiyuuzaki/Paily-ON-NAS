@@ -2,6 +2,7 @@ package node
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"net"
@@ -16,7 +17,8 @@ import (
 // The hash encodes the tuple (type, server, port, auth-credential) where
 // auth-credential is the primary secret field for the protocol:
 //   - vmess / vless       → uuid
-//   - trojan / anytls / hysteria / hysteria2 / tuic (password variant) → password
+//   - trojan / anytls / hysteria2 / tuic (password variant) → password
+//   - hysteria             → auth-str, decoded auth, raw auth, or password
 //   - tuic (uuid variant) → uuid
 //   - ss / ssr            → password
 //   - wireguard           → private-key
@@ -428,9 +430,17 @@ func joinedHostList(v any) string {
 
 func authIdentity(ptype string, clash map[string]any) string {
 	switch ptype {
-	case "socks5", "http", "mieru":
+	case "socks5", "http", "mieru", "naive":
 		return "user:" + NormalizeCredential(credentialString(clash, "username")) +
 			"\x00pass:" + NormalizeCredential(credentialString(clash, "password"))
+	case "ssh":
+		return encodeAuthParts(
+			NormalizeCredential(credentialString(clash, "username")),
+			NormalizeCredential(credentialString(clash, "password")),
+			NormalizeCredential(credentialString(clash, "private-key")),
+			NormalizeCredential(credentialString(clash, "private-key-passphrase")),
+			NormalizeCredential(credentialString(clash, "host-key")),
+		)
 	case "tuic":
 		uuid := credentialString(clash, "uuid")
 		pass := credentialString(clash, "password")
@@ -506,9 +516,22 @@ func AuthField(ptype string, clash map[string]any) string {
 	case "vmess", "vless":
 		s := credentialString(clash, "uuid")
 		return s
-	case "trojan", "anytls", "hysteria", "hysteria2":
+	case "trojan", "anytls", "hysteria2":
 		s := credentialString(clash, "password")
 		return s
+	case "hysteria":
+		if authStr := credentialString(clash, "auth-str"); authStr != "" {
+			return authStr
+		}
+		if auth := credentialString(clash, "auth"); auth != "" {
+			for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
+				if decoded, err := encoding.DecodeString(auth); err == nil && len(decoded) > 0 {
+					return string(decoded)
+				}
+			}
+			return auth
+		}
+		return credentialString(clash, "password")
 	case "tuic":
 		// TUIC V5 uses uuid; V4 uses only password
 		if uuid := credentialString(clash, "uuid"); uuid != "" {
@@ -537,6 +560,21 @@ func AuthField(ptype string, clash map[string]any) string {
 	case "snell":
 		s := credentialString(clash, "psk")
 		return s
+	case "ssh":
+		return encodeAuthParts(
+			credentialString(clash, "username"),
+			credentialString(clash, "password"),
+			credentialString(clash, "private-key"),
+			credentialString(clash, "private-key-passphrase"),
+			credentialString(clash, "host-key"),
+		)
+	case "naive":
+		return encodeAuthParts(
+			credentialString(clash, "username"),
+			credentialString(clash, "password"),
+		)
+	case "masque":
+		return credentialString(clash, "private-key")
 	default:
 		stable := make(map[string]any, len(clash))
 		for k, v := range clash {
@@ -552,6 +590,14 @@ func AuthField(ptype string, clash map[string]any) string {
 		b, _ := json.Marshal(stable)
 		return string(b)
 	}
+}
+
+func encodeAuthParts(parts ...string) string {
+	var encoded strings.Builder
+	for _, part := range parts {
+		encoded.WriteString(strconv.Itoa(len(part)) + ":" + part)
+	}
+	return encoded.String()
 }
 
 // NormalizeCredential repeatedly percent-decodes a credential until it

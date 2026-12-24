@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/internal/format"
@@ -78,7 +79,15 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 		// A stored config that does not decode is an error, not a silent fall
 		// back to the v2rayN preference: the operator set a preference and the
 		// subscription would ignore it without saying so.
-		if err := json.Unmarshal(cfg, &conf); err != nil {
+		decoder := json.NewDecoder(strings.NewReader(string(cfg)))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&conf); err != nil {
+			return nil, fmt.Errorf("links generator: parse config: %w", err)
+		}
+		if err := decoder.Decode(&struct{}{}); err != io.EOF {
+			if err == nil {
+				err = fmt.Errorf("multiple JSON values")
+			}
 			return nil, fmt.Errorf("links generator: parse config: %w", err)
 		}
 		if conf.Default != "" {

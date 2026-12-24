@@ -132,12 +132,12 @@ const FALLBACK_OPTS = [
 ]
 const showPlainWarn = ref(false)
 function setDistBool(k: string, v: boolean) {
-  if (!configLoaded.value) return
+  if (!configLoaded.value || loading.value) return
   if (k === 'dist_allow_plaintext' && v) { showPlainWarn.value = true; return }
   localConfig[k] = v ? '1' : '0'
 }
 function confirmPlaintext() {
-  if (!configLoaded.value) { showPlainWarn.value = false; return } localConfig['dist_allow_plaintext'] = '1'; showPlainWarn.value = false }
+  if (!configLoaded.value || loading.value) { showPlainWarn.value = false; return } localConfig['dist_allow_plaintext'] = '1'; showPlainWarn.value = false }
 
 const DEFAULTS: Record<string, string> = {
   dist_max_nodes: '200',
@@ -325,26 +325,26 @@ onMounted(loadConfig)
       <div class="text-subtitle-1 mb-2">分发规则</div>
       <v-row density="compact">
         <v-col cols="12" sm="6">
-          <v-text-field :disabled="!configLoaded" v-model="localConfig['cf_per_worker_max']" type="number" variant="filled" hide-details :label="KEY_LABELS['cf_per_worker_max']" />
+          <v-text-field :disabled="!configLoaded || loading" v-model="localConfig['cf_per_worker_max']" type="number" variant="filled" hide-details :label="KEY_LABELS['cf_per_worker_max']" />
         </v-col>
         <v-col cols="12" sm="6">
-          <v-text-field :disabled="!configLoaded" v-model="localConfig['dist_region_other_max']" type="number" variant="filled" hide-details :label="KEY_LABELS['dist_region_other_max']" />
+          <v-text-field :disabled="!configLoaded || loading" v-model="localConfig['dist_region_other_max']" type="number" variant="filled" hide-details :label="KEY_LABELS['dist_region_other_max']" />
         </v-col>
       </v-row>
       <v-divider class="my-3" />
       <div class="d-flex align-center justify-space-between">
         <div class="text-body-2">{{ KEY_LABELS['dist_allow_paid_selfsigned'] }}</div>
-        <v-switch :disabled="!configLoaded" :model-value="localConfig['dist_allow_paid_selfsigned']==='1'" @update:model-value="(v:any)=>setDistBool('dist_allow_paid_selfsigned', v)" color="primary" hide-details density="compact" class="flex-grow-0 ml-4" />
+        <v-switch :disabled="!configLoaded || loading" :model-value="localConfig['dist_allow_paid_selfsigned']==='1'" @update:model-value="(v:any)=>setDistBool('dist_allow_paid_selfsigned', v)" color="primary" hide-details density="compact" class="flex-grow-0 ml-4" />
       </div>
       <v-divider class="my-3" />
       <div class="d-flex align-center justify-space-between">
         <div class="text-body-2">{{ KEY_LABELS['dist_selfsigned_fallback'] }}</div>
-        <v-select :disabled="!configLoaded" :items="FALLBACK_OPTS" v-model="localConfig['dist_selfsigned_fallback']" variant="filled" density="compact" hide-details class="flex-grow-0" style="max-width: 200px" />
+        <v-select :disabled="!configLoaded || loading" :items="FALLBACK_OPTS" v-model="localConfig['dist_selfsigned_fallback']" variant="filled" density="compact" hide-details class="flex-grow-0" style="max-width: 200px" />
       </div>
       <v-divider class="my-3" />
       <div class="d-flex align-center justify-space-between">
         <div class="text-body-2">{{ KEY_LABELS['dist_require_ipv4'] }}</div>
-        <v-switch :disabled="!configLoaded" v-model="localConfig['dist_require_ipv4']" true-value="1" false-value="0" color="primary" hide-details density="compact" class="flex-grow-0 ml-4" />
+        <v-switch :disabled="!configLoaded || loading" v-model="localConfig['dist_require_ipv4']" true-value="1" false-value="0" color="primary" hide-details density="compact" class="flex-grow-0 ml-4" />
       </div>
       <v-divider class="my-3" />
       <div class="d-flex align-center justify-space-between">
@@ -352,7 +352,7 @@ onMounted(loadConfig)
           <div class="text-body-2">{{ KEY_LABELS['dist_allow_plaintext'] }}</div>
           <div class="text-caption text-medium-emphasis">不加密，可被窃听/篡改，默认关闭</div>
         </div>
-        <v-switch :disabled="!configLoaded" :model-value="localConfig['dist_allow_plaintext']==='1'" @update:model-value="(v:any)=>setDistBool('dist_allow_plaintext', v)" color="error" hide-details density="compact" class="flex-grow-0 ml-4" />
+        <v-switch :disabled="!configLoaded || loading" :model-value="localConfig['dist_allow_plaintext']==='1'" @update:model-value="(v:any)=>setDistBool('dist_allow_plaintext', v)" color="error" hide-details density="compact" class="flex-grow-0 ml-4" />
       </div>
     </v-sheet>
 
@@ -363,6 +363,7 @@ onMounted(loadConfig)
             <v-text-field
               v-if="!RATIO_KEYS.includes(key)"
               v-model="localConfig[key]"
+              :disabled="!configLoaded || loading"
               :label="KEY_LABELS[key] ?? key"
               :hint="docOf(key) || key"
               persistent-hint
@@ -374,6 +375,7 @@ onMounted(loadConfig)
               <div class="d-flex align-center ga-3">
                 <v-slider
                   v-model.number="localConfig[key]"
+                  :disabled="!configLoaded || loading"
                   :min="0"
                   :max="1"
                   :step="0.05"
@@ -383,6 +385,7 @@ onMounted(loadConfig)
                 />
                 <v-text-field
                   v-model="localConfig[key]"
+                  :disabled="!configLoaded || loading"
                   density="compact"
                   hide-details
                   style="max-width: 88px"
@@ -398,6 +401,7 @@ onMounted(loadConfig)
           <div class="text-subtitle-2 mb-2">节点命名模板（expr-lang）</div>
           <ExprEditor
             v-model="localConfig['node_name_template']"
+            :disabled="!configLoaded || loading"
             target="node-name"
             placeholder="例：'[' + node.protocol + '] ' + node.region_flag + node.region + ' ' + node.seq"
           />
@@ -407,6 +411,7 @@ onMounted(loadConfig)
           <div class="text-subtitle-2 mb-2">分发过滤器（expr-lang，返回 true 则不分发）</div>
           <ExprEditor
             v-model="localConfig['node_distribute_filter']"
+            :disabled="!configLoaded || loading"
             placeholder="例：Latency > 3000　返回 true 的节点将被排除"
           />
         </div>

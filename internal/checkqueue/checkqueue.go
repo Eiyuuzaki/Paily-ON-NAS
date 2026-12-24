@@ -278,8 +278,13 @@ func Acknowledge(tx *gorm.DB, tag string, run uuid.UUID, ids []uuid.UUID) error 
 	if res.RowsAffected == 0 && ours == 0 {
 		return ErrLease
 	}
-	return tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ?", run, tag).Updates(map[string]any{
+	if err := tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ? AND version = claimed_version", run, tag).Updates(map[string]any{
 		"run_id": nil, "checker_tag": "", "lease_until": now.Add(time.Minute),
+	}).Error; err != nil {
+		return err
+	}
+	return tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ? AND version > claimed_version", run, tag).Updates(map[string]any{
+		"run_id": nil, "checker_tag": "", "lease_until": nil,
 	}).Error
 }
 
@@ -301,7 +306,12 @@ func AcknowledgeRun(tx *gorm.DB, tag string, run uuid.UUID) error {
 	if ours == 0 {
 		return ErrLease
 	}
-	return tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ?", run, tag).Updates(map[string]any{
+	if err := tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ? AND version = claimed_version", run, tag).Updates(map[string]any{
 		"run_id": nil, "checker_tag": "", "lease_until": now.Add(time.Minute),
+	}).Error; err != nil {
+		return err
+	}
+	return tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ? AND version > claimed_version", run, tag).Updates(map[string]any{
+		"run_id": nil, "checker_tag": "", "lease_until": nil,
 	}).Error
 }
