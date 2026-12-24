@@ -70,11 +70,11 @@ func allECHRenderFailureHandler(t *testing.T, warp bool) *Handler {
 
 	if warp {
 		warpJSON, err := json.Marshal(warpConfig{
-			Server:     "93.184.216.1",
+			Server:     "162.159.198.1",
 			Port:       443,
 			PrivateKey: "MHcCAQEEIGh1tdfFW7GlS39wCwt0LewgL+YyISHBGmN8Lw1jF++YoAoGCCqGSM49AwEHoUQDQgAEbXicQL0rZGNGp6sjWFpYb1pla1MULLwZJctTu8/qhNr0SFVIPARmA5A7gNzrpxO2VRyQLlM21GqZSr30tbLJKg==",
 			PublicKey:  "MFkwEwYHKoZIzj0DAQcDQgAEbXicQL0rZGNGp6sjWFpYb1pla1MULLwZJctTu8/qhNr0SFVIPARmA5A7gNzrpxO2VRyQLlM21GqZSr30tbLJKg==",
-			IP:         "93.184.216.2/32",
+			IP:         "100.64.0.2/32",
 			Network:    "h3",
 			MTU:        1280,
 			Name:       "WARP",
