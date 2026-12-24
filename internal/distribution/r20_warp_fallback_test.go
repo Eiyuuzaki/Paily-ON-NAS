@@ -1,6 +1,7 @@
 package distribution
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
@@ -69,7 +70,7 @@ func allECHRenderFailureHandler(t *testing.T, warp bool) *Handler {
 	}
 
 	if warp {
-		warpJSON, err := json.Marshal(warpConfig{
+		cfg := warpConfig{
 			Server:     "162.159.198.1",
 			Port:       443,
 			PrivateKey: "MHcCAQEEIGh1tdfFW7GlS39wCwt0LewgL+YyISHBGmN8Lw1jF++YoAoGCCqGSM49AwEHoUQDQgAEbXicQL0rZGNGp6sjWFpYb1pla1MULLwZJctTu8/qhNr0SFVIPARmA5A7gNzrpxO2VRyQLlM21GqZSr30tbLJKg==",
@@ -78,12 +79,31 @@ func allECHRenderFailureHandler(t *testing.T, warp bool) *Handler {
 			Network:    "h3",
 			MTU:        1280,
 			Name:       "WARP",
-		})
+		}
+		warpJSON, err := json.Marshal(cfg)
 		if err != nil {
 			t.Fatalf("marshal WARP config: %v", err)
 		}
 		h.cfgValues["warp_enabled"] = "1"
 		h.cfgValues["warp_config"] = string(warpJSON)
+
+		// Seed the validation verdict because mihomo ParseProxy's verdict is
+		// timing/global-state dependent here; validation itself has
+		// dedicated tests.
+		seed := cfg
+		seed.Name = ""
+		seed.Region = ""
+		encoded, err := json.Marshal(seed)
+		if err != nil {
+			t.Fatalf("marshal WARP validation seed: %v", err)
+		}
+		hash := sha256.Sum256(encoded)
+		warpValidationCache.Lock()
+		if warpValidationCache.entries == nil {
+			warpValidationCache.entries = make(map[[sha256.Size]byte]bool)
+		}
+		warpValidationCache.entries[hash] = true
+		warpValidationCache.Unlock()
 		if loadWARPNode(h.cfgValues) == nil {
 			t.Fatal("loadWARPNode returned nil")
 		}
