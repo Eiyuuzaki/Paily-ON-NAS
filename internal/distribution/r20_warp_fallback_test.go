@@ -1,0 +1,117 @@
+package distribution
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Eiyuuzaki/paily-on-nas/internal/cache"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/google/uuid"
+)
+
+func allECHRenderFailureHandler(t *testing.T, warp bool) *Handler {
+	t.Helper()
+
+	entry := bucketEntry(t, "HK-ECH-01", "93.184.216.11", false, 0.95)
+	clash := entry.ProxyNode.ClashMap()
+	clash["network"] = "ws"
+	clash["ws-opts"] = map[string]any{"path": "/ws"}
+	clash["servername"] = "example.com"
+	clash["x-unmarshalable"] = func() {}
+
+	h, _ := newDistributionE2EHandler(t, []*cache.NodeCacheEntry{entry})
+	if err := h.db.AutoMigrate(&model.NodeInitialCheck{}, &model.NodeDeepCheck{}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	runID := uuid.New()
+	assessment := map[string]any{
+		"version":        1,
+		"decision":       "required",
+		"raw_sha256":     "x",
+		"probe_url":      "https://www.google.com/generate_204",
+		"plain_attempts": 2,
+		"plain_success":  0,
+		"ech_attempts":   2,
+		"ech_success":    2,
+		"config":         base64.StdEncoding.EncodeToString(buildECHConfigList("example.com")),
+		"checked_at":     now.Format(time.RFC3339),
+	}
+	metadata, err := json.Marshal(map[string]any{"ech_assessment": assessment})
+	if err != nil {
+		t.Fatalf("marshal ECH metadata: %v", err)
+	}
+	if err := h.db.Create(&model.NodeInitialCheck{
+		NodeID:     entry.ID,
+		CheckRunID: runID,
+		CheckerTag: "local",
+		CheckedAt:  now,
+		LatencyMs:  10,
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := h.db.Create(&model.NodeDeepCheck{
+		NodeID:         entry.ID,
+		CheckRunID:     runID,
+		CheckerTag:     "local",
+		CheckedAt:      now,
+		AvgLatencyMs:   10,
+		Source:         "direct",
+		Metadata:       string(metadata),
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+
+	if warp {
+		warpJSON, err := json.Marshal(warpConfig{
+			Server:     "93.184.216.1",
+			Port:       443,
+			PrivateKey: "MHcCAQEEIGh1tdfFW7GlS39wCwt0LewgL+YyISHBGmN8Lw1jF++YoAoGCCqGSM49AwEHoUQDQgAEbXicQL0rZGNGp6sjWFpYb1pla1MULLwZJctTu8/qhNr0SFVIPARmA5A7gNzrpxO2VRyQLlM21GqZSr30tbLJKg==",
+			PublicKey:  "MFkwEwYHKoZIzj0DAQcDQgAEbXicQL0rZGNGp6sjWFpYb1pla1MULLwZJctTu8/qhNr0SFVIPARmA5A7gNzrpxO2VRyQLlM21GqZSr30tbLJKg==",
+			IP:         "93.184.216.2/32",
+			Network:    "h3",
+			MTU:        1280,
+			Name:       "WARP",
+		})
+		if err != nil {
+			t.Fatalf("marshal WARP config: %v", err)
+		}
+		h.cfgValues["warp_enabled"] = "1"
+		h.cfgValues["warp_config"] = string(warpJSON)
+	}
+	return h
+}
+
+func TestDistributeECHRenderFailureWARPFallback(t *testing.T) {
+	tests := []struct {
+		name   string
+		format string
+		warp   bool
+		status int
+		body   string
+	}{
+		{name: "clash warp", format: "clash", warp: true, status: http.StatusOK, body: "WARP"},
+		{name: "singbox warp", format: "singbox", warp: true, status: http.StatusInternalServerError},
+		{name: "clash disabled", format: "clash", warp: false, status: http.StatusInternalServerError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resetWARPValidationCache()
+			t.Cleanup(resetWARPValidationCache)
+
+			h := allECHRenderFailureHandler(t, tt.warp)
+			w := distributeE2ERequest(h, tt.format)
+			if w.Code != tt.status {
+				t.Fatalf("status = %d, body = %s; want %d", w.Code, w.Body.String(), tt.status)
+			}
+			if tt.body != "" && !strings.Contains(w.Body.String(), tt.body) {
+				t.Fatalf("response has no %q entry: %s", tt.body, w.Body.String())
+			}
+		})
+	}
+}
