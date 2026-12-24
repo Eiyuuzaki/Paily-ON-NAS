@@ -16,7 +16,9 @@ type ECHOptions struct {
 // ExplicitECH reads source-supplied or caller-attached ECH; it never looks up
 // DNS. Native ech-opts takes precedence over the legacy top-level ech string.
 func ExplicitECH(clash map[string]any) (ECHOptions, bool) {
-	if hasRealityOpts(clash) || clash["security"] == "reality" {
+	rawSecurity, isString := clash["security"].(string)
+	// Reality suppresses ECH regardless of security string casing (R16/C-04).
+	if hasRealityOpts(clash) || (isString && strings.ToLower(strings.TrimSpace(rawSecurity)) == "reality") {
 		return ECHOptions{}, false
 	}
 	if raw, present := clash["ech-opts"]; present && raw != nil {
