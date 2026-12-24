@@ -98,7 +98,7 @@ func lAnyString(m map[string]any, key string) string {
 	}
 	switch val := v.(type) {
 	case nil:
-		return "", true
+		return ""
 	case string:
 		return val
 	case []any:
