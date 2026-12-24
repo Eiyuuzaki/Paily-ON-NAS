@@ -177,3 +177,25 @@ test('ECH config is preserved for trojan and vless share links', () => {
   assert.match(realityVlessUri, /security=reality/)
   assert.doesNotMatch(realityVlessUri, /(?:\?|&)ech=/)
 })
+
+test('h2 host values must be representable without loss', () => {
+  assert.equal(rawToShareUri({
+    ...node,
+    network: 'h2',
+    'h2-opts': { host: ['one.example', 'two.example'] },
+  }), '')
+
+  const stringUri = rawToShareUri({
+    ...node,
+    network: 'h2',
+    'h2-opts': { host: 'host.example' },
+  })
+  assert.match(stringUri, /host=host\.example/)
+
+  const arrayUri = rawToShareUri({
+    ...node,
+    network: 'h2',
+    'h2-opts': { host: ['host.example'] },
+  })
+  assert.match(arrayUri, /host=host\.example/)
+})
