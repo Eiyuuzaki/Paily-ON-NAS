@@ -222,8 +222,9 @@ func (t *loginThrottle) cleanupLocked(current string, now time.Time) {
 // password verdict (client cancelled while queued for a bcrypt slot).
 // The reservation ID is the identity check (R11): a stale, duplicate or
 // unknown ID — including one belonging to a concurrent attempt from the
-// same IP — is a no-op, and only the reservation that set the lockout
-// may clear it.
+// same IP — is a no-op. A lock set by another reservation is also cleared
+// when the failed and in-flight total falls below the threshold: it then
+// has no basis and must not make a legitimate administrator receive 429.
 func (t *loginThrottle) release(key string, reservation uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -239,12 +240,12 @@ func (t *loginThrottle) release(key string, reservation uint64) {
 	}
 	delete(e.reservations, reservation)
 	e.fails--
-	// The released reservation produced no verdict, so it must not leave
-	// a lock behind — including a grown re-lock past the threshold,
-	// where fails stays >= loginThrottleAfter after the decrement.
-	// Clearing only its own lock grants at most one further attempt,
-	// and that attempt re-locks (grown) if it produces a failure.
-	if e.untilBy == reservation {
+	// A lock may have been set by another reservation. Once cancellation
+	// brings the failed and in-flight total below the threshold, the lock
+	// has no basis and must be cleared, or a legitimate administrator
+	// receives 429. Otherwise, only the reservation that set the lockout
+	// may clear it, preserving the grown re-lock behavior.
+	if e.untilBy == reservation || e.fails < loginThrottleAfter {
 		e.until = time.Time{}
 		e.untilBy = 0
 	}
