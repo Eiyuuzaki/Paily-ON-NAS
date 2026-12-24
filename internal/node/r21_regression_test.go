@@ -67,9 +67,11 @@ func TestBacklogCapDoesNotThrottlePrioritySources(t *testing.T) {
 			if err := db.Create(&model.FetchInbox{ID: inboxID, Payload: []byte("{}")}).Error; err != nil {
 				t.Fatal(err)
 			}
-			incoming := make([]json.RawMessage, 3)
-			for i := range incoming {
-				incoming[i] = json.RawMessage(fmt.Sprintf(`{"name":"new-%d","type":"http","server":"8.8.4.%d","port":443,"username":"u%d","password":"p"}`, i, i+1, i))
+			// Seed stays in the second round: dropping it would prune its
+			// mapping (and touch tables this fixture does not migrate).
+			incoming := []json.RawMessage{seed}
+			for i := 0; i < 3; i++ {
+				incoming = append(incoming, json.RawMessage(fmt.Sprintf(`{"name":"new-%d","type":"http","server":"8.8.4.%d","port":443,"username":"u%d","password":"p"}`, i, i+1, i)))
 			}
 			if err := u.UpsertFromFetchResult(ctx, srcID, inboxID, true, incoming); err != nil {
 				t.Fatal(err)
