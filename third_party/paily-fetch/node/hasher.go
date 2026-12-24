@@ -89,7 +89,9 @@ func Hash(clash map[string]any) string {
 	// Transport-security spellings are already normalized into the
 	// security part above; copying them raw here would re-split
 	// equivalent vmess nodes (R14 cross-review).
-	if ptype == "vmess" && rawSec != "auto" && rawSec != "true" && rawSec != "false" && rawSec != "tls" && rawSec != "reality" && rawSec != "none" {
+	// "none" is not excluded: for vmess it is the explicit no-encryption
+	// cipher, distinct from the auto default (R14; R18 C-2 reverted).
+	if ptype == "vmess" && rawSec != "auto" && rawSec != "true" && rawSec != "false" && rawSec != "tls" && rawSec != "reality" {
 		vmessSecurity = rawSec
 	}
 	alterID := clashScalar(clash, "alterId")

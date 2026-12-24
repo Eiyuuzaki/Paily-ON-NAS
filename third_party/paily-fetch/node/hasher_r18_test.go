@@ -31,15 +31,15 @@ func TestHashR18VmessSecurityNone(t *testing.T) {
 	}
 	none := cloneNodeMap(base)
 	none["security"] = "none"
-	if Hash(base) != Hash(none) {
-		t.Fatal("vmess security:none produced a different hash than omitted security")
+	if Hash(base) == Hash(none) {
+		t.Fatal("vmess security:none must differ from omitted (explicit no-encryption cipher, R14)")
 	}
 	tls := cloneNodeMap(base)
 	tls["tls"] = true
 	tlsNone := cloneNodeMap(tls)
 	tlsNone["security"] = "none"
-	if Hash(tls) != Hash(tlsNone) {
-		t.Fatal("vmess tls:true with security:none produced a different hash than tls:true alone")
+	if Hash(tls) == Hash(tlsNone) {
+		t.Fatal("vmess tls:true with security:none must differ from tls:true alone")
 	}
 }
 
