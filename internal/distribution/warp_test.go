@@ -1,7 +1,6 @@
 package distribution
 
 import (
-	"crypto/sha256"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -10,9 +9,7 @@ import (
 // resetWARPValidationCache clears the verdict cache and counter for tests.
 func resetWARPValidationCache() {
 	warpValidationCache.Lock()
-	warpValidationCache.lastHash = [sha256.Size]byte{}
-	warpValidationCache.lastVerdict = false
-	warpValidationCache.hasEntry = false
+	warpValidationCache.entries = nil
 	warpValidationCache.Unlock()
 	warpValidateCalls.Store(0)
 }

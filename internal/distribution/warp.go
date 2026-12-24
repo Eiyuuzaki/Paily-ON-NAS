@@ -120,14 +120,12 @@ func (c warpConfig) clashMap() map[string]any {
 // test can prove an unchanged config is not re-validated per request.
 var warpValidateCalls atomic.Int64
 
-// warpValidationCache holds the last config hash and its validation verdict.
-// A single entry is enough: the config changes rarely, and alternating
-// between two configs only costs an extra validation, never correctness.
+// warpValidationCache retains recent config verdicts (R16 B-5): a
+// single-entry cache re-ran Validate on every A->B->A config switch, and
+// each Validate leaks a discarded gVisor stack. Bounded; cleared when full.
 var warpValidationCache struct {
 	sync.Mutex
-	lastHash    [sha256.Size]byte
-	lastVerdict bool
-	hasEntry    bool
+	entries map[[sha256.Size]byte]bool
 }
 
 // validateWARPNode reports whether the node may be served, caching the
@@ -138,6 +136,8 @@ var warpValidationCache struct {
 // (cross-review M1). Validation stays under the lock so concurrent
 // requests with the same config cannot construct duplicate stacks.
 func validateWARPNode(n *node.ProxyNode, c warpConfig) bool {
+	// Region is presentation metadata and is not part of the Clash node.
+	c.Region = ""
 	encoded, err := json.Marshal(c)
 	if err != nil {
 		warpValidateCalls.Add(1)
@@ -148,15 +148,19 @@ func validateWARPNode(n *node.ProxyNode, c warpConfig) bool {
 	warpValidationCache.Lock()
 	defer warpValidationCache.Unlock()
 
-	if warpValidationCache.hasEntry && warpValidationCache.lastHash == hash {
-		return warpValidationCache.lastVerdict
+	if verdict, ok := warpValidationCache.entries[hash]; ok {
+		return verdict
 	}
 
 	warpValidateCalls.Add(1)
 	verdict := warpNodeValidationVerdict(n)
-	warpValidationCache.lastHash = hash
-	warpValidationCache.lastVerdict = verdict
-	warpValidationCache.hasEntry = true
+	if len(warpValidationCache.entries) >= 16 {
+		clear(warpValidationCache.entries)
+	}
+	if warpValidationCache.entries == nil {
+		warpValidationCache.entries = make(map[[sha256.Size]byte]bool)
+	}
+	warpValidationCache.entries[hash] = verdict
 	return verdict
 }
 

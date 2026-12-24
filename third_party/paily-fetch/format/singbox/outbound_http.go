@@ -28,7 +28,7 @@ func toSingboxHTTP(clash map[string]any, tag string) map[string]any {
 		if headers, ok := value.(map[string]any); ok {
 			normalized := map[string]any{}
 			for key, value := range headers {
-				if header, ok := normalizedHeaders(value); ok {
+				if header, ok := normalizedHeaderEntry(key, value); ok {
 					normalized[key] = header
 				}
 			}

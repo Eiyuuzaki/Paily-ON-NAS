@@ -136,6 +136,36 @@ func lHeaderHost(headers map[string]any) string {
 	return ""
 }
 
+// lHasUnrepresentableHeader detects non-Host headers that links cannot encode (R16 B-8).
+func lHasUnrepresentableHeader(headers map[string]any) bool {
+	for key, value := range headers {
+		if strings.EqualFold(key, "Host") || value == nil {
+			continue
+		}
+		switch val := value.(type) {
+		case string:
+			if val != "" {
+				return true
+			}
+		case []string:
+			for _, item := range val {
+				if item != "" {
+					return true
+				}
+			}
+		case []any:
+			for _, item := range val {
+				if s, ok := item.(string); !ok || s != "" {
+					return true
+				}
+			}
+		default:
+			return true
+		}
+	}
+	return false
+}
+
 // lTCPParams shares TCP header precedence between URL queries and VMess JSON.
 func lTCPParams(clash map[string]any) (headerType, host, path string) {
 	httpOpts := lMap(clash, "http-opts")
@@ -267,10 +297,14 @@ func setTLSParams(q url.Values, clash map[string]any, sniKey string) {
 // drops the node instead of emitting an unparseable type value.
 func setTransportParams(q url.Values, clash map[string]any) bool {
 	network := lStr(clash, "network")
-	if network == "" {
-		return true
+	implicitTCP := network == ""
+	if implicitTCP {
+		// R16 B-6: empty network is TCP (as VMess treats it); the tcp
+		// branch below must still see HTTP-camouflage params.
+		network = "tcp"
+	} else {
+		q.Set("type", network)
 	}
-	q.Set("type", network)
 
 	switch network {
 	case "ws":
@@ -282,6 +316,9 @@ func setTransportParams(q url.Values, clash map[string]any) bool {
 				q.Set("path", path)
 			}
 			if hdrs := lMap(wsOpts, "headers"); hdrs != nil {
+				if lHasUnrepresentableHeader(hdrs) {
+					return false
+				}
 				if host := lHeaderHost(hdrs); host != "" {
 					q.Set("host", host)
 				}
@@ -295,6 +332,9 @@ func setTransportParams(q url.Values, clash map[string]any) bool {
 				q.Set("path", path)
 			}
 			if hdrs := lMap(wsOpts, "headers"); hdrs != nil {
+				if lHasUnrepresentableHeader(hdrs) {
+					return false
+				}
 				if host := lHeaderHost(hdrs); host != "" {
 					q.Set("host", host)
 				}
@@ -355,6 +395,11 @@ func setTransportParams(q url.Values, clash map[string]any) bool {
 		}
 	case "tcp":
 		headerType, host, path := lTCPParams(clash)
+		if implicitTCP && (headerType != "" || host != "" || path != "") {
+			// Only spell out type=tcp when camouflage params ride along;
+			// plain nodes keep their previous byte-identical link.
+			q.Set("type", "tcp")
+		}
 		if headerType != "" {
 			q.Set("headerType", headerType)
 		}
@@ -366,6 +411,9 @@ func setTransportParams(q url.Values, clash map[string]any) bool {
 		}
 	case "http":
 		httpOpts := lMap(clash, "http-opts")
+		if method := lStr(httpOpts, "method"); method != "" && !strings.EqualFold(method, "GET") {
+			return false // R16 B-9: links' HTTP transport cannot represent a method.
+		}
 		path := lAnyString(httpOpts, "path")
 		if path == "" {
 			path = lStr(clash, "path")

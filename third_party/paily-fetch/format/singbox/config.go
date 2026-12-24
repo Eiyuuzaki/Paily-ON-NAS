@@ -2,6 +2,8 @@ package singbox
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/internal/format"
 )
@@ -31,6 +33,9 @@ type Config struct {
 func parseConfig(raw format.FormatConfig) (Config, error) {
 	if len(raw) == 0 {
 		return Config{}, nil
+	}
+	if !strings.HasPrefix(strings.TrimSpace(string(raw)), "{") {
+		return Config{}, fmt.Errorf("sing-box config must be a JSON object")
 	}
 	var c Config
 	if err := json.Unmarshal(raw, &c); err != nil {

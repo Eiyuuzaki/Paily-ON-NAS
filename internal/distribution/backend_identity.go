@@ -3,6 +3,7 @@ package distribution
 import (
 	"encoding/json"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cache"
@@ -20,6 +21,7 @@ func entryBackendIdentity(e *cache.NodeCacheEntry) string {
 	sni, _ := m["sni"].(string)
 	ws, _ := m["ws-opts"].(map[string]any)
 	wsPath, _ := ws["path"].(string)
+	upgrade, _ := ws["v2ray-http-upgrade"].(bool)
 	grpc, _ := m["grpc-opts"].(map[string]any)
 	service, _ := grpc["grpc-service-name"].(string)
 	xhttp, _ := m["xhttp-opts"].(map[string]any)
@@ -43,6 +45,7 @@ func entryBackendIdentity(e *cache.NodeCacheEntry) string {
 		"servername:" + strings.ToLower(strings.TrimSpace(servername)),
 		"sni:" + strings.ToLower(strings.TrimSpace(sni)),
 		"ws:" + wsPath,
+		"wsupgrade:" + strconv.FormatBool(upgrade),
 		"wshost:" + strings.ToLower(backendHost(ws["headers"])),
 		"grpc:" + service,
 		"xhttp:" + xPath,
@@ -59,33 +62,29 @@ func entryBackendIdentity(e *cache.NodeCacheEntry) string {
 // backendHost accepts both header map shapes without depending on whether the
 // parser has normalized the source's header values.
 func backendHost(headers any) string {
+	values := make([]string, 0)
 	switch h := headers.(type) {
 	case map[string]any:
-		for _, key := range []string{"Host", "host"} {
-			if value, _ := h[key].(string); value != "" {
-				return value
-			}
-		}
 		for key, value := range h {
 			if strings.EqualFold(key, "host") {
-				if value, _ := value.(string); value != "" {
-					return value
-				}
+				values = append(values, backendStringList(value)...)
 			}
 		}
 	case map[string]string:
-		for _, key := range []string{"Host", "host"} {
-			if value := h[key]; value != "" {
-				return value
-			}
-		}
 		for key, value := range h {
 			if strings.EqualFold(key, "host") && value != "" {
-				return value
+				values = append(values, value)
 			}
 		}
 	}
-	return ""
+	values = normalizedBackendHosts(values)
+	if len(values) == 0 {
+		return ""
+	}
+	if len(values) == 1 {
+		return values[0]
+	}
+	return backendListIdentity(values)
 }
 
 // backendStringList accepts the string-or-list shapes clash configs use
@@ -124,35 +123,53 @@ func backendListIdentity(values []string) string {
 func backendHostList(v any) string {
 	// F1-3: normalization must not sort or rewrite a config-owned slice.
 	hosts := append([]string(nil), backendStringList(v)...)
-	for i := range hosts {
-		hosts[i] = strings.ToLower(strings.TrimSpace(hosts[i]))
+	return backendListIdentity(normalizedBackendHosts(hosts))
+}
+
+func normalizedBackendHosts(hosts []string) []string {
+	out := make([]string, 0, len(hosts))
+	for _, host := range hosts {
+		host = strings.ToLower(strings.TrimSpace(host))
+		if host != "" {
+			out = append(out, host)
+		}
 	}
-	sort.Strings(hosts)
-	return backendListIdentity(hosts)
+	sort.Strings(out)
+	if len(out) < 2 {
+		return out
+	}
+	deduped := out[:1]
+	for _, host := range out[1:] {
+		if host != deduped[len(deduped)-1] {
+			deduped = append(deduped, host)
+		}
+	}
+	return deduped
 }
 
 // backendHTTPHost extracts the Host header values from http-opts headers,
 // tolerating both map shapes and string-or-list values.
 func backendHTTPHost(headers any) string {
+	values := make([]string, 0)
 	switch h := headers.(type) {
 	case map[string]any:
 		for key, value := range h {
 			if strings.EqualFold(key, "host") {
-				return backendHostList(value)
+				values = append(values, backendStringList(value)...)
 			}
 		}
 	case map[string]string:
 		for key, value := range h {
 			if strings.EqualFold(key, "host") {
-				return backendHostList(value)
+				values = append(values, value)
 			}
 		}
 	case map[string][]string:
 		for key, value := range h {
 			if strings.EqualFold(key, "host") {
-				return backendHostList(value)
+				values = append(values, value...)
 			}
 		}
 	}
-	return backendHostList(nil)
+	return backendListIdentity(normalizedBackendHosts(values))
 }

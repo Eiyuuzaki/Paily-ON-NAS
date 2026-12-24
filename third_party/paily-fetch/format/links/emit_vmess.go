@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"strings"
 )
 
 // emitVMess generates a vmess:// link.
@@ -71,6 +72,9 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 	switch network {
 	case "ws", "httpupgrade":
 		if wsOpts := lMap(clash, "ws-opts"); wsOpts != nil {
+			if lHasUnrepresentableHeader(lMap(wsOpts, "headers")) {
+				return "", false // R16 B-8: VMess links can carry only the Host header.
+			}
 			if upgrade, _ := wsOpts["v2ray-http-upgrade"].(bool); upgrade {
 				obj["net"] = "httpupgrade"
 			}
@@ -85,6 +89,9 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 		}
 	case "http":
 		httpOpts := lMap(clash, "http-opts")
+		if method := lStr(httpOpts, "method"); method != "" && !strings.EqualFold(method, "GET") {
+			return "", false // R16 B-9: VMess links' HTTP transport cannot represent a method.
+		}
 		path := lAnyString(httpOpts, "path")
 		if path == "" {
 			path = lStr(clash, "path")
@@ -104,7 +111,13 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 		}
 	case "grpc":
 		if grpcOpts := lMap(clash, "grpc-opts"); grpcOpts != nil {
+			if mode := lStr(grpcOpts, "grpc-mode"); mode != "" && mode != "gun" {
+				return "", false // R16 B-7: links cannot represent non-gun gRPC modes.
+			}
 			obj["path"] = lStr(grpcOpts, "grpc-service-name")
+			if authority := lStr(grpcOpts, "grpc-authority"); authority != "" {
+				obj["host"] = authority
+			}
 		}
 	case "h2":
 		if h2Opts := lMap(clash, "h2-opts"); h2Opts != nil {

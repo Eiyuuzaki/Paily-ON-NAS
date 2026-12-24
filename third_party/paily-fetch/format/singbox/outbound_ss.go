@@ -110,15 +110,21 @@ func toSingboxSS(clash map[string]any, tag string) map[string]any {
 
 // ssPluginOptsString converts clash plugin-opts map to the option string expected by sing-box.
 func ssPluginOptsString(plugin string, opts map[string]any) string {
+	escape := func(value string) string {
+		return strings.NewReplacer(`\`, `\\`, ";", `\;`, "=", `\=`).Replace(value)
+	}
+	option := func(key, value string) string {
+		return escape(key) + "=" + escape(value)
+	}
 	switch plugin {
 	case "obfs", "obfs-local":
 		// "obfs=http;obfs-host=www.example.com"
 		parts := []string{}
 		if mode := clashStr(opts, "mode"); mode != "" {
-			parts = append(parts, "obfs="+mode)
+			parts = append(parts, option("obfs", mode))
 		}
 		if host := clashStr(opts, "host"); host != "" {
-			parts = append(parts, "obfs-host="+host)
+			parts = append(parts, option("obfs-host", host))
 		}
 		return strings.Join(parts, ";")
 
@@ -126,19 +132,19 @@ func ssPluginOptsString(plugin string, opts map[string]any) string {
 		// "mode=websocket;host=...;path=...;tls;mux=..."
 		parts := []string{}
 		if mode := clashStr(opts, "mode"); mode != "" {
-			parts = append(parts, "mode="+mode)
+			parts = append(parts, option("mode", mode))
 		}
 		if host := clashStr(opts, "host"); host != "" {
-			parts = append(parts, "host="+host)
+			parts = append(parts, option("host", host))
 		}
 		if path := clashStr(opts, "path"); path != "" {
-			parts = append(parts, "path="+path)
+			parts = append(parts, option("path", path))
 		}
 		if clashBool(opts, "tls") {
 			parts = append(parts, "tls")
 		}
 		if mux := clashBool(opts, "mux"); mux {
-			parts = append(parts, "mux=8")
+			parts = append(parts, option("mux", "8"))
 		}
 		return strings.Join(parts, ";")
 	}
@@ -152,17 +158,17 @@ func ssPluginOptsString(plugin string, opts map[string]any) string {
 		value := opts[key]
 		switch value := value.(type) {
 		case bool:
-			parts = append(parts, key+"="+strconv.FormatBool(value))
+			parts = append(parts, option(key, strconv.FormatBool(value)))
 		case float64:
 			if value == float64(int64(value)) {
-				parts = append(parts, key+"="+strconv.FormatInt(int64(value), 10))
+				parts = append(parts, option(key, strconv.FormatInt(int64(value), 10)))
 			} else {
-				parts = append(parts, key+"="+fmt.Sprint(value))
+				parts = append(parts, option(key, fmt.Sprint(value)))
 			}
 		case string:
-			parts = append(parts, key+"="+value)
+			parts = append(parts, option(key, value))
 		default:
-			parts = append(parts, key+"="+fmt.Sprint(value))
+			parts = append(parts, option(key, fmt.Sprint(value)))
 		}
 	}
 	return strings.Join(parts, ";")
