@@ -16,9 +16,9 @@ import (
 
 func TestBacklogCapDoesNotThrottlePrioritySources(t *testing.T) {
 	for _, tc := range []struct {
-		name             string
-		priority         int
-		wantNewMappings  int64
+		name            string
+		priority        int
+		wantNewMappings int64
 	}{
 		{name: "priority source is exempt", priority: 1, wantNewMappings: 3},
 		{name: "priority zero is throttled", priority: 0, wantNewMappings: 1},
