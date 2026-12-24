@@ -56,13 +56,13 @@ func allECHRenderFailureHandler(t *testing.T, warp bool) *Handler {
 		t.Fatal(err)
 	}
 	if err := h.db.Create(&model.NodeDeepCheck{
-		NodeID:         entry.ID,
-		CheckRunID:     runID,
-		CheckerTag:     "local",
-		CheckedAt:      now,
-		AvgLatencyMs:   10,
-		Source:         "direct",
-		Metadata:       string(metadata),
+		NodeID:       entry.ID,
+		CheckRunID:   runID,
+		CheckerTag:   "local",
+		CheckedAt:    now,
+		AvgLatencyMs: 10,
+		Source:       "direct",
+		Metadata:     string(metadata),
 	}).Error; err != nil {
 		t.Fatal(err)
 	}
