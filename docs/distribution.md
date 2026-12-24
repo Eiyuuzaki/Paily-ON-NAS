@@ -31,7 +31,7 @@ https://your-domain.example/base64
 ## 鉴权
 
 订阅正文包含可直接使用的节点凭据，因此三个地址在 `configs.subscribe_token` 非空时都需要 token（`internal/auth/bearer.go` 的
-`SubscribeTokenMiddleware`）；该键为空时接口不设防。两种传法等价：
+`SubscribeTokenMiddleware`）；该键为空时接口不设防，但若 `auth.subscribe_require_token=true`，空 token 会返回 `401`（订阅禁用）。两种传法等价：
 
 ```text
 /clash?token=<token>                       # 查询参数，Clash 客户端可直接用完整 URL
@@ -39,8 +39,8 @@ Authorization: Bearer <token>              # 或放在请求头
 ```
 
 token 存在数据库 `configs` 表的 `subscribe_token` 键（可在管理界面轮换，无需重启 core），
-启动配置 `auth.subscribe_token` 仅作为首次启动的初始值。**该键为空时不设防**，core 启动时会打印
-warning 提示订阅已暴露。基础链接可在管理界面的仪表盘和格式配置页面复制。
+启动配置 `auth.subscribe_token` 仅作为首次启动的初始值。**该键为空且未启用强制鉴权时不设防**，启动时打印 warning 提示订阅已暴露；若启用 `auth.subscribe_require_token` 则空 token 时拒绝启动。
+基础链接可在管理界面的仪表盘和格式配置页面复制。
 
 ## 查询参数
 
@@ -106,7 +106,7 @@ CF 节点共用同一个 Worker，整体劣化时相对排名不会动，因此�
 
 ## 输出数量与排序
 
-`dist_max_nodes` 决定单次订阅最多输出的节点数，默认 `200`。若存活节点总数不足该值，则全部输出。
+`dist_max_nodes` 决定单次订阅最多输出的节点数，默认 `200`。最多输出 `dist_max_nodes` 个通过过滤（质量门槛等）与配额选出的节点。
 
 输出结果按地区展示顺序排列，同一地区内按评分降序编号。节点名称由命名模板生成，包含解锁标记、等级、国旗、地区、序号和出口标识，详见 [配置与 API](configuration-and-api.md)。
 

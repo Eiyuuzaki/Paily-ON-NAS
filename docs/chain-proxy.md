@@ -49,8 +49,9 @@ proxies:
 ## 验证方法
 
 ```bash
-curl -s http://<NAS>:21380/clash | grep -E 'name:|dialer-proxy'
+test "$(curl -sS -o /dev/null -w '%{http_code}' -H 'Authorization: Bearer <subscribe_token>' 'http://<NAS>:21380/clash')" = 200 && curl -fsS -H 'Authorization: Bearer <subscribe_token>' 'http://<NAS>:21380/clash' | grep -E 'name:|dialer-proxy'
 ```
+其中 `<subscribe_token>` 应替换为有效 token；token 为空且未启用强制鉴权的部署可省略 `?token=...`。
 应该看到 CN 节点名 + 后面出口节点带 `dialer-proxy: "<CN 节点名>"`。
 
 ## 已知限制

@@ -49,8 +49,13 @@ export const useAuthStore = defineStore('auth', {
     },
 
     restoreSession(): void {
-      this.accessToken = localStorage.getItem(ACCESS_TOKEN_KEY) || ''
-      this.refreshToken = localStorage.getItem(REFRESH_TOKEN_KEY) || ''
+      try {
+        this.accessToken = localStorage.getItem(ACCESS_TOKEN_KEY) || ''
+        this.refreshToken = localStorage.getItem(REFRESH_TOKEN_KEY) || ''
+      } catch {
+        this.accessToken = ''
+        this.refreshToken = ''
+      }
     },
   },
 })

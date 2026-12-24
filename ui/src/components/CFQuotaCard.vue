@@ -19,13 +19,14 @@ const SEGS = ['split-airport', 'split-free']
 const DOTS = ['dot-airport', 'dot-free']
 
 const rows = computed(() => {
-  const out: { name: string; used: number; pct: number; pctOfAccount: number; segClass: string; dotClass: string; unknown: boolean }[] = []
+  const out: { id: string; name: string; used: number; pct: number; pctOfAccount: number; segClass: string; dotClass: string; unknown: boolean }[] = []
   let i = 0
   for (const a of enabledAccounts.value) {
     const u = usageMap.value[a.id]
     const unknown = u === undefined || u < 0
     const used = unknown ? 0 : u
     out.push({
+      id: a.id,
       name: a.name,
       used,
       pct: 0,
@@ -133,7 +134,7 @@ onMounted(() => { void loadWithRetry() })</script>
     </div>
     <div class="card-body">
       <div class="split-bar">
-        <div v-for="r in rows" :key="r.name" class="split-seg" :class="r.segClass"
+        <div v-for="r in rows" :key="r.id" class="split-seg" :class="r.segClass"
              :style="{ width: r.pct + '%' }" />
       </div>
       <!-- 配额轴标：0 → 启用账号的总配额 -->
@@ -148,7 +149,7 @@ onMounted(() => { void loadWithRetry() })</script>
         无可用额度（无启用账号）
       </div>
       <div class="split-legend" v-else-if="rows.length">
-        <div class="legend-item" v-for="r in rows" :key="r.name">
+        <div class="legend-item" v-for="r in rows" :key="r.id">
           <span class="dot" :class="r.dotClass" />
           <div>
             <div class="md3-label-medium legend-name">{{ r.name }} 号</div>

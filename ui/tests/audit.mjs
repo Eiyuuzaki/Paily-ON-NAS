@@ -1215,3 +1215,114 @@ test('R16 E-2 Dashboard warns when public subscriptions have no configured host'
   assert.match(subscriptions, /<v-alert v-if="publicMissing"[^>]*>[\s\S]*?未配置公网域名，公网订阅链接不可用；请先填写并保存公网域名，或切换到局域网。/)
   assert.match(subscriptions, /:disabled="exportReady === false \|\| publicMissing"/)
 })
+
+test('E-1 Config disables all editing controls while loading', () => {
+  const config = src('pages/Config.vue')
+  assert.equal((config.match(/:disabled="!configLoaded \|\| loading"/g) ?? []).length, 11)
+  assert.match(config, /function setDistBool\(k: string, v: boolean\) \{\s*if \(!configLoaded\.value \|\| loading\.value\) return/)
+  assert.match(config, /function confirmPlaintext\(\) \{\s*if \(!configLoaded\.value \|\| loading\.value\) \{ showPlainWarn\.value = false; return \}/)
+})
+
+test('E-3 router recovery recognizes Vite CSS preload failures', () => {
+  const router = src('router/index.ts')
+  const m = router.match(/if \(!\/(.+)\/i\.test\(String\(error\)\)\)/)
+  assert.ok(m, 'router onError regex not found')
+  const re = new RegExp(m[1], 'i')
+  assert.match('Unable to preload CSS for /assets/x.css', re)
+  assert.doesNotMatch('some other error', re)
+})
+
+test('E-5 CFQuotaCard uses unique account ids for duplicate names', async () => {
+  const accounts = ref([{id:'a',name:'same',enabled:true},{id:'b',name:'same',enabled:true}])
+  const card = setup(block(src('components/CFQuotaCard.vue'),'const accounts','onMounted('),
+    'loadWithRetry,rows',{
+      onUnmounted:()=>{},defineExpose:()=>{},setInterval:()=>0,clearInterval:()=>{},
+      getCFSummary:async()=>({data:{quota_daily:100,quota_total:100,probes_today:0}}),
+      getCFAccounts:async()=>({data:{data:accounts.value}}),
+      getAccountUsage:async id=>({data:{total_today:id==='a'?10:20}})
+    })
+  await card.loadWithRetry()
+  assert.deepEqual(card.rows.value.map(r=>r.id).sort(),['a','b'])
+  const template = src('components/CFQuotaCard.vue')
+  assert.equal([...template.matchAll(/:key="r\.id"/g)].length,2)
+})
+
+test('theme startup reads are shared and tolerate disabled storage', () => {
+  const main = src('main.ts')
+  const settings = src('stores/settings.ts')
+  const reader = block(settings, 'export function readTheme', 'export const useSettingsStore')
+  assert.match(settings, /export const THEME_KEY = 'paily_theme'/)
+  assert.doesNotMatch(main, /localStorage\.getItem/)
+  assert.match(main, /defaultTheme:\s*readTheme\(\)/)
+  assert.match(settings, /theme:\s*readTheme\(\)/)
+  assert.doesNotMatch(settings.replace(reader, ''), /localStorage\.getItem/)
+  const load = localStorage => setup(
+    reader.replace(/^export /, ''), 'readTheme', { localStorage, THEME_KEY: 'paily_theme' },
+  ).readTheme()
+  for (const value of ['light', 'dark', '', 'system', null]) {
+    assert.equal(load({ getItem: () => value }), value === 'dark' ? 'dark' : 'light')
+  }
+  assert.equal(load({ getItem() { throw new Error('blocked') } }), 'light')
+  assert.equal(load(undefined), 'light')
+})
+
+test('R17 E-4 restoreSession clears both tokens when storage throws', () => {
+  const auth = src('stores/auth.ts')
+  assert.match(auth, /const ACCESS_TOKEN_KEY = 'paily_access_token'/)
+  assert.match(auth, /const REFRESH_TOKEN_KEY = 'paily_refresh_token'/)
+  const method = block(auth, 'restoreSession(): void {', '\n    },')
+  const localStorage = {
+    getItem() { throw new Error('storage unavailable') }
+  }
+  const { restoreSession } = setup(
+    `const restoreSession = ({
+${method}
+    }
+}).restoreSession`,
+    'restoreSession',
+    {
+      localStorage,
+      ACCESS_TOKEN_KEY: 'paily_access_token',
+      REFRESH_TOKEN_KEY: 'paily_refresh_token'
+    }
+  )
+  const state = { accessToken: 'stale-access', refreshToken: 'stale-refresh' }
+  restoreSession.call(state)
+  assert.equal(state.accessToken, '')
+  assert.equal(state.refreshToken, '')
+})
+
+test('R17 E-4 restoreSession restores tokens by storage key', () => {
+  const auth = src('stores/auth.ts')
+  assert.match(auth, /const ACCESS_TOKEN_KEY = 'paily_access_token'/)
+  assert.match(auth, /const REFRESH_TOKEN_KEY = 'paily_refresh_token'/)
+  const method = block(auth, 'restoreSession(): void {', '\n    },')
+  const values = {
+    paily_access_token: 'restored-access',
+    paily_refresh_token: 'restored-refresh'
+  }
+  const keys = []
+  const localStorage = {
+    getItem(key) {
+      keys.push(key)
+      return values[key]
+    }
+  }
+  const { restoreSession } = setup(
+    `const restoreSession = ({
+${method}
+    }
+}).restoreSession`,
+    'restoreSession',
+    {
+      localStorage,
+      ACCESS_TOKEN_KEY: 'paily_access_token',
+      REFRESH_TOKEN_KEY: 'paily_refresh_token'
+    }
+  )
+  const state = { accessToken: 'stale-access', refreshToken: 'stale-refresh' }
+  restoreSession.call(state)
+  assert.equal(state.accessToken, 'restored-access')
+  assert.equal(state.refreshToken, 'restored-refresh')
+  assert.deepEqual(keys, ['paily_access_token', 'paily_refresh_token'])
+})
