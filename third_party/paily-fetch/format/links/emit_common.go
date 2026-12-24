@@ -268,7 +268,9 @@ func lTCPParams(clash map[string]any) (headerType, host, path string, representa
 		if !ok {
 			return headerType, host, path, false
 		}
-		host = optionHost
+		if optionHost != "" {
+			host = optionHost
+		}
 	}
 	path = optionPath
 	if path == "" {

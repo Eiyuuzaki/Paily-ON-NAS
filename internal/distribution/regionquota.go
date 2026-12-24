@@ -396,7 +396,11 @@ func SelectRegionQuota(candidates []*cache.NodeCacheEntry, sel *selectionConfig,
 		// median latency.
 		secureOther = capPerEgressAfter(secureOther, otherLimit, cf)
 		if otherMax <= 0 {
-			secureOther = nil
+			if len(cf) > 0 {
+				secureOther = nil
+			} else if len(secureOther) > 1 {
+				secureOther = secureOther[:1]
+			}
 		} else if len(secureOther) > otherMax {
 			secureOther = secureOther[:otherMax]
 		}

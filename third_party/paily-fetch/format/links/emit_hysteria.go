@@ -62,10 +62,7 @@ func emitHysteria(clash map[string]any, name string) (string, bool) {
 			return "", false
 		}
 		raw := strings.TrimSpace(fmt.Sprint(value))
-			if raw == "" {
-				continue
-			}
-			n, ok := parseLinkMbps(raw)
+		n, ok := parseLinkMbps(raw)
 		if !ok {
 			return "", false
 		}

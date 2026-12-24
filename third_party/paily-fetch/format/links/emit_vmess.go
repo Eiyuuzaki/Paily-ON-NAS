@@ -191,11 +191,8 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 
 	// Reality opts
 	// Empty options are treated as absent; Reality without a public key cannot be expressed in a link.
-	if ro := lMap(clash, "reality-opts"); len(ro) > 0 {
+	if ro := lMap(clash, "reality-opts"); len(ro) > 0 && lStr(ro, "public-key") != "" {
 		pbk := lStr(ro, "public-key")
-		if pbk == "" {
-			return "", false
-		}
 		obj["tls"] = "reality"
 		obj["pbk"] = pbk
 		if sid := lStr(ro, "short-id"); sid != "" {
