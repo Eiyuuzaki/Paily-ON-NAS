@@ -102,6 +102,8 @@ lo      = 1 - spread × pos(neutral)
 mult    = lo + spread × pos(speed_kbps)
 ```
 
+`score_speed_mult_min` 与 `score_speed_mult_max` 只以二者差值 `spread` 参与计算，并非倍率的实际下限和上限；计算结果不会被 clamp 到 `[min,max]`。实际区间为 `[lo, lo+spread]`：默认配置下，anchor 处倍率约为 1.21，高于 max 1.15；低速端 `lo` 约为 0.51，高于 min 0.45。门控可另行进一步压低倍率，不可用时倍率为 0。
+
 在曲线之上还有**三条硬规则**：
 
 1. **已测速且** `speed_kbps < score_speed_unusable_kbps`（默认 `400`）→ 倍率直接为 `0`。

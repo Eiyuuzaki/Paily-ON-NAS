@@ -69,6 +69,25 @@ func (h *Handler) signalWork() {
 	}
 }
 
+func waitRecovery(ctx context.Context, wake <-chan struct{}, tick <-chan time.Time, failed bool) bool {
+	if failed {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-tick:
+			return true
+		}
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-wake:
+		return true
+	case <-tick:
+		return true
+	}
+}
+
 // The database is the source of truth. The buffered notification only shortens
 // the delay; a restart or a lost notification never loses committed work.
 func (h *Handler) StartRecovery(ctx context.Context) {
@@ -83,11 +102,8 @@ func (h *Handler) StartRecovery(ctx context.Context) {
 			if more && err == nil {
 				continue
 			}
-			select {
-			case <-ctx.Done():
+			if !waitRecovery(ctx, h.wake, tick.C, err != nil) {
 				return
-			case <-h.wake:
-			case <-tick.C:
 			}
 		}
 	})

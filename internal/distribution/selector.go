@@ -208,9 +208,10 @@ func egressSNIIdentity(sni, region string) string {
 	return "sni:" + normalizeSNI(sni) + "|" + region
 }
 
-// normalizeSNI folds the Worker identity to lowercase (S05-03): DNS
-// names are case-insensitive, and worker_health stores the folded form.
+// normalizeSNI trims space, removes one trailing dot, and lowercases (R19).
 func normalizeSNI(sni string) string {
+	sni = strings.TrimSpace(sni)
+	sni = strings.TrimSuffix(sni, ".")
 	return strings.ToLower(sni)
 }
 

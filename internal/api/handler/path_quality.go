@@ -456,7 +456,7 @@ func aggregatePathQuality(observations []pathQualityObservation) []pathQualityIt
 		if observation.Alive {
 			item.Alive++
 		}
-		if observation.AvgLatencyMs > 0 {
+		if observation.AvgLatencyMs >= 0 {
 			item.latencies = append(item.latencies, observation.AvgLatencyMs)
 			item.latencyTotal += int64(observation.AvgLatencyMs)
 		}

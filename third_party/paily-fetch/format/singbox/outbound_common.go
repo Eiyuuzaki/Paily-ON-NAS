@@ -174,7 +174,30 @@ func realityOpts(clash map[string]any) map[string]any {
 	return opts
 }
 
+func realityOptsPresent(clash map[string]any) bool {
+	opts, ok := clash["reality-opts"]
+	if !ok || opts == nil {
+		return false
+	}
+	switch v := opts.(type) {
+	case string:
+		return strings.TrimSpace(v) != ""
+	case map[string]any:
+		return len(v) > 0
+	default:
+		return true
+	}
+}
+
+func realityOptsMalformed(clash map[string]any) bool {
+	_, ok := clash["reality-opts"].(map[string]any)
+	return realityOptsPresent(clash) && !ok
+}
+
 func realityUsable(clash map[string]any) bool {
+	if realityOptsMalformed(clash) {
+		return false
+	}
 	opts := realityOpts(clash)
 	return opts == nil || clashStr(opts, "public-key") != ""
 }
