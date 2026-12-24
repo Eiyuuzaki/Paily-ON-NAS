@@ -278,6 +278,7 @@ func (u *UpsertService) UpsertFromFetchResult(
 	// new node" branch, preventing a lost NodeSource mapping when the second
 	// INSERT fails with a UNIQUE constraint violation.
 	newNodeIDs := make(map[uuid.UUID]struct{}, len(incoming))
+	admittedEndpoints := make(map[string]struct{}, len(incoming))
 	for _, p := range incoming {
 		nodeID, err := u.upsertOne(ctx, sourceID, p)
 		if err != nil {
@@ -311,9 +312,11 @@ func (u *UpsertService) UpsertFromFetchResult(
 				return fmt.Errorf("node upsert: could not adopt concurrent insert: %w", cerr)
 			}
 			newNodeIDs[id] = struct{}{}
+			admittedEndpoints[endpointKey(p.server, p.port)] = struct{}{}
 			continue
 		}
 		newNodeIDs[nodeID] = struct{}{}
+		admittedEndpoints[endpointKey(p.server, p.port)] = struct{}{}
 	}
 
 	// Prune only after every upsert succeeded. A failed prune must also be
@@ -330,10 +333,6 @@ func (u *UpsertService) UpsertFromFetchResult(
 	// the old mapping then orphaned its check history even though the feed
 	// still publishes the endpoint (audit R11/A4). The all-rejected case
 	// already returns early above; this covers partial rejection.
-	admittedEndpoints := make(map[string]struct{}, len(incoming))
-	for _, p := range incoming {
-		admittedEndpoints[endpointKey(p.server, p.port)] = struct{}{}
-	}
 	protectedEndpoints := make(map[string]struct{}, len(rejected))
 	for _, r := range rejected {
 		// An admitted replacement at the same endpoint supersedes the
