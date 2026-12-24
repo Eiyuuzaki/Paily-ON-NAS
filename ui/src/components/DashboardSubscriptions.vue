@@ -14,6 +14,7 @@ defineProps<{
   // False while the ext-access config (token/port) is loading or
   // failed: the links would be token-less 401s (audit A25).
   exportReady?: boolean
+  publicMissing?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -41,6 +42,9 @@ const emit = defineEmits<{
       </v-btn-toggle>
     </div>
     <div class="card-body">
+      <v-alert v-if="publicMissing" type="warning" density="compact" variant="tonal" class="mb-3">
+        未配置公网域名，公网订阅链接不可用；请先填写并保存公网域名，或切换到局域网。
+      </v-alert>
       <div class="sub-grid">
         <v-card
           v-for="sub in subscriptions"
@@ -62,7 +66,7 @@ const emit = defineEmits<{
               color="primary"
               size="small"
               :prepend-icon="copiedKey === sub.key ? 'mdi-check' : 'mdi-content-copy'"
-              :disabled="exportReady === false"
+              :disabled="exportReady === false || publicMissing"
               class="mt-3"
               @click="emit('copy', sub.key, sub.url)"
             >

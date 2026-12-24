@@ -273,6 +273,11 @@ function openEdit() {
   // still hold pre-save values; seeding the form from them would let a
   // second save silently revert the first (R10).
   if (!editReady.value || !detail.value || editLoading.value) return
+  // A post-write refresh may replace the detail after the priority queue settles (R16 E-4).
+  if (loadingDetail.value) {
+    notify('详情刷新中，请稍后再编辑', 'warning')
+    return
+  }
   // detail.priority is optimistic while its PUT is unsettled. Seeding
   // the form from it, then the PUT failing and rolling detail back,
   // made the next unrelated edit save silently retry the failed
@@ -500,7 +505,7 @@ const logHeaders = [
         <div v-if="detail" class="text-caption text-disabled mono">{{ detail.id.slice(0, 8) }}…</div>
       </div>
       <v-spacer />
-      <v-btn icon="mdi-pencil-outline" variant="text" size="small" title="编辑" :disabled="!editReady || editLoading || priorityPendingSources.has(sourceId)" @click="openEdit" />
+      <v-btn icon="mdi-pencil-outline" variant="text" size="small" title="编辑" :disabled="!editReady || editLoading || loadingDetail || priorityPendingSources.has(sourceId)" @click="openEdit" />
       <v-btn icon="mdi-delete-outline" variant="text" size="small" color="error" title="删除" @click="handleDelete" />
       <v-btn icon="mdi-close" variant="text" size="small" @click="close" />
     </div>

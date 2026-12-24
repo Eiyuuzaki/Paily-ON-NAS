@@ -63,6 +63,7 @@ services:
     environment:
       TZ: ${TZ:-Asia/Shanghai}
       # 覆盖配置文件里的占位 DSN，密钥只维护在 .env 一处
+      # R16 E-5：POSTGRES_PASSWORD 不得含空格、单引号或反斜杠，避免 DSN 解析失败
       PAILY_DATABASE_DSN: "host=postgres port=5432 user=paily password=${POSTGRES_PASSWORD} dbname=paily sslmode=disable TimeZone=${TZ:-Asia/Shanghai}"
       PAILY_AUTH_ADMIN_PASSWORD: ${PAILY_ADMIN_PASSWORD:?请在 .env 中设置 PAILY_ADMIN_PASSWORD}
       PAILY_AUTH_SERVICE_SECRET: ${PAILY_SERVICE_SECRET:?请在 .env 中设置 PAILY_SERVICE_SECRET}

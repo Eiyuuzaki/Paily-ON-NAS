@@ -122,3 +122,38 @@ test('http options must be representable without loss', () => {
   assert.match(stringUri, /path=%2Fone/)
   assert.match(stringUri, /host=host\.example/)
 })
+
+test('ECH config is preserved for trojan and vless share links', () => {
+  const config = 'Y2hhbmdlZC1FQ0g+/='
+  const trojanUri = rawToShareUri({
+    ...node,
+    type: 'trojan',
+    password: 'secret',
+    'ech-opts': { enable: true, config },
+  })
+  assert.ok(trojanUri.includes(`ech=${encodeURIComponent(config)}`))
+
+  const disabledTrojanUri = rawToShareUri({
+    ...node,
+    type: 'trojan',
+    password: 'secret',
+    'ech-opts': { enable: false, config },
+  })
+  assert.doesNotMatch(disabledTrojanUri, /(?:\?|&)ech=/)
+
+  const missingConfigTrojanUri = rawToShareUri({
+    ...node,
+    type: 'trojan',
+    password: 'secret',
+    'ech-opts': { enable: true },
+  })
+  assert.doesNotMatch(missingConfigTrojanUri, /(?:\?|&)ech=/)
+
+  const vlessUri = rawToShareUri({
+    ...node,
+    type: 'vless',
+    uuid: 'test-uuid',
+    'ech-opts': { enable: true, config },
+  })
+  assert.ok(vlessUri.includes(`ech=${encodeURIComponent(config)}`))
+})

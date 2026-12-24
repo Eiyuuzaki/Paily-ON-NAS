@@ -65,7 +65,8 @@ paily-on-nas/
 ├── etc/
 │   ├── core.yaml.example        # 主服务配置 → 复制为 core.yaml
 │   └── check.yaml.example       # 测活配置   → 复制为 check.yaml
-├── bin/                         # 配套服务二进制（从 Release 下载）
+├── bin/                         # 三个配套服务二进制均须从 Release 下载
+│   ├── paily-core
 │   ├── paily-fetch
 │   └── paily-check
 ├── scripts/                     # 解锁检测脚本（可选）

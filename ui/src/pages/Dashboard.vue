@@ -73,6 +73,9 @@ const linkMode = ref<'lan' | 'public'>('lan')
 // 公网域名来自 extaccess 配置（界面「公网域名」输入框），不再写死：
 // 写死的那一份在域名被封后就成了死链，而界面上明明可以改。
 const publicHost = ref('')
+// R16 E-2: mirror ExtAccessCard — public mode without a public host
+// must warn instead of silently serving LAN links under a 公网 label.
+const publicMissing = computed(() => linkMode.value === 'public' && extAccessReady.value && !publicHost.value.trim())
 // The core reports the LAN port it listens on; it was a literal here.
 const lanPort = ref(21380)
 
@@ -382,6 +385,7 @@ onMounted(() => {
       :mode="linkMode"
       :copied-key="copiedKey"
       :export-ready="extAccessReady"
+      :public-missing="publicMissing"
       @update:mode="(v: 'lan' | 'public') => { linkMode = v }"
       @copy="copyUrl"
     />
