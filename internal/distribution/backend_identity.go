@@ -78,12 +78,7 @@ func backendHost(headers any) string {
 		}
 	}
 	values = normalizedBackendHosts(values)
-	if len(values) == 0 {
-		return ""
-	}
-	if len(values) == 1 {
-		return values[0]
-	}
+	// X-6: encode every arity as a list so a host value cannot alias a host list.
 	return backendListIdentity(values)
 }
 

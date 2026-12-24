@@ -694,8 +694,8 @@ test('R16 E-3 ExtAccessCard keeps dirty drafts on reload failure and disables in
   assert.equal(card.hostDraft.value,'dirty.example.com')
   assert.equal(card.loadError.value,'read timeout')
   assert.equal(card.loading.value,false)
-  assert.match(s,/<v-text-field\s+v-model="tokenDraft"[\s\S]*?:disabled="loading"/)
-  assert.match(s,/<v-text-field\s+v-model="hostDraft"[\s\S]*?:disabled="loading"/)
+  assert.match(s,/<v-text-field[^>]*v-model="tokenDraft"[^>]*:disabled="loading"/)
+  assert.match(s,/<v-text-field[^>]*v-model="hostDraft"[^>]*:disabled="loading"/)
 })
 
 test('R10 drawer edit cannot reopen on stale detail during/after save reload',async()=>{

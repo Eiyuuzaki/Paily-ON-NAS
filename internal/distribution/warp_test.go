@@ -62,8 +62,8 @@ func TestLoadWARPNodeValidatesOncePerConfig(t *testing.T) {
 	if n := loadWARPNode(values); n == nil {
 		t.Fatal("loadWARPNode call with changed config returned nil")
 	}
-	if got := warpValidateCalls.Load(); got != 2 {
-		t.Fatalf("validation calls after changed config = %d, want 2", got)
+	if got := warpValidateCalls.Load(); got != 1 {
+		t.Fatalf("validation calls after changed config = %d, want 1", got)
 	}
 }
 

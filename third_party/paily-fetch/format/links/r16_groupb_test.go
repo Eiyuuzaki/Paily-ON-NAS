@@ -71,5 +71,41 @@ func TestR16GroupBTransportRepresentability(t *testing.T) {
 		if _, got := emitVLESS(m, "test"); got != method.keep {
 			t.Fatalf("HTTP method %s kept=%v, want %v", method.value, got, method.keep)
 		}
+		if _, got := emitVMess(m, "test", ""); got != method.keep {
+			t.Fatalf("VMess HTTP method %s kept=%v, want %v", method.value, got, method.keep)
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		network string
+		opts    map[string]any
+		keep    bool
+	}{
+		{"http-non-host", "http", map[string]any{"headers": map[string]any{"Host": "edge.example", "X-Route": "edge"}}, false},
+		{"http-host", "http", map[string]any{"headers": map[string]any{"Host": "edge.example"}}, true},
+		{"tcp-non-host", "", map[string]any{"headers": map[string]any{"X-Route": "edge"}}, false},
+		{"tcp-post-implied", "", map[string]any{"method": "POST"}, false},
+		{"tcp-get", "", map[string]any{"method": "GET"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			extra := map[string]any{"http-opts": tc.opts}
+			if tc.network != "" {
+				extra["network"] = tc.network
+			}
+			if tc.name == "tcp-non-host" {
+				extra["header-type"] = "http"
+			}
+			vless := with(extra)
+			if _, got := emitVLESS(vless, "test"); got != tc.keep {
+				t.Fatalf("VLESS kept=%v, want %v", got, tc.keep)
+			}
+			vmess := with(extra)
+			if tc.name == "tcp-get" {
+				vmess["header-type"] = "http"
+			}
+			if _, got := emitVMess(vmess, "test", ""); got != tc.keep {
+				t.Fatalf("VMess kept=%v, want %v", got, tc.keep)
+			}
+		})
 	}
 }

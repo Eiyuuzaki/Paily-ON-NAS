@@ -92,6 +92,9 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 		if method := lStr(httpOpts, "method"); method != "" && !strings.EqualFold(method, "GET") {
 			return "", false // R16 B-9: VMess links' HTTP transport cannot represent a method.
 		}
+		if lHasUnrepresentableHeader(lMap(httpOpts, "headers")) {
+			return "", false // R16 cross-review X-1: VMess HTTP links can carry only Host.
+		}
 		path := lAnyString(httpOpts, "path")
 		if path == "" {
 			path = lStr(clash, "path")
@@ -144,7 +147,10 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 			}
 		}
 	case "tcp":
-		headerType, host, path := lTCPParams(clash)
+		headerType, host, path, representable := lTCPParams(clash)
+		if !representable {
+			return "", false
+		}
 		if headerType != "" {
 			obj["type"] = headerType
 		}

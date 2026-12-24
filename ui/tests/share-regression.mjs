@@ -156,4 +156,24 @@ test('ECH config is preserved for trojan and vless share links', () => {
     'ech-opts': { enable: true, config },
   })
   assert.ok(vlessUri.includes(`ech=${encodeURIComponent(config)}`))
+
+  const realityTrojanUri = rawToShareUri({
+    ...node,
+    type: 'trojan',
+    password: 'secret',
+    'reality-opts': { 'public-key': 'test-public-key' },
+    'ech-opts': { enable: true, config },
+  })
+  assert.match(realityTrojanUri, /security=reality/)
+  assert.doesNotMatch(realityTrojanUri, /(?:\?|&)ech=/)
+
+  const realityVlessUri = rawToShareUri({
+    ...node,
+    type: 'vless',
+    uuid: 'test-uuid',
+    'reality-opts': { 'public-key': 'test-public-key' },
+    'ech-opts': { enable: true, config },
+  })
+  assert.match(realityVlessUri, /security=reality/)
+  assert.doesNotMatch(realityVlessUri, /(?:\?|&)ech=/)
 })

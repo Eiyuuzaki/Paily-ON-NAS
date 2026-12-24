@@ -17,11 +17,16 @@ func TestR16BackendHostDuplicateCaseKeys(t *testing.T) {
 		t.Fatalf("backendHost(%q) does not contain both host values", first)
 	}
 
-	if got := backendHost(map[string]any{"hOsT": "edge.example"}); got != "edge.example" {
-		t.Fatalf("backendHost with one host = %q, want %q", got, "edge.example")
+	if got := backendHost(map[string]any{"hOsT": "edge.example"}); got != `["edge.example"]` {
+		t.Fatalf("backendHost with one host = %q, want %q", got, `["edge.example"]`)
 	}
-	if got := backendHost(map[string]any{}); got != "" {
-		t.Fatalf("backendHost with empty headers = %q, want empty string", got)
+	if got := backendHost(map[string]any{}); got != "[]" {
+		t.Fatalf("backendHost with empty headers = %q, want %q", got, "[]")
+	}
+	literal := backendHost(map[string]any{"Host": `["a.example","b.example"]`})
+	list := backendHost(map[string]any{"Host": []string{"a.example", "b.example"}})
+	if literal == list {
+		t.Fatalf("backendHost aliases literal host %q with host list %q", literal, list)
 	}
 	if got := backendHTTPHost(map[string]any{"Host": "a.example", "host": "b.example"}); got != `["a.example","b.example"]` {
 		t.Fatalf("backendHTTPHost with duplicate host values = %q", got)
@@ -86,7 +91,7 @@ func TestR16WARPValidationCacheAlternatingAndRegion(t *testing.T) {
 	}
 
 	configB := config
-	configB.Name = "WARP B"
+	configB.MTU = 1281
 	load(configB)
 	if got := warpValidateCalls.Load(); got != 2 {
 		t.Fatalf("validation calls after second config = %d, want 2", got)
@@ -101,5 +106,11 @@ func TestR16WARPValidationCacheAlternatingAndRegion(t *testing.T) {
 	load(config)
 	if got := warpValidateCalls.Load(); got != 2 {
 		t.Fatalf("validation calls after Region-only change = %d, want 2", got)
+	}
+
+	config.Name = "WARP changed"
+	load(config)
+	if got := warpValidateCalls.Load(); got != 2 {
+		t.Fatalf("validation calls after Name-only change = %d, want 2", got)
 	}
 }

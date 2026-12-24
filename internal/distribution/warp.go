@@ -136,7 +136,8 @@ var warpValidationCache struct {
 // (cross-review M1). Validation stays under the lock so concurrent
 // requests with the same config cannot construct duplicate stacks.
 func validateWARPNode(n *node.ProxyNode, c warpConfig) bool {
-	// Region is presentation metadata and is not part of the Clash node.
+	// Name and Region are presentation metadata, not part of the Clash node.
+	c.Name = ""
 	c.Region = ""
 	encoded, err := json.Marshal(c)
 	if err != nil {

@@ -12,14 +12,14 @@ func TestHysteria2BandwidthValidation(t *testing.T) {
 	base := map[string]any{
 		"type": "hysteria2", "server": "edge.example", "port": 443, "password": "secret",
 	}
-	for _, value := range []string{"fast", "NaN"} {
+	for _, value := range []any{"fast", "NaN", "-5", "0", 0, -5} {
 		clash := map[string]any{}
 		for k, v := range base {
 			clash[k] = v
 		}
 		clash["up"] = value
 		if _, ok := emitHysteria2(clash, "edge", prefV2rayN); ok {
-			t.Errorf("emitHysteria2 accepted up=%q", value)
+			t.Errorf("emitHysteria2 accepted up=%v", value)
 		}
 	}
 

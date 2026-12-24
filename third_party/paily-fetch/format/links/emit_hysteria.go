@@ -140,7 +140,7 @@ func emitHysteria2(clash map[string]any, name, pref string) (string, bool) {
 		case string, int, int64, float64:
 			if bandwidth := trimMbps(fmt.Sprint(value)); bandwidth != "" {
 				n, err := strconv.ParseFloat(bandwidth, 64)
-				if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
+				if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n <= 0 {
 					// B-10: reject invalid bandwidths rather than emit an unusable hy2 link.
 					return "", false
 				}

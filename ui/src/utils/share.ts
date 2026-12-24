@@ -206,7 +206,8 @@ export function rawToShareUri(raw: string | Record<string, unknown>): string {
   // R16 E-1: trojan carries ech too, matching the backend emitter.
   const setECHParam = () => {
     const ech = o['ech-opts'] as Record<string, unknown> | undefined
-    if (ech?.enable && ech.config) u.set('ech', String(ech.config))
+    // X-5: Reality takes precedence over ECH, matching the backend emitter.
+    if (!reality && ech?.enable && ech.config) u.set('ech', String(ech.config))
   }
 
   if (o.type === 'vless') {
