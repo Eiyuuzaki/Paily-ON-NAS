@@ -4,6 +4,22 @@ import { login as apiLogin, refreshToken as apiRefresh } from '../api/auth'
 const ACCESS_TOKEN_KEY = 'paily_access_token'
 const REFRESH_TOKEN_KEY = 'paily_refresh_token'
 
+function setStorageItem(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value)
+  } catch {
+    return
+  }
+}
+
+function removeStorageItem(key: string): void {
+  try {
+    localStorage.removeItem(key)
+  } catch {
+    return
+  }
+}
+
 export const useAuthStore = defineStore('auth', {
   state: () => ({
     session: 0,
@@ -23,8 +39,8 @@ export const useAuthStore = defineStore('auth', {
       this.session++
       this.accessToken = res.data.token
       this.refreshToken = res.data.refresh_token
-      localStorage.setItem(ACCESS_TOKEN_KEY, this.accessToken)
-      localStorage.setItem(REFRESH_TOKEN_KEY, this.refreshToken)
+      setStorageItem(ACCESS_TOKEN_KEY, this.accessToken)
+      setStorageItem(REFRESH_TOKEN_KEY, this.refreshToken)
     },
 
     async refreshAccessToken(): Promise<void> {
@@ -35,17 +51,17 @@ export const useAuthStore = defineStore('auth', {
       this.accessToken = res.data.token
       if (res.data.refresh_token) {
         this.refreshToken = res.data.refresh_token
-        localStorage.setItem(REFRESH_TOKEN_KEY, this.refreshToken)
+        setStorageItem(REFRESH_TOKEN_KEY, this.refreshToken)
       }
-      localStorage.setItem(ACCESS_TOKEN_KEY, this.accessToken)
+      setStorageItem(ACCESS_TOKEN_KEY, this.accessToken)
     },
 
     logout(): void {
       this.session++
       this.accessToken = ''
       this.refreshToken = ''
-      localStorage.removeItem(ACCESS_TOKEN_KEY)
-      localStorage.removeItem(REFRESH_TOKEN_KEY)
+      removeStorageItem(ACCESS_TOKEN_KEY)
+      removeStorageItem(REFRESH_TOKEN_KEY)
     },
 
     restoreSession(): void {

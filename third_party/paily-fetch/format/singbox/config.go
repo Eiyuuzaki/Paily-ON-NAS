@@ -25,6 +25,44 @@ type Config struct {
 	Template string `json:"template,omitempty"`
 }
 
+// rejectDuplicateConfigKeys rejects repeated top-level keys, including case
+// variants that Go's field matching would fold onto the same field (R18 B-7):
+// {"default":"subconverter","Default":""} must not silently override the
+// operator's setting. A single case-variant key keeps its previous meaning.
+func rejectDuplicateConfigKeys(raw string) error {
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	if token != json.Delim('{') {
+		return nil // Not an object; the caller's shape check reports it.
+	}
+	var seen []string
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := token.(string)
+		if !ok {
+			return fmt.Errorf("expected config object key")
+		}
+		for _, prev := range seen {
+			if strings.EqualFold(prev, key) {
+				return fmt.Errorf("duplicate config key %q", key)
+			}
+		}
+		seen = append(seen, key)
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return err
+		}
+	}
+	_, err = decoder.Token()
+	return err
+}
+
 // parseConfig deserialises a FormatConfig JSON blob into a Config.
 // A nil or empty blob returns a zero-value Config (no template). A non-empty
 // blob that does not decode is an error: falling back to a zero-value Config
@@ -37,6 +75,9 @@ func parseConfig(raw format.FormatConfig) (Config, error) {
 	}
 	if !strings.HasPrefix(strings.TrimSpace(string(raw)), "{") {
 		return Config{}, fmt.Errorf("sing-box config must be a JSON object")
+	}
+	if err := rejectDuplicateConfigKeys(string(raw)); err != nil {
+		return Config{}, err
 	}
 	var c Config
 	decoder := json.NewDecoder(strings.NewReader(string(raw)))

@@ -69,25 +69,45 @@ import json
 import time
 from pathlib import Path
 
-# zero_since 和 pending_delete 通过文件跨进程重启持久化。
+# zero_since、last_observed 和 pending_delete 通过文件跨进程重启持久化。
 STATE_FILE = Path("source_cleanup_state.json")
 if STATE_FILE.exists():
     state = json.loads(STATE_FILE.read_text())
 else:
-    state = {"zero_since": {}, "pending_delete": []}
-zero_since = state["zero_since"]
-pending_delete = set(state["pending_delete"])
+    state = {"zero_since": {}, "last_observed": {}, "pending_delete": []}
+zero_since = state.get("zero_since", {})
+last_observed = state.get("last_observed", {})
+pending_delete = set(state.get("pending_delete", []))
 
 for source in sources:
     now = time.time()
     result = stats(source.id)
     if result is None:
         zero_since.pop(source.id, None)
+        last_observed.pop(source.id, None)
+        if source.id in pending_delete:
+            enable(source.id)
+            pending_delete.remove(source.id)
         continue
     total, alive = result
     if total is None or alive is None or total == 0:
         zero_since.pop(source.id, None)
+        last_observed.pop(source.id, None)
+        if source.id in pending_delete:
+            enable(source.id)
+            pending_delete.remove(source.id)
         continue
+
+    # 超过 48 小时未得到有效观测（含旧 state 无 last_observed），不能把
+    # 未观测间隔计入连续窗口；待删除源回滚后重新计时。
+    if source.id in zero_since and (
+            source.id not in last_observed
+            or now - last_observed[source.id] > 48 * 60 * 60):
+        zero_since.pop(source.id, None)
+        if source.id in pending_delete:
+            enable(source.id)
+            pending_delete.remove(source.id)
+    last_observed[source.id] = now
 
     if alive > 0:
         if source.id in pending_delete:
@@ -111,11 +131,12 @@ for source in sources:
 
 STATE_FILE.write_text(json.dumps({
     "zero_since": zero_since,
+    "last_observed": last_observed,
     "pending_delete": sorted(pending_delete),
 }))
 ```
 
-**频率**：每日运行一次；只有连续 7 天存活率为 0 才会进入待删除流程。
+**频率**：每日运行一次；只有连续 7 天存活率为 0 才会进入待删除流程。有效观测间隔超过 48 小时或观测失败会重置窗口；待删除源遇到无效观测或超时则重新启用并从头计时，删除仍须后续有效观测确认存活率为 0。
 
 ---
 

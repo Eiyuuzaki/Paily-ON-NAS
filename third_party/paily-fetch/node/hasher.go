@@ -89,7 +89,7 @@ func Hash(clash map[string]any) string {
 	// Transport-security spellings are already normalized into the
 	// security part above; copying them raw here would re-split
 	// equivalent vmess nodes (R14 cross-review).
-	if ptype == "vmess" && rawSec != "auto" && rawSec != "true" && rawSec != "false" && rawSec != "tls" && rawSec != "reality" {
+	if ptype == "vmess" && rawSec != "auto" && rawSec != "true" && rawSec != "false" && rawSec != "tls" && rawSec != "reality" && rawSec != "none" {
 		vmessSecurity = rawSec
 	}
 	alterID := clashScalar(clash, "alterId")
@@ -140,7 +140,9 @@ func Hash(clash map[string]any) string {
 		"http-method:" + strings.ToUpper(clashString(http, "method")),
 		"cipher:" + cipher,
 		"protocol:" + clashString(clash, "protocol"),
+		"protocol-param:" + clashString(clash, "protocol-param"),
 		"obfs:" + clashString(clash, "obfs"),
+		"obfs-param:" + clashString(clash, "obfs-param"),
 		"obfs-password:" + NormalizeCredential(credentialString(clash, "obfs-password")),
 		"vmess-security:" + vmessSecurity,
 		"alter-id:" + alterID,
@@ -167,7 +169,8 @@ var identityCanonicalKeys = map[string]string{
 	"uuid": "uuid", "password": "password", "username": "username",
 	"private-key": "private-key", "key": "key", "psk": "psk",
 	"cipher": "cipher", "alterid": "alterId", "protocol": "protocol",
-	"obfs": "obfs", "obfs-password": "obfs-password",
+	"protocol-param": "protocol-param", "obfs": "obfs",
+	"obfs-param": "obfs-param", "obfs-password": "obfs-password",
 	"encryption": "encryption", "public-key": "public-key",
 	"sni": "sni", "servername": "servername", "network": "network",
 	"security": "security", "flow": "flow", "tls": "tls",
@@ -431,8 +434,10 @@ func joinedHostList(v any) string {
 func authIdentity(ptype string, clash map[string]any) string {
 	switch ptype {
 	case "socks5", "http", "mieru", "naive":
-		return "user:" + NormalizeCredential(credentialString(clash, "username")) +
-			"\x00pass:" + NormalizeCredential(credentialString(clash, "password"))
+		return encodeAuthParts(
+			NormalizeCredential(credentialString(clash, "username")),
+			NormalizeCredential(credentialString(clash, "password")),
+		)
 	case "ssh":
 		return encodeAuthParts(
 			NormalizeCredential(credentialString(clash, "username")),
@@ -445,7 +450,10 @@ func authIdentity(ptype string, clash map[string]any) string {
 		uuid := credentialString(clash, "uuid")
 		pass := credentialString(clash, "password")
 		if uuid != "" {
-			return "uuid:" + NormalizeCredential(uuid) + "\x00pass:" + NormalizeCredential(pass)
+			return encodeAuthParts(
+				NormalizeCredential(uuid),
+				NormalizeCredential(pass),
+			)
 		}
 		return "pass:" + NormalizeCredential(pass)
 	default:

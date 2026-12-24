@@ -303,13 +303,15 @@ func pathQualityQuery(dialect string) string {
 WITH run_counts AS (
     SELECT json_extract(metadata, '$.path_key') AS path_key, COUNT(DISTINCT check_run_id) AS observed_runs
     FROM node_deep_checks
-    WHERE checked_at >= ? AND CASE WHEN json_valid(metadata) THEN json_type(metadata, '$.path_key') IS NOT NULL END
+    WHERE checked_at >= ? AND CASE WHEN json_valid(metadata) THEN json_type(metadata, '$.path_key') = 'text' AND NULLIF(json_extract(metadata, '$.path_key'), '') IS NOT NULL END
     GROUP BY json_extract(metadata, '$.path_key')
 ), egress_counts AS (
     SELECT json_extract(metadata, '$.path_key') AS path_key, COUNT(DISTINCT check_run_id) AS egress_observed_runs
     FROM node_deep_checks
     WHERE checked_at >= ?
-      AND CASE WHEN json_valid(metadata) THEN json_extract(metadata, '$.region_source') = 'native_egress'
+      AND CASE WHEN json_valid(metadata) THEN json_type(metadata, '$.path_key') = 'text'
+           AND NULLIF(json_extract(metadata, '$.path_key'), '') IS NOT NULL
+           AND json_extract(metadata, '$.region_source') = 'native_egress'
            AND json_type(metadata, '$.egress_ip') IS NOT NULL
            AND NULLIF(json_extract(metadata, '$.egress_ip'), '') IS NOT NULL END
     GROUP BY json_extract(metadata, '$.path_key')
@@ -355,12 +357,14 @@ ORDER BY latest.checked_at DESC
 	return `
 WITH run_counts AS (
     SELECT paily_safe_jsonb(metadata)->>'path_key' AS path_key, COUNT(DISTINCT check_run_id) AS observed_runs
-    FROM node_deep_checks WHERE checked_at >= ? AND jsonb_exists(paily_safe_jsonb(metadata), 'path_key')
+    FROM node_deep_checks WHERE checked_at >= ? AND jsonb_typeof(paily_safe_jsonb(metadata)->'path_key') = 'string' AND NULLIF(paily_safe_jsonb(metadata)->>'path_key', '') IS NOT NULL
     GROUP BY paily_safe_jsonb(metadata)->>'path_key'
 ), egress_counts AS (
     SELECT paily_safe_jsonb(metadata)->>'path_key' AS path_key, COUNT(DISTINCT check_run_id) AS egress_observed_runs
     FROM node_deep_checks
     WHERE checked_at >= ?
+      AND jsonb_typeof(paily_safe_jsonb(metadata)->'path_key') = 'string'
+      AND NULLIF(paily_safe_jsonb(metadata)->>'path_key', '') IS NOT NULL
       AND paily_safe_jsonb(metadata)->>'region_source' = 'native_egress'
       AND jsonb_exists(paily_safe_jsonb(metadata), 'egress_ip')
       AND NULLIF(paily_safe_jsonb(metadata)->>'egress_ip', '') IS NOT NULL

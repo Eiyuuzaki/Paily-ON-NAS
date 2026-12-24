@@ -267,7 +267,7 @@ func streamingFilterCondition(dialect string, services []string) (string, []any,
 	// Keep SQLite and PostgreSQL truth sets aligned. SQLite needs text '1'
 	// because json_extract returns JSON string "1" as SQL text, which does
 	// not equal integer 1; PostgreSQL's ->> operator converts JSON values to text.
-	predicate := `(json_valid(streaming_result) AND json_extract(streaming_result, '$."' || ? || '"') IN (1, 'true', '1'))`
+	predicate := `(CASE WHEN json_valid(streaming_result) THEN json_extract(streaming_result, '$."' || ? || '"') END) IN (1, 'true', '1')`
 	if dialect == "postgres" {
 		predicate = `(paily_safe_jsonb(streaming_result) ->> ?) IN ('true', '1')`
 	}

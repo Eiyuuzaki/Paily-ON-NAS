@@ -27,12 +27,12 @@ func TestStreamingFilterConditionValidServices(t *testing.T) {
 		{
 			name:      "sqlite",
 			dialect:   "sqlite",
-			predicate: `(json_valid(streaming_result) AND json_extract(streaming_result, '$."' || ? || '"') IN (1, 'true', '1'))`,
+			predicate: `(CASE WHEN json_valid(streaming_result) THEN json_extract(streaming_result, '$."' || ? || '"') END) IN (1, 'true', '1')`,
 		},
 		{
 			name:      "default",
 			dialect:   "",
-			predicate: `(json_valid(streaming_result) AND json_extract(streaming_result, '$."' || ? || '"') IN (1, 'true', '1'))`,
+			predicate: `(CASE WHEN json_valid(streaming_result) THEN json_extract(streaming_result, '$."' || ? || '"') END) IN (1, 'true', '1')`,
 		},
 	}
 
@@ -136,6 +136,7 @@ func TestStreamingFilterConditionSQLiteLegacyShapes(t *testing.T) {
 		`{"netflix": "1"}`,
 		`{"netflix": false}`,
 		`{"netflix": "false"}`,
+		`not-json`,
 	}
 	for _, row := range rows {
 		if err := db.Exec(`INSERT INTO t (streaming_result) VALUES (?)`, row).Error; err != nil {

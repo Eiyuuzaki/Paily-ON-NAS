@@ -3,6 +3,7 @@ package links
 import (
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -30,7 +31,28 @@ func emitMieru(clash map[string]any, name string) (string, bool) {
 	// Port or port-range
 	portRange := lStr(clash, "port-range")
 	if portRange != "" {
-		q.Set("port", portRange)
+		normalized := make([]string, 0, len(strings.Split(portRange, ",")))
+		for _, raw := range strings.Split(portRange, ",") {
+			part := strings.TrimSpace(raw)
+			bounds := strings.Split(part, "-")
+			if len(bounds) < 1 || len(bounds) > 2 {
+				return "", false
+			}
+			low, err := strconv.Atoi(bounds[0])
+			if err != nil || low < 1 || low > 65535 {
+				return "", false
+			}
+			if len(bounds) == 2 {
+				high, err := strconv.Atoi(bounds[1])
+				if err != nil || high < 1 || high > 65535 || low > high {
+					return "", false
+				}
+				normalized = append(normalized, strconv.Itoa(low)+"-"+strconv.Itoa(high))
+			} else {
+				normalized = append(normalized, strconv.Itoa(low))
+			}
+		}
+		q.Set("port", strings.Join(normalized, ","))
 	} else if port := lInt(clash, "port"); port > 0 {
 		q.Set("port", fmt.Sprintf("%d", port))
 	} else {
@@ -38,11 +60,13 @@ func emitMieru(clash map[string]any, name string) (string, bool) {
 	}
 
 	// Protocol (transport)
-	transport := lStr(clash, "transport")
+	transport := strings.ToUpper(strings.TrimSpace(lStr(clash, "transport")))
 	if transport == "" {
 		transport = "TCP"
+	} else if transport != "TCP" && transport != "UDP" {
+		return "", false
 	}
-	q.Set("protocol", strings.ToUpper(transport))
+	q.Set("protocol", transport)
 
 	// Optional params
 	if mux := lStr(clash, "multiplexing"); mux != "" {

@@ -39,7 +39,7 @@ Authorization: Bearer <token>              # 或放在请求头
 ```
 
 token 存在数据库 `configs` 表的 `subscribe_token` 键（可在管理界面轮换，无需重启 core），
-启动配置 `auth.subscribe_token` 仅作为首次启动的初始值。**该键为空且未启用强制鉴权时不设防**，启动时打印 warning 提示订阅已暴露；若启用 `auth.subscribe_require_token` 则空 token 时拒绝启动。
+启动配置 `auth.subscribe_token` 仅作为首次启动的初始值。**该键为空且未启用强制鉴权时不设防**，启动时打印 warning 提示订阅已暴露；若启用 `auth.subscribe_require_token`，服务仍正常启动，但空 token 时订阅端点逐请求返回 401（订阅禁用）。
 基础链接可在管理界面的仪表盘和格式配置页面复制。
 
 ## 查询参数
@@ -71,7 +71,7 @@ token 存在数据库 `configs` 表的 `subscribe_token` 键（可在管理界�
 | 2. 分桶 | 每个地区内分成三桶：CF 节点、安全非 CF、自签非 CF。 |
 | 3. CF 配额 | 同一 CF Worker 最多 `cf_per_worker_max`（默认 4）个入口——多入口共用一个 Worker 日配额，刷屏只会挤爆 429。 |
 | 3b. 质量门槛 | 非 CF 退出须达到 `dist_other_min_score`（默认 0.70）。**数量配额管「最多给几个」，这条管「够不够格」**：不加它，弱区域会用劣质节点把配额填满（2026-11-26 实测 SG 16/16 低于 0.85、DE p90 3.7s）。CF 豁免——CF 共用 Worker，降级时分数同跌，共享门槛会整批踢出。 |
-| 3c. 保底 | 一个区域非 CF 全低于门槛时保留其最佳 1 个，但该最佳也须 ≥ `dist_other_fallback_min`（默认 0.35），否则整区不下发。自签桶同等受限，且区域已有安全幸存者时不许自签补位。 |
+| 3c. 保底 | 一个区域非 CF 全低于门槛时保留其最佳 1 个，但该最佳也须 ≥ `dist_other_fallback_min`（默认 0.35），否则该地区不下发非 CF 节点（CF 配额独立生效）。自签桶同等受限，且区域已有安全幸存者时不许自签补位。 |
 | 4. 路径配额 | 其余节点按「同一路径」最多 `dist_per_path_max`（默认 2）个——一台机器的多个端口/UUID 不算冗余。 |
 | 5. 非 CF 上限 | 每地区最多 `dist_region_other_max`（默认 16）个非 CF 安全节点。 |
 | 6. 自签兜底 | 按 `dist_selfsigned_fallback`：`short`=补满到 `dist_region_other_max`，`empty`=仅地区为空时补，`none`=不补。付费/最高来源的自签由 `dist_allow_paid_selfsigned` 直接算作安全节点。⚠️ 兜底同样受 `dist_other_min_score`/`dist_other_fallback_min` 约束（见 3b/3c）：否则门槛砍掉的配额会被自签节点立刻填回，等于白做。 |

@@ -82,7 +82,11 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 				obj["path"] = path
 			}
 			if hdrs := lMap(wsOpts, "headers"); hdrs != nil {
-				if host := lHeaderHost(hdrs); host != "" {
+				host, ok := lHeaderHostSingle(hdrs)
+				if !ok {
+					return "", false
+				}
+				if host != "" {
 					obj["host"] = host
 				}
 			}
@@ -95,16 +99,25 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 		if lHasUnrepresentableHeader(lMap(httpOpts, "headers")) {
 			return "", false // R16 cross-review X-1: VMess HTTP links can carry only Host.
 		}
-		path := lAnyString(httpOpts, "path")
+		path, ok := lSingleString(httpOpts, "path")
+		if !ok {
+			return "", false
+		}
 		if path == "" {
 			path = lStr(clash, "path")
 		}
 		if path != "" {
 			obj["path"] = path
 		}
-		host := lHeaderHost(lMap(httpOpts, "headers"))
+		host, ok := lHeaderHostSingle(lMap(httpOpts, "headers"))
+		if !ok {
+			return "", false
+		}
 		if host == "" {
-			host = lAnyString(httpOpts, "host")
+			host, ok = lSingleString(httpOpts, "host")
+			if !ok {
+				return "", false
+			}
 		}
 		if host == "" {
 			host = lStr(clash, "host")
@@ -144,7 +157,11 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 			if path := lStr(xhttpOpts, "path"); path != "" {
 				obj["path"] = path
 			}
-			if host := lAnyString(xhttpOpts, "host"); host != "" {
+			host, ok := lSingleString(xhttpOpts, "host")
+			if !ok {
+				return "", false
+			}
+			if host != "" {
 				obj["host"] = host
 			}
 			if mode := lStr(xhttpOpts, "mode"); mode != "" {
@@ -189,10 +206,13 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 		return "", false
 	}
 
-	// Reality opts
-	// Empty options are treated as absent; Reality without a public key cannot be expressed in a link.
-	if ro := lMap(clash, "reality-opts"); len(ro) > 0 && lStr(ro, "public-key") != "" {
+	// Reality opts: empty options are absent; non-empty Reality without a
+	// public key cannot be expressed in a link, so drop the node (R18 B-1).
+	if ro := lMap(clash, "reality-opts"); len(ro) > 0 {
 		pbk := lStr(ro, "public-key")
+		if pbk == "" {
+			return "", false
+		}
 		obj["tls"] = "reality"
 		obj["pbk"] = pbk
 		if sid := lStr(ro, "short-id"); sid != "" {
@@ -232,7 +252,9 @@ func emitVLESS(clash map[string]any, name string) (string, bool) {
 	}
 
 	q := url.Values{}
-	setTLSParams(q, clash, "servername")
+	if !setTLSParams(q, clash, "servername") {
+		return "", false
+	}
 	if !setTransportParams(q, clash) {
 		return "", false
 	}
@@ -271,7 +293,9 @@ func emitTrojan(clash map[string]any, name string) (string, bool) {
 	}
 
 	q := url.Values{}
-	setTLSParams(q, clash, "sni")
+	if !setTLSParams(q, clash, "sni") {
+		return "", false
+	}
 	if !setTransportParams(q, clash) {
 		return "", false
 	}
