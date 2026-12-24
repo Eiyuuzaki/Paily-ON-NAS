@@ -159,6 +159,14 @@ func TestEmitFieldsVLESSRealityOptions(t *testing.T) {
 				clash := fieldsNode()
 				clash["tls"] = tlsEnabled
 				clash["reality-opts"] = tc.opts
+				if tc.name == "missing-public-key" {
+					// R18 B-1: non-empty Reality without a public key is
+					// dropped, not degraded to plain TLS.
+					if _, ok := emitVLESS(clash, "fields"); ok {
+						t.Fatal("expected Reality without public key to be rejected")
+					}
+					return
+				}
 				q := fieldsQuery(t, emitVLESS, clash)
 				if q.Get("security") == "reality" {
 					t.Fatalf("unusable Reality emitted: %v", q)
@@ -185,6 +193,12 @@ func TestEmitFieldsVMessRealityOptions(t *testing.T) {
 				clash := fieldsNode()
 				clash["tls"] = tlsEnabled
 				clash["reality-opts"] = tc.opts
+				if tc.name == "missing-public-key" {
+					if _, ok := emitVMess(clash, "fields", ""); ok {
+						t.Fatal("expected Reality without public key to be rejected")
+					}
+					return
+				}
 				obj := fieldsVMess(t, clash)
 				if obj["tls"] == "reality" {
 					t.Fatalf("unusable Reality emitted: %#v", obj)
@@ -385,6 +399,19 @@ func TestEmitFieldsVMessXHTTP(t *testing.T) {
 				"extra": extra,
 			}
 
+			if _, isList := host.([]string); isList {
+				// R18 B-2: differing multi-value host is dropped, not truncated.
+				if _, ok := emitVMess(clash, "fields", ""); ok {
+					t.Fatal("expected multi-value xhttp host rejection")
+				}
+				return
+			}
+			if _, isList := host.([]any); isList {
+				if _, ok := emitVMess(clash, "fields", ""); ok {
+					t.Fatal("expected multi-value xhttp host rejection")
+				}
+				return
+			}
 			obj := fieldsVMess(t, clash)
 			fieldsWantVMess(t, obj, map[string]string{
 				"net":   "xhttp",
@@ -850,20 +877,34 @@ func TestEmitFieldsHostHeaderShapes(t *testing.T) {
 						clash["ws-opts"] = opts
 					}
 					if network == "tcp" {
-					if _, isList := host.([]string); isList {
-						if _, ok := emitVMess(clash, "fields", ""); ok {
-							t.Fatal("expected multi-value Host rejection")
+						if _, isList := host.([]string); isList {
+							if _, ok := emitVMess(clash, "fields", ""); ok {
+								t.Fatal("expected multi-value Host rejection")
+							}
+							return
 						}
-						return
-					}
-					if _, isList := host.([]any); isList {
-						if _, ok := emitVMess(clash, "fields", ""); ok {
-							t.Fatal("expected multi-value Host rejection")
+						if _, isList := host.([]any); isList {
+							if _, ok := emitVMess(clash, "fields", ""); ok {
+								t.Fatal("expected multi-value Host rejection")
+							}
+							return
 						}
-						return
 					}
-				}
-				fieldsWantTransport(t, clash, headerType, "header.example", "/opts")
+					if network == "ws" {
+						if _, isList := host.([]string); isList {
+							if _, ok := emitVLESS(clash, "fields"); ok {
+								t.Fatal("expected multi-value Host rejection")
+							}
+							return
+						}
+						if _, isList := host.([]any); isList {
+							if _, ok := emitVLESS(clash, "fields"); ok {
+								t.Fatal("expected multi-value Host rejection")
+							}
+							return
+						}
+					}
+					fieldsWantTransport(t, clash, headerType, "header.example", "/opts")
 				})
 			}
 		}

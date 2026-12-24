@@ -290,6 +290,9 @@ func emitWireGuard(clash map[string]any, name string) (string, bool) {
 	if rv := clash["reserved"]; rv != nil {
 		switch v := rv.(type) {
 		case []uint8:
+			if len(v) != 3 {
+				return "", false
+			}
 			parts := make([]string, len(v))
 			for i, b := range v {
 				parts[i] = fmt.Sprintf("%d", b)
@@ -310,7 +313,19 @@ func emitWireGuard(clash map[string]any, name string) (string, bool) {
 			q.Set("reserved", strings.Join(parts, ","))
 		case string:
 			if v != "" {
-				q.Set("reserved", v)
+				parts := strings.Split(v, ",")
+				if len(parts) != 3 {
+					return "", false
+				}
+				normalized := make([]string, 0, len(parts))
+				for _, part := range parts {
+					n, ok := reservedByte(strings.TrimSpace(part))
+					if !ok {
+						return "", false
+					}
+					normalized = append(normalized, strconv.Itoa(n))
+				}
+				q.Set("reserved", strings.Join(normalized, ","))
 			}
 		}
 	}

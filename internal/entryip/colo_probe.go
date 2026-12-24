@@ -165,12 +165,16 @@ ORDER BY 1`, sniExpr, pathExpr, sniExpr, ipShapeExpr)
 		// resolved to SEA from the NAS while the checker's probe got LHR on
 		// 2026-11-26). Writing one would poison the table with a value that is
 		// true for exactly one resolver.
-		if net.ParseIP(ep.IP) == nil {
+		// Normalize to the same entry_ips key RefreshPassive writes, so a
+		// non-canonical server spelling does not split colo from its metrics.
+		parsed := net.ParseIP(strings.TrimSpace(ep.IP))
+		if parsed == nil {
 			mu.Lock()
 			reasons["not-ip"]++
 			mu.Unlock()
 			continue
 		}
+		ep.IP = parsed.String()
 		ep := ep
 		wg.Add(1)
 		sem <- struct{}{}

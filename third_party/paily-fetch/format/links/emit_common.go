@@ -344,9 +344,10 @@ func setTLSClientParams(q url.Values, clash map[string]any) {
 	}
 }
 
-// setTLSParams appends TLS-related query params to q.
+// setTLSParams appends TLS-related query params to q, returning false when
+// Reality cannot be represented and the caller must drop the node (R18 B-1).
 // sniKey is the clash field for SNI ("servername" for vmess/vless, "sni" otherwise).
-func setTLSParams(q url.Values, clash map[string]any, sniKey string) {
+func setTLSParams(q url.Values, clash map[string]any, sniKey string) bool {
 	setTLSClientParams(q, clash)
 	if lBool(clash, "tls") {
 		q.Set("security", "tls")
@@ -369,15 +370,21 @@ func setTLSParams(q url.Values, clash map[string]any, sniKey string) {
 	if fm := lStr(clash, "finalmask"); fm != "" {
 		q.Set("fm", fm)
 	}
-	// Empty options are absent; non-empty Reality without a public key cannot
-	// be expressed in a link, so leave the ordinary TLS parameters intact.
-	if ro := lMap(clash, "reality-opts"); len(ro) > 0 && lStr(ro, "public-key") != "" {
+	// Empty options are absent; non-empty Reality without a public key
+	// cannot be expressed in a link, so drop the node instead of emitting
+	// ordinary TLS parameters (R18 B-1).
+	if ro := lMap(clash, "reality-opts"); len(ro) > 0 {
+		pbk := lStr(ro, "public-key")
+		if pbk == "" {
+			return false
+		}
 		q.Set("security", "reality")
-		q.Set("pbk", lStr(ro, "public-key"))
+		q.Set("pbk", pbk)
 		if sid := lStr(ro, "short-id"); sid != "" {
 			q.Set("sid", sid)
 		}
 	}
+	return true
 }
 
 // setTransportParams appends network/transport query params to q.
@@ -407,7 +414,11 @@ func setTransportParams(q url.Values, clash map[string]any) bool {
 				if lHasUnrepresentableHeader(hdrs) {
 					return false
 				}
-				if host := lHeaderHost(hdrs); host != "" {
+				host, ok := lHeaderHostSingle(hdrs)
+				if !ok {
+					return false
+				}
+				if host != "" {
 					q.Set("host", host)
 				}
 			}
@@ -423,7 +434,11 @@ func setTransportParams(q url.Values, clash map[string]any) bool {
 				if lHasUnrepresentableHeader(hdrs) {
 					return false
 				}
-				if host := lHeaderHost(hdrs); host != "" {
+				host, ok := lHeaderHostSingle(hdrs)
+				if !ok {
+					return false
+				}
+				if host != "" {
 					q.Set("host", host)
 				}
 			}
@@ -462,7 +477,11 @@ func setTransportParams(q url.Values, clash map[string]any) bool {
 			if path := lStr(xhttpOpts, "path"); path != "" {
 				q.Set("path", path)
 			}
-			if host := lAnyString(xhttpOpts, "host"); host != "" {
+			host, ok := lSingleString(xhttpOpts, "host")
+			if !ok {
+				return false
+			}
+			if host != "" {
 				q.Set("host", host)
 			}
 			if mode := lStr(xhttpOpts, "mode"); mode != "" {

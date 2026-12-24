@@ -2,6 +2,14 @@ import { defineStore } from 'pinia'
 
 export const THEME_KEY = 'paily_theme'
 
+function setThemeStorage(theme: 'light' | 'dark'): void {
+  try {
+    localStorage.setItem(THEME_KEY, theme)
+  } catch {
+    return
+  }
+}
+
 export function readTheme(): 'light' | 'dark' {
   try {
     const theme = localStorage.getItem(THEME_KEY)
@@ -19,7 +27,7 @@ export const useSettingsStore = defineStore('settings', {
   actions: {
     setTheme(theme: 'light' | 'dark'): void {
       this.theme = theme
-      localStorage.setItem(THEME_KEY, theme)
+      setThemeStorage(theme)
     },
     toggleTheme(): void {
       this.setTheme(this.theme === 'light' ? 'dark' : 'light')

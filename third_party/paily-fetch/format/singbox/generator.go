@@ -193,6 +193,8 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 	// Separate template outbounds: routing outbounds are kept; proxy outbounds are discarded.
 	var preProxy []any  // selector, urltest (reference proxies — come first)
 	var postProxy []any // direct, dns, block, tun, etc. (come last)
+	var firstRetained map[string]any
+	firstRetainedType := ""
 
 	rawObs, obsOK := doc["outbounds"].([]any)
 	if doc["outbounds"] != nil && !obsOK {
@@ -205,6 +207,10 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 				return nil, fmt.Errorf("singbox generator: template outbound %d must be a map", i)
 			}
 			obType, _ := ob["type"].(string)
+			if managementTypes[obType] && firstRetained == nil {
+				firstRetained = ob
+				firstRetainedType = obType
+			}
 			if !managementTypes[obType] {
 				continue // discard old proxy outbounds
 			}
@@ -255,6 +261,25 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 	}
 
 	doc["outbounds"] = finalObs
+	// R18 B-6: without route.final, sing-box defaults to the first outbound.
+	// Reordering must not silently move that implicit default away from the
+	// template's first retained outbound; pin it explicitly instead.
+	if firstRetained != nil && firstRetainedType != "selector" && firstRetainedType != "urltest" &&
+		(len(preProxy) > 0 || len(g.items) > 0) {
+		route, _ := doc["route"].(map[string]any)
+		rawFinal, present := route["final"]
+		if !present || rawFinal == nil {
+			tag, _ := firstRetained["tag"].(string)
+			if tag == "" {
+				return nil, fmt.Errorf("singbox generator: template implicit default outbound has no tag")
+			}
+			if route == nil {
+				route = make(map[string]any)
+				doc["route"] = route
+			}
+			route["final"] = tag
+		}
+	}
 	if err := validateOutboundReferences(doc, finalObs); err != nil {
 		return nil, err
 	}

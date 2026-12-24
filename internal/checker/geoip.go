@@ -96,7 +96,7 @@ func lookupGeoIPCountries(ctx context.Context, ips []string) map[string]string {
 					return
 				}
 				var result geoIPLookupResponse
-				if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+				if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result); err != nil {
 					return
 				}
 				if !geoIPResponseMatchesIP(result.IP, ip) {
