@@ -583,21 +583,41 @@ func (h *Handler) applyRegionUpdates(
 			observation.source,
 			observation.checkedAt,
 		)
+		identityPredicate := ""
+		var identityArgs []any
+		identity, captured := identities[id]
+		if captured {
+			identityPredicate = `
+			  AND ` + rawServerExpr("raw", "server", dialect) + ` = ?
+			  AND port = ?
+			  AND protocol = ?
+			  AND lower(trim(` + sniExpr("raw", dialect) + `)) = ?`
+			identityArgs = []any{
+				identity.RawServer,
+				identity.Port,
+				identity.Protocol,
+				normalizeSNI(identity.SNI),
+			}
+		}
 		args := []any{
 			next,
 			observation.source,
 			observation.checkedAt,
 			time.Now().UTC(),
 			id,
+		}
+		args = append(args, identityArgs...)
+		args = append(args,
 			next,
 			observation.source,
 			observation.checkedAt,
-		}
+		)
 		args = append(args, predicateArgs...)
 		result := h.db.WithContext(ctx).Exec(`
 			UPDATE nodes
 			SET region = ?, region_source = ?, region_checked_at = ?, updated_at = ?
 			WHERE id = ?
+			  `+identityPredicate+`
 			  AND (
 				region IS DISTINCT FROM ?
 				OR region_source IS DISTINCT FROM ?
@@ -615,15 +635,28 @@ func (h *Handler) applyRegionUpdates(
 			// holding a different region that blocked the write (or a
 			// vanished row) removes the observation from propagation.
 			var current struct {
+				RawServer string     `gorm:"column:raw_server"`
+				SNI       string     `gorm:"column:sni"`
+				Port      int        `gorm:"column:port"`
+				Protocol  string     `gorm:"column:protocol"`
 				Region    string     `gorm:"column:region"`
 				Source    string     `gorm:"column:region_source"`
 				CheckedAt *time.Time `gorm:"column:region_checked_at"`
 			}
 			read := h.db.WithContext(ctx).Model(&model.Node{}).
-				Select("COALESCE(region, '') AS region, COALESCE(region_source, '') AS region_source, region_checked_at").
+				Select("COALESCE("+rawServerExpr("raw", "server", dialect)+", '') AS raw_server, "+
+					"COALESCE("+sniExpr("raw", dialect)+", '') AS sni, port, protocol, "+
+					"COALESCE(region, '') AS region, COALESCE(region_source, '') AS region_source, region_checked_at").
 				Where("id = ?", id).Take(&current)
 			if read.Error != nil && !errors.Is(read.Error, gorm.ErrRecordNotFound) {
 				return read.Error
+			}
+			if captured &&
+				(current.RawServer != identity.RawServer ||
+					current.Port != identity.Port ||
+					current.Protocol != identity.Protocol ||
+					normalizeSNI(current.SNI) != normalizeSNI(identity.SNI)) {
+				rejected[id] = struct{}{}
 			}
 			switch {
 			case errors.Is(read.Error, gorm.ErrRecordNotFound):

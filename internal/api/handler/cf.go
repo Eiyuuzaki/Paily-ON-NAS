@@ -1114,6 +1114,7 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 	// yesterday's totals as today's (audit 6-7).
 	queryStart := time.Now().UTC()
 	todayUTC := queryStart.Format("2006-01-02T00:00:00Z")
+	tomorrowUTC := queryStart.Truncate(24 * time.Hour).Add(24 * time.Hour).Format("2006-01-02T00:00:00Z")
 	// Variables, not string interpolation: accountTag comes back from the CF API and
 	// must never be able to change the shape of the query text.
 	//
@@ -1124,14 +1125,14 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 	// the quota read as 0/100000 for an account that was plainly busy. Reading
 	// only one dataset under-reports the fleet and, in the other direction, an
 	// account near its limit could look idle.
-	const gqlQuery = `query($tag: String!, $from: Time!) {
+	const gqlQuery = `query($tag: String!, $from: Time!, $to: Time!) {
 	  viewer {
 	    accounts(filter: {accountTag: $tag}) {
-	      workersInvocationsAdaptive(limit: 48, filter: {datetime_geq: $from}) {
+	      workersInvocationsAdaptive(limit: 48, filter: {datetime_geq: $from, datetime_lt: $to}) {
 	        dimensions { datetimeHour }
 	        sum { requests }
 	      }
-	      pagesFunctionsInvocationsAdaptiveGroups(limit: 48, filter: {datetime_geq: $from}) {
+	      pagesFunctionsInvocationsAdaptiveGroups(limit: 48, filter: {datetime_geq: $from, datetime_lt: $to}) {
 	        dimensions { datetimeHour }
 	        sum { requests }
 	      }
@@ -1140,7 +1141,7 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 	}`
 	gqlBody, err := json.Marshal(map[string]any{
 		"query":     gqlQuery,
-		"variables": map[string]any{"tag": atag, "from": todayUTC},
+		"variables": map[string]any{"tag": atag, "from": todayUTC, "to": tomorrowUTC},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("encode CF GraphQL request: %w", err)
