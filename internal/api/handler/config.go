@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
@@ -441,6 +442,13 @@ type ConfigHandler struct {
 	db     *gorm.DB
 	scorer scoreConfigRefresher
 	cache  cacheConfigRefresher
+	// updateMu serializes config writers in-process (R23 A-1): SQLite has
+	// no advisory lock and GORM's SQLite dialect emits no FOR UPDATE, so
+	// with multiple connections two concurrent PUTs could both pass the
+	// If-Match/ETag check and the later writer would hit "database is
+	// locked" or silently overwrite. On PostgreSQL the advisory lock
+	// already serializes; this mutex is harmless redundancy there.
+	updateMu sync.Mutex
 }
 
 var errConfigConflict = errors.New("config changed since the client read it")
@@ -553,6 +561,13 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 	// leave the cleanup window shorter than the dead-evaluation window, and the
 	// cleanup goroutine would then delete records the dead logic still needs.
 	var validationErr error
+	h.updateMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			h.updateMu.Unlock()
+		}
+	}()
 	now := time.Now()
 	txErr := h.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
 		// FOR UPDATE cannot lock a row that does not exist yet (a brand-new
@@ -643,6 +658,8 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 		response.InternalError(c, "failed to update config")
 		return
 	}
+	h.updateMu.Unlock()
+	locked = false
 	refreshRuntimeConfig(context.Background(), changed, h.scorer, h.cache)
 	cm := make(api.ConfigMap, len(rows))
 	for _, r := range rows {
