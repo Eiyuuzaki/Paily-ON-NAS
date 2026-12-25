@@ -279,13 +279,14 @@ func (u *UpsertService) UpsertFromFetchResult(
 		return fmt.Errorf("node upsert: load old mappings: %w", err)
 	}
 
-	if len(incoming) == 0 {
-		// The gate ate every entry in this snapshot (endpoint pressure, per-path
-		// quota). Pruning here would wipe the source's mappings over nodes the
-		// feed still publishes — a credential rotation at a saturated endpoint
-		// would zero the source until its next pull re-feeds the nodes. Keep the
-		// old mappings; a feed whose entries genuinely vanish prunes when a
-		// snapshot that passes the gate arrives.
+	if len(incoming) == 0 && len(rejected) > 0 {
+		// The gate rejected every entry in this snapshot (endpoint pressure,
+		// per-path quota). Pruning here would wipe the source's mappings over
+		// nodes the feed still publishes — a credential rotation at a saturated
+		// endpoint would zero the source until its next pull re-feeds the nodes.
+		// Keep the old mappings. If rejected is empty, every entry was retired
+		// (or a duplicate); retired entries do not protect old mappings, so let
+		// the stale prune below remove mappings for nodes no longer in the feed.
 		log.Warn().Int("snapshot", len(parsed)).Int("kept_mappings", len(oldMappings)).
 			Msg("node upsert: gate rejected every entry; keeping existing mappings")
 		return nil
