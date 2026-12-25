@@ -36,9 +36,9 @@ func TestPostgresDelivery(t *testing.T) {
 		var rows []model.Node
 		// Parameter order mirrors GetNodes: repMinGroup, repPerServer,
 		// repPerServer, repMinGroup, exploreSlots, unverified on,
-		// unverified pct, proofRounds, probation cutoff, retestSnapshot, UTC day.
+		// unverified pct, gradeSMin, proofRounds, probation cutoff, retestSnapshot, UTC day.
 		cutoff := time.Now().Add(-24 * time.Hour)
-		must(db.Raw(probeSetQuery("postgres"), 3, 2, 2, 3, 6, true, 70, 4, cutoff, "", time.Now().UTC().Format("2006-01-02")).Scan(&rows).Error)
+		must(db.Raw(probeSetQuery("postgres"), 3, 2, 2, 3, 6, true, 70, 0.85, 4, cutoff, "", time.Now().UTC().Format("2006-01-02")).Scan(&rows).Error)
 		for _, n := range rows {
 			if n.ID == id {
 				return true

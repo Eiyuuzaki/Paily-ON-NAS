@@ -66,7 +66,7 @@ func TestProbeSetQueryExecutesOnSQLite(t *testing.T) {
 	var rows []struct{ ID string }
 	// Argument order mirrors GetNodes.
 	if err := db.Raw(probeSetQuery("sqlite"),
-		3, 2, 2, 3, 6, true, 70, 4,
+		3, 2, 2, 3, 6, true, 70, 0.85, 4,
 		now.Add(-24*time.Hour), "", now.Format("2006-01-02"),
 	).Scan(&rows).Error; err != nil {
 		t.Fatalf("probeSetQuery(sqlite) execution: %v", err)
@@ -158,8 +158,8 @@ func TestClampProbationHours(t *testing.T) {
 // the current round's checkpoint commits; only then is it cleared, and
 // the current run's own freshly checkpointed list is never touched.
 func TestScoringFailureDeepHandoffKeepsRecordUntilCheckpoint(t *testing.T) {
-	deepID := uuid.MustParse("00000000-0000-0000-0000-000000000010")
-	otherID := uuid.MustParse("00000000-0000-0000-0000-000000000011")
+	deepID := uuid.New()
+	otherID := uuid.New()
 	deepSet := map[uuid.UUID]struct{}{deepID: {}}
 	scorer := &retryTestScorer{
 		failuresLeft: make(map[uuid.UUID]int),

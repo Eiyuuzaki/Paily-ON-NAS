@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -404,10 +405,16 @@ func (h *Handler) GetNodes(c *gin.Context) {
 	ctx := c.Request.Context()
 	cfg, err := settings.Load(ctx, h.db,
 		"check_dead_proof_rounds", "check_dead_probation_hours", "check_rep_per_server", "check_rep_min_group",
-		"check_explore_slots", "check_unverified_min_score_pct", "check_speed_refresh_hours", "check_speed_group_top", cfquota.RetestKey)
+		"check_explore_slots", "check_unverified_min_score_pct", "check_speed_refresh_hours", "check_speed_group_top", "grade_s_min", cfquota.RetestKey)
 	if err != nil {
 		checkDBError(c, "failed to read check settings", err)
 		return
+	}
+	gradeSMin := 0.85
+	if v, err := strconv.ParseFloat(strings.TrimSpace(cfg["grade_s_min"]), 64); err == nil && v > 0 && v <= 1 {
+		gradeSMin = v
+	} else if err != nil {
+		log.Warn().Str("grade_s_min", cfg["grade_s_min"]).Msg("checker: invalid grade_s_min; using 0.85")
 	}
 	proofRounds := cfg.Int("check_dead_proof_rounds", 4)
 	// Probation window for dead nodes. "Probe every node with fewer than
@@ -486,7 +493,7 @@ func (h *Handler) GetNodes(c *gin.Context) {
 	retestSnapshot := cfg[cfquota.RetestKey]
 	probationCutoff := time.Now().UTC().Add(-time.Duration(proofHours) * time.Hour)
 	utcDay := time.Now().UTC().Format("2006-01-02")
-	if err := h.db.WithContext(ctx).Raw(probeSetQuery(h.db.Dialector.Name()), repMinGroup, repPerServer, repPerServer, repMinGroup, exploreSlots, unverifiedMinScorePct > 0, unverifiedMinScorePct, proofRounds, probationCutoff, retestSnapshot, utcDay).Scan(&nodes).Error; err != nil {
+	if err := h.db.WithContext(ctx).Raw(probeSetQuery(h.db.Dialector.Name()), repMinGroup, repPerServer, repPerServer, repMinGroup, exploreSlots, unverifiedMinScorePct > 0, unverifiedMinScorePct, gradeSMin, proofRounds, probationCutoff, retestSnapshot, utcDay).Scan(&nodes).Error; err != nil {
 		checkDBError(c, "failed to query nodes", err)
 		return
 	}
