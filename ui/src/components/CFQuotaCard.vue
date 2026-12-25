@@ -154,7 +154,7 @@ onMounted(() => { void loadWithRetry() })</script>
           <div>
             <div class="md3-label-medium legend-name">{{ r.name }} 号</div>
             <div class="md3-title-large legend-val">{{ r.unknown ? '—' : r.used.toLocaleString() }}</div>
-            <div class="md3-body-small legend-pct">{{ r.unknown ? '未知' : `${r.pctOfAccount}%` }} · 剩余 {{ r.unknown ? '—' : (quotaPerAccount - r.used).toLocaleString() }}</div>
+            <div class="md3-body-small legend-pct">{{ r.unknown ? '未知' : `${r.pctOfAccount}%` }} · 剩余 {{ r.unknown ? '—' : Math.max(0, quotaPerAccount - r.used).toLocaleString() }}</div>
           </div>
         </div>
       </div>

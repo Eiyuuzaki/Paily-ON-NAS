@@ -1,6 +1,7 @@
 package distribution
 
 import (
+	"math/rand"
 	"testing"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cache"
@@ -72,5 +73,32 @@ func TestWorkerBreakerNoStateIsNoop(t *testing.T) {
 	got := applyWorkerBreaker(cands, nil, nil)
 	if len(got) != 1 || got[0] != cands[0] {
 		t.Fatal("empty breaker state must return the input unchanged")
+	}
+}
+
+func TestWorkerBreakerEqualScoreRepresentativeIsDeterministic(t *testing.T) {
+	pool := []*cache.NodeCacheEntry{
+		workerEntry("104.16.6.1", "tie.example.org", "HK", 0.8),
+		workerEntry("104.16.6.2", "tie.example.org", "HK", 0.8),
+		workerEntry("104.16.6.3", "tie.example.org", "HK", 0.8),
+	}
+	pool[0].SpeedKbps = 1000
+	pool[1].SpeedKbps = 5000 // highest speed wins equal-score tie
+	pool[2].SpeedKbps = 2000
+	pool[0].EffLatencyMs = pool[1].EffLatencyMs
+	pool[2].EffLatencyMs = pool[1].EffLatencyMs
+	wantID := pool[1].ID
+
+	for i := 0; i < 20; i++ {
+		rng := rand.New(rand.NewSource(int64(100 + i)))
+		perm := rng.Perm(len(pool))
+		shuffled := make([]*cache.NodeCacheEntry, len(pool))
+		for j, idx := range perm {
+			shuffled[j] = pool[idx]
+		}
+		got := applyWorkerBreaker(shuffled, nil, map[string]struct{}{"tie.example.org": {}})
+		if len(got) != 1 || got[0].ID != wantID {
+			t.Fatalf("run %d (perm %v): representative = %+v, want ID %s", i, perm, got, wantID)
+		}
 	}
 }

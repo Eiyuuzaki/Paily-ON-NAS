@@ -114,6 +114,17 @@ func probeSetQuery(dialect string) string {
 		            AND %s
 		      )
 		      AND n.score * 100 >= ?
+		    UNION
+		    -- Every S-grade node is re-checked every round. A large egress group
+		    -- (one Worker, many entry IPs) only gets check_rep_per_server
+		    -- representatives; with a 12h node_max_stale_hours window a 139-node
+		    -- group goes stale before its turn and distribution falls back to
+		    -- whatever low grade is fresh (2026-12-22: 16 S in one cf-cfly US
+		    -- group, 15 stale, two B shipped). S is the quality band the pool
+		    -- must keep alive, so make its re-check unconditional.
+		    SELECT id FROM nodes
+		    WHERE archived_at IS NULL AND alive = true
+		      AND score >= ?
 		), dead_stats AS (
 		    SELECT n.id,
 		           n.cf_account_id,

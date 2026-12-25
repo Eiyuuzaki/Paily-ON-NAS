@@ -14,8 +14,8 @@ const tableData = ref<SponsorSummary[]>([])
 const { loading, bindPage, begin, isCurrent, commit, fail, finish } = useListRequest()
 const total = ref(0)
 const page = ref(1)
-bindPage(page)
 const pageSize = ref(20)
+bindPage(page, pageSize)
 const pageOptions = [20, 50, 100]
 
 // ── form shared ───────────────────────────────────────────────────────────

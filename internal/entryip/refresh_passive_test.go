@@ -29,10 +29,12 @@ func TestRefreshPassiveGuardsPathOKCast(t *testing.T) {
 				}
 			},
 		},
+		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{
 			SQL:   "INSERT INTO entry_ips",
 			Write: true,
 		},
+		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
 
 	n, err := RefreshPassive(context.Background(), db, time.Hour)

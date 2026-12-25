@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 )
 
@@ -311,31 +313,31 @@ var renamedConfigs = map[string]string{
 // migrateRenamedConfigs moves values from retired keys to their new names.
 // Safe to run on every startup: a missing old key is a no-op.
 func migrateRenamedConfigs(db *gorm.DB) error {
-	for oldKey, newKey := range renamedConfigs {
-		var oldRow model.Config
-		if err := db.Where(model.Config{Key: oldKey}).First(&oldRow).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				continue // no old row: nothing to move
+	return db.Transaction(func(tx *gorm.DB) error {
+		for oldKey, newKey := range renamedConfigs {
+			var oldRow model.Config
+			if err := tx.Where(model.Config{Key: oldKey}).First(&oldRow).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					continue // no old row: nothing to move
+				}
+				return fmt.Errorf("read retired config %q: %w", oldKey, err)
 			}
-			return fmt.Errorf("read retired config %q: %w", oldKey, err)
-		}
-		// Only copy when the new key is absent, so a value already written under
-		// the new name is never overwritten by a stale legacy row.
-		var newRow model.Config
-		if err := db.Where(model.Config{Key: newKey}).First(&newRow).Error; err != nil {
-			if !errors.Is(err, gorm.ErrRecordNotFound) {
-				return fmt.Errorf("read renamed config %q: %w", newKey, err)
-			}
-			if err := db.Create(&model.Config{Key: newKey, Value: oldRow.Value, UpdatedAt: time.Now()}).Error; err != nil {
+			// Conflict-safe insert in one transaction with the delete: a concurrent
+			// writer or pre-existing new key is never overwritten, and the old row
+			// is only removed once the new key exists.
+			if err := tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "key"}},
+				DoNothing: true,
+			}).Create(&model.Config{Key: newKey, Value: oldRow.Value, UpdatedAt: time.Now()}).Error; err != nil {
 				return fmt.Errorf("migrate config %q -> %q: %w", oldKey, newKey, err)
 			}
+			if err := tx.Where("key = ?", oldKey).Delete(&model.Config{}).Error; err != nil {
+				return fmt.Errorf("drop retired config %q: %w", oldKey, err)
+			}
+			log.Info().Str("old", oldKey).Str("new", newKey).Msg("db: migrated renamed config key")
 		}
-		if err := db.Where(model.Config{Key: oldKey}).Delete(&model.Config{}).Error; err != nil {
-			return fmt.Errorf("drop retired config %q: %w", oldKey, err)
-		}
-		log.Info().Str("old", oldKey).Str("new", newKey).Msg("db: migrated renamed config key")
-	}
-	return nil
+		return nil
+	})
 }
 
 // syncConfigDocs writes model.ConfigDocs into configs.description.
@@ -358,13 +360,25 @@ func syncConfigDocs(db *gorm.DB) error {
 // seedConfigs inserts default config keys if they do not already exist.
 func seedConfigs(db *gorm.DB) error {
 	now := time.Now()
-	for key, value := range model.DefaultConfigs {
-		rec := model.Config{Key: key, Value: value, UpdatedAt: now}
-		// INSERT ... ON CONFLICT DO NOTHING (portable across sqlite & postgres via GORM)
-		result := db.Where(model.Config{Key: key}).FirstOrCreate(&rec)
-		if result.Error != nil {
-			return fmt.Errorf("seed config key %q: %w", key, result.Error)
-		}
+	keys := make([]string, 0, len(model.DefaultConfigs))
+	for key := range model.DefaultConfigs {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	recs := make([]model.Config, 0, len(keys))
+	for _, key := range keys {
+		recs = append(recs, model.Config{Key: key, Value: model.DefaultConfigs[key], UpdatedAt: now})
+	}
+	if len(recs) == 0 {
+		return nil
+	}
+	// One multi-row INSERT ... ON CONFLICT (key) DO NOTHING is atomic per statement:
+	// concurrent initializers never race between SELECT and INSERT.
+	if err := db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "key"}},
+		DoNothing: true,
+	}).Create(&recs).Error; err != nil {
+		return fmt.Errorf("seed default configs: %w", err)
 	}
 	return nil
 }
@@ -383,8 +397,11 @@ func managedIndexes(concurrently string) []managedIndex {
 		idx("idx_nic_node_tag_time", "node_initial_checks", "node_id, checker_tag, checked_at DESC"),
 		idx("idx_nic_node_time", "node_initial_checks", "node_id, checked_at DESC"),
 		idx("idx_nic_run_alive", "node_initial_checks", "check_run_id, latency_ms"),
+		idx("idx_nic_checked_at_id", "node_initial_checks", "checked_at, id"),
 		idx("idx_ndc_node_tag_time", "node_deep_checks", "node_id, checker_tag, checked_at DESC"),
 		idx("idx_ndc_node_time", "node_deep_checks", "node_id, checked_at DESC"),
+		idx("idx_ndc_checked_at_id", "node_deep_checks", "checked_at, id"),
+		idx("idx_sfh_fetched_at_id", "source_fetch_histories", "fetched_at, id"),
 		idx("idx_cr_tag_time", "checker_runs", "checker_tag, completed_at DESC"),
 	}
 }

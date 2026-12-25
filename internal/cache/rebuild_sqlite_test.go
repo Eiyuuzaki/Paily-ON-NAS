@@ -28,6 +28,7 @@ type rebuildDeepCheckFixture struct {
 	Metadata        string
 	SpeedKbps       int
 	CheckedAt       time.Time
+	PathCheckedAt   *time.Time `gorm:"column:path_checked_at"`
 }
 
 func (rebuildDeepCheckFixture) TableName() string { return "node_deep_checks" }
@@ -93,7 +94,8 @@ func TestRebuildQueriesSQLite(t *testing.T) {
 		}
 		gotDeep[r.CheckerTag] = r
 	}
-	if a := gotDeep["a"]; a.StreamingResult != "latest" || a.Metadata != `{"path_ok":true}` || a.SpeedKbps != 300 || !a.CheckedAt.Equal(latest) {
+	if a := gotDeep["a"]; a.StreamingResult != "latest" || a.Metadata != `{"path_ok":true}` || a.SpeedKbps != 300 || !a.CheckedAt.Equal(latest) ||
+		a.PathCheckedAt == nil || !a.PathCheckedAt.Equal(latest) {
 		t.Fatalf("tag a = %+v, want latest direct result and fresh speed 300", a)
 	}
 	if b := gotDeep["b"]; len(results) != 2 || b.StreamingResult != "aged" || b.SpeedKbps != 0 {

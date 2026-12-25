@@ -11,9 +11,61 @@ import (
 	"github.com/expr-lang/expr/vm"
 )
 
+const (
+	maxProgramCacheEntries = 1024
+	maxExpressionBytes     = 64 << 10
+)
+
+// programCache is a fixed-capacity FIFO ring guarded by a mutex. Compiled
+// programs are immutable, and neither reads nor writes evict in-use pointers.
+type programCache struct {
+	mu    sync.Mutex
+	byKey map[string]*vm.Program
+	ring  []string
+	next  int
+}
+
+func newProgramCache(capacity int) *programCache {
+	return &programCache{
+		byKey: make(map[string]*vm.Program, capacity),
+		ring:  make([]string, capacity),
+	}
+}
+
+func (c *programCache) load(key string) (*vm.Program, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	prog, ok := c.byKey[key]
+	return prog, ok
+}
+
+func (c *programCache) store(key string, prog *vm.Program) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.byKey[key]; exists {
+		c.byKey[key] = prog
+		return
+	}
+	if len(c.ring) == 0 {
+		return
+	}
+	if old := c.ring[c.next]; old != "" {
+		delete(c.byKey, old)
+	}
+	c.ring[c.next] = key
+	c.next = (c.next + 1) % len(c.ring)
+	c.byKey[key] = prog
+}
+
+func (c *programCache) len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.byKey)
+}
+
 // caches holds compiled expr programs keyed by
 // "<expr>\x00<envType>\x00<resultKind>".
-var caches sync.Map // map[string]*vm.Program
+var caches = newProgramCache(maxProgramCacheEntries)
 
 // envKey names the environment type a program was compiled against.
 //
@@ -31,14 +83,17 @@ func envKey(env any) string {
 // compiled returns a cached *vm.Program for the given key, compiling it on first
 // access.
 func compiled(expression string, cacheKey string, opts ...expr.Option) (*vm.Program, error) {
-	if v, ok := caches.Load(cacheKey); ok {
-		return v.(*vm.Program), nil
+	if len(expression) > maxExpressionBytes {
+		return nil, fmt.Errorf("filter: expression length %d exceeds %d bytes", len(expression), maxExpressionBytes)
+	}
+	if prog, ok := caches.load(cacheKey); ok {
+		return prog, nil
 	}
 	prog, err := expr.Compile(expression, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("filter: compile %q: %w", expression, err)
 	}
-	caches.Store(cacheKey, prog)
+	caches.store(cacheKey, prog)
 	return prog, nil
 }
 

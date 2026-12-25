@@ -300,6 +300,10 @@ func (h *Handler) Distribute(
 	timeHealth := h.loadTimeHealth(c.Request.Context())
 	var candidates []*cache.NodeCacheEntry
 	for _, e := range all {
+		// T0 infrastructure is probed for observation only, never shipped.
+		if e.TrustTier == "T0" {
+			continue
+		}
 		// Entry-only nodes are relays, not exits: emitting them as standalone
 		// proxies would expose the plaintext hop the exit filter rejects.
 		if e.ChainEntryOnly {
@@ -442,8 +446,16 @@ func (h *Handler) Distribute(
 	// One selection snapshot per request: every knob the selector reads
 	// comes from this generation, so a mid-request refresh cannot mix
 	// floors from two configs (audit 3-2 / reaudit RA-7).
+	gen := factory.NewGenerator()
+	counter, _ := gen.(interface{ EntryCount() int })
+	_, deferredEncoding := gen.(interface{ EmittedNames() []string })
+	budget := &entryBudget{max: maxDistribute, counter: counter, deferred: deferredEncoding}
+
 	selected := SelectRegionQuota(candidates, sel, preset, cfPerWorker, otherMax, pathMax, allowPaid, allowPlain, fallback)
-	if maxDistribute > 0 && len(selected) > maxDistribute {
+	// Deferred link encoders filter unencodable protocols at push time, so
+	// pre-trimming selected to maxDistribute could cut encodable nodes that
+	// sit behind unencodable ones; entryBudget caps actual emitted links.
+	if maxDistribute > 0 && !deferredEncoding && len(selected) > maxDistribute {
 		log.Info().Int("before", len(selected)).Int("max", maxDistribute).
 			Msg("distribution: dist_max_nodes cap applied")
 		selected = capTotalNodes(selected, maxDistribute)
@@ -490,7 +502,6 @@ func (h *Handler) Distribute(
 		chainRenderFunc(c.Request.Context(), h.db, preset, filterMode),
 	)
 
-	gen := factory.NewGenerator()
 	// Smart balance (C/D ·智能 load-balance groups). Config-gated, default off:
 	// dist_smart_regions="HK" + dist_smart_snis="relay.example.com,dcf1-example.pages.dev".
 	smartRegions := csvSetUpper(cfgString(values, "dist_smart_regions", ""))
@@ -500,14 +511,27 @@ func (h *Handler) Distribute(
 		score float64
 	}
 	smartBest := make(map[string]smartPick)
+	// Entry relays, mains, port variants and WARP all spend the final budget.
+	fmtConfig, ferr := loadFormatConfig(c.Request.Context(), h.db, string(formatName), factory)
+	if ferr != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "format config unavailable"})
+		return
+	}
 	// Entries are emitted first so every "dialer-proxy" target exists in the
 	// output before the exits that reference it (mihomo resolves by name).
 	// Entry names have distinct seq values and chain planning is disabled.
 	// Leave them unchanged so chainPlan references stay valid; exits and port
 	// variants are uniquified against them below.
 	for i, name := range entryNames {
+		if !budget.left() {
+			break
+		}
 		if i < len(usedEntries) && usedEntries[i].ProxyNode != nil {
+			if deferredEncoding && !linkEncodable(usedEntries[i].ProxyNode, name, fmtConfig) {
+				continue
+			}
 			gen.Push(usedEntries[i].ProxyNode, name)
+			budget.pushed()
 		}
 	}
 	// Resolve source origins once for the whole batch: a subscription may emit
@@ -541,8 +565,6 @@ func (h *Handler) Distribute(
 	// generators accept or reject at Push (EntryCount delta), while the
 	// deferred link encoders (links/base64) only reveal failures at
 	// Generate, so their pushed names are mapped back after generation.
-	counter, _ := gen.(interface{ EntryCount() int })
-	_, deferredEncoding := gen.(interface{ EmittedNames() []string })
 	// Without EntryCount or EmittedNames there is no evidence of emission:
 	// recording candidates as served could mark un-emitted nodes as covered,
 	// while recording none leaves publishRenderedSelection's coverage guard
@@ -558,13 +580,21 @@ func (h *Handler) Distribute(
 	for _, name := range entryNames {
 		takenNames[name] = struct{}{}
 	}
+	attemptedMains := 0
+	renderFailed := 0
 	for i, sn := range selected {
+		if !budget.left() {
+			break
+		}
+		attemptedMains++
 		if sn.Entry.ProxyNode == nil {
+			renderFailed++
 			log.Warn().Str("node_id", sn.Entry.ID.String()).Msg("distribution: entry has no proxy node; skipped")
 			continue
 		}
 		proxy, err := proxyWithRequiredECH(proxyWithChain(sn.Entry.ProxyNode, chainPlan[i]), proofs[sn.Entry.ID])
 		if err != nil {
+			renderFailed++
 			// A node whose ECH config cannot be rendered stays broken until its row
 			// changes, so it failed the request on every poll, and one such node took
 			// the whole subscription down for every client. Skip it, say so, keep
@@ -578,6 +608,9 @@ func (h *Handler) Distribute(
 		// leave a blank final name.
 		name := withV6Tag(originPrefix(sn.Entry), sn.Entry) + " " + naming.Render(c.Request.Context(), sn.Entry, sn.SeqNo, unlockFlags, filterMode, preset, nameCfg)
 		name = uniqueName(name, takenNames)
+		if deferredEncoding && !linkEncodable(proxy, name, fmtConfig) {
+			continue
+		}
 
 		// Smart balance: keep the best node per (region, account-SNI).
 		if len(smartRegions) > 0 && smartRegions[sn.Entry.Region] {
@@ -595,7 +628,16 @@ func (h *Handler) Distribute(
 			before = counter.EntryCount()
 		}
 		if logicalFallback {
-			memberNames := clashGen.PushFallback(proxy, name, fallbackServers(sn.Entry, fallback))
+			servers := fallbackServers(sn.Entry, fallback)
+			// dist_max_nodes caps emitted proxy leaves: a fallback group is
+			// trimmed to the remaining leaf budget rather than overshooting.
+			if room := budget.max - counter.EntryCount(); budget.max > 0 && room < len(servers) {
+				if room <= 0 {
+					continue
+				}
+				servers = servers[:room]
+			}
+			memberNames := clashGen.PushFallback(proxy, name, servers)
 			for _, memberName := range memberNames {
 				takenNames[memberName] = struct{}{}
 			}
@@ -605,6 +647,7 @@ func (h *Handler) Distribute(
 		} else {
 			gen.Push(proxy, name)
 		}
+		budget.pushed()
 		rendered++
 		if deferredEncoding {
 			emittedCandidates[name] = sn.Entry.ID
@@ -624,6 +667,9 @@ func (h *Handler) Distribute(
 			continue
 		}
 		for _, altPort := range portVariants {
+			if !budget.left() {
+				break
+			}
 			if altPort == curPort {
 				continue
 			}
@@ -632,11 +678,15 @@ func (h *Handler) Distribute(
 				continue
 			}
 			variantName := uniqueName(name+" ("+strconv.Itoa(altPort)+")", takenNames)
+			if deferredEncoding && !linkEncodable(variant, variantName, fmtConfig) {
+				continue
+			}
 			if hasRegion {
 				rg.PushWithRegion(variant, variantName, sn.Entry.Region)
 			} else {
 				gen.Push(variant, variantName)
 			}
+			budget.pushed()
 			if deferredEncoding {
 				emittedCandidates[variantName] = sn.Entry.ID
 			}
@@ -666,7 +716,7 @@ func (h *Handler) Distribute(
 	// measured node is gone. See warp.go for the measured limits.
 	warpEnabled := cfgInt(values, "warp_enabled", 0) != 0
 	warpAccepted := false
-	if warpEnabled {
+	if warpEnabled && budget.left() {
 		// Entry relays were already pushed before the render loop.
 		// EntryCount's total cannot prove that an exit exists; only the
 		// delta proves the generator accepted WARP. Clash accepts masque,
@@ -676,21 +726,18 @@ func (h *Handler) Distribute(
 		if counter != nil {
 			before = counter.EntryCount()
 		}
-		pushWARP(values, takenNames, gen)
-		warpAccepted = counter != nil && counter.EntryCount() > before
+		if !deferredEncoding || linkEncodable(loadWARPNode(values), cfgString(values, "warp_name", "WARP"), fmtConfig) {
+			pushWARP(values, takenNames, gen)
+			budget.pushed()
+			warpAccepted = counter != nil && counter.EntryCount() > before
+		}
 	}
-	if rendered == 0 && len(selected) > 0 && !warpAccepted {
+	if rendered == 0 && renderFailed > 0 && renderFailed == attemptedMains && !warpAccepted {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ECH policy render failed for every selected node"})
 		return
 	}
 
-	// ── 4. Load format config and generate output ─────────────────────────────
-	fmtConfig, ferr := loadFormatConfig(c.Request.Context(), h.db, string(formatName), factory)
-	if ferr != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "format config unavailable"})
-		return
-	}
-
+	// ── 4. Generate output ──────────────────────────────────────────────────────
 	output, err := gen.Generate(fmtConfig)
 	if err != nil {
 		if errors.Is(err, links.ErrNoLinksEmitted) {
@@ -714,7 +761,9 @@ func (h *Handler) Distribute(
 	// with an empty selection it is the only entry, singbox drops its
 	// masque form, and a 200 empty config would overwrite the client's
 	// last good subscription exactly as in the selected-nodes case.
-	if string(formatName) == "singbox" && (len(selected) > 0 || warpEnabled) && counter != nil && counter.EntryCount() == 0 {
+	// Deferred links/base64 likewise refuse an empty 200 whenever nodes or
+	// WARP were selected; only a genuinely empty pool with WARP off emits 200.
+	if (string(formatName) == "singbox" || deferredEncoding) && (len(selected) > 0 || warpEnabled) && counter != nil && counter.EntryCount() == 0 {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "no nodes could be rendered in the requested format"})
 		return
 	}

@@ -16,8 +16,8 @@ import (
 // continues. The db package tests separately pin SQLite raw conflict
 // translation to ErrDuplicatedKey through TranslateError.
 func TestUpsertBatchSkipsNodeRetiredDuringIngest(t *testing.T) {
-	node1 := json.RawMessage(`{"name":"n1","type":"http","server":"8.8.8.8","port":443,"username":"u1","password":"p1"}`)
-	node2 := json.RawMessage(`{"name":"n2","type":"http","server":"8.8.8.8","port":8443,"username":"u2","password":"p2"}`)
+	node1 := httpNodeRaw(t, "8.8.8.8", 443, "u1", "p1", "n1")
+	node2 := httpNodeRaw(t, "8.8.8.8", 8443, "u2", "p2", "n2")
 
 	var fields map[string]any
 	if err := json.Unmarshal(node1, &fields); err != nil {
@@ -37,14 +37,17 @@ func TestUpsertBatchSkipsNodeRetiredDuringIngest(t *testing.T) {
 		dbtest.Step{SQL: "protocol, count(*) as n", Columns: "protocol n"},
 		dbtest.Step{SQL: "ns.node_id", Columns: "node_id host"},
 		dbtest.Step{SQL: "BEGIN", Write: true},
+		activeSourceLockStep(t),
 		dbtest.Step{SQL: "nodes", Columns: "id archived_at", Rows: []dbtest.Row{{id1.String(), nil}}},
 		dbtest.Step{SQL: `UPDATE "nodes"`, Write: true, NoMatch: true},
 		dbtest.Step{SQL: `INSERT INTO "nodes"`, Write: true, Err: gorm.ErrDuplicatedKey},
 		dbtest.Step{SQL: "ROLLBACK", Write: true},
 		dbtest.Step{SQL: "BEGIN", Write: true},
+		activeSourceLockStep(t),
 		dbtest.Step{SQL: "nodes", Columns: "id archived_at", Rows: []dbtest.Row{{id1.String(), time.Now()}}},
 		dbtest.Step{SQL: "ROLLBACK", Write: true},
 		dbtest.Step{SQL: "BEGIN", Write: true},
+		activeSourceLockStep(t),
 		dbtest.Step{SQL: "nodes", Columns: "id archived_at"},
 		dbtest.Step{SQL: `INSERT INTO "nodes"`, Write: true},
 		dbtest.Step{SQL: "node_sources", Write: true},

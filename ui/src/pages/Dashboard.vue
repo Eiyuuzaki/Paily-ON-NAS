@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useDisplay } from 'vuetify'
 import { getStats } from '../api/stats'
 import {
@@ -332,13 +332,18 @@ const anyLoading = computed(
   () => loading.value || trafficLoading.value || obsLoading.value || coverageLoading.value || quotaLoading.value,
 )
 
+function onSourceEntityChanged(e: Event) {
+  if ((e as CustomEvent).detail?.kind === 'source') fetchStats()
+}
 onMounted(() => {
   fetchStats()
   fetchTraffic()
   fetchObservability()
   fetchCoverage()
   loadExtToken()
+  window.addEventListener('paily-entity-changed', onSourceEntityChanged)
 })
+onUnmounted(() => window.removeEventListener('paily-entity-changed', onSourceEntityChanged))
 </script>
 
 <template>

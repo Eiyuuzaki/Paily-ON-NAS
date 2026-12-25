@@ -3,6 +3,7 @@ package cache
 import (
 	"math"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -32,19 +33,27 @@ func TestMergeGlobalChainEntryOnlyAcrossTags(t *testing.T) {
 	}
 }
 
-// R11/A9: absurd refresh hours clamp instead of overflowing Duration.
-func TestClampSpeedRefreshHours(t *testing.T) {
-	cases := []struct{ in, want int }{
-		{0, 168},
-		{-5, 168},
-		{168, 168},
-		{24 * 365 * 5, 24 * 365 * 5},
-		{24*365*5 + 1, 24 * 365 * 5},
-		{math.MaxInt, 24 * 365 * 5},
+// R11/A9: speed evidence window has a 7d floor and clamps before overflow.
+func TestSpeedEvidenceWindow(t *testing.T) {
+	const day = 24 * time.Hour
+	cases := []struct {
+		in   int
+		want time.Duration
+	}{
+		{0, 7 * day},
+		{-5, 7 * day},
+		{math.MinInt, 7 * day},
+		{24, 7 * day},
+		{84, 7 * day},
+		{85, 170 * time.Hour},
+		{168, 336 * time.Hour},
+		{24 * 365 * 5, 2 * 24 * 365 * 5 * time.Hour},
+		{24*365*5 + 1, 2 * 24 * 365 * 5 * time.Hour},
+		{math.MaxInt, 2 * 24 * 365 * 5 * time.Hour},
 	}
 	for _, c := range cases {
-		if got := clampSpeedRefreshHours(c.in); got != c.want {
-			t.Errorf("clampSpeedRefreshHours(%d) = %d, want %d", c.in, got, c.want)
+		if got := speedEvidenceWindow(c.in); got != c.want {
+			t.Errorf("speedEvidenceWindow(%d) = %v, want %v", c.in, got, c.want)
 		}
 	}
 }

@@ -26,6 +26,12 @@ import (
 // deliberately retired and must not be refreshed or re-mapped.
 var errNodeRetired = errors.New("node upsert: node hash is retired (archived tombstone)")
 
+// errSourceNotActive aborts mapping writes when the source row is locked and
+// re-read as non-active inside the write transaction. Another instance's
+// MarkDeadAndClean may commit after UpsertFromFetchResult's initial status
+// read; the process-local sourcelock cannot fence a different process.
+var errSourceNotActive = errors.New("node upsert: source is no longer active")
+
 // UpsertService implements fetcher.NodeUpsertPort.
 type UpsertService struct {
 	db *gorm.DB
@@ -43,6 +49,9 @@ func NewUpsertService(db *gorm.DB) *UpsertService {
 func (u *UpsertService) ensureMappingAfterConflict(ctx context.Context, sourceID uuid.UUID, hash string) (uuid.UUID, error) {
 	var nodeID uuid.UUID
 	err := u.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockActiveSource(tx, sourceID); err != nil {
+			return err
+		}
 		var existing model.Node
 		lock := tx
 		if tx.Dialector.Name() == "postgres" {
@@ -279,16 +288,15 @@ func (u *UpsertService) UpsertFromFetchResult(
 		return fmt.Errorf("node upsert: load old mappings: %w", err)
 	}
 
-	if len(incoming) == 0 {
-		// The gate ate every entry in this snapshot (endpoint pressure, per-path
-		// quota). Pruning here would wipe the source's mappings over nodes the
-		// feed still publishes — a credential rotation at a saturated endpoint
-		// would zero the source until its next pull re-feeds the nodes. Keep the
-		// old mappings; a feed whose entries genuinely vanish prunes when a
-		// snapshot that passes the gate arrives.
+	if len(incoming) == 0 && len(rejected) > 0 {
+		// The gate rejected every surviving entry (endpoint pressure, per-path
+		// quota). Keep non-retired old mappings so a credential rotation at a
+		// saturated endpoint cannot zero the source — but retired tombstones
+		// never protect mappings, even when mixed with quota-rejected entries
+		// (PR #35 mixed-snapshot gap). Only archived mappings are removed.
 		log.Warn().Int("snapshot", len(parsed)).Int("kept_mappings", len(oldMappings)).
-			Msg("node upsert: gate rejected every entry; keeping existing mappings")
-		return nil
+			Msg("node upsert: gate rejected every non-retired entry; keeping non-retired mappings")
+		return u.pruneArchivedMappings(ctx, sourceID)
 	}
 
 	// Upsert each incoming node.
@@ -301,6 +309,14 @@ func (u *UpsertService) UpsertFromFetchResult(
 	for _, p := range incoming {
 		nodeID, err := u.upsertOne(ctx, sourceID, p)
 		if err != nil {
+			if errors.Is(err, errSourceNotActive) {
+				// Another instance marked the source dead. Stop this snapshot
+				// without error; its cleanup already deleted (or, holding the
+				// row lock, will delete) every mapping we committed earlier.
+				log.Info().Str("source_id", sourceID.String()).
+					Msg("node upsert: source became non-active mid-ingest; stopping writes")
+				return nil
+			}
 			if errors.Is(err, errNodeRetired) {
 				// Archived between the gate and this write (F1-16):
 				// the tombstone must not be refreshed or re-mapped.
@@ -321,6 +337,11 @@ func (u *UpsertService) UpsertFromFetchResult(
 				return fmt.Errorf("node upsert: preserving old mappings after write failure: %w", err)
 			}
 			id, cerr := u.ensureMappingAfterConflict(ctx, sourceID, p.hash)
+			if errors.Is(cerr, errSourceNotActive) {
+				log.Info().Str("source_id", sourceID.String()).
+					Msg("node upsert: source became non-active during conflict adoption; stopping writes")
+				return nil
+			}
 			if errors.Is(cerr, errNodeRetired) {
 				// F1-16: the concurrent winner is already an archived
 				// tombstone; do not attach a mapping to it.
@@ -387,6 +408,22 @@ func (u *UpsertService) UpsertFromFetchResult(
 	return u.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error { return pruneMappings(tx, stale) })
 }
 
+// pruneArchivedMappings removes only this source's mappings that point to
+// archived tombstones, leaving non-retired mappings untouched.
+func (u *UpsertService) pruneArchivedMappings(ctx context.Context, sourceID uuid.UUID) error {
+	return u.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var mappings []model.NodeSource
+		if err := tx.Model(&model.NodeSource{}).
+			Select("node_sources.node_id, node_sources.source_id").
+			Joins("JOIN nodes ON nodes.id = node_sources.node_id").
+			Where("node_sources.source_id = ? AND nodes.archived_at IS NOT NULL", sourceID).
+			Find(&mappings).Error; err != nil {
+			return err
+		}
+		return pruneMappings(tx, mappings)
+	})
+}
+
 func removeSourceMappings(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) error {
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var mappings []model.NodeSource
@@ -449,12 +486,41 @@ func pruneMappings(tx *gorm.DB, mappings []model.NodeSource) error {
 	return nil
 }
 
+// lockActiveSource takes the source row lock at the start of a mapping-write
+// transaction and re-checks status. MarkDeadAndClean's conditional UPDATE on
+// the same row serializes against this lock:
+//   - if cleanup commits first, we observe status != active and write nothing;
+//   - if we lock first, our mapping commits before cleanup's status flip and
+//     cleanup's mapping deletion removes what we just wrote.
+//
+// Thus an upsert from another instance cannot leave mappings on a dead source.
+func lockActiveSource(tx *gorm.DB, sourceID uuid.UUID) error {
+	q := tx.Select("status")
+	if tx.Dialector.Name() == "postgres" {
+		q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	var src model.Source
+	if err := q.First(&src, "id = ?", sourceID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return errSourceNotActive
+		}
+		return fmt.Errorf("lock source row: %w", err)
+	}
+	if src.Status != "active" {
+		return errSourceNotActive
+	}
+	return nil
+}
+
 // upsertOne performs one node refresh and mapping write in one transaction.
 // The parent row is locked before updating it so node deletion cannot
 // interleave between the refresh and mapping insert (Astra-05).
 func (u *UpsertService) upsertOne(ctx context.Context, sourceID uuid.UUID, p parsedNode) (uuid.UUID, error) {
 	var nodeID uuid.UUID
 	err := u.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockActiveSource(tx, sourceID); err != nil {
+			return err
+		}
 		createNode := func() error {
 			n := &model.Node{
 				ID:        uuid.New(),
@@ -974,55 +1040,118 @@ var lookupHost = net.DefaultResolver.LookupHost
 // (transient — keep their old mappings and let the source re-feed, round 3
 // finding N2). A host absent from the map passed the guard. Workers are
 // bounded and each lookup carries its own short timeout.
+const (
+	// dnsBatchTimeout bounds the whole hostname resolution batch so 20k
+	// hostnames cannot stall ingest for 15+ minutes. It also stays well below
+	// the inbox claim lease.
+	dnsBatchTimeout  = 30 * time.Second
+	dnsLookupTimeout = 1500 * time.Millisecond
+	// dnsMaxHosts caps distinct hostnames looked up per batch; overflow names
+	// fail closed (class "failed") instead of being admitted unchecked.
+	dnsMaxHosts = 4096
+)
+
 func reservedHosts(ctx context.Context, hosts []string) map[string]string {
+	return reservedHostsWithTimeout(ctx, hosts, dnsBatchTimeout)
+}
+
+func reservedHostsWithTimeout(ctx context.Context, hosts []string, batchTimeout time.Duration) map[string]string {
+	// Seed every host as failed: any lookup not completed (timeout, batch
+	// deadline, or beyond dnsMaxHosts) is fail-closed and protects old mappings.
 	out := make(map[string]string, len(hosts))
-	if len(hosts) == 0 {
+	unique := make([]string, 0, min(len(hosts), dnsMaxHosts))
+	for _, h := range hosts {
+		out[h] = "failed"
+	}
+	seen := make(map[string]struct{}, len(out))
+	for _, h := range hosts {
+		if _, dup := seen[h]; dup {
+			continue
+		}
+		seen[h] = struct{}{}
+		if len(unique) < dnsMaxHosts {
+			unique = append(unique, h)
+		}
+	}
+	if len(unique) == 0 {
 		return out
 	}
+
+	batchCtx, cancel := context.WithTimeout(ctx, batchTimeout)
+	defer cancel()
 	type verdict struct {
 		host  string
 		class string
 	}
-	// Fixed worker pool: one goroutine per host behind a semaphore was still
-	// O(hosts) goroutines when a feed carries thousands of hostnames (P1-E).
 	const workerCount = 32
 	jobs := make(chan string)
-	results := make(chan verdict, len(hosts))
+	results := make(chan verdict, len(unique))
 	var wg sync.WaitGroup
-	for i := 0; i < workerCount; i++ {
+	workers := min(workerCount, len(unique))
+	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for host := range jobs {
-				rctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-				addrs, err := lookupHost(rctx, host)
-				cancel()
-				if err != nil || len(addrs) == 0 {
-					// Fail closed: an unresolvable name is skipped rather than
-					// probed blind, but its class tells the prune pass to keep the
-					// existing mapping for a retry.
-					results <- verdict{host: host, class: "failed"}
-					continue
-				}
-				for _, a := range addrs {
-					if IsUnroutableServer(a) {
-						results <- verdict{host: host, class: "reserved"}
-						break
+			for {
+				select {
+				case <-batchCtx.Done():
+					return
+				case host, ok := <-jobs:
+					if !ok {
+						return
+					}
+					rctx, rcancel := context.WithTimeout(batchCtx, dnsLookupTimeout)
+					addrs, err := lookupHost(rctx, host)
+					rcancel()
+					class := "failed"
+					if err == nil && len(addrs) > 0 {
+						class = "" // passed unless an answer is in reserved space
+						for _, a := range addrs {
+							if IsUnroutableServer(a) {
+								class = "reserved"
+								break
+							}
+						}
+					}
+					select {
+					case results <- verdict{host: host, class: class}:
+					case <-batchCtx.Done():
+						return
 					}
 				}
 			}
 		}()
 	}
-	for _, h := range hosts {
-		jobs <- h
+	go func() {
+		defer close(jobs)
+	loop:
+		for _, h := range unique {
+			select {
+			case jobs <- h:
+			case <-batchCtx.Done():
+				break loop
+			}
+		}
+	}()
+	go func() { wg.Wait(); close(results) }()
+
+	for {
+		select {
+		case v, ok := <-results:
+			if !ok {
+				return out
+			}
+			if v.class == "" {
+				delete(out, v.host)
+			} else {
+				out[v.host] = v.class
+			}
+		case <-batchCtx.Done():
+			// Do not wait on workers: results is fully buffered and workers
+			// observe batchCtx, so nothing blocks or leaks.
+			return out
+		}
 	}
-	close(jobs)
-	wg.Wait()
-	close(results)
-	for v := range results {
-		out[v.host] = v.class
-	}
-	return out
 }
 
 // ReservedHostClasses resolves hostnames and returns the same classifications

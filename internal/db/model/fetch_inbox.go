@@ -37,6 +37,12 @@ type FetchInbox struct {
 	LastError     string     `gorm:"not null;default:''"`
 	NextAttemptAt time.Time  `gorm:"not null;index"`
 	ProcessedAt   *time.Time `gorm:"index"`
+	// ProcessingOwner fences completion and retry writes to the worker that
+	// currently holds the claim; ProcessingUntil lets another instance take
+	// over after a crash. Both are released when processing finishes or backs
+	// off. Migrated by the existing FetchInbox AutoMigrate entry.
+	ProcessingOwner string     `gorm:"type:varchar(64);not null;default:''"`
+	ProcessingUntil *time.Time `gorm:"index"`
 }
 
 func (FetchInbox) TableName() string { return "fetch_inbox" }

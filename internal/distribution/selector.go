@@ -291,7 +291,7 @@ func applyWorkerBreaker(candidates []*cache.NodeCacheEntry, openWorkers, throttl
 			continue
 		}
 		key := sni + "|" + e.Region
-		if cur, seen := best[key]; !seen || e.Score > cur.Score {
+		if cur, seen := best[key]; !seen || displayBefore(e, cur) {
 			best[key] = e
 		}
 	}

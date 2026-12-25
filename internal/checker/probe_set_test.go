@@ -5,6 +5,17 @@ import (
 	"testing"
 )
 
+func TestProbeSetQueryForcesSGradeEveryRound(t *testing.T) {
+	query := strings.Join(strings.Fields(probeSetQuery("postgres")), " ")
+	want := "SELECT id FROM nodes WHERE archived_at IS NULL AND alive = true AND score >= ?"
+	if !strings.Contains(query, want) {
+		t.Fatalf("probeSetQuery must force S-grade alive nodes into every round: %q", want)
+	}
+	if got := strings.Count(query, "AND score >= ?"); got != 1 {
+		t.Fatalf("S-grade force branch must appear exactly once, got %d", got)
+	}
+}
+
 func TestProbeSetQueryUsesSafeMetadataJSON(t *testing.T) {
 	const verdictPredicate = "jsonb_typeof(paily_safe_jsonb(d.metadata)->'path_ok') = 'boolean'"
 	pgQuery := probeSetQuery("postgres")
@@ -17,12 +28,12 @@ func TestProbeSetQueryUsesSafeMetadataJSON(t *testing.T) {
 
 	// Placeholder count must match the GetNodes argument list:
 	// repMinGroup, repPerServer, repPerServer, repMinGroup, exploreSlots,
-	// unverified on, unverified pct, proofRounds, probation cutoff,
+	// unverified on, unverified pct, gradeSMin, proofRounds, probation cutoff,
 	// retestSnapshot, UTC day.
 	for _, dialect := range []string{"postgres", "sqlite"} {
 		q := probeSetQuery(dialect)
-		if count := strings.Count(q, "?"); count != 11 {
-			t.Errorf("probeSetQuery(%q) placeholder count = %d, want 11", dialect, count)
+		if count := strings.Count(q, "?"); count != 12 {
+			t.Errorf("probeSetQuery(%q) placeholder count = %d, want 12", dialect, count)
 		}
 		if strings.Contains(q, "%!") {
 			t.Errorf("probeSetQuery(%q) contains a Sprintf formatting error", dialect)

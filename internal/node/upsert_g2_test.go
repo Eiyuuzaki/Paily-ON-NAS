@@ -22,6 +22,7 @@ func TestUpsertOneFallsBackAfterZeroRowUpdate(t *testing.T) {
 
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
+		activeSourceLockStep(t),
 		dbtest.Step{
 			SQL:     "nodes",
 			Columns: "id",

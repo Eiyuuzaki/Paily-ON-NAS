@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, reactive, onMounted, nextTick } from 'vue'
+import { ref, reactive, onMounted, onUnmounted, nextTick } from 'vue'
 import StatusTag from '../components/StatusTag.vue'
 import ExprEditor from '../components/ExprEditor.vue'
 import NodeDetailDrawer from '../components/NodeDetailDrawer.vue'
@@ -20,8 +20,8 @@ const tableData = ref<NodeSummary[]>([])
 const { loading, bindPage, begin, isCurrent, commit, fail, finish } = useListRequest()
 const total = ref(0)
 const page = ref(1)
-bindPage(page)
 const pageSize = ref(20)
+bindPage(page, pageSize)
 
 const filtersOpen = ref(true)
 
@@ -233,8 +233,14 @@ async function copyShare(item: { id: string }) {
   notify(ok ? '节点链接已复制' : '复制失败，请手动复制', ok ? 'success' : 'error')
 }
 
+function onSourceEntityChanged(e: Event) {
+  if ((e as CustomEvent).detail?.kind === 'source') fetchNodes()
+}
+onUnmounted(() => window.removeEventListener('paily-entity-changed', onSourceEntityChanged))
+
 onMounted(async () => {
   fetchNodes()
+  window.addEventListener('paily-entity-changed', onSourceEntityChanged)
   try {
     const res = await getCheckers()
     checkerTags.value = res.data.checkers

@@ -548,6 +548,46 @@ func stampEverSucceeded(ctx context.Context, db *gorm.DB) error {
 // successful initial check on record. Rows are kept rather than deleted so the
 // unique hash index keeps blocking re-ingestion: free sources republish the same
 // dead endpoints every round, and a hard delete would only recycle them.
+// archiveCandidatePages walks dead unarchived candidate node IDs in keyset pages
+// of deleteBatchSize, then evaluates each rule's aggregate/history predicates on
+// just that page's IDs and runs one batch UPDATE per page. lastID always advances
+// to the page's last candidate ID regardless of how many rows the UPDATE touched,
+// so pages with zero matches still terminate and never re-scan earlier IDs.
+func archiveCandidatePages(ctx context.Context, db *gorm.DB, updateSQL string, args func(now, freshCutoff time.Time, ids []string) []any) (int64, error) {
+	var total int64
+	var lastID string
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		pageSQL := "SELECT n.id FROM nodes n WHERE n.alive = false AND n.archived_at IS NULL"
+		var pageArgs []any
+		if lastID != "" {
+			pageSQL += " AND n.id > ?"
+			pageArgs = append(pageArgs, lastID)
+		}
+		pageSQL += " ORDER BY n.id LIMIT ?"
+		pageArgs = append(pageArgs, deleteBatchSize)
+		var ids []string
+		if err := db.WithContext(ctx).Raw(pageSQL, pageArgs...).Scan(&ids).Error; err != nil {
+			return total, err
+		}
+		if len(ids) == 0 {
+			return total, nil
+		}
+		lastID = ids[len(ids)-1]
+		now := time.Now().UTC()
+		res := db.WithContext(ctx).Exec(updateSQL, args(now, probeCutoff(now), ids)...)
+		if res.Error != nil {
+			return total, res.Error
+		}
+		total += res.RowsAffected
+		if len(ids) < deleteBatchSize {
+			return total, nil
+		}
+	}
+}
+
 func archiveNeverAliveNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) (int64, error) {
 	// Silence is not evidence: a node can only be retired on checks actually
 	// made about it. Without this, an account whose quota is spent stops being
@@ -572,24 +612,14 @@ func archiveNeverAliveNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) 
 		" AND id IN (" +
 		"SELECT n.id FROM nodes n JOIN (" +
 		"SELECT node_id, MAX(CASE WHEN latency_ms <> -1 THEN 1 ELSE 0 END) AS has_success," +
-		" MAX(checked_at) AS last_probe FROM node_initial_checks GROUP BY node_id" +
+		" MAX(checked_at) AS last_probe FROM node_initial_checks WHERE node_id IN ? GROUP BY node_id" +
 		") c ON c.node_id = n.id" +
-		" WHERE n.alive = false AND n.archived_at IS NULL AND n.ever_succeeded = false" +
+		" WHERE n.id IN ? AND n.alive = false AND n.archived_at IS NULL AND n.ever_succeeded = false" +
 		" AND n.created_at < ? AND c.has_success = 0" +
-		" AND c.last_probe > ? LIMIT ?)"
-	var total int64
-	for {
-		now := time.Now().UTC()
-		freshCutoff := probeCutoff(now)
-		res := db.WithContext(ctx).Exec(query, now, freshCutoff, cutoff, freshCutoff, deleteBatchSize)
-		if res.Error != nil {
-			return total, res.Error
-		}
-		total += res.RowsAffected
-		if res.RowsAffected < deleteBatchSize {
-			return total, nil
-		}
-	}
+		" AND c.last_probe > ?)"
+	return archiveCandidatePages(ctx, db, query, func(now, freshCutoff time.Time, ids []string) []any {
+		return []any{now, freshCutoff, ids, ids, cutoff, freshCutoff}
+	})
 }
 
 // archiveNeverAliveByChecks retires dead nodes that never succeeded once, however
@@ -622,24 +652,14 @@ func archiveNeverAliveByChecks(ctx context.Context, db *gorm.DB, minChecks int) 
 		"SELECT n.id FROM nodes n JOIN (" +
 		"SELECT node_id, COUNT(*) AS checks," +
 		" MAX(CASE WHEN latency_ms <> -1 THEN 1 ELSE 0 END) AS has_success," +
-		" MAX(checked_at) AS last_probe FROM node_initial_checks GROUP BY node_id" +
+		" MAX(checked_at) AS last_probe FROM node_initial_checks WHERE node_id IN ? GROUP BY node_id" +
 		") c ON c.node_id = n.id" +
-		" WHERE n.alive = false AND n.archived_at IS NULL AND n.ever_succeeded = false" +
+		" WHERE n.id IN ? AND n.alive = false AND n.archived_at IS NULL AND n.ever_succeeded = false" +
 		" AND c.has_success = 0 AND c.checks >= ?" +
-		" AND c.last_probe > ? LIMIT ?)"
-	var total int64
-	for {
-		now := time.Now().UTC()
-		freshCutoff := probeCutoff(now)
-		res := db.WithContext(ctx).Exec(query, now, freshCutoff, minChecks, freshCutoff, deleteBatchSize)
-		if res.Error != nil {
-			return total, res.Error
-		}
-		total += res.RowsAffected
-		if res.RowsAffected < deleteBatchSize {
-			return total, nil
-		}
-	}
+		" AND c.last_probe > ?)"
+	return archiveCandidatePages(ctx, db, query, func(now, freshCutoff time.Time, ids []string) []any {
+		return []any{now, freshCutoff, ids, ids, minChecks, freshCutoff}
+	})
 }
 
 // archiveExhaustedNodes retires dead nodes that have been probed enough times
@@ -665,7 +685,7 @@ func archiveExhaustedNodes(ctx context.Context, db *gorm.DB, cutoff time.Time, m
 	// so no correlated failure aggregate is needed.
 	query := "WITH evidence AS (" +
 		"SELECT node_id, MAX(CASE WHEN latency_ms >= 0 THEN checked_at END) AS last_success," +
-		" MAX(checked_at) AS last_probe FROM node_initial_checks GROUP BY node_id" +
+		" MAX(checked_at) AS last_probe FROM node_initial_checks WHERE node_id IN ? GROUP BY node_id" +
 		"), failures AS (" +
 		"SELECT c.node_id, COUNT(*) AS checks FROM node_initial_checks c" +
 		" JOIN evidence e ON e.node_id = c.node_id" +
@@ -681,24 +701,14 @@ func archiveExhaustedNodes(ctx context.Context, db *gorm.DB, cutoff time.Time, m
 		" AND id IN (" +
 		"SELECT n.id FROM nodes n JOIN evidence e ON e.node_id = n.id" +
 		" JOIN failures f ON f.node_id = n.id" +
-		" WHERE n.alive = false AND n.archived_at IS NULL" +
+		" WHERE n.id IN ? AND n.alive = false AND n.archived_at IS NULL" +
 		" AND f.checks >= ? AND (" +
 		"CASE WHEN e.last_success IS NULL OR n.last_success_at > e.last_success" +
 		" THEN n.last_success_at ELSE e.last_success END) <= ?" +
-		" AND e.last_probe > ? LIMIT ?)"
-	var total int64
-	for {
-		now := time.Now().UTC()
-		freshCutoff := probeCutoff(now)
-		res := db.WithContext(ctx).Exec(query, now, cutoff, freshCutoff, minChecks, cutoff, freshCutoff, deleteBatchSize)
-		if res.Error != nil {
-			return total, res.Error
-		}
-		total += res.RowsAffected
-		if res.RowsAffected < deleteBatchSize {
-			return total, nil
-		}
-	}
+		" AND e.last_probe > ?)"
+	return archiveCandidatePages(ctx, db, query, func(now, freshCutoff time.Time, ids []string) []any {
+		return []any{ids, now, cutoff, freshCutoff, ids, minChecks, cutoff, freshCutoff}
+	})
 }
 
 // archiveStaleDeadNodes retires currently-dead nodes whose most recent
@@ -723,23 +733,13 @@ func archiveStaleDeadNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) (
 		" AND id IN (" +
 		"SELECT n.id FROM nodes n JOIN (" +
 		"SELECT node_id, MAX(CASE WHEN latency_ms <> -1 THEN checked_at END) AS last_success," +
-		" MAX(checked_at) AS last_probe FROM node_initial_checks GROUP BY node_id" +
+		" MAX(checked_at) AS last_probe FROM node_initial_checks WHERE node_id IN ? GROUP BY node_id" +
 		") c ON c.node_id = n.id" +
-		" WHERE n.alive = false AND n.archived_at IS NULL" +
+		" WHERE n.id IN ? AND n.alive = false AND n.archived_at IS NULL" +
 		" AND (CASE WHEN c.last_success IS NULL OR n.last_success_at > c.last_success" +
 		" THEN n.last_success_at ELSE c.last_success END) <= ?" +
-		" AND c.last_probe > ? LIMIT ?)"
-	var total int64
-	for {
-		now := time.Now().UTC()
-		freshCutoff := probeCutoff(now)
-		res := db.WithContext(ctx).Exec(query, now, cutoff, freshCutoff, cutoff, freshCutoff, deleteBatchSize)
-		if res.Error != nil {
-			return total, res.Error
-		}
-		total += res.RowsAffected
-		if res.RowsAffected < deleteBatchSize {
-			return total, nil
-		}
-	}
+		" AND c.last_probe > ?)"
+	return archiveCandidatePages(ctx, db, query, func(now, freshCutoff time.Time, ids []string) []any {
+		return []any{now, cutoff, freshCutoff, ids, ids, cutoff, freshCutoff}
+	})
 }

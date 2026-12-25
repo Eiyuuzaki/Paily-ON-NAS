@@ -23,6 +23,11 @@ func TestEvaluateRunSQLite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("sql db: %v", err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	if err := db.AutoMigrate(&model.Node{}, &model.NodeDeepCheck{}, &model.Source{},
 		&model.NodeSource{}, &model.WorkerHealth{}, &model.WorkerHealthHistory{}); err != nil {
 		t.Fatalf("migrate: %v", err)

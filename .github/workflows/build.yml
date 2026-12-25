@@ -20,7 +20,7 @@ jobs:
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: '1.24'
+          go-version: '1.26.12'
           cache: true
 
       # 格式门禁。go build / vet / test 都不检查格式，所以三个全绿也可能一直
@@ -106,7 +106,7 @@ jobs:
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: '1.24'
+          go-version: '1.26.12'
           cache: true
 
       - name: Build paily-core
@@ -156,7 +156,7 @@ jobs:
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version: '1.24'
+          go-version: '1.26.12'
 
       - name: Clone companion services (pinned)
         run: |

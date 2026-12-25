@@ -274,7 +274,7 @@ onMounted(load)
           <v-text-field
             v-model="tokenDraft"
             label="订阅 Token"
-            :disabled="loading"
+            :disabled="loading || saving"
             :type="showToken ? 'text' : 'password'"
             density="comfortable"
             hide-details
@@ -294,7 +294,7 @@ onMounted(load)
           <v-text-field
             v-model="hostDraft"
             label="公网域名"
-            :disabled="loading"
+            :disabled="loading || saving"
             density="comfortable"
             :error-messages="hostError"
             :hint="'只填域名，例如 sub.example.com；不要带 https://、路径或端口'"
@@ -303,8 +303,8 @@ onMounted(load)
         </v-col>
       </v-row>
       <div class="d-flex justify-end mt-2">
-        <v-btn variant="text" size="small" :loading="saving" :disabled="!info" @click="saveHost">保存域名</v-btn>
-        <v-btn variant="text" size="small" :loading="saving" :disabled="!info" @click="saveToken">保存令牌</v-btn>
+        <v-btn variant="text" size="small" :loading="saving" :disabled="!info || saving" @click="saveHost">保存域名</v-btn>
+        <v-btn variant="text" size="small" :loading="saving" :disabled="!info || saving" @click="saveToken">保存令牌</v-btn>
       </div>
 
       <v-divider class="my-3" />

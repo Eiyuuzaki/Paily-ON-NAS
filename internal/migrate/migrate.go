@@ -113,19 +113,25 @@ func Run(srcPath, dstDSN string) error {
 	}
 	defer dstSQL.Close()
 
+	var skipped map[string][]string
 	steps := []struct {
 		name     string
 		read     int
 		inserted int64
 		insert   func(*gorm.DB) (int64, error)
 	}{
-		{"sources", len(sources), 0, func(tx *gorm.DB) (int64, error) { return insertRows(tx, sources) }},
+		{"sources", len(sources), 0, func(tx *gorm.DB) (int64, error) {
+			return insertRows(tx, filterSkippedRows(sources, skipped["sources"], func(s *model.Source) string { return s.ID.String() }))
+		}},
 		{"configs", len(configs), 0, func(tx *gorm.DB) (int64, error) { return insertRows(tx, configs) }},
-		{"sponsors", len(sponsors), 0, func(tx *gorm.DB) (int64, error) { return insertRows(tx, sponsors) }},
+		{"sponsors", len(sponsors), 0, func(tx *gorm.DB) (int64, error) {
+			return insertRows(tx, filterSkippedRows(sponsors, skipped["sponsors"], func(s *model.Sponsor) string { return s.ID.String() }))
+		}},
 		{"format_configs", len(formats), 0, func(tx *gorm.DB) (int64, error) { return insertRows(tx, formats) }},
-		{"cf_accounts", len(accounts), 0, func(tx *gorm.DB) (int64, error) { return insertRows(tx, accounts) }},
+		{"cf_accounts", len(accounts), 0, func(tx *gorm.DB) (int64, error) {
+			return insertRows(tx, filterSkippedRows(accounts, skipped["cf_accounts"], func(a *model.CFAccount) string { return a.ID.String() }))
+		}},
 	}
-	var skipped map[string][]string
 	if err := dstDB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.AutoMigrate(
 			&model.Source{},
@@ -297,6 +303,27 @@ func readOptionalRows[T any](src *gorm.DB, tableName string, rows *[]T) error {
 		return nil
 	}
 	return readRows(src, tableName, rows)
+}
+
+// filterSkippedRows drops source rows that checkConflicts marked as skipped.
+// skipped entries for sources, sponsors and cf_accounts are source primary-key
+// UUID strings (see conflicts.go); cross-ID equivalents share neither PK nor
+// content, so OnConflict DoNothing alone cannot stop them duplicating the target.
+func filterSkippedRows[T any](rows []T, skippedIDs []string, idOf func(*T) string) []T {
+	if len(skippedIDs) == 0 {
+		return rows
+	}
+	skip := make(map[string]struct{}, len(skippedIDs))
+	for _, id := range skippedIDs {
+		skip[id] = struct{}{}
+	}
+	kept := make([]T, 0, len(rows))
+	for i := range rows {
+		if _, ok := skip[idOf(&rows[i])]; !ok {
+			kept = append(kept, rows[i])
+		}
+	}
+	return kept
 }
 
 func insertRows[T any](dst *gorm.DB, rows []T) (int64, error) {

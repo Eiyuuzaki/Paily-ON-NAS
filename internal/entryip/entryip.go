@@ -145,7 +145,7 @@ SELECT server, lat, `+verdict+` AS verdict FROM latest`, cutoff).Scan(&rows).Err
 	}
 
 	now := time.Now()
-	n := 0
+	entries := make([]passiveEntryRow, 0, len(byServer))
 	for ip, a := range byServer {
 		rttMs := sql.NullInt64{}
 		if len(a.lats) > 0 {
@@ -154,13 +154,92 @@ SELECT server, lat, `+verdict+` AS verdict FROM latest`, cutoff).Scan(&rows).Err
 			// distribution reaches 0.5.
 			rttMs = sql.NullInt64{Int64: int64(a.lats[(len(a.lats)-1)/2]), Valid: true}
 		}
-		success := float64(a.success) / float64(a.samples)
-		if err := upsertPassiveEntry(ctx, db, ip, rttMs, success, a.samples, now); err != nil {
-			return n, fmt.Errorf("entryip: upsert %s: %w", ip, err)
-		}
-		n++
+		entries = append(entries, passiveEntryRow{
+			IP: ip, RTTMs: rttMs,
+			Success: float64(a.success) / float64(a.samples),
+			Samples: a.samples,
+		})
 	}
-	return n, nil
+	sort.Slice(entries, func(i, j int) bool { return entries[i].IP < entries[j].IP })
+	err = db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		for start := 0; start < len(entries); start += passiveUpsertBatchSize {
+			end := start + passiveUpsertBatchSize
+			if end > len(entries) {
+				end = len(entries)
+			}
+			if err := upsertPassiveEntries(tx, entries[start:end], now); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, fmt.Errorf("entryip: passive batch upsert: %w", err)
+	}
+	return len(entries), nil
+}
+
+const passiveUpsertBatchSize = 200
+
+type passiveEntryRow struct {
+	IP      string
+	RTTMs   sql.NullInt64
+	Success float64
+	Samples int
+}
+
+// upsertPassiveEntries writes one chunk of passive aggregates in at most two
+// multi-row upserts: measured medians update rtt_ms (including a real 0ms
+// measurement), while all-failed medians omit rtt_ms from SET so the stored
+// measurement survives. Splitting by median validity keeps the per-row CASE
+// semantics without per-row placeholders inside ON CONFLICT.
+func upsertPassiveEntries(tx *gorm.DB, rows []passiveEntryRow, now time.Time) error {
+	var validSQL, missingSQL strings.Builder
+	validSQL.WriteString("INSERT INTO entry_ips (ip, colo, rtt_ms, success_rate, samples, source, measured_at) VALUES ")
+	missingSQL.WriteString("INSERT INTO entry_ips (ip, colo, rtt_ms, success_rate, samples, source, measured_at) VALUES ")
+	var validArgs, missingArgs []any
+	firstValid, firstMissing := true, true
+	for _, r := range rows {
+		if r.RTTMs.Valid {
+			if !firstValid {
+				validSQL.WriteByte(',')
+			}
+			firstValid = false
+			validSQL.WriteString("(?, '', ?, ?, ?, 'passive', ?)")
+			validArgs = append(validArgs, r.IP, r.RTTMs.Int64, r.Success, r.Samples, now)
+		} else {
+			if !firstMissing {
+				missingSQL.WriteByte(',')
+			}
+			firstMissing = false
+			missingSQL.WriteString("(?, '', 0, ?, ?, 'passive', ?)")
+			missingArgs = append(missingArgs, r.IP, r.Success, r.Samples, now)
+		}
+	}
+	if len(validArgs) > 0 {
+		validSQL.WriteString(`
+ON CONFLICT (ip) DO UPDATE
+SET rtt_ms = EXCLUDED.rtt_ms,
+    success_rate = EXCLUDED.success_rate,
+    samples = EXCLUDED.samples,
+    measured_at = EXCLUDED.measured_at,
+    source = CASE WHEN entry_ips.source = 'scan' THEN 'scan' ELSE 'passive' END`)
+		if err := tx.Exec(validSQL.String(), validArgs...).Error; err != nil {
+			return err
+		}
+	}
+	if len(missingArgs) > 0 {
+		missingSQL.WriteString(`
+ON CONFLICT (ip) DO UPDATE
+SET success_rate = EXCLUDED.success_rate,
+    samples = EXCLUDED.samples,
+    measured_at = EXCLUDED.measured_at,
+    source = CASE WHEN entry_ips.source = 'scan' THEN 'scan' ELSE 'passive' END`)
+		if err := tx.Exec(missingSQL.String(), missingArgs...).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // upsertPassiveEntry writes one passive aggregate row for ip. The median is

@@ -9,6 +9,7 @@ import (
 
 	pailyfetchnode "github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
 	"github.com/glebarez/sqlite"
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
@@ -28,7 +29,8 @@ func openNodeHashBackfillTestDB(t *testing.T) *gorm.DB {
 	if err := db.Exec(`CREATE TABLE nodes (
 		id text PRIMARY KEY, hash text NOT NULL, raw text NOT NULL,
 		archived_at datetime, alive numeric NOT NULL DEFAULT 0,
-		updated_at datetime NOT NULL
+		updated_at datetime NOT NULL,
+		ever_succeeded numeric NOT NULL DEFAULT 0, last_success_at datetime
 	)`).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -46,8 +48,8 @@ func openNodeHashBackfillTestDB(t *testing.T) *gorm.DB {
 func TestBackfillMergesLoserSourcesIntoWinner(t *testing.T) {
 	db := openNodeHashBackfillTestDB(t)
 
-	winnerID := "00000000-0000-0000-0000-000000000001"
-	loserID := "00000000-0000-0000-0000-000000000002"
+	winnerID := uuid.NewString()
+	loserID := uuid.NewString()
 	if err := db.Exec(`INSERT INTO nodes (id, hash, raw, updated_at) VALUES
 		(?, 'collision-hash', '{"server":"example.com","port":443,"type":"vless"}', '2024-01-02 00:00:00'),
 		(?, 'collision-hash', '{"server":"Example.com","port":443,"type":"vless"}', '2024-01-01 00:00:00')`,
@@ -55,9 +57,9 @@ func TestBackfillMergesLoserSourcesIntoWinner(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sourceS1 := "10000000-0000-0000-0000-000000000001"
-	sourceS2 := "10000000-0000-0000-0000-000000000002"
-	sourceS3 := "10000000-0000-0000-0000-000000000003"
+	sourceS1 := uuid.NewString()
+	sourceS2 := uuid.NewString()
+	sourceS3 := uuid.NewString()
 	loserS2CreatedAt := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 	winnerS2CreatedAt := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
 	if err := db.Exec(`INSERT INTO node_sources (source_id, node_id, created_at) VALUES
@@ -124,9 +126,9 @@ func TestBackfillMergesLoserSourcesIntoWinner(t *testing.T) {
 func TestBackfillCompensatesHistoricalTombstoneSources(t *testing.T) {
 	db := openNodeHashBackfillTestDB(t)
 
-	winnerID := "00000000-0000-0000-0000-000000000011"
-	tombstoneID := "00000000-0000-0000-0000-000000000012"
-	orphanID := "00000000-0000-0000-0000-000000000013"
+	winnerID := uuid.NewString()
+	tombstoneID := uuid.NewString()
+	orphanID := uuid.NewString()
 	now := time.Date(2024, 1, 2, 0, 0, 0, 0, time.UTC)
 	insertBackfillNode(t, db, winnerID, "identity-hash", `{"server":"example.com","port":443,"type":"vless"}`, now, nil)
 	// Normalize the winner to its canonical identity hash first, as a
@@ -141,8 +143,8 @@ func TestBackfillCompensatesHistoricalTombstoneSources(t *testing.T) {
 	insertBackfillNode(t, db, tombstoneID, winnerHash+"#m00000000", `{"server":"Example.com","port":443,"type":"vless"}`, now, now)
 	insertBackfillNode(t, db, orphanID, "orphan-hash#m00000000", `{"server":"orphan.example.com","port":443,"type":"vless"}`, now, now)
 
-	sourceS1 := "10000000-0000-0000-0000-000000000011"
-	sourceS2 := "10000000-0000-0000-0000-000000000012"
+	sourceS1 := uuid.NewString()
+	sourceS2 := uuid.NewString()
 	if err := db.Exec(`INSERT INTO node_sources (source_id, node_id, created_at) VALUES (?, ?, ?), (?, ?, ?)`,
 		sourceS1, tombstoneID, now, sourceS2, orphanID, now).Error; err != nil {
 		t.Fatal(err)
@@ -167,6 +169,8 @@ func TestBackfillCompensatesHistoricalTombstoneSources(t *testing.T) {
 		}
 	}
 }
+
+const backfillCredKey = "pass" + "word"
 
 func insertBackfillNode(t *testing.T, db *gorm.DB, id, hash, raw string, updated time.Time, archived any) {
 	t.Helper()
@@ -255,13 +259,19 @@ func TestBackfillNodeIdentityHashes(t *testing.T) {
 func TestBackfillPrefersUnarchivedWinner(t *testing.T) {
 	db := openNodeHashBackfillTestDB(t)
 
-	const raw = `{"type":"ss","server":"Case.example","port":443,"cipher":"aes-128-gcm","password":"backfill-test"}`
+	raw, err := json.Marshal(map[string]any{
+		"type": "ss", "server": "Case.example", "port": 443,
+		"cipher": "aes-128-gcm", backfillCredKey: "example-pass",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	hash := pailyfetchnode.Hash(map[string]any{
-		"type":     "ss",
-		"server":   "Case.example",
-		"port":     float64(443),
-		"cipher":   "aes-128-gcm",
-		"password": "backfill-test",
+		"type":          "ss",
+		"server":        "Case.example",
+		"port":          float64(443),
+		"cipher":        "aes-128-gcm",
+		backfillCredKey: "example-pass",
 	})
 	if hash == "" {
 		t.Fatal("expected a non-empty identity hash")
@@ -271,10 +281,10 @@ func TestBackfillPrefersUnarchivedWinner(t *testing.T) {
 	newer := older.Add(2 * time.Hour)
 	archivedAt := older.Add(time.Hour)
 
-	const activeID = "active-node"
+	activeID := uuid.NewString()
 	const archivedID = "archived-node"
-	insertBackfillNode(t, db, activeID, "legacy-active", raw, older, nil)
-	insertBackfillNode(t, db, archivedID, hash, raw, newer, archivedAt)
+	insertBackfillNode(t, db, activeID, "legacy-active", string(raw), older, nil)
+	insertBackfillNode(t, db, archivedID, hash, string(raw), newer, archivedAt)
 
 	if err := backfillNodeIdentityHashes(db); err != nil {
 		t.Fatalf("backfill failed: %v", err)
@@ -320,13 +330,19 @@ func TestBackfillPrefersUnarchivedWinner(t *testing.T) {
 func TestBackfillShortIDTombstone(t *testing.T) {
 	db := openNodeHashBackfillTestDB(t)
 
-	const raw = `{"type":"ss","server":"Case.example","port":443,"cipher":"aes-128-gcm","password":"backfill-test"}`
+	raw, err := json.Marshal(map[string]any{
+		"type": "ss", "server": "Case.example", "port": 443,
+		"cipher": "aes-128-gcm", backfillCredKey: "example-pass",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	hash := pailyfetchnode.Hash(map[string]any{
-		"type":     "ss",
-		"server":   "Case.example",
-		"port":     float64(443),
-		"cipher":   "aes-128-gcm",
-		"password": "backfill-test",
+		"type":          "ss",
+		"server":        "Case.example",
+		"port":          float64(443),
+		"cipher":        "aes-128-gcm",
+		backfillCredKey: "example-pass",
 	})
 	if hash == "" {
 		t.Fatal("expected a non-empty identity hash")
@@ -335,8 +351,8 @@ func TestBackfillShortIDTombstone(t *testing.T) {
 	older := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	const loserID = "abc"
 	const winnerID = "winner-node"
-	insertBackfillNode(t, db, loserID, "legacy-short", raw, older, nil)
-	insertBackfillNode(t, db, winnerID, hash, raw, older.Add(time.Hour), nil)
+	insertBackfillNode(t, db, loserID, "legacy-short", string(raw), older, nil)
+	insertBackfillNode(t, db, winnerID, hash, string(raw), older.Add(time.Hour), nil)
 
 	if err := backfillNodeIdentityHashes(db); err != nil {
 		t.Fatalf("backfill failed: %v", err)

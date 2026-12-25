@@ -42,6 +42,8 @@ type Handler struct {
 	db *gorm.DB
 	// inboxWake wakes the inbox worker (buffered 1, non-blocking signal).
 	inboxWake chan struct{}
+	// processOneFn is an optional test seam for processOne side effects.
+	processOneFn func(context.Context, uuid.UUID, api.FetchResult) error
 }
 
 // NewHandler creates a new fetcher handler. tasks may be nil; db may be nil in
@@ -193,92 +195,198 @@ func (h *Handler) PostResults(c *gin.Context) {
 			}
 			pendingCount := pending.Count
 			nextPosition := pending.LastPosition + 1
-			for i := range rows {
-				row := &rows[i]
 
-				// A5: capture the source content version at admission so
-				// a queued usage report from a superseded subscription
-				// can be discarded at consumption time. A fetcher that
-				// echoes the version it fetched wins: stamping the
-				// current version onto a result fetched before a
-				// content switch would let its stale usage overwrite
-				// the new subscription's baseline.
-				if row.SourceID != nil && row.ContentHash == "" {
-					var sourceVersion model.Source
-					if err := tx.Select("content_hash").
-						Where("id = ?", *row.SourceID).Take(&sourceVersion).Error; err != nil {
-						if !errors.Is(err, gorm.ErrRecordNotFound) {
+			type interveningKey struct {
+				source    uuid.UUID
+				createdAt time.Time
+			}
+			type interveningEntry struct {
+				hasIntervening bool
+				batchInserts   int
+			}
+			interveningCache := make(map[interveningKey]interveningEntry)
+			batchInserts := make(map[uuid.UUID]int)
+
+			// Positive intervening verdicts are monotonic (admission never
+			// deletes rows); cached negatives must be re-checked once this
+			// batch inserts more rows for the same source.
+			hasInterveningFor := func(existing model.FetchInbox, row *model.FetchInbox) (bool, error) {
+				ik := interveningKey{source: *row.SourceID, createdAt: existing.CreatedAt}
+				entry, cached := interveningCache[ik]
+				if cached && (entry.hasIntervening || entry.batchInserts == batchInserts[*row.SourceID]) {
+					return entry.hasIntervening, nil
+				}
+				var intervening int64
+				if err := tx.Model(&model.FetchInbox{}).
+					Where("source_id = ? AND id <> ? AND created_at > ?",
+						*row.SourceID, existing.ID, existing.CreatedAt).
+					Count(&intervening).Error; err != nil {
+					return false, err
+				}
+				has := intervening > 0
+				interveningCache[ik] = interveningEntry{hasIntervening: has, batchInserts: batchInserts[*row.SourceID]}
+				return has, nil
+			}
+
+			isDuplicateRow := func(existing model.FetchInbox, found bool, row *model.FetchInbox) (bool, error) {
+				if !found {
+					return false, nil
+				}
+				if existing.ProcessedAt == nil {
+					return true, nil
+				}
+				if existing.ProcessedAt.After(now.Add(-inboxTombstoneWindow)) {
+					hasIntervening, err := hasInterveningFor(existing, row)
+					if err != nil {
+						return false, err
+					}
+					return !hasIntervening, nil
+				}
+				return false, nil
+			}
+
+			// Capacity-boundary fast path: probe dedupe keys in chunks and stop
+			// at the first row that would actually be inserted. Pure duplicates
+			// (pending or live tombstones) still return 200 processed:0; only a
+			// batch containing genuinely new work reports 503 deferred. Neither
+			// path inserts or retires tombstones, so deferred keys stay untouched.
+			if pendingCount >= inboxPendingLimit {
+				for start := 0; start < len(rows); start += 1000 {
+					end := min(start+1000, len(rows))
+					chunkKeys := make([]string, 0, end-start)
+					for j := start; j < end; j++ {
+						chunkKeys = append(chunkKeys, *rows[j].DedupeKey)
+					}
+					var chunkFound []model.FetchInbox
+					if err := tx.Select("id", "source_id", "dedupe_key", "processed_at", "created_at").
+						Where("dedupe_key IN ?", chunkKeys).Find(&chunkFound).Error; err != nil {
+						return err
+					}
+					byKey := make(map[string]model.FetchInbox, len(chunkFound))
+					for _, ex := range chunkFound {
+						if ex.DedupeKey != nil {
+							byKey[*ex.DedupeKey] = ex
+						}
+					}
+					for j := start; j < end; j++ {
+						ex, ok := byKey[*rows[j].DedupeKey]
+						dup, err := isDuplicateRow(ex, ok, &rows[j])
+						if err != nil {
 							return err
 						}
-					} else {
-						row.ContentHash = sourceVersion.ContentHash
+						if !dup {
+							deferred = len(rows)
+							return nil
+						}
 					}
 				}
+				return nil
+			}
 
-				// F1-10: dedupe against keys in every state. Pending rows
-				// are duplicates, and successful rows keep their key as a
-				// time-bounded tombstone so a whole-batch retry after a
-				// 503 or a lost response cannot ingest the same payload
-				// twice. FetchResult carries no timestamp, so once the
-				// tombstone outlives the retry window it is retired here
-				// and a later legitimate fetch with the same payload is
-				// admitted again. The unique index resolves races between
-				// concurrent requests; DoNothing treats that conflict as
-				// the duplicate pending request.
-				var existing model.FetchInbox
-				err := tx.Select("id", "processed_at", "created_at").
-					Where("dedupe_key = ?", *row.DedupeKey).
-					Take(&existing).Error
-				if err == nil {
+			// Batch-load source content hashes once per request (chunked for
+			// IN-parameter limits) instead of one SELECT per row.
+			sourceHash := make(map[uuid.UUID]string)
+			needSource := make(map[uuid.UUID]struct{})
+			for i := range rows {
+				if rows[i].SourceID != nil && rows[i].ContentHash == "" {
+					needSource[*rows[i].SourceID] = struct{}{}
+				}
+			}
+			sourceIDs := make([]uuid.UUID, 0, len(needSource))
+			for id := range needSource {
+				sourceIDs = append(sourceIDs, id)
+			}
+			for start := 0; start < len(sourceIDs); start += 1000 {
+				end := min(start+1000, len(sourceIDs))
+				var versions []model.Source
+				if err := tx.Select("id", "content_hash").
+					Where("id IN ?", sourceIDs[start:end]).Find(&versions).Error; err != nil {
+					return err
+				}
+				for _, v := range versions {
+					sourceHash[v.ID] = v.ContentHash
+				}
+			}
+			for i := range rows {
+				if rows[i].SourceID != nil && rows[i].ContentHash == "" {
+					rows[i].ContentHash = sourceHash[*rows[i].SourceID]
+				}
+			}
+
+			// Batch-load existing dedupe keys (pending rows and tombstones).
+			keys := make([]string, 0, len(rows))
+			seenKey := make(map[string]struct{}, len(rows))
+			for i := range rows {
+				key := *rows[i].DedupeKey
+				if _, ok := seenKey[key]; !ok {
+					seenKey[key] = struct{}{}
+					keys = append(keys, key)
+				}
+			}
+			existingByKey := make(map[string]model.FetchInbox, len(keys))
+			for start := 0; start < len(keys); start += 1000 {
+				end := min(start+1000, len(keys))
+				var found []model.FetchInbox
+				if err := tx.Select("id", "source_id", "dedupe_key", "processed_at", "created_at").
+					Where("dedupe_key IN ?", keys[start:end]).Find(&found).Error; err != nil {
+					return err
+				}
+				for _, ex := range found {
+					if ex.DedupeKey != nil {
+						existingByKey[*ex.DedupeKey] = ex
+					}
+				}
+			}
+
+			// Track stable per-key outcomes inside this batch. A tombstone-only
+			// discard is deliberately not marked seen/admitted: an intervening
+			// insert later in this batch can legitimize a subsequent occurrence
+			// (e.g. [A,B,A] when A has a live tombstone and B is admitted between).
+			batchAdmitted := make(map[string]bool, len(rows))
+			batchSeen := make(map[string]bool, len(rows))
+
+			for i := range rows {
+				row := &rows[i]
+				key := *row.DedupeKey
+				if batchSeen[key] {
+					if !batchAdmitted[key] {
+						deferred++
+					}
+					continue
+				}
+
+				existing, found := existingByKey[key]
+				if found {
 					if existing.ProcessedAt == nil {
 						log.Info().Str("fetch_inbox_id", existing.ID.String()).
 							Msg("fetcher: duplicate pending payload discarded")
+						batchSeen[key] = true
+						batchAdmitted[key] = true
 						continue
 					}
 					if existing.ProcessedAt.After(now.Add(-inboxTombstoneWindow)) {
-						// The tombstone only proves a retry when no later
-						// snapshot for this source has been admitted, in
-						// any state: success A, then failure B (still
-						// pending or already processed), then success A
-						// again inside the window is a recovery snapshot,
-						// and discarding it leaves the source in B's
-						// state. "Later" is admission time (created_at),
-						// strictly greater: rows of one batch share the
-						// same created_at, so a whole-batch retry whose
-						// sibling B was processed after A stays a
-						// duplicate instead of re-ingesting A. FetchResult
-						// carries no fetch timestamp, so a snapshot
-						// admitted at the same instant as A is
-						// indistinguishable from that batch retry;
-						// idempotency wins (R11).
-						var intervening int64
-						if err := tx.Model(&model.FetchInbox{}).
-							Where("source_id = ? AND id <> ? AND created_at > ?",
-								*row.SourceID, existing.ID, existing.CreatedAt).
-							Count(&intervening).Error; err != nil {
+						hasIntervening, err := hasInterveningFor(existing, row)
+						if err != nil {
 							return err
 						}
-						if intervening == 0 {
+						if !hasIntervening {
 							log.Info().Str("fetch_inbox_id", existing.ID.String()).
 								Msg("fetcher: duplicate recently processed payload discarded")
 							continue
 						}
 					}
-				} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-					return err
 				}
-				// Capacity before tombstone retirement (R11): a row
-				// deferred by a full inbox must keep its dedupe key,
-				// or the caller's whole-batch retry would re-ingest a
-				// payload that was already processed. Duplicate
-				// verdicts above still continue without consuming
-				// capacity, so retrying an admitted batch against a
-				// full inbox reports duplicates, not deferrals.
+				// Capacity before tombstone retirement (R11): a deferred
+				// row must keep its dedupe key tombstone.
 				if pendingCount >= inboxPendingLimit {
 					deferred++
+					batchSeen[key] = true
+					batchAdmitted[key] = false
 					continue
 				}
-				if err == nil {
+				batchSeen[key] = true
+				batchAdmitted[key] = true
+				if found {
 					if err := tx.Model(&model.FetchInbox{}).
 						Where("id = ?", existing.ID).
 						Update("dedupe_key", nil).Error; err != nil {
@@ -286,10 +394,6 @@ func (h *Handler) PostResults(c *gin.Context) {
 					}
 				}
 
-				// Assign positions only at the admission point, under the
-				// admission lock, so deferred and duplicate rows do not
-				// consume queue slots. Gaps after an insert conflict are
-				// harmless; relative order is what matters.
 				row.QueuePosition = nextPosition
 				nextPosition++
 				result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(row)
@@ -298,8 +402,11 @@ func (h *Handler) PostResults(c *gin.Context) {
 				}
 				inserted += int(result.RowsAffected)
 				pendingCount += result.RowsAffected
+				if result.RowsAffected > 0 && row.SourceID != nil {
+					batchInserts[*row.SourceID]++
+				}
 				if result.RowsAffected == 0 {
-					log.Info().Str("dedupe_key", *row.DedupeKey).
+					log.Info().Str("dedupe_key", key).
 						Msg("fetcher: duplicate pending payload discarded")
 				}
 			}
@@ -332,7 +439,10 @@ func inboxDedupeKey(payload []byte) string {
 // processOne applies one fetch result: record its history, upsert nodes,
 // store usage info, then evaluate the fetch-dead verdict. A non-nil error
 // leaves the inbox row pending for the worker to retry.
-func (h *Handler) processOne(ctx context.Context, inboxID uuid.UUID, r api.FetchResult) error {
+func (h *Handler) processOne(ctx context.Context, inboxID uuid.UUID, owner string, r api.FetchResult) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	sourceID := r.SourceId
 	nodeCount := nodeCountOf(r)
 
@@ -346,7 +456,17 @@ func (h *Handler) processOne(ctx context.Context, inboxID uuid.UUID, r api.Fetch
 		return fmt.Errorf("save fetch history: %w", err)
 	}
 
-	// 2. Upsert nodes.
+	// 2. Upsert nodes. Re-verify the lease synchronously before node writes so
+	// a lost claim cannot overwrite the current owner's data even between ticks.
+	if owner != "" {
+		renewed, err := h.renewInboxClaim(ctx, inboxID, owner)
+		if err != nil {
+			return fmt.Errorf("renew inbox lease before node upsert: %w", err)
+		}
+		if !renewed {
+			return errInboxLeaseLost
+		}
+	}
 	// Failed results must not marshal a potentially unbounded node list;
 	// the upsert path ignores nodes on failure (R14 C-04).
 	var rawNodes []json.RawMessage

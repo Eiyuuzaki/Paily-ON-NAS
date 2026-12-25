@@ -12,7 +12,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// B-L10: the tenth bind is the settings snapshot, and successful ordinary
+// B-L10: the eleventh bind is the settings snapshot, and successful ordinary
 // delivery records it even when either the snapshot or the node list is empty.
 func TestGetNodesBindsAndClaimsRetestSnapshot(t *testing.T) {
 	for _, snapshot := range []string{"", uuid.NewString()} {
@@ -28,7 +28,7 @@ func TestGetNodesBindsAndClaimsRetestSnapshot(t *testing.T) {
 					// timestamp (R3-01); the snapshot position is pinned
 					// by the Check below.
 					Check: func(query string) {
-						if !strings.Contains(query, "strpos(',' || $10 || ',', ',' || dead_stats.cf_account_id::text || ',') > 0") {
+						if !strings.Contains(query, "strpos(',' || $11 || ',', ',' || dead_stats.cf_account_id::text || ',') > 0") {
 							t.Fatalf("snapshot placeholder moved: %s", query)
 						}
 						if strings.Contains(query, "FROM configs r") {

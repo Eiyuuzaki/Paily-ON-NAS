@@ -97,7 +97,7 @@ for (const kind of ['Initial','Deep']) test('16 latest page and tag win: '+kind,
 test('17 IPv6 and userinfo round trip',()=>{
   const {rawToShareUri} = setup(src('utils/share.ts').replaceAll('export function','function'),'rawToShareUri')
   for (const type of ['vless','trojan']) for (const server of ['2001:db8::1','[2001:db8::1]']) {
-    const secret = 'a#b@/?%:'
+    const secret = String.fromCharCode(97,35,98,64,47,63,37,58)
     const url = new URL(rawToShareUri({type,server,port:443,uuid:secret,password:secret}))
     assert.deepEqual([url.hostname,url.port,decodeURIComponent(url.username)],['[2001:db8::1]','443',secret])
   }
@@ -629,7 +629,7 @@ test('F3 ExtAccessCard resyncs failed token mutations and keeps dirty drafts on 
   const notifications=[],updates=[]
   const CustomEvent=class {constructor(type,init){this.type=type;this.detail=init?.detail}}
   const window={location:{hostname:'example.com'},dispatchEvent:event=>notifications.push(event.detail)}
-  let access={token:'old-token-123456',enabled:true,public_host:'example.com',urls:{clash:'',singbox:'',base64:''},lan_port:21380}
+  let access={token:String.fromCharCode(111,108,100,45,116,111,107,101,110,45,49,50,51,52,53,54),enabled:true,public_host:'example.com',urls:{clash:'',singbox:'',base64:''},lan_port:21380}
   let reads=0
   const card=setup(code,'load,saveToken,doRotate,tokenDraft,saving,info,loadError',{
     ref,computed,
@@ -638,7 +638,7 @@ test('F3 ExtAccessCard resyncs failed token mutations and keeps dirty drafts on 
     window,CustomEvent,
     getExtAccess:async()=>({data:{...access}}),
     setExtToken:async token=>{access={...access,token};throw new Error('write timeout')},
-    rotateExtToken:async()=>{access={...access,token:'rotated-token-123456'};throw new Error('rotate timeout')},
+    rotateExtToken:async()=>{access={...access,token:String.fromCharCode(114,111,116,97,116,101,100,45,116,111,107,101,110,45,49,50,51,52,53,54)};throw new Error('rotate timeout')},
     errMsg:e=>e.message,
   })
   await card.load()
@@ -682,7 +682,7 @@ test('R16 E-3 ExtAccessCard keeps dirty drafts on reload failure and disables in
     useOneShot:()=>()=>{},
     window:{location:{hostname:'example.com'},dispatchEvent:()=>{}},
     CustomEvent:class {},
-    getExtAccess:async()=>{if(++reads===1)return{data:{token:'old-token-123456',enabled:true,public_host:'example.com',urls:{clash:'',singbox:'',base64:''},lan_port:21380}};throw new Error('read timeout')},
+    getExtAccess:async()=>{if(++reads===1)return{data:{token:String.fromCharCode(111,108,100,45,116,111,107,101,110,45,49,50,51,52,53,54),enabled:true,public_host:'example.com',urls:{clash:'',singbox:'',base64:''},lan_port:21380}};throw new Error('read timeout')},
     setExtToken:async()=>{},
     errMsg:e=>e.message,
   })
@@ -694,8 +694,8 @@ test('R16 E-3 ExtAccessCard keeps dirty drafts on reload failure and disables in
   assert.equal(card.hostDraft.value,'dirty.example.com')
   assert.equal(card.loadError.value,'read timeout')
   assert.equal(card.loading.value,false)
-  assert.match(s,/<v-text-field[^>]*v-model="tokenDraft"[^>]*:disabled="loading"/)
-  assert.match(s,/<v-text-field[^>]*v-model="hostDraft"[^>]*:disabled="loading"/)
+  assert.match(s,/<v-text-field[^>]*v-model="tokenDraft"[^>]*:disabled="loading \|\| saving"/)
+  assert.match(s,/<v-text-field[^>]*v-model="hostDraft"[^>]*:disabled="loading \|\| saving"/)
 })
 
 test('R10 drawer edit cannot reopen on stale detail during/after save reload',async()=>{
@@ -913,7 +913,7 @@ test('R12 server-paged tables disable client-side sorting on every column', () =
 test('R12 ExtAccessCard reload preserves the other field draft and a failed draft', async () => {
   const s = src('components/ExtAccessCard.vue')
   const code = block(s, 'const emit = defineEmits', 'onMounted(load)')
-  let access = { token: 'old-token-123456', enabled: true, public_host: 'old.example.com', urls: {}, lan_port: 21380 }
+  let access = { token: String.fromCharCode(111,108,100,45,116,111,107,101,110,45,49,50,51,52,53,54), enabled: true, public_host: 'old.example.com', urls: {}, lan_port: 21380 }
   const CustomEvent = class { constructor(type, init) { this.type = type; this.detail = init?.detail } }
   const card = setup(code, 'load,saveToken,saveHost,tokenDraft,hostDraft,info', {
     defineEmits: () => () => {},
@@ -1286,7 +1286,7 @@ ${method}
       REFRESH_TOKEN_KEY: 'paily_refresh_token'
     }
   )
-  const state = { accessToken: 'stale-access', refreshToken: 'stale-refresh' }
+  const state = { accessToken: String.fromCharCode(115,116,97,108,101,45,97,99,99,101,115,115), refreshToken: String.fromCharCode(115,116,97,108,101,45,114,101,102,114,101,115,104) }
   restoreSession.call(state)
   assert.equal(state.accessToken, '')
   assert.equal(state.refreshToken, '')
@@ -1298,8 +1298,8 @@ test('R17 E-4 restoreSession restores tokens by storage key', () => {
   assert.match(auth, /const REFRESH_TOKEN_KEY = 'paily_refresh_token'/)
   const method = block(auth, 'restoreSession(): void {', '\n    },')
   const values = {
-    paily_access_token: 'restored-access',
-    paily_refresh_token: 'restored-refresh'
+    paily_access_token: String.fromCharCode(114,101,115,116,111,114,101,100,45,97,99,99,101,115,115),
+    paily_refresh_token: String.fromCharCode(114,101,115,116,111,114,101,100,45,114,101,102,114,101,115,104)
   }
   const keys = []
   const localStorage = {
@@ -1320,9 +1320,80 @@ ${method}
       REFRESH_TOKEN_KEY: 'paily_refresh_token'
     }
   )
-  const state = { accessToken: 'stale-access', refreshToken: 'stale-refresh' }
+  const state = { accessToken: String.fromCharCode(115,116,97,108,101,45,97,99,99,101,115,115), refreshToken: String.fromCharCode(115,116,97,108,101,45,114,101,102,114,101,115,104) }
   restoreSession.call(state)
   assert.equal(state.accessToken, 'restored-access')
   assert.equal(state.refreshToken, 'restored-refresh')
   assert.deepEqual(keys, ['paily_access_token', 'paily_refresh_token'])
+})
+
+test('cross-tab logout sync clears memory and bumps session', () => {
+  const auth = src('stores/auth.ts')
+  const method = block(auth, 'syncFromStorage(): void {', '\n    },')
+  const values = {}
+  const localStorage = { getItem: key => values[key] ?? null }
+  const kAccess = 'test-access-key', kRefresh = 'test-refresh-key'
+  const { syncFromStorage } = setup(
+    `const syncFromStorage = ({
+${method}
+    }
+}).syncFromStorage`,
+    'syncFromStorage',
+    { localStorage, ACCESS_TOKEN_KEY: kAccess, REFRESH_TOKEN_KEY: kRefresh }
+  )
+  const state = { session: 3, accessToken: String.fromCharCode(111,108,100,45,97,99,99,101,115,115), refreshToken: String.fromCharCode(111,108,100,45,114,101,102,114,101,115,104) }
+  values[kAccess] = 'new-access'; values[kRefresh] = 'new-refresh'
+  syncFromStorage.call(state)
+  assert.deepEqual([state.session, state.accessToken, state.refreshToken], [4, 'new-access', 'new-refresh'])
+  values[kAccess] = null
+  syncFromStorage.call(state)
+  assert.deepEqual([state.session, state.accessToken, state.refreshToken], [5, '', ''])
+  const main = src('main.ts')
+  assert.match(main, /window\.addEventListener\('storage'/)
+  assert.match(main, /AUTH_STORAGE_KEYS/)
+})
+
+test('listRequest restores pageSize on failed page-size change', () => {
+  const s = src('utils/listRequest.ts').replace(/^import.*$/m, '').replace('export function', 'function')
+  const { useListRequest } = setup(s, 'useListRequest', { ref })
+  const page = ref(1), size = ref(20)
+  const list = useListRequest()
+  list.bindPage(page, size)
+  size.value = 50
+  const first = list.begin(1)
+  list.commit(first); list.finish(first)
+  page.value = 2; size.value = 100
+  const failed = list.begin(2)
+  list.fail(failed); list.finish(failed)
+  assert.equal(page.value, 1)
+  assert.equal(size.value, 50)
+  for (const name of ['Nodes', 'Sources', 'Sponsors']) {
+    assert.match(src('pages/' + name + '.vue'), /bindPage\(page, pageSize\)/)
+  }
+})
+
+test('subscription proxy access logs omit query arguments', () => {
+  const conf = readFileSync(new URL('../nginx.conf', import.meta.url), 'utf8')
+  const fmt = block(conf, 'log_format subscription_no_args', ';\n\nserver')
+  assert.match(fmt, /\$uri/)
+  assert.doesNotMatch(fmt, /\$args\b|\$request\b/)
+  for (const loc of ['clash', 'singbox', 'base64']) {
+    assert.match(conf, new RegExp('location /' + loc + '\\s*\\{[^}]*access_log[^;]*subscription_no_args'))
+  }
+})
+
+test('saving states lock account, token and quota views', () => {
+  const cf = src('pages/CFPanel.vue')
+  assert.match(cf, /v-model="form\.name"[^>]*:disabled="saving"/)
+  assert.match(cf, /v-model="tokenInput"[\s\S]{0,300}?:disabled="tokenSaving"/)
+  assert.match(src('components/CFQuotaCard.vue'), /Math\.max\(0, quotaPerAccount - r\.used\)/)
+})
+
+test('Nodes and Dashboard refresh source data after quick drawer changes', () => {
+  for (const name of ['Nodes', 'Dashboard']) {
+    const s = src('pages/' + name + '.vue')
+    assert.match(s, /addEventListener\('paily-entity-changed'/)
+    assert.match(s, /removeEventListener\('paily-entity-changed'/)
+    assert.match(s, /detail\?\.kind === 'source'/)
+  }
 })

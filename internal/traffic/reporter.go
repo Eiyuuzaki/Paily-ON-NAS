@@ -340,6 +340,10 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 		restoreUnattributedBaselines(next, r.lastCounters, unbookedKeys)
 	}
 
+	// An unattributed or unbooked delta means this sample is incomplete: old
+	// rows may still represent pending bytes that will be re-derived once the
+	// missing source mapping or dead window clears. Never wipe them wholesale.
+	incomplete := len(unattributedKeys) > 0 || len(unbookedKeys) > 0
 	if len(trafficBySource) == 0 {
 		// Cold start or a zero-delta poll: nothing to persist, and advancing the
 		// baselines loses nothing. Saving them here is what lets a freshly
@@ -349,24 +353,36 @@ func (r *Reporter) fetchAndStore(ctx context.Context) {
 		// panel stops showing traffic that is no longer flowing (audit M39); a
 		// FAILED fetch returns before this point and keeps the old snapshot.
 		log.Debug().Msg("traffic reporter: no traffic to store")
-		if err := r.db.WithContext(ctx).Where("1 = 1").Delete(&model.SourceTrafficStat{}).Error; err != nil {
-			log.Warn().Err(err).Msg("traffic reporter: failed to clear stale stats")
+		if !incomplete {
+			if err := r.db.WithContext(ctx).Where("1 = 1").Delete(&model.SourceTrafficStat{}).Error; err != nil {
+				log.Warn().Err(err).Msg("traffic reporter: failed to clear stale stats")
+			}
 		}
 		r.advanceBaselines(next)
 		return
 	}
 
-	// Snapshot rebuild per full cycle (audit M39): one transaction replaces the
-	// whole table, so a source that went quiet this cycle stops showing stale
-	// bytes. All-or-nothing on purpose — a failed rebuild persists nothing and
-	// every old baseline is kept, so the next poll re-counts the same deltas.
+	// Snapshot rebuild per complete cycle (audit M39): one transaction replaces
+	// the table. An incomplete cycle merges instead: sources not regenerated this
+	// poll keep their previous rows because their unbooked/unattributed bytes are
+	// still pending and their baselines were kept. All-or-nothing on purpose — a
+	// failed rebuild persists nothing and every old baseline is kept, so the next
+	// poll re-counts the same deltas.
 	//
 	// This snapshot is intentionally separate from source_traffic_daily: the
 	// latter is the airport subscription-userinfo ledger, while this is
 	// mihomo bytes through this host. Mixing them would double-count.
 	now := time.Now()
 	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("1 = 1").Delete(&model.SourceTrafficStat{}).Error; err != nil {
+		if incomplete {
+			covered := make([]uuid.UUID, 0, len(trafficBySource))
+			for sid := range trafficBySource {
+				covered = append(covered, sid)
+			}
+			if err := tx.Where("source_id IN ?", covered).Delete(&model.SourceTrafficStat{}).Error; err != nil {
+				return err
+			}
+		} else if err := tx.Where("1 = 1").Delete(&model.SourceTrafficStat{}).Error; err != nil {
 			return err
 		}
 		for _, stats := range trafficBySource {

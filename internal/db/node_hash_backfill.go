@@ -16,12 +16,14 @@ const nodeIdentityHashRevision = "r18"
 const nodeIdentityHashRevisionConfigKey = "identity_hash_revision"
 
 type nodeHashBackfillRow struct {
-	ID        string     `gorm:"column:id"`
-	Hash      string     `gorm:"column:hash"`
-	Raw       string     `gorm:"column:raw"`
-	Archived  *time.Time `gorm:"column:archived_at"`
-	Alive     bool       `gorm:"column:alive"`
-	UpdatedAt time.Time  `gorm:"column:updated_at"`
+	ID            string     `gorm:"column:id"`
+	Hash          string     `gorm:"column:hash"`
+	Raw           string     `gorm:"column:raw"`
+	Archived      *time.Time `gorm:"column:archived_at"`
+	Alive         bool       `gorm:"column:alive"`
+	UpdatedAt     time.Time  `gorm:"column:updated_at"`
+	EverSucceeded bool       `gorm:"column:ever_succeeded"`
+	LastSuccessAt *time.Time `gorm:"column:last_success_at"`
 }
 
 type nodeHashTombstoneRow struct {
@@ -31,11 +33,13 @@ type nodeHashTombstoneRow struct {
 }
 
 type nodeHashBackfillCandidate struct {
-	ID        string
-	Hash      string
-	Archived  *time.Time
-	Alive     bool
-	UpdatedAt time.Time
+	ID            string
+	Hash          string
+	Archived      *time.Time
+	Alive         bool
+	UpdatedAt     time.Time
+	EverSucceeded bool
+	LastSuccessAt *time.Time
 }
 
 // backfillNodeIdentityHashes migrates legacy node hashes to the canonical
@@ -63,13 +67,13 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 		var q *gorm.DB
 		if lastID == "" {
 			q = db.Raw(
-				"SELECT id, hash, raw, archived_at, alive, updated_at FROM nodes "+
+				"SELECT id, hash, raw, archived_at, alive, updated_at, ever_succeeded, last_success_at FROM nodes "+
 					"ORDER BY id LIMIT ?",
 				batchSize,
 			)
 		} else {
 			q = db.Raw(
-				"SELECT id, hash, raw, archived_at, alive, updated_at FROM nodes "+
+				"SELECT id, hash, raw, archived_at, alive, updated_at, ever_succeeded, last_success_at FROM nodes "+
 					"WHERE id > ? ORDER BY id LIMIT ?",
 				lastID, batchSize,
 			)
@@ -129,11 +133,13 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 				renamedHashes[row.Hash] = hash
 			}
 			groups[hash] = append(groups[hash], nodeHashBackfillCandidate{
-				ID:        row.ID,
-				Hash:      row.Hash,
-				Archived:  row.Archived,
-				Alive:     row.Alive,
-				UpdatedAt: row.UpdatedAt,
+				ID:            row.ID,
+				Hash:          row.Hash,
+				Archived:      row.Archived,
+				Alive:         row.Alive,
+				UpdatedAt:     row.UpdatedAt,
+				EverSucceeded: row.EverSucceeded,
+				LastSuccessAt: row.LastSuccessAt,
 			})
 		}
 	}
@@ -185,6 +191,18 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 				updated++
 			}
 			continue
+		}
+
+		everSucceeded := false
+		var lastSuccessAt *time.Time
+		for _, member := range group {
+			if member.EverSucceeded {
+				everSucceeded = true
+			}
+			if member.LastSuccessAt != nil && (lastSuccessAt == nil || member.LastSuccessAt.After(*lastSuccessAt)) {
+				t := *member.LastSuccessAt
+				lastSuccessAt = &t
+			}
 		}
 
 		merged++
@@ -249,14 +267,16 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 			}
 
 			row := group[winner]
+			updates := map[string]any{
+				"ever_succeeded":  everSucceeded,
+				"last_success_at": lastSuccessAt,
+			}
 			if row.Hash != hash {
-				if err := tx.Exec(
-					"UPDATE nodes SET hash = ? WHERE id = ?",
-					hash, row.ID,
-				).Error; err != nil {
-					return err
-				}
+				updates["hash"] = hash
 				updated++
+			}
+			if err := tx.Table("nodes").Where("id = ?", row.ID).Updates(updates).Error; err != nil {
+				return err
 			}
 			return nil
 		})
@@ -304,11 +324,14 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 
 	// Compensate tombstones created before source mappings were merged
 	// into winners, including tombstones whose base hash predates a
-	// canonical hash revision (R14 C-08). Idempotent: once mappings have
-	// moved, re-running finds no loser mappings left to move.
+	// canonical hash revision (R14 C-08). Tombstones with no source mappings
+	// have nothing to move and are skipped in SQL so every startup does not
+	// run winner queries and write transactions per row.
+	// Idempotent: once mappings have moved, re-running finds none left to move.
 	var tombstones []nodeHashTombstoneRow
 	if err := db.Raw(
-		"SELECT id, hash, raw FROM nodes WHERE hash LIKE '%#m%' ORDER BY id",
+		"SELECT id, hash, raw FROM nodes WHERE hash LIKE '%#m%' " +
+			"AND EXISTS (SELECT 1 FROM node_sources WHERE node_id = nodes.id) ORDER BY id",
 	).Scan(&tombstones).Error; err != nil {
 		return fmt.Errorf("read tombstones for node source compensation: %w", err)
 	}

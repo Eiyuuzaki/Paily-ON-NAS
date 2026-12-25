@@ -22,6 +22,9 @@ func TestRebuildDeepSQLIncludesSpeedCheckedAt(t *testing.T) {
 			if !strings.Contains(query, "s.checked_at AS speed_checked_at") {
 				t.Fatal("result must expose the speed reading timestamp")
 			}
+			if !strings.Contains(query, "p.checked_at AS path_checked_at") {
+				t.Fatal("result must expose the path verdict timestamp")
+			}
 		})
 	}
 }
@@ -35,6 +38,7 @@ func TestGlobalSpeedUsesReadingTime(t *testing.T) {
 		SpeedCheckedAt:    at(9),
 		EvidenceCheckedAt: at(12),
 		PathChecked:       true,
+		PathCheckedAt:     at(9),
 		PathVerified:      true,
 		StreamingResult:   map[string]bool{"service": true},
 	}

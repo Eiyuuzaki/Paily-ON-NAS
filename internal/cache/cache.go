@@ -34,9 +34,9 @@ type NodeCacheEntry struct {
 	// SpeedCheckedAt dates the speed reading itself; it can be far older
 	// than EvidenceCheckedAt (speed cadence is weekly, deep rounds are not).
 	SpeedCheckedAt time.Time
-	// EvidenceCheckedAt is the checked_at of the deep row supplying this
-	// entry's streaming/path evidence (zero when the tag has no deep row);
-	// mergeGlobal uses it to choose the freshest copy (audit A-09).
+	// EvidenceCheckedAt is the checked_at of the tag's latest deep row
+	// (zero when the tag has no deep row); mergeGlobal uses it to choose
+	// the freshest non-path evidence copy (audit A-09).
 	EvidenceCheckedAt time.Time
 	SourceIDs         []string // all source UUIDs that map to this node
 
@@ -82,8 +82,10 @@ type NodeCacheEntry struct {
 	// 78 ms while every request failed with "unexpected status: 404 Not Found".
 	// PathChecked separates "never probed" (keep, no evidence yet) from
 	// "probed and failed" (drop).
-	PathChecked  bool
-	PathVerified bool
+	PathChecked bool
+	// PathCheckedAt dates the row that supplied path_ok, not the latest deep row.
+	PathCheckedAt time.Time
+	PathVerified  bool
 }
 
 // tagSubCache is the alive-node view for a single checker tag.

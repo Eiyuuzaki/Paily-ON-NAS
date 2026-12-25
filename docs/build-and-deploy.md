@@ -2,7 +2,7 @@
 
 ## 手动构建
 
-需要 **Go 1.24+**。
+需要 **Go 1.26+**。
 
 ```bash
 go build -o paily-core ./cmd/server
