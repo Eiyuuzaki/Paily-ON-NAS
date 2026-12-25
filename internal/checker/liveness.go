@@ -64,6 +64,19 @@ func (h *Handler) batchAliveDecision(ctx context.Context, nodeIDs []uuid.UUID, r
 	})
 	var dead []uuid.UUID
 	for _, batch := range chunkUUIDs(nodeIDs, 10000) {
+		if db.Dialector.Name() == "postgres" {
+			// Lock the full candidate set before reading votes. persistRound
+			// takes KEY SHARE on the same node rows, so it either commits before
+			// this lock (and its checks are visible below) or waits for commit.
+			var lockedIDs []uuid.UUID
+			if err := db.Model(&model.Node{}).
+				Where("id IN ?", batch).
+				Order("id").
+				Clauses(clause.Locking{Strength: "UPDATE"}).
+				Pluck("id", &lockedIDs).Error; err != nil {
+				return nil, fmt.Errorf("lock alive votes: %w", err)
+			}
+		}
 		var rows []vote
 		query, args := recentVotesQuery(db.Dialector.Name()), []any{batch, minutes, sparseHours}
 		if minutes == 0 {
@@ -79,25 +92,6 @@ func (h *Handler) batchAliveDecision(ctx context.Context, nodeIDs []uuid.UUID, r
 				alive = append(alive, row.NodeID)
 			} else if row.BadCount > 0 {
 				dead = append(dead, row.NodeID)
-			}
-		}
-
-		if db.Dialector.Name() == "postgres" {
-			ids := make([]uuid.UUID, 0, len(alive)+len(dead)-start)
-			ids = append(ids, alive...)
-			ids = append(ids, dead[start:]...)
-			if len(ids) > 0 {
-				// C-M1 (defect A): Match cleanup prune's id ASC lock order
-				// across both updates, since UPDATE scan order is not
-				// guaranteed and could otherwise create a lock cycle.
-				var lockedIDs []uuid.UUID
-				if err := db.Model(&model.Node{}).
-					Where("id IN ?", ids).
-					Order("id").
-					Clauses(clause.Locking{Strength: "UPDATE"}).
-					Pluck("id", &lockedIDs).Error; err != nil {
-					return nil, fmt.Errorf("lock alive votes: %w", err)
-				}
 			}
 		}
 

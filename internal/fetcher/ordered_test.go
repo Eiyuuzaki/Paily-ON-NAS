@@ -3,6 +3,7 @@ package fetcher
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -21,10 +22,15 @@ import (
 // friend's FILTER-based form was rewritten with NOT EXISTS for that reason.
 // Invalid payloads make the selected row observable (it is marked processed).
 func TestInboxHeadSelectionSQLite(t *testing.T) {
-	db, err := gorm.Open(sqlite.Open("file::memory:?cache=shared"), &gorm.Config{Logger: logger.Discard})
+	db, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "head.db")), &gorm.Config{Logger: logger.Discard})
 	if err != nil {
 		t.Fatal(err)
 	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	if err := db.AutoMigrate(&model.FetchInbox{}); err != nil {
 		t.Fatal(err)
 	}

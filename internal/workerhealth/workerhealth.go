@@ -360,6 +360,32 @@ WHERE nd.is_airport = 1
 	if median := discreteMedian(airValues); median != nil {
 		airMed = int(*median)
 	}
+	// Workers already non-healthy that produced no direct CF row this round
+	// still carry evidence of absence: run them through the same inconclusive
+	// state machine (cfTotal == 0 always classifies inconclusive) so streak,
+	// TTL decay and LastEvaluatedRunID advance instead of freezing forever.
+	var nonHealthyIDs []string
+	if err := db.WithContext(ctx).Raw(
+		"SELECT worker_id FROM worker_health WHERE state <> ?", string(Healthy),
+	).Scan(&nonHealthyIDs).Error; err != nil {
+		return fmt.Errorf("workerhealth: list non-healthy workers: %w", err)
+	}
+	present := make(map[string]struct{}, len(cfs))
+	for _, row := range cfs {
+		present[row.SNI] = struct{}{}
+	}
+	var missing []cfRow
+	for _, id := range nonHealthyIDs {
+		if id == "" || len(id) > MaxWorkerIDLen {
+			continue
+		}
+		if _, ok := present[id]; ok {
+			continue
+		}
+		missing = append(missing, cfRow{SNI: id})
+	}
+	sort.Slice(missing, func(i, j int) bool { return missing[i].SNI < missing[j].SNI })
+	cfs = append(cfs, missing...)
 	now := time.Now().UTC()
 	// Run completion times, cached across workers: the stale-replay
 	// guard below compares this run against each row's last evaluated
@@ -401,6 +427,10 @@ WHERE nd.is_airport = 1
 		cfMed := 0
 		if row.Med != nil {
 			cfMed = int(*row.Med)
+		}
+		ratio := 0.0
+		if airMed > 0 {
+			ratio = float64(cfMed) / float64(airMed)
 		}
 		// The min-sample gates must count samples that actually measured a
 		// latency. N includes failed probes; when every CF sample failed, Med is
@@ -504,7 +534,7 @@ WHERE nd.is_airport = 1
 			if err := tx.Save(&cur).Error; err != nil {
 				return fmt.Errorf("workerhealth: upsert %s: %w", row.SNI, err)
 			}
-			if err := tx.Create(&model.WorkerHealthHistory{WorkerID: row.SNI, FromState: prevState, ToState: string(next), Reason: reason, CfN: row.N, CfMedEff: cfMed, AirN: airN, CreatedAt: now}).Error; err != nil {
+			if err := tx.Create(&model.WorkerHealthHistory{WorkerID: row.SNI, FromState: prevState, ToState: string(next), Reason: reason, CfN: row.N, CfMedEff: cfMed, AirN: airN, AirMedEff: airMed, Ratio: ratio, EntryCount: row.Ents, CreatedAt: now}).Error; err != nil {
 				return fmt.Errorf("workerhealth: record transition: %w", err)
 			}
 			return nil

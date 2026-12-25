@@ -26,8 +26,9 @@ func cfAccountConflicts(src, dst []model.CFAccount) []string {
 
 // A-21: conflict only on same-ID configuration mismatch, multiple target rows
 // sharing an identity, or a single cross-ID row with different portable
-// configuration (audit R15/C-06). An equivalent cross-ID row is skipped;
-// insertRows uses OnConflict DoNothing, so re-inserting it is harmless.
+// configuration (audit R15/C-06). An equivalent cross-ID row is skipped and
+// excluded from insertion by Run; insertRows' OnConflict DoNothing only guards
+// identical primary keys.
 func compareSources(src, dst []model.Source) (conflicts, skipped []string) {
 	existing := make(map[uuid.UUID]model.Source, len(dst))
 	identities := make(map[string][]uuid.UUID, len(dst))

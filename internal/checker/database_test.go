@@ -118,14 +118,14 @@ func TestSuccessfulEmptyRankingPreservesFirstRound(t *testing.T) {
 func TestUnpersistedDeadVerdictCannotTriggerSourceCleanup(t *testing.T) {
 	db := dbtest.Open(t,
 		dbtest.Step{
-			SQL:     "FROM node_initial_checks",
-			Columns: "node_id ok_count bad_count",
-			Rows:    []dbtest.Row{{sampleID, int64(0), int64(2)}},
-		},
-		dbtest.Step{
 			SQL:     "FOR UPDATE",
 			Columns: "id",
 			Rows:    []dbtest.Row{{sampleID}},
+		},
+		dbtest.Step{
+			SQL:     "FROM node_initial_checks",
+			Columns: "node_id ok_count bad_count",
+			Rows:    []dbtest.Row{{sampleID, int64(0), int64(2)}},
 		},
 		dbtest.Step{SQL: "UPDATE", Write: true, Err: dbtest.ErrRead},
 	)

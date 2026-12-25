@@ -38,6 +38,7 @@ func TestEvaluateRunHistoryFailureRollsBackState(t *testing.T) {
 	steps := []dbtest.Step{
 		{SQL: "WITH dc AS", Columns: "sni server val", Rows: cfDetailRows()},
 		{SQL: "WITH dc AS", Columns: "val", Rows: airDetailRows()},
+		{SQL: "SELECT worker_id FROM worker_health", Columns: "worker_id"},
 		{SQL: "BEGIN", Write: true},
 		{SQL: `INSERT INTO "worker_health"`, Write: true},
 		{SQL: `FROM "worker_health"`, Columns: "worker_id state cons_bad cons_good inconclusive_streak state_since baseline_eff opened_at last_evaluated_run_id updated_at",
@@ -60,6 +61,7 @@ func TestEvaluateRunStateFailureRollsBack(t *testing.T) {
 	steps := []dbtest.Step{
 		{SQL: "WITH dc AS", Columns: "sni server val", Rows: cfDetailRows()},
 		{SQL: "WITH dc AS", Columns: "val", Rows: airDetailRows()},
+		{SQL: "SELECT worker_id FROM worker_health", Columns: "worker_id"},
 		{SQL: "BEGIN", Write: true},
 		{SQL: `INSERT INTO "worker_health"`, Write: true},
 		{SQL: `FROM "worker_health"`, Columns: "worker_id state cons_bad cons_good inconclusive_streak state_since baseline_eff opened_at last_evaluated_run_id updated_at",
@@ -81,6 +83,7 @@ func TestEvaluateRunReplayIsNoOp(t *testing.T) {
 	steps := []dbtest.Step{
 		{SQL: "WITH dc AS", Columns: "sni server val", Rows: cfDetailRows()},
 		{SQL: "WITH dc AS", Columns: "val", Rows: airDetailRows()},
+		{SQL: "SELECT worker_id FROM worker_health", Columns: "worker_id"},
 		{SQL: "BEGIN", Write: true},
 		{SQL: `INSERT INTO "worker_health"`, Write: true},
 		{SQL: `FROM "worker_health"`, Columns: "worker_id state cons_bad cons_good inconclusive_streak state_since baseline_eff opened_at last_evaluated_run_id updated_at",

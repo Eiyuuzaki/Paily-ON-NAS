@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"runtime"
 	"sync"
 	"time"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 )
@@ -31,6 +33,17 @@ const (
 	// timestamp, so a stable source repeats byte-identical payloads —
 	// is admitted again.
 	inboxTombstoneWindow = 15 * time.Minute
+	inboxRenewTimeout    = 10 * time.Second
+)
+
+var (
+	// inboxLeaseDuration comfortably exceeds one bounded processOne run;
+	// the heartbeat keeps slow runs leased. Package vars so tests can shorten
+	// lease and renewal interval without sleeping for minutes.
+	inboxLeaseDuration = 5 * time.Minute
+	inboxRenewInterval = 30 * time.Second
+
+	errInboxLeaseLost = errors.New("inbox lease lost")
 )
 
 var inboxAdmissionMu sync.Mutex
@@ -58,15 +71,7 @@ func (h *Handler) StartInbox(ctx context.Context) {
 		defer tick.Stop()
 		for ctx.Err() == nil {
 			h.cleanupProcessedInbox(ctx)
-			for ctx.Err() == nil {
-				more, err := h.processInboxNext(ctx)
-				if err != nil && ctx.Err() == nil {
-					log.Error().Err(err).Msg("fetcher: inbox item retained for retry")
-				}
-				if err != nil || !more {
-					break
-				}
-			}
+			h.drainInbox(ctx)
 			select {
 			case <-ctx.Done():
 				return
@@ -77,6 +82,30 @@ func (h *Handler) StartInbox(ctx context.Context) {
 	})
 }
 
+// drainInbox keeps draining while processInboxNext reports more work, even
+// when one row failed: failed rows are backed off via next_attempt_at, so
+// other sources do not wait for the next 10s tick. A short context-aware
+// pause bounds spinning if a failure could not persist its backoff.
+func (h *Handler) drainInbox(ctx context.Context) {
+	for ctx.Err() == nil {
+		more, err := h.processInboxNext(ctx)
+		if err != nil && ctx.Err() == nil {
+			log.Error().Err(err).Msg("fetcher: inbox item retained for retry")
+		}
+		if !more || ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			runtime.Gosched()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}
+}
+
 func (h *Handler) cleanupProcessedInbox(ctx context.Context) {
 	// Rows that exhausted attempts under an older build never reach the
 	// terminal transition in processInboxNext; sweep them so they stop
@@ -85,9 +114,11 @@ func (h *Handler) cleanupProcessedInbox(ctx context.Context) {
 	if err := h.db.WithContext(ctx).Model(&model.FetchInbox{}).
 		Where("processed_at IS NULL AND attempts >= ?", inboxMaxAttempts).
 		Updates(map[string]any{
-			"processed_at": &finished,
-			"payload":      []byte{},
-			"dedupe_key":   nil,
+			"processed_at":     &finished,
+			"payload":          []byte{},
+			"dedupe_key":       nil,
+			"processing_owner": "",
+			"processing_until": nil,
 		}).Error; err != nil && ctx.Err() == nil {
 		log.Error().Err(err).Msg("fetcher: failed to sweep exhausted inbox items")
 	}
@@ -125,60 +156,147 @@ func inboxProcessedUpdates(finished time.Time) map[string]any {
 		// payload twice; admission retires it after the window.
 		// A row that eventually succeeds must not keep reporting its old
 		// failure (cross-audit X-inbox).
-		"last_error": "",
+		"last_error":       "",
+		"processing_owner": "",
+		"processing_until": nil,
 	}
 }
 
-// processInboxNext processes at most one pending inbox row. Returns true when
-// a row was consumed (more may remain), false when the inbox is empty.
-func (h *Handler) processInboxNext(ctx context.Context) (bool, error) {
-	var row model.FetchInbox
-	now := time.Now()
-	err := h.db.WithContext(ctx).
-		Where("processed_at IS NULL AND attempts < ? AND next_attempt_at <= ?", inboxMaxAttempts, now).
-		// Rank all pending rows before the due-time filter above selects a
-		// candidate: only each source's head is eligible, so a delayed retry
-		// blocks later snapshots from that source but no other source. Legacy
-		// rows have no source identity and drain first as one prefix. The
-		// NOT EXISTS form avoids PostgreSQL-only FILTER syntax and works on
-		// both supported dialects.
-		Where(`id IN (
-			SELECT id FROM (
-				SELECT id, source_id,
-					ROW_NUMBER() OVER (
-						PARTITION BY source_id
-						ORDER BY queue_position, created_at, id
-					) AS pos
-				FROM fetch_inbox
-				WHERE processed_at IS NULL
-			) heads
-			WHERE pos = 1 AND (
-				source_id IS NULL OR NOT EXISTS (
-					SELECT 1 FROM fetch_inbox legacy
-					WHERE legacy.processed_at IS NULL AND legacy.source_id IS NULL
-				)
-			)
-		)`).
-		Order("queue_position, created_at, id").Limit(1).Take(&row).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return false, nil
+func (h *Handler) runProcessOne(ctx context.Context, inboxID uuid.UUID, owner string, r api.FetchResult) error {
+	if h.processOneFn != nil {
+		return h.processOneFn(ctx, inboxID, r)
 	}
+	return h.processOne(ctx, inboxID, owner, r)
+}
+
+// runWithInboxHeartbeat runs fn under a child context renewed until fn
+// finishes. A failed renewal (lost lease or DB error, fail-closed) cancels the
+// child context so in-flight SQL aborts; the goroutine is joined before return.
+func (h *Handler) runWithInboxHeartbeat(ctx context.Context, id uuid.UUID, owner string, fn func(context.Context) error) (err error, lostLease bool) {
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(inboxRenewInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-workCtx.Done():
+				return
+			case <-ticker.C:
+				renewCtx, cancelRenew := context.WithTimeout(context.WithoutCancel(workCtx), inboxRenewTimeout)
+				renewed, renewErr := h.renewInboxClaim(renewCtx, id, owner)
+				cancelRenew()
+				if renewErr != nil || !renewed {
+					lostLease = true
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	err = fn(workCtx)
+	close(stop)
+	<-done
+	return err, lostLease
+}
+
+// claimInboxNext atomically claims one due, unleased candidate with a fresh
+// owner token via a conditional UPDATE CAS. Concurrent claimants that pick
+// the same candidate cannot both win the CAS.
+func (h *Handler) claimInboxNext(ctx context.Context) (model.FetchInbox, string, bool, error) {
+	for attempt := 0; attempt < 4; attempt++ {
+		var row model.FetchInbox
+		now := time.Now()
+		err := h.db.WithContext(ctx).
+			Where("processed_at IS NULL AND attempts < ? AND next_attempt_at <= ?", inboxMaxAttempts, now).
+			Where("(processing_until IS NULL OR processing_until <= ?)", now).
+			// Rank all pending rows (including currently leased heads) so a
+			// leased head never lets a later same-source row overtake it.
+			Where(`id IN (
+				SELECT id FROM (
+					SELECT id, source_id,
+						ROW_NUMBER() OVER (
+							PARTITION BY source_id
+							ORDER BY queue_position, created_at, id
+						) AS pos
+					FROM fetch_inbox
+					WHERE processed_at IS NULL
+				) heads
+				WHERE pos = 1 AND (
+					source_id IS NULL OR NOT EXISTS (
+						SELECT 1 FROM fetch_inbox legacy
+						WHERE legacy.processed_at IS NULL AND legacy.source_id IS NULL
+					)
+				)
+			)`).
+			Order("queue_position, created_at, id").Limit(1).Take(&row).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return model.FetchInbox{}, "", false, nil
+		}
+		if err != nil {
+			return model.FetchInbox{}, "", false, err
+		}
+
+		leaseOwner := uuid.NewString()
+		until := now.Add(inboxLeaseDuration)
+		claim := h.db.WithContext(ctx).Model(&model.FetchInbox{}).
+			Where("id = ? AND processed_at IS NULL AND (processing_until IS NULL OR processing_until <= ?)", row.ID, now).
+			Updates(map[string]any{
+				"processing_owner": leaseOwner,
+				"processing_until": until,
+			})
+		if claim.Error != nil {
+			return model.FetchInbox{}, "", false, claim.Error
+		}
+		if claim.RowsAffected == 1 {
+			return row, leaseOwner, true, nil
+		}
+	}
+	return model.FetchInbox{}, "", false, nil
+}
+
+// renewInboxClaim verifies we still hold a live claim before side effects and
+// extends the lease so slow-but-bounded work is not taken over mid-flight.
+func (h *Handler) renewInboxClaim(ctx context.Context, id uuid.UUID, owner string) (bool, error) {
+	now := time.Now()
+	result := h.db.WithContext(ctx).Model(&model.FetchInbox{}).
+		Where("id = ? AND processed_at IS NULL AND processing_owner = ? AND processing_until > ?", id, owner, now).
+		Update("processing_until", now.Add(inboxLeaseDuration))
+	return result.RowsAffected == 1, result.Error
+}
+
+// processInboxNext processes at most one pending inbox row. Returns true when
+// work was claimed (more may remain), false when no claimable row is available.
+func (h *Handler) processInboxNext(ctx context.Context) (bool, error) {
+	row, owner, claimed, err := h.claimInboxNext(ctx)
 	if err != nil {
 		return false, err
+	}
+	if !claimed {
+		// A concurrent claimant may still be holding work; report more only
+		// when a claim was attempted so callers do not spin on contention.
+		return false, nil
 	}
 
 	var r api.FetchResult
 	if err := json.Unmarshal(row.Payload, &r); err != nil {
-		// A payload that cannot decode will never succeed: mark the row done
-		// with the error recorded instead of retrying forever.
 		finished := time.Now()
 		result := h.db.WithContext(ctx).Model(&model.FetchInbox{}).
-			Where("id = ? AND processed_at IS NULL", row.ID).
+			Where("id = ? AND processed_at IS NULL AND processing_owner = ? AND processing_until IS NOT NULL AND processing_until > ?", row.ID, owner, finished).
 			Updates(map[string]any{
-				"processed_at": &finished,
-				"last_error":   err.Error(),
-				"payload":      []byte{},
-				"dedupe_key":   nil,
+				"processed_at":     &finished,
+				"last_error":       err.Error(),
+				"payload":          []byte{},
+				"dedupe_key":       nil,
+				"processing_owner": "",
+				"processing_until": nil,
 			})
 		if result.Error != nil {
 			log.Error().
@@ -189,47 +307,61 @@ func (h *Handler) processInboxNext(ctx context.Context) (bool, error) {
 		}
 		if result.RowsAffected == 0 {
 			log.Info().Str("fetch_inbox_id", row.ID.String()).
-				Msg("fetcher: invalid inbox item was already processed")
+				Msg("fetcher: lost inbox claim before marking invalid item")
 			return true, nil
 		}
-		// The row is terminally consumed; returning the decode error
-		// would make the worker log a retry and stop draining until
-		// the next tick even though nothing is left to retry (R11).
 		log.Error().Err(err).Str("fetch_inbox_id", row.ID.String()).
 			Msg("fetcher: invalid inbox item marked processed")
 		return true, nil
 	}
 
-	if err := h.processOne(ctx, row.ID, r); err != nil {
+	renewed, renewErr := h.renewInboxClaim(ctx, row.ID, owner)
+	if renewErr != nil {
+		return true, renewErr
+	}
+	if !renewed {
+		log.Info().Str("fetch_inbox_id", row.ID.String()).
+			Msg("fetcher: inbox claim lost before processing")
+		return true, nil
+	}
+
+	workErr, lostLease := h.runWithInboxHeartbeat(ctx, row.ID, owner, func(workCtx context.Context) error {
+		return h.runProcessOne(workCtx, row.ID, owner, r)
+	})
+	if lostLease || errors.Is(workErr, errInboxLeaseLost) {
+		// Lease expired or was taken over mid-flight: the new owner (or a
+		// future claimant after lease expiry) owns the row state now.
+		log.Info().Str("fetch_inbox_id", row.ID.String()).
+			Msg("fetcher: inbox lease lost during processing; skipping completion write")
+		return true, nil
+	}
+	if workErr != nil {
 		attempts := row.Attempts + 1
 		backoff := time.Duration(attempts) * 15 * time.Second
 		if backoff > inboxBackoffCap {
 			backoff = inboxBackoffCap
 		}
 		updates := map[string]any{
-			"attempts":   attempts,
-			"last_error": err.Error(),
-			// Backoff counts from the failure, not from when the row
-			// was picked: a slow processOne would otherwise eat the
-			// whole delay before the retry is even scheduled (R11).
-			"next_attempt_at": time.Now().Add(backoff),
+			"attempts":         attempts,
+			"last_error":       workErr.Error(),
+			"next_attempt_at":  time.Now().Add(backoff),
+			"processing_owner": "",
+			"processing_until": nil,
 		}
 		if attempts >= inboxMaxAttempts {
-			// Terminal failure: keep attempts/last_error for inspection,
-			// but release the pending slot and the dedupe key so the same
-			// payload can be submitted afresh later.
 			finished := time.Now()
 			updates["processed_at"] = &finished
 			updates["payload"] = []byte{}
 			updates["dedupe_key"] = nil
 		}
-		// Guard on the attempts value this worker read: a concurrent
-		// transition (processed or retried) must not be overwritten.
+		// Only the current claim owner with an unexpired lease may record a
+		// failure/backoff; otherwise this update is a no-op.
+		now := time.Now()
 		result := h.db.WithContext(ctx).Model(&model.FetchInbox{}).
-			Where("id = ? AND processed_at IS NULL AND attempts = ?", row.ID, row.Attempts).
+			Where("id = ? AND processed_at IS NULL AND attempts = ? AND processing_owner = ? AND processing_until IS NOT NULL AND processing_until > ?", row.ID, row.Attempts, owner, now).
 			Updates(updates)
 		if result.Error == nil && result.RowsAffected > 0 && attempts >= inboxMaxAttempts {
-			log.Error().Err(err).
+			log.Error().Err(workErr).
 				Str("fetch_inbox_id", row.ID.String()).
 				Int("attempts", attempts).
 				Msg("fetcher: inbox item failed permanently")
@@ -241,12 +373,12 @@ func (h *Handler) processInboxNext(ctx context.Context) (bool, error) {
 				Str("fetch_inbox_id", row.ID.String()).
 				Msg("fetcher: failed to update inbox retry state")
 		}
-		return true, err
+		return true, workErr
 	}
 
 	finished := time.Now()
 	result := h.db.WithContext(ctx).Model(&model.FetchInbox{}).
-		Where("id = ? AND processed_at IS NULL", row.ID).
+		Where("id = ? AND processed_at IS NULL AND processing_owner = ? AND processing_until IS NOT NULL AND processing_until > ?", row.ID, owner, finished).
 		Updates(inboxProcessedUpdates(finished))
 	if result.Error != nil {
 		log.Error().
@@ -257,11 +389,11 @@ func (h *Handler) processInboxNext(ctx context.Context) (bool, error) {
 	}
 	if result.RowsAffected == 0 {
 		log.Info().Str("fetch_inbox_id", row.ID.String()).
-			Msg("fetcher: inbox item was already processed")
+			Msg("fetcher: lost inbox ownership before completion; not marking processed")
 		return true, nil
 	}
 
-	// Trigger the rebuild only when this worker performed the state transition.
+	// Trigger the rebuild only when this claim holder completed the transition.
 	if h.rebuild != nil {
 		h.rebuild.TriggerRebuild(ctx)
 	}

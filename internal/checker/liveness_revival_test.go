@@ -14,14 +14,6 @@ func TestAliveVotesReviveArchivedNodesAndDeadVotesKeepGuard(t *testing.T) {
 	aliveID, deadID := uuid.New(), uuid.New()
 	db := dbtest.Open(t,
 		dbtest.Step{
-			SQL:     "FROM node_initial_checks",
-			Columns: "node_id ok_count bad_count",
-			Rows: []dbtest.Row{
-				{aliveID.String(), int64(1), int64(0)},
-				{deadID.String(), int64(0), int64(1)},
-			},
-		},
-		dbtest.Step{
 			SQL:     "FOR UPDATE",
 			Columns: "id",
 			Rows: []dbtest.Row{
@@ -29,11 +21,17 @@ func TestAliveVotesReviveArchivedNodesAndDeadVotesKeepGuard(t *testing.T) {
 				{deadID.String()},
 			},
 			Check: func(query string) {
-				// C-M1 (defect A): Lock both verdict groups in cleanup
-				// prune's id ASC order before either UPDATE can take locks.
 				if !strings.Contains(query, "ORDER BY id") || !strings.Contains(query, "FOR UPDATE") {
 					t.Fatalf("alive votes must lock nodes in id order: %s", query)
 				}
+			},
+		},
+		dbtest.Step{
+			SQL:     "FROM node_initial_checks",
+			Columns: "node_id ok_count bad_count",
+			Rows: []dbtest.Row{
+				{aliveID.String(), int64(1), int64(0)},
+				{deadID.String(), int64(0), int64(1)},
 			},
 		},
 		dbtest.Step{

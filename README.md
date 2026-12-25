@@ -10,7 +10,7 @@
 生成 Clash / Sing-box / Base64 订阅。
 
 ![Platform](https://img.shields.io/badge/platform-linux%2Farm64-blue)
-![Go](https://img.shields.io/badge/Go-1.24%2B-00ADD8)
+![Go](https://img.shields.io/badge/Go-1.26%2B-00ADD8)
 ![License](https://img.shields.io/badge/license-AGPL--3.0-orange)
 
 ---

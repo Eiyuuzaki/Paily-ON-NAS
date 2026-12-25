@@ -63,6 +63,10 @@ func (h *FilterHandler) Preview(c *gin.Context) {
 	case api.FilterPreviewRequestTargetNode:
 		nodes, err := previewNodes(c.Request.Context(), h.db, req.Expr, maxPreview+1)
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				// Client disconnected; writing a 500 only pollutes logs and the response.
+				return
+			}
 			if errors.Is(err, errPreviewExpr) {
 				response.BadRequest(c, err.Error())
 				return
@@ -100,6 +104,9 @@ func (h *FilterHandler) Preview(c *gin.Context) {
 	case api.FilterPreviewRequestTargetSource:
 		sources, err := previewSources(c.Request.Context(), h.db, req.Expr, maxPreview+1)
 		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return
+			}
 			if errors.Is(err, errPreviewExpr) {
 				response.BadRequest(c, err.Error())
 				return
@@ -239,6 +246,9 @@ func previewNodes(ctx context.Context, db *gorm.DB, expression string, max int) 
 
 	var result []model.Node
 	for _, n := range nodes {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if len(result) >= max {
 			break
 		}
@@ -265,6 +275,9 @@ func previewSources(ctx context.Context, db *gorm.DB, expression string, max int
 
 	var result []model.Source
 	for _, s := range sources {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if len(result) >= max {
 			break
 		}

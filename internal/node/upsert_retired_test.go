@@ -13,10 +13,24 @@ import (
 
 // F1-16: an archived tombstone must not be refreshed or re-mapped; the
 // scripted driver fails on any UPDATE/INSERT, proving neither happened.
+func activeSourceLockStep(t *testing.T) dbtest.Step {
+	return dbtest.Step{
+		SQL:     "sources",
+		Columns: "status",
+		Rows:    []dbtest.Row{{"active"}},
+		Check: func(sql string) {
+			if !strings.Contains(sql, "FOR UPDATE") {
+				t.Fatalf("source lock SQL missing FOR UPDATE: %q", sql)
+			}
+		},
+	}
+}
+
 func TestUpsertOneRefusesArchivedTombstone(t *testing.T) {
 	existingID := uuid.New()
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
+		activeSourceLockStep(t),
 		dbtest.Step{
 			SQL:     "nodes",
 			Columns: "id archived_at",
@@ -52,6 +66,7 @@ func TestEnsureMappingAfterConflictRefusesArchivedTombstone(t *testing.T) {
 	existingID := uuid.New()
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
+		activeSourceLockStep(t),
 		dbtest.Step{
 			SQL:     "nodes",
 			Columns: "id archived_at",
@@ -76,6 +91,7 @@ func TestUpsertOneRefreshGuardsArchived(t *testing.T) {
 	existingID := uuid.New()
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
+		activeSourceLockStep(t),
 		dbtest.Step{
 			SQL:     "nodes",
 			Columns: "id archived_at",
@@ -114,5 +130,38 @@ func TestUpsertOneRefreshGuardsArchived(t *testing.T) {
 	}
 	if id != existingID {
 		t.Fatalf("upsertOne() id = %s, want %s", id, existingID)
+	}
+}
+
+func TestUpsertOneStopsAtDeadSourceBeforeNodeWrites(t *testing.T) {
+	db := dbtest.Open(t,
+		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{
+			SQL:     "sources",
+			Columns: "status",
+			Rows:    []dbtest.Row{{"dead"}},
+			Check: func(sql string) {
+				if !strings.Contains(sql, "FOR UPDATE") {
+					t.Fatalf("source status check must lock row: %q", sql)
+				}
+			},
+		},
+		dbtest.Step{SQL: "ROLLBACK", Write: true},
+	)
+	u := &UpsertService{db: db}
+	_, err := u.upsertOne(context.Background(), uuid.New(), parsedNode{hash: "h-new"})
+	if !errors.Is(err, errSourceNotActive) {
+		t.Fatalf("upsertOne error = %v, want errSourceNotActive", err)
+	}
+
+	db2 := dbtest.Open(t,
+		dbtest.Step{SQL: "BEGIN", Write: true},
+		dbtest.Step{SQL: "sources", Columns: "status", Rows: []dbtest.Row{{"dead"}}},
+		dbtest.Step{SQL: "ROLLBACK", Write: true},
+	)
+	u2 := &UpsertService{db: db2}
+	_, err = u2.ensureMappingAfterConflict(context.Background(), uuid.New(), "hash-existing")
+	if !errors.Is(err, errSourceNotActive) {
+		t.Fatalf("ensureMappingAfterConflict error = %v, want errSourceNotActive", err)
 	}
 }

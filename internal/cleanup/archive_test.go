@@ -88,46 +88,63 @@ func TestArchiveOuterEvidencePredicates(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			db := dbtest.Open(t, dbtest.Step{
-				SQL:   "UPDATE nodes SET archived_at =",
-				Write: true,
-				Check: func(query string) {
-					query = strings.Join(strings.Fields(query), " ")
-					at := strings.Index(query, " AND id IN (")
-					if at < 0 {
-						t.Fatalf("missing candidate IN subquery: %s", query)
-					}
-					outer, candidates := query[:at], query[at:]
-					for _, want := range []string{
-						"UPDATE nodes SET archived_at = $1 WHERE alive = false AND archived_at IS NULL",
-						tt.success,
-						"AND EXISTS (SELECT 1 FROM node_initial_checks c WHERE c.node_id = nodes.id AND c.checked_at > ",
-					} {
-						if !strings.Contains(outer, want) {
-							t.Errorf("outer UPDATE missing %q: %s", want, outer)
+			candidateID := "candidate-page-id-1"
+			db := dbtest.Open(t,
+				dbtest.Step{
+					SQL:     "SELECT n.id FROM nodes n WHERE n.alive = false AND n.archived_at IS NULL",
+					Columns: "id",
+					Rows:    []dbtest.Row{{candidateID}},
+					Check: func(query string) {
+						query = strings.Join(strings.Fields(query), " ")
+						if strings.Contains(query, "n.id >") || !strings.Contains(query, "ORDER BY n.id LIMIT") {
+							t.Errorf("unexpected first candidate page query: %s", query)
 						}
-					}
-					for _, want := range tt.keep {
-						if !strings.Contains(query, want) {
-							t.Errorf("archive query missing %q: %s", want, query)
+						if strings.Contains(query, "GROUP BY") {
+							t.Errorf("candidate page query must not aggregate full history: %s", query)
 						}
-					}
-					for _, want := range []string{
-						"n.alive = false AND n.archived_at IS NULL",
-						" LIMIT ",
-					} {
-						if !strings.Contains(candidates, want) {
-							t.Errorf("candidate query missing %q: %s", want, candidates)
-						}
-					}
+					},
 				},
-			})
+				dbtest.Step{
+					SQL:   "UPDATE nodes SET archived_at =",
+					Write: true,
+					Check: func(query string) {
+						query = strings.Join(strings.Fields(query), " ")
+						at := strings.Index(query, " AND id IN (")
+						if at < 0 {
+							t.Fatalf("missing candidate IN subquery: %s", query)
+						}
+						outer, candidates := query[:at], query[at:]
+						for _, want := range []string{
+							"UPDATE nodes SET archived_at = $", // PG positional bind follows the WITH prefix
+							tt.success,
+							"AND EXISTS (SELECT 1 FROM node_initial_checks c WHERE c.node_id = nodes.id AND c.checked_at > ",
+						} {
+							if !strings.Contains(outer, want) {
+								t.Errorf("outer UPDATE missing %q: %s", want, outer)
+							}
+						}
+						for _, want := range tt.keep {
+							if !strings.Contains(query, want) {
+								t.Errorf("archive query missing %q: %s", want, query)
+							}
+						}
+						for _, want := range []string{
+							"n.alive = false AND n.archived_at IS NULL",
+							"n.id IN (",
+						} {
+							if !strings.Contains(candidates, want) {
+								t.Errorf("candidate query missing %q: %s", want, candidates)
+							}
+						}
+						if !strings.Contains(query, "WHERE node_id IN (") {
+							t.Errorf("history aggregate missing page ID filter: %s", query)
+						}
+					},
+				})
 			rows, err := tt.archive(db)
 			if err != nil {
 				t.Fatalf("%s() error = %v", tt.name, err)
 			}
-			// One affected row must terminate the batch loop, not issue
-			// another unscripted UPDATE.
 			if rows != 1 {
 				t.Fatalf("%s() rows = %d, want 1", tt.name, rows)
 			}

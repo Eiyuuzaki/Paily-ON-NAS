@@ -6,7 +6,7 @@ import 'vuetify/styles'
 import './style.css'
 import App from './App.vue'
 import router from './router'
-import { useAuthStore } from './stores/auth'
+import { AUTH_STORAGE_KEYS, useAuthStore } from './stores/auth'
 import { readTheme } from './stores/settings'
 import { mdiIcons } from './plugins/mdi-svg'
 import { md3Light, md3Dark } from './plugins/md3-theme'
@@ -117,6 +117,14 @@ app.use(router)
 app.use(vuetify)
 
 // Restore auth session from localStorage before first navigation
-useAuthStore().restoreSession()
+const authStore = useAuthStore()
+authStore.restoreSession()
+window.addEventListener('storage', (event) => {
+  if (event.key !== null && !(AUTH_STORAGE_KEYS as readonly string[]).includes(event.key)) return
+  authStore.syncFromStorage()
+  if (!authStore.accessToken && router.currentRoute.value.path !== '/login') {
+    router.replace('/login')
+  }
+})
 
 app.mount('#app')

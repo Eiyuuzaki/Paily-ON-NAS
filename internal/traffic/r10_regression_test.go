@@ -72,6 +72,14 @@ func TestTrafficBaselineSurvivesTemporaryDeadNode(t *testing.T) {
 	upload, download = 400, 700
 	r.fetchAndStore(ctx) // dead window: 250/440 must stay pending
 
+	var deadStats []model.SourceTrafficStat
+	if err := db.Find(&deadStats).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(deadStats) != 1 || deadStats[0].Upload != 50 || deadStats[0].Download != 60 {
+		t.Fatalf("dead-window stats = %+v, want previous 50/60 snapshot preserved", deadStats)
+	}
+
 	if err := db.Model(&model.Node{}).Where("id = ?", nodeID).
 		Update("alive", true).Error; err != nil {
 		t.Fatal(err)
@@ -85,5 +93,15 @@ func TestTrafficBaselineSurvivesTemporaryDeadNode(t *testing.T) {
 	}
 	if len(stats) != 1 || stats[0].Upload != 300 || stats[0].Download != 500 {
 		t.Fatalf("stats = %+v, want one row 300/500 (dead-window bytes included)", stats)
+	}
+
+	// A genuinely complete zero-delta poll still clears stale snapshot rows.
+	r.fetchAndStore(ctx)
+	stats = nil
+	if err := db.Find(&stats).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(stats) != 0 {
+		t.Fatalf("complete zero-delta poll should clear snapshot, got %+v", stats)
 	}
 }

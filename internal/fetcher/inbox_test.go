@@ -25,8 +25,8 @@ func TestPostResultsPersistsToInbox(t *testing.T) {
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
-		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "content_hash", Columns: "id content_hash", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "dedupe_key IN", Columns: "id dedupe_key processed_at created_at", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
@@ -49,28 +49,29 @@ func TestPostResultsPersistsToInbox(t *testing.T) {
 func TestPostResultsDoesNotInsertDuplicatePendingPayload(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	pendingID := uuid.New()
+	body := fetchResultsBody(uuid.New())
+	key := dedupeKeyForBody(t, body)
 
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
-		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "content_hash", Columns: "id content_hash", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "dedupe_key IN", Columns: "id dedupe_key processed_at created_at", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
-		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{{pendingID.String(), nil}}},
+		dbtest.Step{SQL: "content_hash", Columns: "id content_hash", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "dedupe_key IN", Columns: "id dedupe_key processed_at created_at", Rows: []dbtest.Row{{pendingID.String(), key, nil, time.Now()}}},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
 	h := NewHandler(nil, nil, nil, nil, db)
 	r := gin.New()
 	r.POST("/results", h.PostResults)
 
-	body := fetchResultsBody(uuid.New())
 	first := postFetchResults(t, r, body)
 	if first.Code != http.StatusOK || !strings.Contains(first.Body.String(), `"processed":1`) {
 		t.Fatalf("first POST: status=%d body=%s; want processed=1", first.Code, first.Body.String())
@@ -87,13 +88,15 @@ func TestPostResultsDoesNotInsertDuplicatePendingPayload(t *testing.T) {
 func TestPostResultsDiscardsRetryOfRecentlyProcessedPayload(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	existingID := uuid.New()
+	body := fetchResultsBody(uuid.New())
+	key := dedupeKeyForBody(t, body)
 
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
-		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{{existingID.String(), time.Now()}}},
+		dbtest.Step{SQL: "content_hash", Columns: "id content_hash", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "dedupe_key IN", Columns: "id dedupe_key processed_at created_at", Rows: []dbtest.Row{{existingID.String(), key, time.Now(), time.Now()}}},
 		// No intervening processed row for the source: still a retry.
 		dbtest.Step{SQL: "count(*)", Columns: "count", Rows: []dbtest.Row{{int64(0)}}},
 		dbtest.Step{SQL: "COMMIT", Write: true},
@@ -102,7 +105,7 @@ func TestPostResultsDiscardsRetryOfRecentlyProcessedPayload(t *testing.T) {
 	r := gin.New()
 	r.POST("/results", h.PostResults)
 
-	w := postFetchResults(t, r, fetchResultsBody(uuid.New()))
+	w := postFetchResults(t, r, body)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"processed":0`) {
 		t.Fatalf("retry POST: status=%d body=%s; want processed=0", w.Code, w.Body.String())
 	}
@@ -113,13 +116,15 @@ func TestPostResultsDiscardsRetryOfRecentlyProcessedPayload(t *testing.T) {
 func TestPostResultsAcceptsIdenticalPayloadAfterTombstoneWindow(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	existingID := uuid.New()
+	body := fetchResultsBody(uuid.New())
+	key := dedupeKeyForBody(t, body)
 
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
-		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{{existingID.String(), time.Now().Add(-time.Hour)}}},
+		dbtest.Step{SQL: "content_hash", Columns: "id content_hash", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "dedupe_key IN", Columns: "id dedupe_key processed_at created_at", Rows: []dbtest.Row{{existingID.String(), key, time.Now().Add(-time.Hour), time.Now().Add(-time.Hour)}}},
 		dbtest.Step{
 			SQL:   `UPDATE "fetch_inbox"`,
 			Write: true,
@@ -136,7 +141,7 @@ func TestPostResultsAcceptsIdenticalPayloadAfterTombstoneWindow(t *testing.T) {
 	r := gin.New()
 	r.POST("/results", h.PostResults)
 
-	w := postFetchResults(t, r, fetchResultsBody(uuid.New()))
+	w := postFetchResults(t, r, body)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"processed":1`) {
 		t.Fatalf("POST after tombstone window: status=%d body=%s; want processed=1", w.Code, w.Body.String())
 	}
@@ -150,8 +155,7 @@ func TestPostResultsInboxFullReturns503(t *testing.T) {
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(inboxPendingLimit), int64(0)}}},
-		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "dedupe_key IN", Columns: "id dedupe_key processed_at created_at", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
 	h := NewHandler(source.NewService(db, source.NoopCleanup{}), NoopUpsert{}, nil, nil, db)
@@ -176,11 +180,9 @@ func TestPostResultsPartialAdmissionReportsCountsAndSignalsInbox(t *testing.T) {
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "LOCK TABLE fetch_inbox", Write: true},
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(inboxPendingLimit - 1), int64(0)}}},
-		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "content_hash", Columns: "id content_hash", Rows: []dbtest.Row{}},
+		dbtest.Step{SQL: "dedupe_key IN", Columns: "id dedupe_key processed_at created_at", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: `INSERT INTO "fetch_inbox"`, Write: true},
-		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
-		dbtest.Step{SQL: "fetch_inbox", Columns: "id processed_at", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
 	h := NewHandler(source.NewService(db, source.NoopCleanup{}), NoopUpsert{}, nil, nil, db)
@@ -227,10 +229,13 @@ func TestProcessInboxNextUsageFailureRetries(t *testing.T) {
 			Columns: "id created_at payload attempts last_error next_attempt_at processed_at",
 			Rows:    []dbtest.Row{{rowID.String(), now, payload, 0, "", now, nil}},
 		},
+		dbtest.Step{SQL: `UPDATE "fetch_inbox"`, Write: true},
+		dbtest.Step{SQL: `UPDATE "fetch_inbox"`, Write: true},
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "sources", Columns: "id", Rows: []dbtest.Row{{sourceID.String()}}},
 		dbtest.Step{SQL: `INSERT INTO "source_fetch_histories"`},
 		dbtest.Step{SQL: "COMMIT", Write: true},
+		dbtest.Step{SQL: `UPDATE "fetch_inbox"`, Write: true},
 		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{
@@ -287,13 +292,26 @@ func TestProcessOneInvalidUsageIsNonRetryable(t *testing.T) {
 	)
 	h := NewHandler(source.NewService(db, source.NoopCleanup{}), NoopUpsert{}, nil, nil, db)
 
-	if err := h.processOne(context.Background(), rowID, result); err != nil {
+	if err := h.processOne(context.Background(), rowID, "", result); err != nil {
 		t.Fatalf("processOne returned error: %v", err)
 	}
 }
 
 func fetchResultsBody(sourceID uuid.UUID) string {
 	return `{"results":[{"source_id":"` + sourceID.String() + `","success":true,"node_count":1,"nodes":[{"type":"http","server":"node.invalid","port":443}]}]}`
+}
+
+func dedupeKeyForBody(t *testing.T, body string) string {
+	t.Helper()
+	var req api.FetchResultsRequest
+	if err := json.Unmarshal([]byte(body), &req); err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(req.Results[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return inboxDedupeKey(payload)
 }
 
 func postFetchResults(t *testing.T, r *gin.Engine, body string) *httptest.ResponseRecorder {
@@ -335,7 +353,12 @@ func TestProcessInboxNextBadPayloadMarksProcessed(t *testing.T) {
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "fetch_inbox", Columns: "id created_at payload attempts last_error next_attempt_at processed_at",
 			Rows: []dbtest.Row{{rowID.String(), now, []byte("not-json"), 0, "", now, nil}}},
-		dbtest.Step{SQL: `UPDATE "fetch_inbox" SET "dedupe_key"=$1,"last_error"=$2,"payload"=$3,"processed_at"=$4 WHERE id = $5`, Write: true},
+		dbtest.Step{SQL: `UPDATE "fetch_inbox"`, Write: true},
+		dbtest.Step{SQL: `UPDATE "fetch_inbox"`, Write: true, Check: func(sql string) {
+			if !strings.Contains(sql, "processing_owner") {
+				t.Fatalf("terminal update must fence on processing_owner: %s", sql)
+			}
+		}},
 	)
 	h := NewHandler(nil, nil, nil, nil, db)
 	more, err := h.processInboxNext(context.Background())
@@ -369,7 +392,8 @@ func TestProcessInboxNextBadPayloadUpdateFailureIsReturned(t *testing.T) {
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "fetch_inbox", Columns: "id created_at payload attempts last_error next_attempt_at processed_at",
 			Rows: []dbtest.Row{{rowID.String(), now, []byte("not-json"), 0, "", now, nil}}},
-		dbtest.Step{SQL: `UPDATE "fetch_inbox" SET "dedupe_key"=$1,"last_error"=$2,"payload"=$3,"processed_at"=$4 WHERE id = $5`, Write: true, Err: dbtest.ErrRead},
+		dbtest.Step{SQL: `UPDATE "fetch_inbox"`, Write: true},
+		dbtest.Step{SQL: `UPDATE "fetch_inbox"`, Write: true, Err: dbtest.ErrRead},
 	)
 	h := NewHandler(nil, nil, nil, nil, db)
 	more, err := h.processInboxNext(context.Background())
@@ -386,12 +410,8 @@ func (r *inboxTestRebuildTrigger) TriggerRebuild(context.Context) {
 	r.calls++
 }
 
-// dbtest scripts SQL responses but does not preserve database state or model
-// AddFetchHistory's service dependencies. This exercises the closest
-// observable replay behavior: a stale consumer's compare-and-swap update
-// affects zero rows, returns success, and does not trigger a rebuild; the next
-// lookup sees an empty inbox. AddFetchHistory's OnConflict behavior requires
-// an integration fixture with stateful history storage.
+// A consumer whose claim was lost (or whose row was already completed) gets a
+// zero-row owner-fenced CAS, returns success, and never triggers a rebuild.
 func TestProcessInboxNextAlreadyProcessedRaceDoesNotRebuild(t *testing.T) {
 	rowID := uuid.New()
 	now := time.Now()
@@ -399,7 +419,12 @@ func TestProcessInboxNextAlreadyProcessedRaceDoesNotRebuild(t *testing.T) {
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "fetch_inbox", Columns: "id created_at payload attempts last_error next_attempt_at processed_at",
 			Rows: []dbtest.Row{{rowID.String(), now, []byte("not-json"), 0, "", now, nil}}},
-		dbtest.Step{SQL: `UPDATE "fetch_inbox" SET "dedupe_key"=$1,"last_error"=$2,"payload"=$3,"processed_at"=$4 WHERE id = $5`, Write: true, NoMatch: true},
+		dbtest.Step{SQL: `UPDATE "fetch_inbox"`, Write: true},
+		dbtest.Step{SQL: `UPDATE "fetch_inbox"`, Write: true, NoMatch: true, Check: func(sql string) {
+			if !strings.Contains(sql, "processing_owner") {
+				t.Fatalf("completion CAS must match processing_owner: %s", sql)
+			}
+		}},
 		dbtest.Step{SQL: "fetch_inbox", Columns: "id created_at payload attempts last_error next_attempt_at processed_at", Rows: []dbtest.Row{}},
 	)
 	h := NewHandler(nil, nil, rebuild, nil, db)

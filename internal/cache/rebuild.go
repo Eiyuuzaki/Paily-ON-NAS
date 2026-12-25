@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/cfhealth"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cfhost"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cfquota"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/config"
@@ -174,10 +175,8 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	}
 
 	// A5. Latest deep check per (node, tag).
-	// Speed readings age out at twice the refresh cadence: an ancient
-	// reading must not pin a node's displayed speed forever (audit 5-12).
-	speedRefreshHours := clampSpeedRefreshHours(values.Int("check_speed_refresh_hours", 168))
-	speedCutoff := time.Now().UTC().Add(-2 * time.Duration(speedRefreshHours) * time.Hour)
+	// Speed evidence window matches scoring: max(2*refresh, 7d).
+	speedCutoff := time.Now().UTC().Add(-speedEvidenceWindow(values.Int("check_speed_refresh_hours", 168)))
 
 	type deepRow struct {
 		NodeID          uuid.UUID  `gorm:"column:node_id"`
@@ -186,6 +185,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 		SpeedKbps       int        `gorm:"column:speed_kbps"`
 		SpeedCheckedAt  *time.Time `gorm:"column:speed_checked_at"`
 		CheckedAt       time.Time  `gorm:"column:checked_at"`
+		PathCheckedAt   *time.Time `gorm:"column:path_checked_at"`
 		// Metadata carries path_ok from the checker's data-path verification.
 		// The JSON is read as text and probed for the one key distribution
 		// needs; the column holds unrelated keys too.
@@ -295,11 +295,12 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	// under the per-path cap) and gave two of them third-party treatment.
 	// The host list is the panel field deployments already maintain, so custom
 	// domain entries are covered without guessing from the hostname suffix.
-	workerHosts, err := loadWorkerHosts(db.WithContext(ctx))
+	workerHosts, workerAccounts, err := loadWorkerHosts(db.WithContext(ctx))
 	if err != nil {
 		return fmt.Errorf("cache rebuild: query worker hosts: %w", err)
 	}
 	workerEntryByNode := make(map[uuid.UUID]bool, len(nodes))
+	workerSNIByNode := make(map[uuid.UUID]string, len(nodes))
 	for i := range nodes {
 		n := &nodes[i]
 		// Host extraction mirrors attribution (NodeHost): servername,
@@ -312,6 +313,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 				break
 			}
 		}
+		workerSNIByNode[n.ID] = cfhost.NormalizeHost(sni)
 		workerEntryByNode[n.ID] = isWorkerEntry(n.Server, sni, sourcesByNode[n.ID], workerHosts)
 	}
 
@@ -380,13 +382,27 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 			// A1 already filtered alive=true; a failed latest check flips
 			// nodes.alive=false at post time, so dead nodes still exit here.
 
+			accountOut := false
 			if n.CFAccountID != nil {
-				if _, quotaOut := exhaustedAccounts[*n.CFAccountID]; quotaOut {
-					continue
-				}
+				_, accountOut = exhaustedAccounts[*n.CFAccountID]
 				if _, disabled := disabledAccounts[*n.CFAccountID]; disabled {
-					continue
+					accountOut = true
 				}
+			} else if sni := workerSNIByNode[n.ID]; sni != "" {
+				// Fresh ingest may have CFAccountID=nil; use the same unique-owner
+				// rule as attribution (longest host wins, ties unattributed) so a
+				// shared or overlapping SNI is not dropped for a disabled claimant.
+				if id, ok := cfhealth.MatchHost(sni, workerAccounts); ok {
+					if _, quotaOut := exhaustedAccounts[id]; quotaOut {
+						accountOut = true
+					}
+					if _, disabled := disabledAccounts[id]; disabled {
+						accountOut = true
+					}
+				}
+			}
+			if accountOut {
+				continue
 			}
 
 			dc := latestDeepByTag[n.ID][tag]
@@ -476,6 +492,9 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 			entry.ChainEntryOnly = chainEntryOnly
 			entry.TrustTier = n.TrustTier
 			entry.PathChecked, entry.PathVerified = ParsePathVerdict(dc.Metadata)
+			if dc.PathCheckedAt != nil {
+				entry.PathCheckedAt = *dc.PathCheckedAt
+			}
 
 			entries[n.ID] = entry
 			if region == "" {
@@ -572,20 +591,24 @@ type globalEntrySources struct {
 	anyNonEntryOnly bool
 }
 
-// clampSpeedRefreshHours bounds check_speed_refresh_hours before it is
-// converted to a Duration: an absurd config int overflowed
-// 2*Duration(hours)*Hour into a negative window and silently expired every
-// speed reading (audit R11/A9). The cap matches scoring's evidence window
-// (24*365*5 hours); non-positive means the 168h default.
-func clampSpeedRefreshHours(hours int) int {
-	const maxSpeedRefreshHours = 24 * 365 * 5
-	if hours <= 0 {
-		return 168
+// speedEvidenceWindow mirrors scoring.speedEvidenceMaxAgeFor: max(2*refresh, 7d),
+// with non-positive refresh on the 7d floor and 5 years as the overflow cap.
+func speedEvidenceWindow(refreshHours int) time.Duration {
+	const (
+		defaultWindow   = 7 * 24 * time.Hour
+		maxRefreshHours = 24 * 365 * 5
+	)
+	if refreshHours <= 0 {
+		return defaultWindow
 	}
-	if hours > maxSpeedRefreshHours {
-		return maxSpeedRefreshHours
+	if refreshHours > maxRefreshHours {
+		refreshHours = maxRefreshHours
 	}
-	return hours
+	window := time.Duration(refreshHours) * 2 * time.Hour
+	if window < defaultWindow {
+		return defaultWindow
+	}
+	return window
 }
 
 func (s *globalEntrySources) consider(e *NodeCacheEntry) {
@@ -595,7 +618,8 @@ func (s *globalEntrySources) consider(e *NodeCacheEntry) {
 	if globalEntryWins(s.base, e) {
 		s.base = e
 	}
-	if e.PathChecked && globalEntryWins(s.path, e) {
+	// Path verdicts age by the path probe row, not by a later latency-only row.
+	if e.PathChecked && (s.path == nil || e.PathCheckedAt.After(s.path.PathCheckedAt)) {
 		s.path = e
 	}
 	// Speed is dated by its own reading, not the row's deep evidence:
@@ -620,7 +644,12 @@ func (s globalEntrySources) entry(n *model.Node) *NodeCacheEntry {
 		merged.EvidenceCheckedAt = NodeCacheEntry{}.EvidenceCheckedAt
 	}
 	merged.PathChecked = s.path != nil
-	merged.PathVerified = s.path != nil && s.path.PathVerified
+	merged.PathCheckedAt = time.Time{}
+	merged.PathVerified = false
+	if s.path != nil {
+		merged.PathCheckedAt = s.path.PathCheckedAt
+		merged.PathVerified = s.path.PathVerified
+	}
 	merged.SpeedKbps = 0
 	merged.SpeedCheckedAt = time.Time{}
 	if s.speed != nil {
@@ -763,23 +792,23 @@ func chainEntryCandidate(n *model.Node, raw map[string]any) bool {
 	return strings.TrimSpace(username) != "" && strings.TrimSpace(password) != ""
 }
 
-// loadWorkerHosts collects the hostnames our Workers answer on: the node_hosts
-// field of every CF account. A failed read must not reclassify custom domains.
-func loadWorkerHosts(db *gorm.DB) (map[string]struct{}, error) {
+// loadWorkerHosts collects the hostnames our Workers answer on and the account
+// rows (id, node_hosts) from node_hosts in one read. A failed read must not
+// reclassify custom domains.
+func loadWorkerHosts(db *gorm.DB) (map[string]struct{}, []model.CFAccount, error) {
 	var rows []model.CFAccount
-	if err := db.Select("node_hosts").Find(&rows).Error; err != nil {
-		return nil, err
+	if err := db.Select("id", "node_hosts").Find(&rows).Error; err != nil {
+		return nil, nil, err
 	}
 	out := make(map[string]struct{}, 8)
 	for _, r := range rows {
 		for _, h := range strings.Split(r.NodeHosts, ",") {
-			h = cfhost.NormalizeHost(h)
-			if h != "" {
-				out[h] = struct{}{}
+			if p := cfhost.NormalizeHost(h); p != "" {
+				out[p] = struct{}{}
 			}
 		}
 	}
-	return out, nil
+	return out, rows, nil
 }
 
 // isWorkerEntry reports whether a node dials a Worker we operate.

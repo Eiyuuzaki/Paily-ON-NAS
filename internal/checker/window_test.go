@@ -13,15 +13,15 @@ func TestZeroWindowCountsThisRoundOnly(t *testing.T) {
 	id, run := uuid.New(), uuid.New()
 	db := dbtest.Open(t,
 		dbtest.Step{
+			SQL:     "FOR UPDATE",
+			Columns: "id",
+			Rows:    []dbtest.Row{{id.String()}},
+		},
+		dbtest.Step{
 			SQL:     "check_run_id =",
 			Args:    dbtest.Row{id.String(), run.String()},
 			Columns: "node_id ok_count bad_count",
 			Rows:    []dbtest.Row{{id.String(), int64(0), int64(1)}},
-		},
-		dbtest.Step{
-			SQL:     "FOR UPDATE",
-			Columns: "id",
-			Rows:    []dbtest.Row{{id.String()}},
 		},
 		dbtest.Step{SQL: "UPDATE", Write: true},
 	)
@@ -35,14 +35,14 @@ func TestVoteTieSurvivesAndSilenceIsNotFailure(t *testing.T) {
 	id, silent := uuid.New(), uuid.New()
 	db := dbtest.Open(t,
 		dbtest.Step{
-			SQL:     "FROM node_initial_checks",
-			Columns: "node_id ok_count bad_count",
-			Rows:    []dbtest.Row{{id.String(), int64(1), int64(1)}},
-		},
-		dbtest.Step{
 			SQL:     "FOR UPDATE",
 			Columns: "id",
 			Rows:    []dbtest.Row{{id.String()}},
+		},
+		dbtest.Step{
+			SQL:     "FROM node_initial_checks",
+			Columns: "node_id ok_count bad_count",
+			Rows:    []dbtest.Row{{id.String(), int64(1), int64(1)}},
 		},
 		dbtest.Step{
 			SQL:   "UPDATE",

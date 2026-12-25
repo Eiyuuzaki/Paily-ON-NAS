@@ -17,8 +17,8 @@ const tableData = ref<SourceSummary[]>([])
 const { loading, bindPage, begin, invalidate, isCurrent, commit, fail, finish } = useListRequest()
 const total = ref(0)
 const page = ref(1)
-bindPage(page)
 const pageSize = ref(20)
+bindPage(page, pageSize)
 const filtersOpen = ref(true)
 const pageOptions = [20, 50, 100]
 

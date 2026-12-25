@@ -15,6 +15,7 @@ func TestEvaluateRunAcceptsWorkerIDLongerThanLegacyColumn(t *testing.T) {
 	steps := []dbtest.Step{
 		{SQL: "WITH dc AS", Columns: "sni n valid ents med", Rows: []dbtest.Row{{sni, 30, 0, 1, nil}}},
 		{SQL: "WITH dc AS", Columns: "n valid med", Rows: []dbtest.Row{{10, 10, 100.0}}},
+		{SQL: "SELECT worker_id FROM worker_health", Columns: "worker_id"},
 		{SQL: "BEGIN", Write: true},
 		{SQL: `INSERT INTO "worker_health"`, Write: true},
 		{SQL: `FROM "worker_health"`, Columns: "worker_id state cons_bad cons_good inconclusive_streak state_since baseline_eff opened_at last_evaluated_run_id updated_at",
@@ -36,6 +37,7 @@ func TestEvaluateRunSkipsOverlongWorkerAndProcessesNextWorker(t *testing.T) {
 			{"w.example", 30, 0, 1, nil},
 		}},
 		{SQL: "WITH dc AS", Columns: "n valid med", Rows: []dbtest.Row{{10, 10, 100.0}}},
+		{SQL: "SELECT worker_id FROM worker_health", Columns: "worker_id"},
 		{SQL: "BEGIN", Write: true},
 		{SQL: `INSERT INTO "worker_health"`, Write: true},
 		{SQL: `FROM "worker_health"`, Columns: "worker_id state cons_bad cons_good inconclusive_streak state_since baseline_eff opened_at last_evaluated_run_id updated_at",
@@ -56,6 +58,7 @@ func TestEvaluateRunContinuesAfterWorkerTransactionFailure(t *testing.T) {
 			{"w.two.example", 30, 0, 1, nil},
 		}},
 		{SQL: "WITH dc AS", Columns: "n valid med", Rows: []dbtest.Row{{10, 10, 100.0}}},
+		{SQL: "SELECT worker_id FROM worker_health", Columns: "worker_id"},
 
 		{SQL: "BEGIN", Write: true},
 		{SQL: `INSERT INTO "worker_health"`, Write: true},

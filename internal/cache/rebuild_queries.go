@@ -33,7 +33,7 @@ WITH latest AS (
 	FROM node_deep_checks
 	WHERE node_id IN ? AND source = 'direct' AND speed_kbps > 0 AND checked_at > ?
 ), latest_path AS (
-	SELECT node_id, checker_tag, metadata,
+	SELECT node_id, checker_tag, metadata, checked_at,
 	       ROW_NUMBER() OVER (PARTITION BY node_id, checker_tag ORDER BY checked_at DESC, id DESC) AS rn
 	FROM node_deep_checks
 	WHERE node_id IN ? AND source = 'direct' AND CASE WHEN json_valid(metadata) THEN json_type(metadata, '$.path_ok') END IN ('true', 'false')
@@ -41,7 +41,8 @@ WITH latest AS (
 SELECT l.node_id, l.checker_tag, l.streaming_result, l.checked_at,
        COALESCE(p.metadata, l.metadata, '{}') AS metadata,
        COALESCE(s.speed_kbps, 0) AS speed_kbps,
-       s.checked_at AS speed_checked_at
+       s.checked_at AS speed_checked_at,
+       p.checked_at AS path_checked_at
 FROM latest l
 LEFT JOIN latest_speed s
        ON s.node_id = l.node_id AND s.checker_tag = l.checker_tag AND s.rn = 1
@@ -64,7 +65,7 @@ WITH latest AS (
 	ORDER BY node_id, checker_tag, checked_at DESC, id DESC
 ), latest_path AS (
 	SELECT DISTINCT ON (node_id, checker_tag)
-	       node_id, checker_tag, metadata
+	       node_id, checker_tag, metadata, checked_at
 	FROM node_deep_checks
 	WHERE node_id IN ? AND source = 'direct'
 	  AND CASE WHEN metadata IS JSON THEN jsonb_typeof(metadata::jsonb->'path_ok') END = 'boolean'
@@ -73,7 +74,8 @@ WITH latest AS (
 SELECT l.node_id, l.checker_tag, l.streaming_result, l.checked_at,
        COALESCE(p.metadata, l.metadata, '{}') AS metadata,
        COALESCE(s.speed_kbps, 0) AS speed_kbps,
-       s.checked_at AS speed_checked_at
+       s.checked_at AS speed_checked_at,
+       p.checked_at AS path_checked_at
 FROM latest l
 LEFT JOIN latest_speed s
        ON s.node_id = l.node_id AND s.checker_tag = l.checker_tag

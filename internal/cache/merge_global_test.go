@@ -67,10 +67,12 @@ func TestMergeGlobalNewerEvidenceWins(t *testing.T) {
 	alphaFailed := deepEntry(id, "HK", 0.1, nil, 0)
 	alphaFailed.PathChecked = true
 	alphaFailed.EvidenceCheckedAt = t1
+	alphaFailed.PathCheckedAt = t1
 	zetaPassed := deepEntry(id, "HK", 0.2, map[string]bool{"netflix": true}, 0)
 	zetaPassed.PathChecked = true
 	zetaPassed.PathVerified = true
 	zetaPassed.EvidenceCheckedAt = t2
+	zetaPassed.PathCheckedAt = t2
 	tags := map[string]struct{}{"alpha": {}, "zeta": {}}
 	merge := func(alpha, zeta *NodeCacheEntry) *NodeCacheEntry {
 		return mergeGlobal(map[string]*tagSubCache{
@@ -85,14 +87,18 @@ func TestMergeGlobalNewerEvidenceWins(t *testing.T) {
 	}
 
 	alphaFailed.EvidenceCheckedAt = t2
+	alphaFailed.PathCheckedAt = t2
 	zetaPassed.EvidenceCheckedAt = t1
+	zetaPassed.PathCheckedAt = t1
 	got = merge(alphaFailed, zetaPassed)
 	if got.PathVerified || !got.PathChecked {
 		t.Fatalf("newer path failure did not win: %+v", got)
 	}
 
 	alphaFailed.EvidenceCheckedAt = t1
+	alphaFailed.PathCheckedAt = t1
 	zetaPassed.EvidenceCheckedAt = t1
+	zetaPassed.PathCheckedAt = t1
 	got = merge(alphaFailed, zetaPassed)
 	if got.PathVerified {
 		t.Fatalf("equal timestamps should keep alphabetically first tag: %+v", got)
@@ -231,8 +237,8 @@ func TestMergeGlobalEvidenceByField(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got := merge(t, map[string]*NodeCacheEntry{
 				"alpha": {SpeedKbps: 900, SpeedCheckedAt: latest, EvidenceCheckedAt: latest},
-				"beta":  {PathChecked: true, PathVerified: tc.betaOK, EvidenceCheckedAt: oldest},
-				"gamma": {PathChecked: true, PathVerified: tc.gammaOK, EvidenceCheckedAt: tc.gammaAt},
+				"beta":  {PathChecked: true, PathVerified: tc.betaOK, EvidenceCheckedAt: oldest, PathCheckedAt: oldest},
+				"gamma": {PathChecked: true, PathVerified: tc.gammaOK, EvidenceCheckedAt: tc.gammaAt, PathCheckedAt: tc.gammaAt},
 			})
 			if !got.PathChecked || got.PathVerified != tc.wantOK {
 				t.Fatalf("path checked=%t verified=%t, want checked=true verified=%t",
@@ -247,7 +253,7 @@ func TestMergeGlobalEvidenceByField(t *testing.T) {
 	t.Run("speed and streaming from different tags", func(t *testing.T) {
 		streaming := map[string]bool{"netflix": false}
 		got := merge(t, map[string]*NodeCacheEntry{
-			"alpha": {PathChecked: true, PathVerified: true, EvidenceCheckedAt: latest},
+			"alpha": {PathChecked: true, PathVerified: true, EvidenceCheckedAt: latest, PathCheckedAt: latest},
 			"beta": {
 				SpeedKbps:         900,
 				SpeedCheckedAt:    oldest,

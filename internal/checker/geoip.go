@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,6 +37,8 @@ type geoIPLookupResponse struct {
 // a large unique-IP set cannot consume the whole checker round: on timeout
 // the countries gathered so far are returned.
 var geoIPLookupTimeout = time.Minute
+
+var geoIPLookupHost = net.DefaultResolver.LookupHost
 
 func lookupGeoIPCountries(ctx context.Context, ips []string) map[string]string {
 	lookupCtx, cancel := context.WithTimeout(ctx, geoIPLookupTimeout)
@@ -135,8 +138,9 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 	if len(nodeIDs) == 0 {
 		return
 	}
+	enrichCtx, cancel := context.WithTimeout(ctx, geoIPLookupTimeout)
+	defer cancel()
 
-	// Collect nodes that lack a region
 	need := make([]uuid.UUID, 0, len(nodeIDs))
 	for _, id := range nodeIDs {
 		if _, ok := regionUpdates[id]; !ok {
@@ -147,7 +151,6 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 		return
 	}
 
-	// Fetch server addresses (chunked: the IN list is unbounded, audit 1-7 class)
 	var nodes []model.Node
 	for start := 0; start < len(need); start += 500 {
 		end := start + 500
@@ -155,17 +158,12 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 			end = len(need)
 		}
 		var chunk []model.Node
-		if err := db.WithContext(ctx).Where("id IN ?", need[start:end]).Find(&chunk).Error; err != nil {
+		if err := db.WithContext(enrichCtx).Where("id IN ?", need[start:end]).Find(&chunk).Error; err != nil {
 			return
 		}
 		nodes = append(nodes, chunk...)
 	}
 
-	// Resolve hostnames → IPs. One IP can back several node rows: keep the
-	// full list so every node on a shared IP is backfilled (P1-C).
-	// A hostname may resolve to several addresses; every address votes
-	// and only a unanimous country fills the region (B1-6: addrs[0] made
-	// the answer depend on resolver ordering).
 	nodeToIPs := make(map[uuid.UUID][]string, len(nodes))
 	var ips []string
 	seenIP := make(map[string]struct{}, len(nodes))
@@ -176,27 +174,95 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 			ips = append(ips, ip)
 		}
 	}
+
+	hostSet := make(map[string]struct{})
+	var hosts []string
 	for _, n := range nodes {
-		if !n.Alive {
+		if !n.Alive || net.ParseIP(n.Server) != nil {
 			continue
 		}
-		if net.ParseIP(n.Server) != nil {
-			recordIP(n.Server, n.ID)
+		host := strings.ToLower(strings.TrimSpace(n.Server))
+		if host == "" {
 			continue
 		}
-		addrs, err := net.DefaultResolver.LookupHost(ctx, n.Server)
-		if err != nil || len(addrs) == 0 {
-			continue
-		}
-		for _, addr := range addrs {
-			recordIP(addr, n.ID)
+		if _, ok := hostSet[host]; !ok {
+			hostSet[host] = struct{}{}
+			hosts = append(hosts, host)
 		}
 	}
-	if len(ips) == 0 {
+	if len(hosts) > 0 {
+		type resolution struct {
+			host  string
+			addrs []string
+		}
+		jobs := make(chan string)
+		results := make(chan resolution, len(hosts))
+		var wg sync.WaitGroup
+		const dnsWorkers = 8
+		for i := 0; i < dnsWorkers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-enrichCtx.Done():
+						return
+					case host, ok := <-jobs:
+						if !ok {
+							return
+						}
+						hctx, hcancel := context.WithTimeout(enrichCtx, 5*time.Second)
+						addrs, err := geoIPLookupHost(hctx, host)
+						hcancel()
+						if err == nil {
+							results <- resolution{host: host, addrs: addrs}
+						}
+					}
+				}
+			}()
+		}
+		go func() {
+			defer close(jobs)
+			for _, host := range hosts {
+				select {
+				case jobs <- host:
+				case <-enrichCtx.Done():
+					return
+				}
+			}
+		}()
+		go func() {
+			wg.Wait()
+			close(results)
+		}()
+
+		hostIPs := make(map[string][]string, len(hosts))
+		for res := range results {
+			hostIPs[res.host] = res.addrs
+		}
+		for _, n := range nodes {
+			if !n.Alive || net.ParseIP(n.Server) != nil {
+				continue
+			}
+			for _, addr := range hostIPs[strings.ToLower(strings.TrimSpace(n.Server))] {
+				if net.ParseIP(addr) != nil {
+					recordIP(addr, n.ID)
+				}
+			}
+		}
+	}
+	for _, n := range nodes {
+		if n.Alive {
+			if ip := net.ParseIP(n.Server); ip != nil {
+				recordIP(n.Server, n.ID)
+			}
+		}
+	}
+	if len(ips) == 0 || enrichCtx.Err() != nil {
 		return
 	}
 
-	ipCountries := lookupGeoIPCountries(ctx, ips)
+	ipCountries := lookupGeoIPCountries(enrichCtx, ips)
 	for nodeID, nodeIPs := range nodeToIPs {
 		if _, exists := regionUpdates[nodeID]; exists {
 			continue

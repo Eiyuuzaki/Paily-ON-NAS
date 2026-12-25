@@ -7,6 +7,6 @@
 #
 # 升级步骤：把 URL/REF 改成目标提交，单独提交一次，让「换了哪一个版本」留在历史里。
 FETCH_URL=https://github.com/Eiyuuzaki/paily-fetch.git
-FETCH_REF=0cd4ff5cad9c890e2c5f2a1c358b2f8aaa78df1a
+FETCH_REF=a4e7f79d0ea24380b04723a882f07e5d6dc4c128
 CHECK_URL=https://github.com/Eiyuuzaki/paily-check.git
-CHECK_REF=d68d8c905256780b10663c377a6592fbd84b55d6
+CHECK_REF=dda93addc27452c6e480efe00c1094e4b0c27f8b
