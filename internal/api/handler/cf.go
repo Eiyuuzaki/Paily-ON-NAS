@@ -772,11 +772,23 @@ func (h *CFHandler) SetToken(c *gin.Context) {
 	// cleared would publish as a quota recovery (audit F06).
 	if !sameToken {
 		if err := h.db.WithContext(c).Where("key = ?", cfquota.CacheKey(id)).Delete(&model.Config{}).Error; err != nil {
-			// The token is already on disk. Leaving the old cache entry would
-			// serve a reading bound to the previous credential, so report the
-			// partial failure instead of claiming success (R14/A1-2).
+			// Leaving the new token beside the old cache would bind that
+			// reading to the wrong credential. Restore the prior state so a
+			// retry is still recognized as a token change (R14/A1-2).
 			log.Error().Err(err).Str("account", id.String()).Msg("cf: drop usage cache after token change failed")
-			response.InternalError(c, "token stored but usage cache cleanup failed; please retry")
+			var rollbackErr error
+			if readErr == nil {
+				rollbackErr = writeTokenFile(id, string(existing))
+			} else {
+				rollbackErr = os.Remove(cfTokenPath(id))
+				if errors.Is(rollbackErr, os.ErrNotExist) {
+					rollbackErr = nil
+				}
+			}
+			if rollbackErr != nil {
+				log.Error().Err(rollbackErr).Str("account", id.String()).Msg("cf: roll back token file after cache cleanup failure failed")
+			}
+			response.InternalError(c, "usage cache cleanup failed; token change rolled back, please retry")
 			return
 		}
 	}

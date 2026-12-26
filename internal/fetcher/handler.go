@@ -112,7 +112,8 @@ func int64Value(v *int64) int64 {
 // X, Y, X drains to X, not Y. When capacity is exhausted, admitted rows
 // are committed and 503 reports "processed" and "deferred" counts. Retry
 // the whole batch; admitted rows that are still pending or were recently
-// processed are discarded as duplicates.
+// processed are discarded as duplicates, while deferred recovery rows are
+// admitted when the whole batch is retried.
 // maxFetchResults bounds one submission: the body limit alone admits
 // far more rows than a fetch round can legitimately produce, and each
 // becomes an inbox row (verify 9-S05).
@@ -306,6 +307,16 @@ func (h *Handler) PostResults(c *gin.Context) {
 			// batch containing genuinely new work reports 503 deferred. Neither
 			// path inserts or retires tombstones, so deferred keys stay untouched.
 			if pendingCount >= inboxPendingLimit {
+				type representedOrder struct {
+					createdAt time.Time
+					position  int64
+				}
+				lessOrder := func(a, b representedOrder) bool {
+					return a.createdAt.Before(b.createdAt) ||
+						(a.createdAt.Equal(b.createdAt) && a.position < b.position)
+				}
+				represented := make(map[string]representedOrder, len(rows))
+				sourceMax := make(map[uuid.UUID]representedOrder)
 				for start := 0; start < len(rows); start += 1000 {
 					end := min(start+1000, len(rows))
 					chunkKeys := make([]string, 0, end-start)
@@ -325,6 +336,16 @@ func (h *Handler) PostResults(c *gin.Context) {
 					}
 					for j := start; j < end; j++ {
 						ex, ok := byKey[*rows[j].DedupeKey]
+						key := *rows[j].DedupeKey
+						if prior, seen := represented[key]; seen {
+							if _, exists := sourceMax[*rows[j].SourceID]; exists &&
+								lessOrder(prior, sourceMax[*rows[j].SourceID]) {
+								// A prior occurrence was superseded in this batch;
+								// capacity cannot admit its recovery, so keep retrying.
+								deferred = len(rows)
+								return nil
+							}
+						}
 						dup, err := isDuplicateRow(ex, ok, &rows[j])
 						if err != nil {
 							return err
@@ -332,6 +353,13 @@ func (h *Handler) PostResults(c *gin.Context) {
 						if !dup {
 							deferred = len(rows)
 							return nil
+						}
+						if ok {
+							order := representedOrder{createdAt: ex.CreatedAt, position: ex.QueuePosition}
+							represented[key] = order
+							if max, exists := sourceMax[*rows[j].SourceID]; !exists || lessOrder(max, order) {
+								sourceMax[*rows[j].SourceID] = order
+							}
 						}
 					}
 				}
@@ -393,36 +421,44 @@ func (h *Handler) PostResults(c *gin.Context) {
 				}
 			}
 
-			// Track per-key outcomes inside this batch. batchSeenAt records
-			// the source's insert count after each occurrence: a repeat is a
-			// genuine recovery only when a different payload for the same
-			// source was admitted after its previous occurrence (fresh
-			// [X,Y,X], or [A,B,A] against a live tombstone/pending row).
+			// Track which ordered row represents each key as the batch is
+			// visited. A repeat is a recovery only when a later same-source
+			// row has superseded that representative.
 			// batchInsertedRowID remembers the row this batch inserted for a
 			// key so a recovery repeat can retire its dedupe key first.
+			type representedOrder struct {
+				createdAt time.Time
+				position  int64
+			}
+			lessOrder := func(a, b representedOrder) bool {
+				return a.createdAt.Before(b.createdAt) ||
+					(a.createdAt.Equal(b.createdAt) && a.position < b.position)
+			}
 			batchAdmitted := make(map[string]bool, len(rows))
-			batchSeenAt := make(map[string]int, len(rows))
+			represented := make(map[string]representedOrder, len(rows))
+			sourceMax := make(map[uuid.UUID]representedOrder)
 			batchInsertedRowID := make(map[string]uuid.UUID, len(rows))
 
 			for i := range rows {
 				row := &rows[i]
 				key := *row.DedupeKey
-				if seenAt, seen := batchSeenAt[key]; seen {
+				recovery := false
+				if prior, seen := represented[key]; seen {
 					if !batchAdmitted[key] {
 						// Previous occurrence was deferred for capacity;
 						// capacity only fills further within this batch.
 						deferred++
-						batchSeenAt[key] = batchInserts[*row.SourceID]
 						continue
 					}
-					if batchInserts[*row.SourceID] <= seenAt {
+					if max, exists := sourceMax[*row.SourceID]; !exists || !lessOrder(prior, max) {
 						continue
 					}
 					// Recovery repeat: fall through as a new occurrence.
+					recovery = true
 				}
 
 				existing, found := existingByKey[key]
-				if found {
+				if found && !recovery {
 					if existing.ProcessedAt == nil {
 						hasIntervening, err := hasInterveningFor(existing, row)
 						if err != nil {
@@ -431,8 +467,12 @@ func (h *Handler) PostResults(c *gin.Context) {
 						if !hasIntervening {
 							log.Info().Str("fetch_inbox_id", existing.ID.String()).
 								Msg("fetcher: duplicate pending payload discarded")
-							batchSeenAt[key] = batchInserts[*row.SourceID]
 							batchAdmitted[key] = true
+							order := representedOrder{createdAt: existing.CreatedAt, position: existing.QueuePosition}
+							represented[key] = order
+							if max, ok := sourceMax[*row.SourceID]; !ok || lessOrder(max, order) {
+								sourceMax[*row.SourceID] = order
+							}
 							continue
 						}
 						// Intervening same-source result superseded the
@@ -446,8 +486,12 @@ func (h *Handler) PostResults(c *gin.Context) {
 						if !hasIntervening {
 							log.Info().Str("fetch_inbox_id", existing.ID.String()).
 								Msg("fetcher: duplicate recently processed payload discarded")
-							batchSeenAt[key] = batchInserts[*row.SourceID]
 							batchAdmitted[key] = true
+							order := representedOrder{createdAt: existing.CreatedAt, position: existing.QueuePosition}
+							represented[key] = order
+							if max, ok := sourceMax[*row.SourceID]; !ok || lessOrder(max, order) {
+								sourceMax[*row.SourceID] = order
+							}
 							continue
 						}
 					}
@@ -456,7 +500,6 @@ func (h *Handler) PostResults(c *gin.Context) {
 				// row must keep its dedupe key tombstone.
 				if pendingCount >= inboxPendingLimit {
 					deferred++
-					batchSeenAt[key] = batchInserts[*row.SourceID]
 					batchAdmitted[key] = false
 					continue
 				}
@@ -487,12 +530,23 @@ func (h *Handler) PostResults(c *gin.Context) {
 				if result.RowsAffected > 0 && row.SourceID != nil {
 					batchInserts[*row.SourceID]++
 					batchInsertedRowID[key] = row.ID
+					order := representedOrder{createdAt: row.CreatedAt, position: row.QueuePosition}
+					represented[key] = order
+					if max, ok := sourceMax[*row.SourceID]; !ok || lessOrder(max, order) {
+						sourceMax[*row.SourceID] = order
+					}
 				}
 				if result.RowsAffected == 0 {
 					log.Info().Str("dedupe_key", key).
 						Msg("fetcher: duplicate pending payload discarded")
+					if found {
+						order := representedOrder{createdAt: existing.CreatedAt, position: existing.QueuePosition}
+						represented[key] = order
+						if max, ok := sourceMax[*row.SourceID]; !ok || lessOrder(max, order) {
+							sourceMax[*row.SourceID] = order
+						}
+					}
 				}
-				batchSeenAt[key] = batchInserts[*row.SourceID]
 			}
 			return nil
 		})
