@@ -251,11 +251,10 @@ func backfillNodeIdentityHashes(db *gorm.DB) error {
 					archived = &now
 				}
 
-				suffix := row.ID
-				if len(suffix) > 8 {
-					suffix = suffix[:8]
-				}
-				tombstone := hash + "#m" + suffix
+				// Use the full ID: two losers sharing an 8-char ID prefix would
+				// otherwise mint the same tombstone and collide on the unique
+				// hash index, failing every subsequent startup (audit F02).
+				tombstone := hash + "#m" + row.ID
 
 				if err := tx.Exec(
 					"UPDATE nodes SET archived_at = ?, hash = ? WHERE id = ?",

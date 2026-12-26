@@ -8,10 +8,10 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
-func (h *Handler) claimRoundRetest(ctx context.Context, tag string, runID uuid.UUID, targets map[uuid.UUID][]uuid.UUID) {
+func (h *Handler) claimRoundRetest(ctx context.Context, tag string, runID uuid.UUID, targets map[uuid.UUID][]uuid.UUID, generations map[uuid.UUID]uint64) {
 	// B-L10: delivery remains useful when recording its claim fails.
 	// The queue is untouched, so unconsumed recoveries can repeat next round.
-	if err := cfquota.ClaimRetest(h.db.WithContext(ctx), tag, runID, targets); err != nil {
+	if err := cfquota.ClaimRetest(h.db.WithContext(ctx), tag, runID, targets, generations); err != nil {
 		log.Warn().Err(err).Str("tag", tag).
 			Msg("checker: retest claim failed; next round may repeat it")
 	}

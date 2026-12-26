@@ -46,10 +46,10 @@ func NewUpsertService(db *gorm.DB) *UpsertService {
 // It is only called after a transaction rolled back on the hash unique index,
 // so the winning row already exists and must be re-read in a fresh transaction;
 // without this the loser of the race silently loses its source mapping.
-func (u *UpsertService) ensureMappingAfterConflict(ctx context.Context, sourceID uuid.UUID, hash string) (uuid.UUID, error) {
+func (u *UpsertService) ensureMappingAfterConflict(ctx context.Context, sourceID uuid.UUID, hash string, contentHash string) (uuid.UUID, error) {
 	var nodeID uuid.UUID
 	err := u.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := lockActiveSource(tx, sourceID); err != nil {
+		if err := lockActiveSource(tx, sourceID, contentHash); err != nil {
 			return err
 		}
 		var existing model.Node
@@ -99,9 +99,24 @@ func (u *UpsertService) UpsertFromFetchResult(
 	success bool,
 	nodes []json.RawMessage,
 ) error {
-	if !success {
-		return nil
-	}
+	return u.UpsertFromFetchResultVersioned(ctx, sourceID, inboxID, success, nodes, "")
+}
+
+// UpsertFromFetchResultVersioned is UpsertFromFetchResult fenced by the
+// content version the result was captured under. A result from a
+// superseded subscription returns model.ErrStaleContentVersion and
+// writes nothing: the version is re-checked under the source row lock at
+// every mapping write and prune, so a switch mid-ingest cannot let the
+// old snapshot delete the new subscription's mappings or orphaned nodes
+// (F01). An empty contentHash is a legacy row, treated as current.
+func (u *UpsertService) UpsertFromFetchResultVersioned(
+	ctx context.Context,
+	sourceID uuid.UUID,
+	inboxID uuid.UUID,
+	success bool,
+	nodes []json.RawMessage,
+	contentHash string,
+) error {
 	unlock := sourcelock.Lock(sourceID)
 	defer unlock()
 
@@ -110,15 +125,21 @@ func (u *UpsertService) UpsertFromFetchResult(
 	// source.  Those mappings would become permanent zombies because
 	// CheckNodeDead returns false early for dead sources.
 	var src model.Source
-	if err := u.db.WithContext(ctx).Select("status", "priority").First(&src, "id = ?", sourceID).Error; err != nil {
+	if err := u.db.WithContext(ctx).Select("status", "priority", "content_hash").First(&src, "id = ?", sourceID).Error; err != nil {
 		return fmt.Errorf("node upsert: read source: %w", err)
+	}
+	if contentHash != "" && contentHash != src.ContentHash {
+		return model.ErrStaleContentVersion
+	}
+	if !success {
+		return nil
 	}
 	if src.Status != "active" {
 		return nil
 	}
 
 	if len(nodes) == 0 {
-		return removeSourceMappings(ctx, u.db, sourceID)
+		return removeSourceMappingsVersioned(ctx, u.db, sourceID, contentHash)
 	}
 
 	// Parse every node exactly once and fold identity aliases here so the
@@ -261,11 +282,11 @@ func (u *UpsertService) UpsertFromFetchResult(
 				Int("skipped_incomplete", skippedIncomplete).
 				Int("skipped_protocol", skippedProtocol).
 				Msg("node upsert: every entry refused as reserved; pruning old mappings")
-			return removeSourceMappings(ctx, u.db, sourceID)
+			return removeSourceMappingsVersioned(ctx, u.db, sourceID, contentHash)
 		}
 		return errors.New("node upsert: no usable entries in non-empty snapshot")
 	}
-	incoming, rejected, err := u.gateIncoming(ctx, sourceID, src.Priority, inboxID, incoming)
+	incoming, rejected, err := u.gateIncoming(ctx, sourceID, src.Priority, inboxID, incoming, skippedProtectedEndpoints, reserved)
 	if err != nil {
 		return err
 	}
@@ -296,7 +317,7 @@ func (u *UpsertService) UpsertFromFetchResult(
 		// (PR #35 mixed-snapshot gap). Only archived mappings are removed.
 		log.Warn().Int("snapshot", len(parsed)).Int("kept_mappings", len(oldMappings)).
 			Msg("node upsert: gate rejected every non-retired entry; keeping non-retired mappings")
-		return u.pruneArchivedMappings(ctx, sourceID)
+		return u.pruneArchivedMappings(ctx, sourceID, contentHash)
 	}
 
 	// Upsert each incoming node.
@@ -307,7 +328,7 @@ func (u *UpsertService) UpsertFromFetchResult(
 	newNodeIDs := make(map[uuid.UUID]struct{}, len(incoming))
 	admittedEndpoints := make(map[string]struct{}, len(incoming))
 	for _, p := range incoming {
-		nodeID, err := u.upsertOne(ctx, sourceID, p)
+		nodeID, err := u.upsertOne(ctx, sourceID, p, contentHash)
 		if err != nil {
 			if errors.Is(err, errSourceNotActive) {
 				// Another instance marked the source dead. Stop this snapshot
@@ -316,6 +337,11 @@ func (u *UpsertService) UpsertFromFetchResult(
 				log.Info().Str("source_id", sourceID.String()).
 					Msg("node upsert: source became non-active mid-ingest; stopping writes")
 				return nil
+			}
+			if errors.Is(err, model.ErrStaleContentVersion) {
+				// Source switched subscription mid-ingest (F01): stop
+				// before any further write or prune.
+				return model.ErrStaleContentVersion
 			}
 			if errors.Is(err, errNodeRetired) {
 				// Archived between the gate and this write (F1-16):
@@ -336,11 +362,14 @@ func (u *UpsertService) UpsertFromFetchResult(
 			if !errors.Is(err, gorm.ErrDuplicatedKey) && !(errors.As(err, &state) && state.SQLState() == "23505") {
 				return fmt.Errorf("node upsert: preserving old mappings after write failure: %w", err)
 			}
-			id, cerr := u.ensureMappingAfterConflict(ctx, sourceID, p.hash)
+			id, cerr := u.ensureMappingAfterConflict(ctx, sourceID, p.hash, contentHash)
 			if errors.Is(cerr, errSourceNotActive) {
 				log.Info().Str("source_id", sourceID.String()).
 					Msg("node upsert: source became non-active during conflict adoption; stopping writes")
 				return nil
+			}
+			if errors.Is(cerr, model.ErrStaleContentVersion) {
+				return model.ErrStaleContentVersion
 			}
 			if errors.Is(cerr, errNodeRetired) {
 				// F1-16: the concurrent winner is already an archived
@@ -405,13 +434,27 @@ func (u *UpsertService) UpsertFromFetchResult(
 	if len(stale) == 0 {
 		return nil
 	}
-	return u.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error { return pruneMappings(tx, stale) })
+	return u.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockActiveSource(tx, sourceID, contentHash); err != nil {
+			if errors.Is(err, errSourceNotActive) {
+				return nil
+			}
+			return err
+		}
+		return pruneMappings(tx, stale)
+	})
 }
 
 // pruneArchivedMappings removes only this source's mappings that point to
 // archived tombstones, leaving non-retired mappings untouched.
-func (u *UpsertService) pruneArchivedMappings(ctx context.Context, sourceID uuid.UUID) error {
+func (u *UpsertService) pruneArchivedMappings(ctx context.Context, sourceID uuid.UUID, contentHash string) error {
 	return u.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockActiveSource(tx, sourceID, contentHash); err != nil {
+			if errors.Is(err, errSourceNotActive) {
+				return nil
+			}
+			return err
+		}
 		var mappings []model.NodeSource
 		if err := tx.Model(&model.NodeSource{}).
 			Select("node_sources.node_id, node_sources.source_id").
@@ -426,6 +469,26 @@ func (u *UpsertService) pruneArchivedMappings(ctx context.Context, sourceID uuid
 
 func removeSourceMappings(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) error {
 	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var mappings []model.NodeSource
+		if err := tx.Where("source_id = ?", sourceID).Find(&mappings).Error; err != nil {
+			return err
+		}
+		return pruneMappings(tx, mappings)
+	})
+}
+
+// removeSourceMappingsVersioned clears a source's mappings for an empty
+// snapshot, fenced by content version under the source row lock (F01).
+// Cleanup paths that must run regardless of version or status keep using
+// removeSourceMappings.
+func removeSourceMappingsVersioned(ctx context.Context, db *gorm.DB, sourceID uuid.UUID, contentHash string) error {
+	return db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := lockActiveSource(tx, sourceID, contentHash); err != nil {
+			if errors.Is(err, errSourceNotActive) {
+				return nil
+			}
+			return err
+		}
 		var mappings []model.NodeSource
 		if err := tx.Where("source_id = ?", sourceID).Find(&mappings).Error; err != nil {
 			return err
@@ -494,8 +557,8 @@ func pruneMappings(tx *gorm.DB, mappings []model.NodeSource) error {
 //     cleanup's mapping deletion removes what we just wrote.
 //
 // Thus an upsert from another instance cannot leave mappings on a dead source.
-func lockActiveSource(tx *gorm.DB, sourceID uuid.UUID) error {
-	q := tx.Select("status")
+func lockActiveSource(tx *gorm.DB, sourceID uuid.UUID, contentHash string) error {
+	q := tx.Select("status", "content_hash")
 	if tx.Dialector.Name() == "postgres" {
 		q = q.Clauses(clause.Locking{Strength: "UPDATE"})
 	}
@@ -506,6 +569,9 @@ func lockActiveSource(tx *gorm.DB, sourceID uuid.UUID) error {
 		}
 		return fmt.Errorf("lock source row: %w", err)
 	}
+	if contentHash != "" && contentHash != src.ContentHash {
+		return model.ErrStaleContentVersion
+	}
 	if src.Status != "active" {
 		return errSourceNotActive
 	}
@@ -515,10 +581,10 @@ func lockActiveSource(tx *gorm.DB, sourceID uuid.UUID) error {
 // upsertOne performs one node refresh and mapping write in one transaction.
 // The parent row is locked before updating it so node deletion cannot
 // interleave between the refresh and mapping insert (Astra-05).
-func (u *UpsertService) upsertOne(ctx context.Context, sourceID uuid.UUID, p parsedNode) (uuid.UUID, error) {
+func (u *UpsertService) upsertOne(ctx context.Context, sourceID uuid.UUID, p parsedNode, contentHash string) (uuid.UUID, error) {
 	var nodeID uuid.UUID
 	err := u.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := lockActiveSource(tx, sourceID); err != nil {
+		if err := lockActiveSource(tx, sourceID, contentHash); err != nil {
 			return err
 		}
 		createNode := func() error {
@@ -682,7 +748,7 @@ func endpointKey(server string, port int) string {
 // The second return value is the gate-rejected entries (quota/cap drops, not
 // duplicates or retired tombstones): their endpoints protect this source's
 // existing mappings from the prune pass (audit R11/A4).
-func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, sourcePriority int, inboxID uuid.UUID, incoming []parsedNode) ([]parsedNode, []parsedNode, error) {
+func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, sourcePriority int, inboxID uuid.UUID, incoming []parsedNode, skippedProtected map[string]struct{}, reserved map[string]string) ([]parsedNode, []parsedNode, error) {
 	// A8: a durable inbox row decides admission once. Retries reuse the
 	// persisted set, so nodes admitted (and written) by an earlier
 	// attempt cannot free quota for a second new endpoint.
@@ -715,7 +781,7 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, so
 			}
 			return out, rejected, nil
 		}
-		out, rejected, err := u.gateIncomingFresh(ctx, sourceID, sourcePriority, incoming)
+		out, rejected, err := u.gateIncomingFresh(ctx, sourceID, sourcePriority, incoming, skippedProtected, reserved)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -724,7 +790,7 @@ func (u *UpsertService) gateIncoming(ctx context.Context, sourceID uuid.UUID, so
 		}
 		return out, rejected, nil
 	}
-	return u.gateIncomingFresh(ctx, sourceID, sourcePriority, incoming)
+	return u.gateIncomingFresh(ctx, sourceID, sourcePriority, incoming, skippedProtected, reserved)
 }
 
 type inboxAdmission struct {
@@ -817,7 +883,7 @@ func (u *UpsertService) dropRetired(ctx context.Context, rejected []parsedNode) 
 	return kept, nil
 }
 
-func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUID, sourcePriority int, incoming []parsedNode) ([]parsedNode, []parsedNode, error) {
+func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUID, sourcePriority int, incoming []parsedNode, skippedProtected map[string]struct{}, reserved map[string]string) ([]parsedNode, []parsedNode, error) {
 	limits, err := settings.Limits(ctx, u.db, map[string]int{
 		"ingress_max_per_endpoint": 3, "ingress_zero_yield_quota": 20, "ingress_max_new_per_source": 40,
 		"ingress_backlog_soft": 50, "ingress_backlog_hard": 200, "ingress_backlog_soft_cap": 30, "ingress_backlog_hard_cap": 10,
@@ -976,6 +1042,65 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 		protoCount[p.protocol]++
 	}
 
+	// Reserve quota for sole-source old nodes whose endpoint still appears
+	// in the snapshot but whose exact hash does not (credential rotation,
+	// skipped/unusable entry, DNS-failed host): if the replacement is
+	// gate-rejected, the prune pass protects the old mapping, so its slot
+	// must not be spendable by an unrelated new node earlier in feed order
+	// (F04). A replacement admitted at the endpoint consumes the
+	// reservation instead of new quota; a truly removed endpoint reserves
+	// nothing and its slot frees for the snapshot.
+	type reservation struct {
+		endpoint string
+		protocol string
+		consumed bool
+	}
+	var reservations []reservation
+	{
+		var oldSole []struct {
+			Hash     string
+			Server   string
+			Port     int
+			Protocol string
+		}
+		if err := u.db.WithContext(ctx).Raw(
+			"SELECT n.hash, n.server, n.port, n.protocol FROM nodes n"+
+				" JOIN node_sources ns ON ns.node_id = n.id"+
+				" WHERE ns.source_id = ? AND n.archived_at IS NULL"+
+				" AND NOT EXISTS (SELECT 1 FROM node_sources other_ns"+
+				" WHERE other_ns.node_id = n.id AND other_ns.source_id <> ?)",
+			sourceID, sourceID).Scan(&oldSole).Error; err != nil {
+			return nil, nil, fmt.Errorf("read sole-source nodes: %w", err)
+		}
+		incomingHashes := make(map[string]struct{}, len(incoming))
+		newAtEndpoint := make(map[string]struct{}, len(incoming))
+		for _, p := range incoming {
+			incomingHashes[p.hash] = struct{}{}
+			if _, ok := existing[p.hash]; ok {
+				continue
+			}
+			if _, ok := retired[p.hash]; ok {
+				continue
+			}
+			newAtEndpoint[endpointKey(p.server, p.port)] = struct{}{}
+		}
+		for _, old := range oldSole {
+			if _, retained := incomingHashes[old.Hash]; retained {
+				continue // exact retention already restored above
+			}
+			ep := endpointKey(old.Server, old.Port)
+			_, skipped := skippedProtected[ep]
+			_, replacement := newAtEndpoint[ep]
+			dnsFailed := reserved[pailyfetchnode.NormalizeIdentityServer(old.Server)] == "failed"
+			if !skipped && !replacement && !dnsFailed {
+				continue
+			}
+			protoCount[old.Protocol]++
+			epCount[ep]++
+			reservations = append(reservations, reservation{endpoint: ep, protocol: old.Protocol})
+		}
+	}
+
 	out := make([]parsedNode, 0, len(incoming))
 	var rejected []parsedNode
 	seen := make(map[string]struct{}, len(incoming))
@@ -1001,19 +1126,47 @@ func (u *UpsertService) gateIncomingFresh(ctx context.Context, sourceID uuid.UUI
 			rejected = append(rejected, p)
 			continue
 		}
-		if zeroYieldProtocols[p.protocol] && protoCount[p.protocol] >= zeroQuota {
+		k := endpointKey(p.server, p.port)
+		// A replacement at a reserved endpoint transfers the old node's
+		// slot instead of spending new quota (F04).
+		resIdx := -1
+		for i := range reservations {
+			if !reservations[i].consumed && reservations[i].endpoint == k {
+				resIdx = i
+				break
+			}
+		}
+		effectiveProto := protoCount[p.protocol]
+		if resIdx >= 0 && reservations[resIdx].protocol == p.protocol {
+			effectiveProto--
+		}
+		if zeroYieldProtocols[p.protocol] && effectiveProto >= zeroQuota {
 			droppedProto++
 			rejected = append(rejected, p)
 			continue
 		}
-		k := endpointKey(p.server, p.port)
-		if epCount[k] >= maxPerEndpoint {
+		effectiveEP := epCount[k]
+		if resIdx >= 0 {
+			effectiveEP--
+		}
+		if effectiveEP >= maxPerEndpoint {
 			droppedEP++
 			rejected = append(rejected, p)
 			continue
 		}
-		epCount[k]++
-		protoCount[p.protocol]++
+		if resIdx >= 0 {
+			reservations[resIdx].consumed = true
+			// The reservation already counted this slot in protoCount
+			// (old protocol) and epCount; only a protocol change moves
+			// the protocol occupancy to the replacement.
+			if reservations[resIdx].protocol != p.protocol {
+				protoCount[reservations[resIdx].protocol]--
+				protoCount[p.protocol]++
+			}
+		} else {
+			epCount[k]++
+			protoCount[p.protocol]++
+		}
 		newAdmitted++
 		out = append(out, p)
 	}

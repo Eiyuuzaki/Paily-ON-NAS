@@ -35,6 +35,8 @@ func TestUpsertBatchSkipsNodeRetiredDuringIngest(t *testing.T) {
 		dbtest.Step{SQL: "is_archived", Columns: "hash is_archived", Rows: []dbtest.Row{{hash1, false}}},
 		dbtest.Step{SQL: "NOT IN (SELECT node_id FROM node_sources", Columns: "server port n"},
 		dbtest.Step{SQL: "protocol, count(*) as n", Columns: "protocol n"},
+		// F04: sole-source reservation scan.
+		dbtest.Step{SQL: "n.protocol", Columns: "hash server port protocol"},
 		dbtest.Step{SQL: "ns.node_id", Columns: "node_id host"},
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		activeSourceLockStep(t),

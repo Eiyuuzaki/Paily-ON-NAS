@@ -51,6 +51,35 @@ test('08 editor blocks premature saves and ignores stale detail', async () => {
   assert.deepEqual([writes.length,writes[0][0],writes[0][1].content],[1,'b','edited'])
 })
 
+test('Sources editor submits only fields changed from the loaded detail baseline', async () => {
+  const s = src('pages/Sources.vue')
+  async function scenario(detail, change) {
+    const writes = []
+    const e = setup(block(s,'const editDialogVisible','// ── fetch') + block(s,'function closeEdit','const headers'),
+      'editForm,openEdit,submitEdit', {
+        getSource: async () => ({data: detail}),
+        updateSource: (...args) => writes.push(args),
+        notify() {}, fetchSources() {}, errMsg: String,
+      })
+    await e.openEdit({id:'a',type:'subscribe',identifier:'a',info:'old',priority:0})
+    change(e.editForm)
+    await e.submitEdit()
+    return writes[0][1]
+  }
+  assert.deepEqual(await scenario(
+    {identifier:'a',info:'old',content:'x',priority:0,type:'subscribe'},
+    form => { form.info = 'new' },
+  ), {info:'new'})
+  assert.deepEqual(await scenario(
+    {identifier:'a',info:'old',content:'x',priority:1,type:'subscribe'},
+    form => { form.priority = 0 },
+  ), {priority:0})
+  assert.deepEqual(await scenario(
+    {identifier:'a',info:'old',content:'x',priority:0,type:'subscribe'},
+    form => { form.identifier = 'changed' },
+  ), {identifier:'changed'})
+})
+
 test('15 all server pages display all 20 rows', async () => {
   registerHooks({load(url,context,next) {
     if(url.endsWith('.css')) return {format:'module',source:'',shortCircuit:true}

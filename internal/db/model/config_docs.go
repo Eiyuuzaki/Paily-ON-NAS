@@ -14,6 +14,8 @@ var ConfigDocs = map[string]string{
 	"cf_module":                        "CF 账号模块元数据(系统维护)",
 	"cf_per_worker_max":                "同一个 Worker 最多分发几个入口",
 	"cf_retest_ids":                    "刚离开耗尽名单、待全量重测的账号(系统维护)",
+	"cf_retest_generations":            "重测队列的账号恢复代次(系统维护)",
+	"cf_exhausted_state":               "账号最近一次有效额度读数的耗尽状态(系统维护)",
 	"check_dead_probation_hours":       "新节点死后的观察期(小时), 期内失败会重测",
 	"check_rep_min_group":              "组内节点数不超过该值时全部探测, 超过则抽样",
 	"check_rep_per_server":             "每个 egress 组每轮探测的代表数，最少 1 个",

@@ -17,6 +17,8 @@ func TestAllReservedSnapshotPrunesOldMappings(t *testing.T) {
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "sources", Columns: "status priority", Rows: []dbtest.Row{{"active", int64(1)}}},
 		dbtest.Step{SQL: "BEGIN", Write: true},
+		// F01: versioned removal locks the source row first.
+		dbtest.Step{SQL: "sources", Columns: "status content_hash", Rows: []dbtest.Row{{"active", ""}}},
 		dbtest.Step{SQL: "node_sources", Columns: "node_id source_id", Rows: []dbtest.Row{{node.String(), src.String()}}},
 		dbtest.Step{SQL: "FOR UPDATE", Columns: "id", Rows: []dbtest.Row{{node.String()}}},
 		dbtest.Step{SQL: `DELETE FROM "node_sources"`, Write: true},

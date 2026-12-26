@@ -70,6 +70,11 @@ func TestPublishUsageQuotaRebuildsOnEffectiveSetChanges(t *testing.T) {
 					SQL: "SELECT value FROM configs", Columns: "value",
 					Rows: []dbtest.Row{{day}},
 				},
+				dbtest.Step{
+					SQL: "SELECT value FROM configs", Columns: "value",
+					Args: dbtest.Row{cfquota.StateKey},
+				},
+				dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 				dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 				dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 				dbtest.Step{SQL: "COMMIT", Write: true},
@@ -93,7 +98,7 @@ func TestPublishUsageQuotaRestoreFailureRollsBackWithoutRebuild(t *testing.T) {
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "pg_advisory_xact_lock", Write: true},
-		dbtest.Step{SQL: "FROM cf_accounts a", Columns: "id value"},
+		dbtest.Step{SQL: "FROM cf_accounts a", Columns: "id account_tag value"},
 		dbtest.Step{
 			SQL: "SELECT value FROM configs", Columns: "value",
 			Rows: []dbtest.Row{{account}},
@@ -103,15 +108,25 @@ func TestPublishUsageQuotaRestoreFailureRollsBackWithoutRebuild(t *testing.T) {
 			Rows: []dbtest.Row{{"2000-01-01"}},
 		},
 		dbtest.Step{
+			SQL: "SELECT value FROM configs", Columns: "value",
+			Args: dbtest.Row{cfquota.StateKey},
+		},
+		dbtest.Step{
 			SQL: "FOR KEY SHARE", Columns: "id",
 			Rows: []dbtest.Row{{account}},
 		},
+		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{
 			SQL: "SELECT value FROM configs", Columns: "value",
 			Args: dbtest.Row{cfquota.RetestKey},
 		},
+		dbtest.Step{
+			SQL: "SELECT value FROM configs", Columns: "value",
+			Args: dbtest.Row{cfquota.RetestGenerationsKey},
+		},
+		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "UPDATE nodes", Write: true, Err: dbtest.ErrRead},
 		dbtest.Step{SQL: "ROLLBACK", Write: true},
@@ -129,7 +144,7 @@ func TestPublishUsageQuotaRecoveryNotifiesAfterCommit(t *testing.T) {
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "pg_advisory_xact_lock", Write: true},
-		dbtest.Step{SQL: "FROM cf_accounts a", Columns: "id value"},
+		dbtest.Step{SQL: "FROM cf_accounts a", Columns: "id account_tag value"},
 		dbtest.Step{
 			SQL: "SELECT value FROM configs", Columns: "value",
 			Rows: []dbtest.Row{{account}},
@@ -139,15 +154,25 @@ func TestPublishUsageQuotaRecoveryNotifiesAfterCommit(t *testing.T) {
 			Rows: []dbtest.Row{{"2000-01-01"}},
 		},
 		dbtest.Step{
+			SQL: "SELECT value FROM configs", Columns: "value",
+			Args: dbtest.Row{cfquota.StateKey},
+		},
+		dbtest.Step{
 			SQL: "FOR KEY SHARE", Columns: "id",
 			Rows: []dbtest.Row{{account}},
 		},
+		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{
 			SQL: "SELECT value FROM configs", Columns: "value",
 			Args: dbtest.Row{cfquota.RetestKey},
 		},
+		dbtest.Step{
+			SQL: "SELECT value FROM configs", Columns: "value",
+			Args: dbtest.Row{cfquota.RetestGenerationsKey},
+		},
+		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{
 			SQL: "UPDATE nodes", Write: true,
@@ -179,6 +204,8 @@ func TestRetestClaimsAreMachineConfig(t *testing.T) {
 	for _, key := range []string{
 		"cf_retest_claim_default",
 		"cf_retest_claim_edge",
+		cfquota.RetestGenerationsKey,
+		cfquota.StateKey,
 	} {
 		if !isMachineConfigKey(key) {
 			t.Fatalf("claim is operator-editable: %s", key)

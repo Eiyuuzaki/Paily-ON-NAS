@@ -28,7 +28,7 @@ func recoveryPublishSteps(account, previous string) []dbtest.Step {
 	return []dbtest.Step{
 		{SQL: "BEGIN", Write: true},
 		{SQL: "pg_advisory_xact_lock", Write: true},
-		{SQL: "FROM cf_accounts a", Columns: "id value"},
+		{SQL: "FROM cf_accounts a", Columns: "id account_tag value"},
 		{
 			SQL:     "SELECT value FROM configs",
 			Columns: "value",
@@ -40,10 +40,16 @@ func recoveryPublishSteps(account, previous string) []dbtest.Step {
 			Rows:    []dbtest.Row{{"2000-01-01"}},
 		},
 		{
+			SQL:     "SELECT value FROM configs",
+			Columns: "value",
+			Args:    dbtest.Row{StateKey},
+		},
+		{
 			SQL:     "FOR KEY SHARE",
 			Columns: "id",
 			Rows:    []dbtest.Row{{account}},
 		},
+		{SQL: "INSERT INTO configs", Write: true},
 		{SQL: "INSERT INTO configs", Write: true},
 		{SQL: "INSERT INTO configs", Write: true},
 		{
@@ -51,6 +57,12 @@ func recoveryPublishSteps(account, previous string) []dbtest.Step {
 			Columns: "value",
 			Args:    dbtest.Row{RetestKey},
 		},
+		{
+			SQL:     "SELECT value FROM configs",
+			Columns: "value",
+			Args:    dbtest.Row{RetestGenerationsKey},
+		},
+		{SQL: "INSERT INTO configs", Write: true},
 		{SQL: "INSERT INTO configs", Write: true},
 		{SQL: "COMMIT", Write: true},
 	}
@@ -65,11 +77,15 @@ func TestQuotaRecoveryRequiresSuccessfulReadAndPublish(t *testing.T) {
 		{"usage query", 2},
 		{"previous list", 3},
 		{"previous day", 4},
-		{"account existence", 5},
-		{"IDs publication", 6},
-		{"day publication", 7},
-		{"retest queue read", 8},
-		{"retest enqueue", 9},
+		{"exhausted state", 5},
+		{"account existence", 6},
+		{"IDs publication", 7},
+		{"day publication", 8},
+		{"state publication", 9},
+		{"retest queue read", 10},
+		{"retest generations read", 11},
+		{"retest enqueue", 12},
+		{"retest generations enqueue", 13},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			all := recoveryPublishSteps(account, account)
@@ -91,8 +107,8 @@ func TestQuotaRecoveryRequiresSuccessfulReadAndPublish(t *testing.T) {
 func TestRetestEnqueueFailureRegeneratesReleaseOnRetry(t *testing.T) {
 	account := uuid.NewString()
 	first := recoveryPublishSteps(account, account)
-	first = first[:9]
-	first[8].Err = dbtest.ErrRead
+	first = first[:14]
+	first[13].Err = dbtest.ErrRead
 	first = append(first, dbtest.Step{SQL: "ROLLBACK", Write: true})
 	steps := append(first, recoveryPublishSteps(account, account)...)
 	db := dbtest.Open(t, steps...)
@@ -128,7 +144,7 @@ func TestOnlyDeletedPreviousAccountsDoNotQueueRetest(t *testing.T) {
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{SQL: "pg_advisory_xact_lock", Write: true},
-		dbtest.Step{SQL: "FROM cf_accounts a", Columns: "id value"},
+		dbtest.Step{SQL: "FROM cf_accounts a", Columns: "id account_tag value"},
 		dbtest.Step{
 			SQL: "SELECT value FROM configs", Columns: "value",
 			Rows: []dbtest.Row{{deleted}},
@@ -137,7 +153,12 @@ func TestOnlyDeletedPreviousAccountsDoNotQueueRetest(t *testing.T) {
 			SQL: "SELECT value FROM configs", Columns: "value",
 			Rows: []dbtest.Row{{"2000-01-01"}},
 		},
+		dbtest.Step{
+			SQL: "SELECT value FROM configs", Columns: "value",
+			Args: dbtest.Row{StateKey},
+		},
 		dbtest.Step{SQL: "FOR KEY SHARE", Columns: "id"},
+		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},

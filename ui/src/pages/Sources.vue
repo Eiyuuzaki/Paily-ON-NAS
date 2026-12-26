@@ -86,7 +86,7 @@ const nodeForm = reactive({
 const editDialogVisible = ref(false)
 const editLoading = ref(false)
 const editDetailLoading = ref(false)
-const editContentBaseline = ref('')
+let editBaseline = { identifier: '', info: '', priority: 0, content: '' }
 let editSessionSeq = 0
 const editingId = ref('')
 const editForm = reactive({
@@ -304,7 +304,7 @@ async function openEdit(row: SourceSummary) {
   editingId.value = sourceId
   editLoading.value = false
   editDetailLoading.value = true
-  editContentBaseline.value = ''
+  editBaseline = { identifier: '', info: '', priority: 0, content: '' }
   editForm.identifier = row.identifier
   editForm.info = row.info
   editForm.type = row.type
@@ -322,8 +322,13 @@ async function openEdit(row: SourceSummary) {
     if (res.data.info !== undefined) editForm.info = res.data.info
     if (res.data.type !== undefined) editForm.type = res.data.type
     if (res.data.priority !== undefined) editForm.priority = res.data.priority ?? 0
-    editContentBaseline.value = res.data.content ?? ''
-    editForm.content = editContentBaseline.value
+    editForm.content = res.data.content ?? ''
+    editBaseline = {
+      identifier: editForm.identifier,
+      info: editForm.info,
+      priority: editForm.priority,
+      content: editForm.content,
+    }
   } catch (e) {
     if (seq !== editSessionSeq || sourceId !== editingId.value) return
     console.warn('[Sources] load detail for edit failed', e)
@@ -340,12 +345,11 @@ async function submitEdit() {
   const sourceId = editingId.value
   editLoading.value = true
   try {
-    const payload: { identifier?: string; info?: string; content?: string; priority?: number } = {
-      identifier: editForm.identifier,
-      info: editForm.info,
-      priority: editForm.priority,
-    }
-    if (editForm.type === 'subscribe' && editForm.content !== editContentBaseline.value) {
+    const payload: { identifier?: string; info?: string; content?: string; priority?: number } = {}
+    if (editForm.identifier !== editBaseline.identifier) payload.identifier = editForm.identifier
+    if (editForm.info !== editBaseline.info) payload.info = editForm.info
+    if (editForm.priority !== editBaseline.priority) payload.priority = editForm.priority
+    if (editForm.type === 'subscribe' && editForm.content !== editBaseline.content) {
       payload.content = editForm.content
     }
     await updateSource(sourceId, payload)

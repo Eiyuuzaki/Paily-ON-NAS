@@ -107,10 +107,13 @@ func int64Value(v *int64) int64 {
 // Results are persisted in the inbox before responding; ingestion is
 // asynchronous. "processed" counts newly accepted inbox rows, not completed
 // ingestions, and excludes duplicate pending or recently processed
-// payloads. When capacity is exhausted, admitted rows are committed and
-// 503 reports "processed" and "deferred" counts. Retry the whole batch;
-// admitted rows that are still pending or were recently processed are
-// discarded as duplicates.
+// payloads. A pending or recently processed payload that an intervening
+// same-source result has superseded is re-admitted as a recovery (F03):
+// X, Y, X drains to X, not Y. When capacity is exhausted, admitted rows
+// are committed and 503 reports "processed" and "deferred" counts. Retry
+// the whole batch; admitted rows that are still pending or were recently
+// processed are discarded as duplicates, while deferred recovery rows are
+// admitted when the whole batch is retried.
 // maxFetchResults bounds one submission: the body limit alone admits
 // far more rows than a fetch round can legitimately produce, and each
 // becomes an inbox row (verify 9-S05).
@@ -196,35 +199,85 @@ func (h *Handler) PostResults(c *gin.Context) {
 			pendingCount := pending.Count
 			nextPosition := pending.LastPosition + 1
 
-			type interveningKey struct {
-				source    uuid.UUID
-				createdAt time.Time
+			batchKeys := make(map[string]struct{}, len(rows))
+			batchKeyList := make([]string, 0, len(rows))
+			batchSourceIDs := make([]uuid.UUID, 0, len(rows))
+			batchSources := make(map[uuid.UUID]struct{}, len(rows))
+			for i := range rows {
+				if _, ok := batchKeys[*rows[i].DedupeKey]; !ok {
+					batchKeys[*rows[i].DedupeKey] = struct{}{}
+					batchKeyList = append(batchKeyList, *rows[i].DedupeKey)
+				}
+				if _, ok := batchSources[*rows[i].SourceID]; !ok {
+					batchSources[*rows[i].SourceID] = struct{}{}
+					batchSourceIDs = append(batchSourceIDs, *rows[i].SourceID)
+				}
 			}
+
+			type interveningKey struct{ id uuid.UUID }
 			type interveningEntry struct {
 				hasIntervening bool
 				batchInserts   int
 			}
 			interveningCache := make(map[interveningKey]interveningEntry)
 			batchInserts := make(map[uuid.UUID]int)
+			var bulkMaxPos map[uuid.UUID]int64
 
 			// Positive intervening verdicts are monotonic (admission never
 			// deletes rows); cached negatives must be re-checked once this
 			// batch inserts more rows for the same source.
 			hasInterveningFor := func(existing model.FetchInbox, row *model.FetchInbox) (bool, error) {
-				ik := interveningKey{source: *row.SourceID, createdAt: existing.CreatedAt}
+				sourceID := *row.SourceID
+				if batchInserts[sourceID] > 0 {
+					return true, nil
+				}
+				ik := interveningKey{id: existing.ID}
 				entry, cached := interveningCache[ik]
-				if cached && (entry.hasIntervening || entry.batchInserts == batchInserts[*row.SourceID]) {
+				if cached && (entry.hasIntervening || entry.batchInserts == batchInserts[sourceID]) {
 					return entry.hasIntervening, nil
 				}
-				var intervening int64
-				if err := tx.Model(&model.FetchInbox{}).
-					Where("source_id = ? AND id <> ? AND created_at > ?",
-						*row.SourceID, existing.ID, existing.CreatedAt).
-					Count(&intervening).Error; err != nil {
-					return false, err
+				var has bool
+				if existing.ProcessedAt == nil {
+					if bulkMaxPos == nil {
+						bulkMaxPos = make(map[uuid.UUID]int64)
+						// Only keyed rows represent intervening changes; legacy,
+						// retired, and terminal null-key rows do not.
+						// Excluding batch keys preserves whole-batch retry dedupe.
+						// Chunk sources so source+key parameters stay
+						// under driver limits on a maximum-size batch.
+						for start := 0; start < len(batchSourceIDs); start += 500 {
+							end := min(start+500, len(batchSourceIDs))
+							var bulkRows []struct {
+								SourceID uuid.UUID
+								MaxPos   int64
+							}
+							if err := tx.Model(&model.FetchInbox{}).
+								Select("source_id, max(queue_position) AS max_pos").
+								Where("source_id IN ? AND dedupe_key IS NOT NULL AND dedupe_key NOT IN ?", batchSourceIDs[start:end], batchKeyList).
+								Group("source_id").Scan(&bulkRows).Error; err != nil {
+								return false, err
+							}
+							for _, bulkRow := range bulkRows {
+								bulkMaxPos[bulkRow.SourceID] = bulkRow.MaxPos
+							}
+						}
+					}
+					has = bulkMaxPos[sourceID] > existing.QueuePosition
+				} else {
+					var intervening int64
+					// Processed rows order by created_at: queue_position is
+					// assigned from the pending maximum, so a later row can
+					// reuse a processed row's position. Equal created_at
+					// marks same-batch siblings, whose retry is a duplicate.
+					if err := tx.Model(&model.FetchInbox{}).
+						Where("source_id = ? AND id <> ? AND created_at > ? AND dedupe_key IS NOT NULL AND dedupe_key NOT IN ?",
+							sourceID, existing.ID, existing.CreatedAt, batchKeyList).
+						Count(&intervening).Error; err != nil {
+						return false, err
+					}
+					has = intervening > 0
 				}
-				has := intervening > 0
-				interveningCache[ik] = interveningEntry{hasIntervening: has, batchInserts: batchInserts[*row.SourceID]}
+				interveningCache[ik] = interveningEntry{hasIntervening: has, batchInserts: batchInserts[sourceID]}
 				return has, nil
 			}
 
@@ -233,9 +286,12 @@ func (h *Handler) PostResults(c *gin.Context) {
 					return false, nil
 				}
 				if existing.ProcessedAt == nil {
-					return true, nil
-				}
-				if existing.ProcessedAt.After(now.Add(-inboxTombstoneWindow)) {
+					hasIntervening, err := hasInterveningFor(existing, row)
+					if err != nil {
+						return false, err
+					}
+					return !hasIntervening, nil
+				} else if existing.ProcessedAt.After(now.Add(-inboxTombstoneWindow)) {
 					hasIntervening, err := hasInterveningFor(existing, row)
 					if err != nil {
 						return false, err
@@ -251,6 +307,16 @@ func (h *Handler) PostResults(c *gin.Context) {
 			// batch containing genuinely new work reports 503 deferred. Neither
 			// path inserts or retires tombstones, so deferred keys stay untouched.
 			if pendingCount >= inboxPendingLimit {
+				type representedOrder struct {
+					createdAt time.Time
+					position  int64
+				}
+				lessOrder := func(a, b representedOrder) bool {
+					return a.createdAt.Before(b.createdAt) ||
+						(a.createdAt.Equal(b.createdAt) && a.position < b.position)
+				}
+				represented := make(map[string]representedOrder, len(rows))
+				sourceMax := make(map[uuid.UUID]representedOrder)
 				for start := 0; start < len(rows); start += 1000 {
 					end := min(start+1000, len(rows))
 					chunkKeys := make([]string, 0, end-start)
@@ -258,7 +324,7 @@ func (h *Handler) PostResults(c *gin.Context) {
 						chunkKeys = append(chunkKeys, *rows[j].DedupeKey)
 					}
 					var chunkFound []model.FetchInbox
-					if err := tx.Select("id", "source_id", "dedupe_key", "processed_at", "created_at").
+					if err := tx.Select("id", "source_id", "dedupe_key", "processed_at", "created_at", "queue_position").
 						Where("dedupe_key IN ?", chunkKeys).Find(&chunkFound).Error; err != nil {
 						return err
 					}
@@ -270,6 +336,16 @@ func (h *Handler) PostResults(c *gin.Context) {
 					}
 					for j := start; j < end; j++ {
 						ex, ok := byKey[*rows[j].DedupeKey]
+						key := *rows[j].DedupeKey
+						if prior, seen := represented[key]; seen {
+							if _, exists := sourceMax[*rows[j].SourceID]; exists &&
+								lessOrder(prior, sourceMax[*rows[j].SourceID]) {
+								// A prior occurrence was superseded in this batch;
+								// capacity cannot admit its recovery, so keep retrying.
+								deferred = len(rows)
+								return nil
+							}
+						}
 						dup, err := isDuplicateRow(ex, ok, &rows[j])
 						if err != nil {
 							return err
@@ -277,6 +353,13 @@ func (h *Handler) PostResults(c *gin.Context) {
 						if !dup {
 							deferred = len(rows)
 							return nil
+						}
+						if ok {
+							order := representedOrder{createdAt: ex.CreatedAt, position: ex.QueuePosition}
+							represented[key] = order
+							if max, exists := sourceMax[*rows[j].SourceID]; !exists || lessOrder(max, order) {
+								sourceMax[*rows[j].SourceID] = order
+							}
 						}
 					}
 				}
@@ -327,7 +410,7 @@ func (h *Handler) PostResults(c *gin.Context) {
 			for start := 0; start < len(keys); start += 1000 {
 				end := min(start+1000, len(keys))
 				var found []model.FetchInbox
-				if err := tx.Select("id", "source_id", "dedupe_key", "processed_at", "created_at").
+				if err := tx.Select("id", "source_id", "dedupe_key", "processed_at", "created_at", "queue_position").
 					Where("dedupe_key IN ?", keys[start:end]).Find(&found).Error; err != nil {
 					return err
 				}
@@ -338,33 +421,64 @@ func (h *Handler) PostResults(c *gin.Context) {
 				}
 			}
 
-			// Track stable per-key outcomes inside this batch. A tombstone-only
-			// discard is deliberately not marked seen/admitted: an intervening
-			// insert later in this batch can legitimize a subsequent occurrence
-			// (e.g. [A,B,A] when A has a live tombstone and B is admitted between).
+			// Track which ordered row represents each key as the batch is
+			// visited. A repeat is a recovery only when a later same-source
+			// row has superseded that representative.
+			// batchInsertedRowID remembers the row this batch inserted for a
+			// key so a recovery repeat can retire its dedupe key first.
+			type representedOrder struct {
+				createdAt time.Time
+				position  int64
+			}
+			lessOrder := func(a, b representedOrder) bool {
+				return a.createdAt.Before(b.createdAt) ||
+					(a.createdAt.Equal(b.createdAt) && a.position < b.position)
+			}
 			batchAdmitted := make(map[string]bool, len(rows))
-			batchSeen := make(map[string]bool, len(rows))
+			represented := make(map[string]representedOrder, len(rows))
+			sourceMax := make(map[uuid.UUID]representedOrder)
+			batchInsertedRowID := make(map[string]uuid.UUID, len(rows))
 
 			for i := range rows {
 				row := &rows[i]
 				key := *row.DedupeKey
-				if batchSeen[key] {
+				recovery := false
+				if prior, seen := represented[key]; seen {
 					if !batchAdmitted[key] {
+						// Previous occurrence was deferred for capacity;
+						// capacity only fills further within this batch.
 						deferred++
+						continue
 					}
-					continue
+					if max, exists := sourceMax[*row.SourceID]; !exists || !lessOrder(prior, max) {
+						continue
+					}
+					// Recovery repeat: fall through as a new occurrence.
+					recovery = true
 				}
 
 				existing, found := existingByKey[key]
-				if found {
+				if found && !recovery {
 					if existing.ProcessedAt == nil {
-						log.Info().Str("fetch_inbox_id", existing.ID.String()).
-							Msg("fetcher: duplicate pending payload discarded")
-						batchSeen[key] = true
-						batchAdmitted[key] = true
-						continue
-					}
-					if existing.ProcessedAt.After(now.Add(-inboxTombstoneWindow)) {
+						hasIntervening, err := hasInterveningFor(existing, row)
+						if err != nil {
+							return err
+						}
+						if !hasIntervening {
+							log.Info().Str("fetch_inbox_id", existing.ID.String()).
+								Msg("fetcher: duplicate pending payload discarded")
+							batchAdmitted[key] = true
+							order := representedOrder{createdAt: existing.CreatedAt, position: existing.QueuePosition}
+							represented[key] = order
+							if max, ok := sourceMax[*row.SourceID]; !ok || lessOrder(max, order) {
+								sourceMax[*row.SourceID] = order
+							}
+							continue
+						}
+						// Intervening same-source result superseded the
+						// pending row: fall through and re-admit as a
+						// recovery, retaining the old pending row (F03).
+					} else if existing.ProcessedAt.After(now.Add(-inboxTombstoneWindow)) {
 						hasIntervening, err := hasInterveningFor(existing, row)
 						if err != nil {
 							return err
@@ -372,6 +486,12 @@ func (h *Handler) PostResults(c *gin.Context) {
 						if !hasIntervening {
 							log.Info().Str("fetch_inbox_id", existing.ID.String()).
 								Msg("fetcher: duplicate recently processed payload discarded")
+							batchAdmitted[key] = true
+							order := representedOrder{createdAt: existing.CreatedAt, position: existing.QueuePosition}
+							represented[key] = order
+							if max, ok := sourceMax[*row.SourceID]; !ok || lessOrder(max, order) {
+								sourceMax[*row.SourceID] = order
+							}
 							continue
 						}
 					}
@@ -380,15 +500,20 @@ func (h *Handler) PostResults(c *gin.Context) {
 				// row must keep its dedupe key tombstone.
 				if pendingCount >= inboxPendingLimit {
 					deferred++
-					batchSeen[key] = true
 					batchAdmitted[key] = false
 					continue
 				}
-				batchSeen[key] = true
 				batchAdmitted[key] = true
 				if found {
 					if err := tx.Model(&model.FetchInbox{}).
 						Where("id = ?", existing.ID).
+						Update("dedupe_key", nil).Error; err != nil {
+						return err
+					}
+				}
+				if prevID, ok := batchInsertedRowID[key]; ok && (!found || prevID != existing.ID) {
+					if err := tx.Model(&model.FetchInbox{}).
+						Where("id = ?", prevID).
 						Update("dedupe_key", nil).Error; err != nil {
 						return err
 					}
@@ -404,10 +529,23 @@ func (h *Handler) PostResults(c *gin.Context) {
 				pendingCount += result.RowsAffected
 				if result.RowsAffected > 0 && row.SourceID != nil {
 					batchInserts[*row.SourceID]++
+					batchInsertedRowID[key] = row.ID
+					order := representedOrder{createdAt: row.CreatedAt, position: row.QueuePosition}
+					represented[key] = order
+					if max, ok := sourceMax[*row.SourceID]; !ok || lessOrder(max, order) {
+						sourceMax[*row.SourceID] = order
+					}
 				}
 				if result.RowsAffected == 0 {
 					log.Info().Str("dedupe_key", key).
 						Msg("fetcher: duplicate pending payload discarded")
+					if found {
+						order := representedOrder{createdAt: existing.CreatedAt, position: existing.QueuePosition}
+						represented[key] = order
+						if max, ok := sourceMax[*row.SourceID]; !ok || lessOrder(max, order) {
+							sourceMax[*row.SourceID] = order
+						}
+					}
 				}
 			}
 			return nil
@@ -446,8 +584,27 @@ func (h *Handler) processOne(ctx context.Context, inboxID uuid.UUID, owner strin
 	sourceID := r.SourceId
 	nodeCount := nodeCountOf(r)
 
+	// The inbox row carries the content version captured at admission.
+	// Every write below is fenced by it, so a late result from a
+	// superseded subscription is skipped instead of deleting the
+	// current subscription's mappings and history (F01). Legacy rows
+	// carry "" and are treated as the current version.
+	contentHash := ""
+	if h.db != nil {
+		var inbox model.FetchInbox
+		if err := h.db.WithContext(ctx).Select("content_hash").Where("id = ?", inboxID).Take(&inbox).Error; err != nil {
+			return fmt.Errorf("load fetch inbox content hash: %w", err)
+		}
+		contentHash = inbox.ContentHash
+	}
+
 	// 1. Record fetch history. InboxID makes this write safe to replay.
-	if err := h.sourceSvc.AddFetchHistory(ctx, sourceID, r.Success, nodeCount, inboxID); err != nil {
+	if err := h.sourceSvc.AddFetchHistoryVersioned(ctx, sourceID, r.Success, nodeCount, contentHash, inboxID); err != nil {
+		if errors.Is(err, model.ErrStaleContentVersion) {
+			log.Info().Str("source_id", sourceID.String()).
+				Msg("fetch result skipped: content version superseded")
+			return nil
+		}
 		if errors.Is(err, source.ErrSourceDeleted) {
 			log.Info().Str("source_id", sourceID.String()).
 				Msg("fetch result discarded: source was deleted")
@@ -473,7 +630,12 @@ func (h *Handler) processOne(ctx context.Context, inboxID uuid.UUID, owner strin
 	if r.Success {
 		rawNodes = marshalNodes(r.Nodes)
 	}
-	if err := h.upsertPort.UpsertFromFetchResult(ctx, sourceID, inboxID, r.Success, rawNodes); err != nil {
+	if err := h.upsertPort.UpsertFromFetchResultVersioned(ctx, sourceID, inboxID, r.Success, rawNodes, contentHash); err != nil {
+		if errors.Is(err, model.ErrStaleContentVersion) {
+			log.Info().Str("source_id", sourceID.String()).
+				Msg("fetch result skipped: content version superseded before node upsert")
+			return nil
+		}
 		if errors.Is(err, source.ErrSourceDeleted) || errors.Is(err, gorm.ErrRecordNotFound) {
 			log.Info().Str("source_id", sourceID.String()).
 				Msg("fetch result discarded: source was deleted before node upsert")
@@ -484,13 +646,8 @@ func (h *Handler) processOne(ctx context.Context, inboxID uuid.UUID, owner strin
 
 	// 2b. Store quota info from subscription-userinfo header.
 	if r.UsageInfo != nil {
-		// A5: pass the content version captured at admission; legacy
-		// rows carry "" and are treated as the current version.
-		var inbox model.FetchInbox
-		if err := h.db.WithContext(ctx).Select("content_hash").Where("id = ?", inboxID).Take(&inbox).Error; err != nil {
-			return fmt.Errorf("load fetch inbox content hash: %w", err)
-		}
-		if err := h.sourceSvc.UpdateUsage(ctx, sourceID, inbox.ContentHash, r.UsageInfo.Upload, r.UsageInfo.Download, r.UsageInfo.Total, r.UsageInfo.Expire); err != nil {
+		// A5/F01: usage is versioned by the admission content hash.
+		if err := h.sourceSvc.UpdateUsage(ctx, sourceID, contentHash, r.UsageInfo.Upload, r.UsageInfo.Download, r.UsageInfo.Total, r.UsageInfo.Expire); err != nil {
 			if !errors.Is(err, source.ErrInvalidUsage) && !errors.Is(err, source.ErrSourceDeleted) {
 				return fmt.Errorf("update usage: %w", err)
 			}
@@ -506,7 +663,7 @@ func (h *Handler) processOne(ctx context.Context, inboxID uuid.UUID, owner strin
 		return fmt.Errorf("dead check: %w", err)
 	}
 	if isDead {
-		changed, err := h.sourceSvc.MarkFetchDeadAndClean(ctx, sourceID)
+		changed, err := h.sourceSvc.MarkFetchDeadAndCleanVersioned(ctx, sourceID, contentHash)
 		if err != nil {
 			return fmt.Errorf("mark dead: %w", err)
 		}

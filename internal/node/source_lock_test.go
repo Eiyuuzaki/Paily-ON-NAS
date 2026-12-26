@@ -57,7 +57,7 @@ func TestCrossInstanceDeadSourceCannotReceiveMappings(t *testing.T) {
 	p2 := parsedNode{hash: "hash-two", protocol: "http", server: "192.0.2.11", port: 443, rawJSON: []byte(`{"type":"http","server":"192.0.2.11","port":443}`)}
 
 	// Control: writing while active succeeds and proves the row-lock SQL works.
-	if _, err := uA.upsertOne(ctx, sourceID, p1); err != nil {
+	if _, err := uA.upsertOne(ctx, sourceID, p1, ""); err != nil {
 		t.Fatalf("active upsertOne failed: %v", err)
 	}
 	if err := dbA.Create(&model.Node{ID: uuid.New(), Hash: "adopted-hash", Server: "192.0.2.12", Port: 443, Protocol: "http", Raw: "{}", CreatedAt: time.Now(), UpdatedAt: time.Now()}).Error; err != nil {
@@ -78,10 +78,10 @@ func TestCrossInstanceDeadSourceCannotReceiveMappings(t *testing.T) {
 
 	// Instance A now runs write helpers from after its stale pre-check, with
 	// no process-local sourcelock held, against a separate DB connection.
-	if _, err := uA.upsertOne(ctx, sourceID, p2); !errors.Is(err, errSourceNotActive) {
+	if _, err := uA.upsertOne(ctx, sourceID, p2, ""); !errors.Is(err, errSourceNotActive) {
 		t.Fatalf("upsertOne after dead commit = %v, want errSourceNotActive", err)
 	}
-	if _, err := uA.ensureMappingAfterConflict(ctx, sourceID, "adopted-hash"); !errors.Is(err, errSourceNotActive) {
+	if _, err := uA.ensureMappingAfterConflict(ctx, sourceID, "adopted-hash", ""); !errors.Is(err, errSourceNotActive) {
 		t.Fatalf("ensureMappingAfterConflict after dead commit = %v, want errSourceNotActive", err)
 	}
 	if err := uA.UpsertFromFetchResult(ctx, sourceID, uuid.Nil, true, []json.RawMessage{

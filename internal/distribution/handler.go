@@ -455,7 +455,9 @@ func (h *Handler) Distribute(
 	// Deferred link encoders filter unencodable protocols at push time, so
 	// pre-trimming selected to maxDistribute could cut encodable nodes that
 	// sit behind unencodable ones; entryBudget caps actual emitted links.
-	if maxDistribute > 0 && !deferredEncoding && len(selected) > maxDistribute {
+	// Sing-box also rejects some protocols at Push, and entryBudget counts
+	// actual outbounds, so let its render loop continue past rejected nodes.
+	if maxDistribute > 0 && !deferredEncoding && string(formatName) != "singbox" && len(selected) > maxDistribute {
 		log.Info().Int("before", len(selected)).Int("max", maxDistribute).
 			Msg("distribution: dist_max_nodes cap applied")
 		selected = capTotalNodes(selected, maxDistribute)
@@ -715,8 +717,10 @@ func (h *Handler) Distribute(
 	// it exists only so a subscription still has a working exit when every
 	// measured node is gone. See warp.go for the measured limits.
 	warpEnabled := cfgInt(values, "warp_enabled", 0) != 0
+	warpEligible := warpEnabled && len(requestedUnlocks) == 0 &&
+		(regionReq == "" || strings.ToUpper(strings.TrimSpace(warpRegion(values))) == regionReq)
 	warpAccepted := false
-	if warpEnabled && budget.left() {
+	if warpEligible && budget.left() {
 		// Entry relays were already pushed before the render loop.
 		// EntryCount's total cannot prove that an exit exists; only the
 		// delta proves the generator accepted WARP. Clash accepts masque,
@@ -757,13 +761,13 @@ func (h *Handler) Distribute(
 	// means no usable output even when WARP is present. Return 500 to
 	// preserve the previous subscription. WARP provides a fallback in
 	// formats such as clash that can emit masque.
-	// The warp fallback counts as something that was supposed to emit:
+	// An eligible WARP fallback counts as something that was supposed to emit:
 	// with an empty selection it is the only entry, singbox drops its
 	// masque form, and a 200 empty config would overwrite the client's
 	// last good subscription exactly as in the selected-nodes case.
 	// Deferred links/base64 likewise refuse an empty 200 whenever nodes or
 	// WARP were selected; only a genuinely empty pool with WARP off emits 200.
-	if (string(formatName) == "singbox" || deferredEncoding) && (len(selected) > 0 || warpEnabled) && counter != nil && counter.EntryCount() == 0 {
+	if (string(formatName) == "singbox" || deferredEncoding) && (len(selected) > 0 || warpEligible) && counter != nil && counter.EntryCount() == 0 {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "no nodes could be rendered in the requested format"})
 		return
 	}
