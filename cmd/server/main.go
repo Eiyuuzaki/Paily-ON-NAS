@@ -324,6 +324,8 @@ func main() {
 	// aliveCache must exist before the fetcher handler: the ingest path asks it
 	// to reload so freshly upserted nodes reach subscriptions immediately.
 	aliveCache := cache.New(ctx, database, cfg)
+	// Publish cache rebuilds after successful background rescore retries.
+	scoringSvc.SetRefreshRetrySuccessHook(aliveCache.TriggerRebuild)
 	fetchHandler := fetcher.NewHandler(sourceSvc, upsertSvc, aliveCache, tasks, database)
 	checkerHandler := checker.NewHandler(database, sourceSvc, nodeSvc, scoringSvc, aliveCache, tasks)
 	checkerHandler.StartRecovery(ctx)

@@ -287,9 +287,11 @@ const (
 type Service struct {
 	db *gorm.DB
 
-	mu                sync.RWMutex
-	refreshMu         sync.Mutex
-	refreshGeneration atomic.Uint64
+	mu                      sync.RWMutex
+	refreshMu               sync.Mutex
+	refreshRetryHookMu      sync.RWMutex
+	refreshRetrySuccessHook func(context.Context)
+	refreshGeneration       atomic.Uint64
 	// nodeMu guards nodeLocks. Two tag rows of the SAME node must not interleave
 	// (each upsert is followed by an AVG over that node's tags), but different
 	// nodes share nothing. The previous single mutex serialised the whole pool,
@@ -324,6 +326,14 @@ type Service struct {
 	retryBackoff     time.Duration
 	retryBackoffBase time.Duration
 	retryAttempts    int
+}
+
+// SetRefreshRetrySuccessHook sets the callback invoked after a background
+// config-change rescore retry succeeds.
+func (s *Service) SetRefreshRetrySuccessHook(hook func(context.Context)) {
+	s.refreshRetryHookMu.Lock()
+	s.refreshRetrySuccessHook = hook
+	s.refreshRetryHookMu.Unlock()
 }
 
 // Refresh-retry backoff (audit R11/A1): a failed config-change rescore retains
@@ -752,6 +762,13 @@ func (s *Service) armRefreshRetryLocked() {
 		// in RefreshAfterConfigChange, a success cancels and resets backoff.
 		if _, err := s.RefreshAfterConfigChange(ctx, nil); err != nil {
 			log.Warn().Err(err).Msg("scoring: config-change rescore retry failed; will retry with backoff")
+		} else {
+			s.refreshRetryHookMu.RLock()
+			hook := s.refreshRetrySuccessHook
+			s.refreshRetryHookMu.RUnlock()
+			if hook != nil {
+				hook(ctx)
+			}
 		}
 	})
 }
