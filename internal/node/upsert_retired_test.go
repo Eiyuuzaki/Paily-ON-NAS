@@ -53,7 +53,7 @@ func TestUpsertOneRefusesArchivedTombstone(t *testing.T) {
 		rawJSON:  []byte(`{"type":"http","server":"example.com","port":443}`),
 	}
 
-	id, err := u.upsertOne(context.Background(), uuid.New(), p)
+	id, err := u.upsertOne(context.Background(), uuid.New(), p, "")
 	if !errors.Is(err, errNodeRetired) {
 		t.Fatalf("upsertOne() error = %v, want errNodeRetired", err)
 	}
@@ -81,7 +81,7 @@ func TestEnsureMappingAfterConflictRefusesArchivedTombstone(t *testing.T) {
 	)
 
 	u := &UpsertService{db: db}
-	_, err := u.ensureMappingAfterConflict(context.Background(), uuid.New(), "hash-existing")
+	_, err := u.ensureMappingAfterConflict(context.Background(), uuid.New(), "hash-existing", "")
 	if !errors.Is(err, errNodeRetired) {
 		t.Fatalf("ensureMappingAfterConflict() error = %v, want errNodeRetired", err)
 	}
@@ -124,7 +124,7 @@ func TestUpsertOneRefreshGuardsArchived(t *testing.T) {
 		rawJSON:  []byte(`{"type":"http","server":"example.com","port":443}`),
 	}
 
-	id, err := u.upsertOne(context.Background(), uuid.New(), p)
+	id, err := u.upsertOne(context.Background(), uuid.New(), p, "")
 	if err != nil {
 		t.Fatalf("upsertOne() error = %v, want nil", err)
 	}
@@ -149,7 +149,7 @@ func TestUpsertOneStopsAtDeadSourceBeforeNodeWrites(t *testing.T) {
 		dbtest.Step{SQL: "ROLLBACK", Write: true},
 	)
 	u := &UpsertService{db: db}
-	_, err := u.upsertOne(context.Background(), uuid.New(), parsedNode{hash: "h-new"})
+	_, err := u.upsertOne(context.Background(), uuid.New(), parsedNode{hash: "h-new"}, "")
 	if !errors.Is(err, errSourceNotActive) {
 		t.Fatalf("upsertOne error = %v, want errSourceNotActive", err)
 	}
@@ -160,7 +160,7 @@ func TestUpsertOneStopsAtDeadSourceBeforeNodeWrites(t *testing.T) {
 		dbtest.Step{SQL: "ROLLBACK", Write: true},
 	)
 	u2 := &UpsertService{db: db2}
-	_, err = u2.ensureMappingAfterConflict(context.Background(), uuid.New(), "hash-existing")
+	_, err = u2.ensureMappingAfterConflict(context.Background(), uuid.New(), "hash-existing", "")
 	if !errors.Is(err, errSourceNotActive) {
 		t.Fatalf("ensureMappingAfterConflict error = %v, want errSourceNotActive", err)
 	}

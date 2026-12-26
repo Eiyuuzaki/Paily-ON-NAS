@@ -66,6 +66,8 @@ func TestPostResultsDoesNotInsertDuplicatePendingPayload(t *testing.T) {
 		dbtest.Step{SQL: "count(*)", Columns: "count last_position", Rows: []dbtest.Row{{int64(0), int64(0)}}},
 		dbtest.Step{SQL: "content_hash", Columns: "id content_hash", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: "dedupe_key IN", Columns: "id dedupe_key processed_at created_at", Rows: []dbtest.Row{{pendingID.String(), key, nil, time.Now()}}},
+		// F03: pending duplicate checks for an intervening same-source row.
+		dbtest.Step{SQL: "max(queue_position)", Columns: "source_id max_pos", Rows: []dbtest.Row{}},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
 	h := NewHandler(nil, nil, nil, nil, db)
@@ -231,12 +233,13 @@ func TestProcessInboxNextUsageFailureRetries(t *testing.T) {
 		},
 		dbtest.Step{SQL: `UPDATE "fetch_inbox"`, Write: true},
 		dbtest.Step{SQL: `UPDATE "fetch_inbox"`, Write: true},
+		// F01: processOne loads the admission content version first.
+		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
 		dbtest.Step{SQL: "BEGIN", Write: true},
-		dbtest.Step{SQL: "sources", Columns: "id", Rows: []dbtest.Row{{sourceID.String()}}},
+		dbtest.Step{SQL: "sources", Columns: "id content_hash", Rows: []dbtest.Row{{sourceID.String(), "hash-a"}}},
 		dbtest.Step{SQL: `INSERT INTO "source_fetch_histories"`},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 		dbtest.Step{SQL: `UPDATE "fetch_inbox"`, Write: true},
-		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
 		dbtest.Step{SQL: "BEGIN", Write: true},
 		dbtest.Step{
 			SQL:     "sources",
@@ -279,11 +282,12 @@ func TestProcessOneInvalidUsageIsNonRetryable(t *testing.T) {
 	}
 
 	db := dbtest.Open(t,
+		// F01: processOne loads the admission content version first.
+		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
 		dbtest.Step{SQL: "BEGIN", Write: true},
-		dbtest.Step{SQL: "sources", Columns: "id", Rows: []dbtest.Row{{sourceID.String()}}},
+		dbtest.Step{SQL: "sources", Columns: "id content_hash", Rows: []dbtest.Row{{sourceID.String(), "hash-a"}}},
 		dbtest.Step{SQL: `INSERT INTO "source_fetch_histories"`},
 		dbtest.Step{SQL: "COMMIT", Write: true},
-		dbtest.Step{SQL: "content_hash", Columns: "content_hash", Rows: []dbtest.Row{{"hash-a"}}},
 		dbtest.Step{
 			SQL:     "sources",
 			Columns: "id type status ignore_dead created_at",

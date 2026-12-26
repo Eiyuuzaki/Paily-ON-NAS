@@ -3,10 +3,17 @@ package model
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
 )
+
+// ErrStaleContentVersion marks a fetch result captured under a source
+// content version that has since been superseded (F01). Such a result
+// must not write history, mappings, usage, or a dead verdict against the
+// current subscription; callers log and skip it.
+var ErrStaleContentVersion = errors.New("fetch result content version superseded")
 
 // ContentHashFor returns the dedup hash stored in Source.ContentHash.
 func ContentHashFor(content string) string {

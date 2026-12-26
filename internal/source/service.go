@@ -33,6 +33,8 @@ var (
 	ErrEmptyContent    = errors.New("source content must not be empty")
 	ErrContentConflict = errors.New("source content duplicates another source")
 	ErrSourceDeleted   = errors.New("source was deleted before fetch history could be written")
+	// ErrStaleContentVersion is model.ErrStaleContentVersion (F01).
+	ErrStaleContentVersion = model.ErrStaleContentVersion
 	// ErrInvalidUsage marks usage reports that no retry can fix; the
 	// fetcher logs and continues instead of retrying.
 	ErrInvalidUsage = errors.New("invalid usage")
@@ -587,10 +589,35 @@ func (s *Service) MarkDeadAndClean(ctx context.Context, id uuid.UUID) (bool, err
 // returned bool reports whether this call actually flipped the source
 // (audit 9-11).
 func (s *Service) MarkFetchDeadAndClean(ctx context.Context, id uuid.UUID) (bool, error) {
+	return s.MarkFetchDeadAndCleanVersioned(ctx, id, "")
+}
+
+// MarkFetchDeadAndCleanVersioned is MarkFetchDeadAndClean fenced by the
+// content version the fetch result was captured under: if the source has
+// switched subscription since, the verdict belongs to the old version and
+// is skipped under the source row lock (F01). An empty contentHash is a
+// legacy row and is treated as the current version.
+func (s *Service) MarkFetchDeadAndCleanVersioned(ctx context.Context, id uuid.UUID, contentHash string) (bool, error) {
 	unlock := sourcelock.Lock(id)
 	defer unlock()
 	changed := false
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if contentHash != "" {
+			lock := tx
+			if tx.Dialector.Name() == "postgres" {
+				lock = lock.Clauses(clause.Locking{Strength: "UPDATE"})
+			}
+			var src model.Source
+			if err := lock.Select("content_hash").Where("id = ?", id).First(&src).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return nil
+				}
+				return err
+			}
+			if src.ContentHash != contentHash {
+				return nil
+			}
+		}
 		dead, err := CheckFetchDead(ctx, tx, id)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// C-M2: like the node path, a concurrently deleted source is a no-op.
@@ -626,6 +653,16 @@ func (s *Service) EvaluateFetchDead(ctx context.Context, sourceID uuid.UUID) (bo
 // AddFetchHistory inserts a fetch history record. When inboxID is provided,
 // the unique InboxID index makes retries of that inbox item a no-op.
 func (s *Service) AddFetchHistory(ctx context.Context, sourceID uuid.UUID, success bool, nodeCount int, inboxIDs ...uuid.UUID) error {
+	return s.AddFetchHistoryVersioned(ctx, sourceID, success, nodeCount, "", inboxIDs...)
+}
+
+// AddFetchHistoryVersioned is AddFetchHistory fenced by the content
+// version the fetch result was captured under. The version is compared
+// under the parent row lock, before the history write, so a late result
+// from a superseded subscription records nothing and returns
+// ErrStaleContentVersion (F01). An empty contentHash is a legacy row and
+// is treated as the current version.
+func (s *Service) AddFetchHistoryVersioned(ctx context.Context, sourceID uuid.UUID, success bool, nodeCount int, contentHash string, inboxIDs ...uuid.UUID) error {
 	if nodeCount < 0 {
 		return errors.New("fetch history node count must be non-negative")
 	}
@@ -642,11 +679,14 @@ func (s *Service) AddFetchHistory(ctx context.Context, sourceID uuid.UUID, succe
 			lock = lock.Clauses(clause.Locking{Strength: "KEY SHARE"})
 		}
 		var src model.Source
-		if err := lock.Select("id").Where("id = ?", sourceID).First(&src).Error; err != nil {
+		if err := lock.Select("id", "content_hash").Where("id = ?", sourceID).First(&src).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrSourceDeleted
 			}
 			return err
+		}
+		if contentHash != "" && contentHash != src.ContentHash {
+			return ErrStaleContentVersion
 		}
 
 		h := &model.SourceFetchHistory{

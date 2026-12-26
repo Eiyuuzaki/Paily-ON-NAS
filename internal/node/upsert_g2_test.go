@@ -39,7 +39,7 @@ func TestUpsertOneFallsBackAfterZeroRowUpdate(t *testing.T) {
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)
 
-	id, err := NewUpsertService(db).upsertOne(context.Background(), sourceID, p)
+	id, err := NewUpsertService(db).upsertOne(context.Background(), sourceID, p, "")
 	if err != nil {
 		t.Fatal(err)
 	}
