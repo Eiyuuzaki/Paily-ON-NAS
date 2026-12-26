@@ -18,6 +18,7 @@ package cfquota
 
 import (
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -87,25 +88,45 @@ func Exhausted(db *gorm.DB) (map[uuid.UUID]struct{}, error) {
 	return exhaustedAt(db, time.Now())
 }
 
-func exhaustedAt(db *gorm.DB, now time.Time) (map[uuid.UUID]struct{}, error) {
+type exhaustedState struct {
+	Day       string `json:"day"`
+	Tag       string `json:"tag"`
+	Exhausted bool   `json:"exhausted"`
+}
+
+type readings struct {
+	exhausted map[uuid.UUID]struct{}
+	valid     map[uuid.UUID]exhaustedState
+	tags      map[uuid.UUID]string
+}
+
+func readReadings(db *gorm.DB, now time.Time) (readings, error) {
 	var rows []struct {
 		ID         uuid.UUID
 		AccountTag string
-		Value      string
+		Value      *string
 	}
 	// Joined through cf_accounts so a stale cf_usage_ row for a deleted account
 	// cannot keep filtering anything.
 	if err := db.Raw(
 		"SELECT a.id, a.account_tag, c.value FROM cf_accounts a" +
-			" JOIN configs c ON c.key = 'cf_usage_' || CAST(a.id AS TEXT)" +
+			" LEFT JOIN configs c ON c.key = 'cf_usage_' || CAST(a.id AS TEXT)" +
 			" WHERE a.enabled = true").Scan(&rows).Error; err != nil {
-		return nil, err
+		return readings{}, err
 	}
-	out := make(map[uuid.UUID]struct{})
+	out := readings{
+		exhausted: make(map[uuid.UUID]struct{}),
+		valid:     make(map[uuid.UUID]exhaustedState),
+		tags:      make(map[uuid.UUID]string),
+	}
 	today := now.UTC().Format("2006-01-02")
 	for _, r := range rows {
+		out.tags[r.ID] = r.AccountTag
+		if r.Value == nil {
+			continue
+		}
 		var e entry
-		if json.Unmarshal([]byte(r.Value), &e) != nil || len(e.Payload) == 0 {
+		if json.Unmarshal([]byte(*r.Value), &e) != nil || len(e.Payload) == 0 {
 			continue
 		}
 		// A reading must describe TODAY: before the UTC boundary it is
@@ -139,11 +160,25 @@ func exhaustedAt(db *gorm.DB, now time.Time) (map[uuid.UUID]struct{}, error) {
 		if p.AccountTag == "" || p.AccountTag != r.AccountTag {
 			continue
 		}
-		if p.TotalToday >= p.QuotaDaily {
-			out[r.ID] = struct{}{}
+		exhausted := p.TotalToday >= p.QuotaDaily
+		out.valid[r.ID] = exhaustedState{
+			Day:       today,
+			Tag:       r.AccountTag,
+			Exhausted: exhausted,
+		}
+		if exhausted {
+			out.exhausted[r.ID] = struct{}{}
 		}
 	}
 	return out, nil
+}
+
+func exhaustedAt(db *gorm.DB, now time.Time) (map[uuid.UUID]struct{}, error) {
+	r, err := readReadings(db, now)
+	if err != nil {
+		return nil, err
+	}
+	return r.exhausted, nil
 }
 
 // IDsKey holds the exhausted account IDs as a plain comma-separated list.
@@ -162,6 +197,9 @@ const IDsKey = "cf_exhausted_ids"
 // unknown is not exhausted.
 const DayKey = "cf_exhausted_day"
 
+// StateKey holds the latest valid reading state for each account.
+const StateKey = "cf_exhausted_state"
+
 // PublishResult describes the account-set changes committed by the caller.
 type PublishResult struct {
 	Released []uuid.UUID
@@ -179,10 +217,11 @@ func PublishExhausted(tx *gorm.DB) (PublishResult, error) {
 		}
 	}
 	now := time.Now()
-	set, err := exhaustedAt(tx, now)
+	readings, err := readReadings(tx, now)
 	if err != nil {
 		return PublishResult{}, err
 	}
+	set := readings.exhausted
 	previous, err := readPublishedIDs(tx)
 	if err != nil {
 		return PublishResult{}, err
@@ -191,8 +230,42 @@ func PublishExhausted(tx *gorm.DB) (PublishResult, error) {
 	if err := tx.Raw("SELECT value FROM configs WHERE key = ?", DayKey).Scan(&previousDay).Error; err != nil {
 		return PublishResult{}, err
 	}
+	var storedState string
+	if err := tx.Raw("SELECT value FROM configs WHERE key = ?", StateKey).Scan(&storedState).Error; err != nil {
+		return PublishResult{}, err
+	}
+	state := make(map[uuid.UUID]exhaustedState)
+	if storedState != "" {
+		if err := json.Unmarshal([]byte(storedState), &state); err != nil {
+			return PublishResult{}, fmt.Errorf("parse exhausted state: %w", err)
+		}
+		if state == nil {
+			state = make(map[uuid.UUID]exhaustedState)
+		}
+	}
 	day := now.UTC().Format("2006-01-02")
 	result := PublishResult{}
+	// audit F06: missing readings after a failed refresh are not recovery evidence.
+	carried := make(map[uuid.UUID]struct{})
+	if strings.TrimSpace(previousDay) == day {
+		for id := range previous {
+			if _, still := set[id]; still {
+				continue
+			}
+			if _, valid := readings.valid[id]; valid {
+				continue
+			}
+			tag, enabled := readings.tags[id]
+			if !enabled {
+				continue
+			}
+			prior, exists := state[id]
+			if !exists || (prior.Day == day && prior.Tag == tag && prior.Exhausted) {
+				set[id] = struct{}{}
+				carried[id] = struct{}{}
+			}
+		}
+	}
 	// A-35: additions use the effective previous set. Readers already ignore
 	// yesterday's list, so an account republished today is newly filtered.
 	for id := range set {
@@ -238,6 +311,27 @@ func PublishExhausted(tx *gorm.DB) (PublishResult, error) {
 		return PublishResult{}, err
 	}
 	if err := putConfig(tx, DayKey, day); err != nil {
+		return PublishResult{}, err
+	}
+	newState := make(map[uuid.UUID]exhaustedState)
+	for id, entry := range state {
+		if entry.Day == day {
+			if _, enabled := readings.tags[id]; enabled {
+				newState[id] = entry
+			}
+		}
+	}
+	for id, entry := range readings.valid {
+		newState[id] = entry
+	}
+	for id := range carried {
+		newState[id] = exhaustedState{Day: day, Tag: readings.tags[id], Exhausted: true}
+	}
+	raw, err := json.Marshal(newState)
+	if err != nil {
+		return PublishResult{}, fmt.Errorf("marshal exhausted state: %w", err)
+	}
+	if err := putConfig(tx, StateKey, string(raw)); err != nil {
 		return PublishResult{}, err
 	}
 	if err := storeRetest(tx, result.Released); err != nil {
@@ -288,6 +382,8 @@ const RetestKey = "cf_retest_ids"
 // The read-modify-write runs under lockedConfig's row lock; publishers
 // are additionally serialized by PublishExhausted's advisory lock, and
 // a missing row is created by putConfig's upsert.
+// Each enqueue advances the account generation, including when it is already
+// queued, so a prior claim cannot consume a later recovery (audit F05).
 func storeRetest(db *gorm.DB, ids []uuid.UUID) error {
 	if len(ids) == 0 {
 		return nil
@@ -296,11 +392,34 @@ func storeRetest(db *gorm.DB, ids []uuid.UUID) error {
 	if err != nil {
 		return err
 	}
+	generationRaw, _, err := lockedConfig(db, RetestGenerationsKey)
+	if err != nil {
+		return err
+	}
+	generations := make(map[uuid.UUID]uint64)
+	if generationRaw != "" {
+		if err := json.Unmarshal([]byte(generationRaw), &generations); err != nil {
+			return fmt.Errorf("parse retest generations: %w", err)
+		}
+		if generations == nil {
+			generations = make(map[uuid.UUID]uint64)
+		}
+	}
 	merged := parseIDs(current)
 	for _, id := range ids {
 		merged[id] = struct{}{}
+		// Generations are never deleted or reset: a delayed claim from
+		// another tag may still carry an older generation (audit F05).
+		generations[id]++
 	}
-	return putConfig(db, RetestKey, formatIDs(merged))
+	generationJSON, err := json.Marshal(generations)
+	if err != nil {
+		return err
+	}
+	if err := putConfig(db, RetestKey, formatIDs(merged)); err != nil {
+		return err
+	}
+	return putConfig(db, RetestGenerationsKey, string(generationJSON))
 }
 
 // chunkUUIDs splits IDs so callers can bound the parameters in each query.

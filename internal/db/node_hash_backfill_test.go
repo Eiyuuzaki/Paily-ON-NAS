@@ -315,7 +315,7 @@ func TestBackfillPrefersUnarchivedWinner(t *testing.T) {
 	).Scan(&archived).Error; err != nil {
 		t.Fatalf("read archived node: %v", err)
 	}
-	wantTombstone := hash + "#m" + archivedID[:8]
+	wantTombstone := hash + "#m" + archivedID
 	if archived.Hash != wantTombstone {
 		t.Fatalf("archived node hash = %q, want %q", archived.Hash, wantTombstone)
 	}
@@ -324,6 +324,79 @@ func TestBackfillPrefersUnarchivedWinner(t *testing.T) {
 	}
 	if !archived.Archived.Equal(archivedAt) {
 		t.Fatalf("archive timestamp = %v, want %v", *archived.Archived, archivedAt)
+	}
+}
+
+func TestBackfillTombstoneFullIDCollision(t *testing.T) {
+	db := openNodeHashBackfillTestDB(t)
+	raw := `{"server":"Case.example","port":443,"type":"vless"}`
+	hash := pailyfetchnode.Hash(map[string]any{
+		"server": "Case.example",
+		"port":   float64(443),
+		"type":   "vless",
+	})
+
+	loser1 := "12121212-0000-4000-8000-000000000001"
+	loser2 := "12121212-0000-4000-8000-000000000002"
+	winner := "12121212-0000-4000-8000-000000000003"
+	insertBackfillNode(t, db, loser1, "legacy-a", raw, time.Unix(1, 0), nil)
+	insertBackfillNode(t, db, loser2, "legacy-b", raw, time.Unix(2, 0), nil)
+	insertBackfillNode(t, db, winner, "legacy-c", raw, time.Unix(3, 0), nil)
+
+	if err := db.Exec("INSERT INTO node_sources (source_id, node_id) VALUES (?, ?)", "source-a", loser1).Error; err != nil {
+		t.Fatalf("insert first node source: %v", err)
+	}
+	if err := db.Exec("INSERT INTO node_sources (source_id, node_id) VALUES (?, ?)", "source-b", loser2).Error; err != nil {
+		t.Fatalf("insert second node source: %v", err)
+	}
+	if err := db.Exec("CREATE UNIQUE INDEX idx_nodes_hash_unique ON nodes(hash)").Error; err != nil {
+		t.Fatalf("create unique hash index: %v", err)
+	}
+
+	for i := 0; i < 2; i++ {
+		if err := backfillNodeIdentityHashes(db); err != nil {
+			t.Fatalf("backfill attempt %d: %v", i+1, err)
+		}
+	}
+
+	for _, id := range []string{loser1, loser2} {
+		var gotHash string
+		var archivedCount int64
+		if err := db.Table("nodes").Select("hash").Where("id = ?", id).Scan(&gotHash).Error; err != nil {
+			t.Fatalf("read loser %s hash: %v", id, err)
+		}
+		if gotHash != hash+"#m"+id {
+			t.Errorf("loser %s hash = %q, want %q", id, gotHash, hash+"#m"+id)
+		}
+		if err := db.Table("nodes").Where("id = ? AND archived_at IS NOT NULL", id).Count(&archivedCount).Error; err != nil {
+			t.Fatalf("check loser %s archive: %v", id, err)
+		}
+		if archivedCount != 1 {
+			t.Errorf("loser %s archived count = %d, want 1", id, archivedCount)
+		}
+	}
+
+	var winnerHash string
+	if err := db.Table("nodes").Select("hash").Where("id = ?", winner).Scan(&winnerHash).Error; err != nil {
+		t.Fatalf("read winner hash: %v", err)
+	}
+	if winnerHash != hash {
+		t.Errorf("winner hash = %q, want %q", winnerHash, hash)
+	}
+
+	var sources []string
+	if err := db.Table("node_sources").Where("node_id = ?", winner).Pluck("source_id", &sources).Error; err != nil {
+		t.Fatalf("read winner sources: %v", err)
+	}
+	if len(sources) != 2 {
+		t.Fatalf("winner source count = %d, want 2 (%v)", len(sources), sources)
+	}
+	sourceSet := map[string]bool{}
+	for _, source := range sources {
+		sourceSet[source] = true
+	}
+	if !sourceSet["source-a"] || !sourceSet["source-b"] {
+		t.Errorf("winner sources = %v, want source-a and source-b", sources)
 	}
 }
 

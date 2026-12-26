@@ -521,15 +521,39 @@ func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
 
 // SetIgnoreDead sets the ignore_dead flag of a source.
 func (s *Service) SetIgnoreDead(ctx context.Context, id uuid.UUID, ignoreDead bool) (*model.Source, error) {
-	if _, err := s.Get(ctx, id); err != nil {
+	var source *model.Source
+
+	// F10: perform the lock, update, and read-back in one transaction so an
+	// error cannot be reported after the change has already been committed.
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		lock := tx
+		if tx.Dialector.Name() == "postgres" {
+			lock = lock.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+
+		var current model.Source
+		if err := lock.Where("id = ?", id).First(&current).Error; err != nil {
+			return err
+		}
+
+		result := tx.Model(&model.Source{}).
+			Where("id = ?", id).
+			Updates(map[string]any{"ignore_dead": ignoreDead, "updated_at": time.Now()})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+
+		var err error
+		source, err = getSource(ctx, tx, id)
+		return err
+	})
+	if err != nil {
 		return nil, err
 	}
-	if err := s.db.WithContext(ctx).Model(&model.Source{}).
-		Where("id = ?", id).
-		Updates(map[string]any{"ignore_dead": ignoreDead, "updated_at": time.Now()}).Error; err != nil {
-		return nil, err
-	}
-	return s.Get(ctx, id)
+	return source, nil
 }
 
 // MarkDead marks a source as dead without calling cleanup.

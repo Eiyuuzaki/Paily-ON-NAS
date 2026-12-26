@@ -2,6 +2,7 @@ package cfquota
 
 import (
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -13,6 +14,9 @@ import (
 
 // Claim keys are machine state, not operator-editable settings (audit B-L10).
 const retestClaimPrefix = "cf_retest_claim_"
+
+// RetestGenerationsKey stores per-account recovery generations (audit F05).
+const RetestGenerationsKey = "cf_retest_generations"
 
 // RetestClaimKey isolates the latest ordinary delivery for each checker tag.
 func RetestClaimKey(tag string) string {
@@ -51,26 +55,44 @@ func RetestAccounts(snapshot string) map[uuid.UUID]struct{} {
 	return parseIDs(snapshot)
 }
 
-const retestClaimVersion = 2
+const retestClaimVersion = 3
 
 type retestClaim struct {
-	Version int                       `json:"v"`
-	Run     uuid.UUID                 `json:"run"`
-	Targets map[uuid.UUID][]uuid.UUID `json:"targets"`
+	Version     int                       `json:"v"`
+	Run         uuid.UUID                 `json:"run"`
+	Targets     map[uuid.UUID][]uuid.UUID `json:"targets"`
+	Generations map[uuid.UUID]uint64      `json:"generations,omitempty"`
+}
+
+// RetestGenerations parses the per-account recovery generations (audit F05).
+func RetestGenerations(snapshot string) map[uuid.UUID]uint64 {
+	out := make(map[uuid.UUID]uint64)
+	if snapshot == "" {
+		return out
+	}
+	if err := json.Unmarshal([]byte(snapshot), &out); err != nil || out == nil {
+		return make(map[uuid.UUID]uint64)
+	}
+	return out
 }
 
 // ClaimRetest records this run's delivery claim under the tag's claim
 // key, replacing any older claim; empty target lists from the caller
 // are preserved verbatim so a consumed account is not redelivered.
 // B-L10: claiming never removes queue entries before results have landed.
-func ClaimRetest(db *gorm.DB, tag string, runID uuid.UUID, targets map[uuid.UUID][]uuid.UUID) error {
+func ClaimRetest(db *gorm.DB, tag string, runID uuid.UUID, targets map[uuid.UUID][]uuid.UUID, generations map[uuid.UUID]uint64) error {
 	if targets == nil {
 		targets = make(map[uuid.UUID][]uuid.UUID)
 	}
+	claimGenerations := make(map[uuid.UUID]uint64, len(targets))
+	for id := range targets {
+		claimGenerations[id] = generations[id]
+	}
 	raw, err := json.Marshal(retestClaim{
-		Version: retestClaimVersion,
-		Run:     runID,
-		Targets: targets,
+		Version:     retestClaimVersion,
+		Run:         runID,
+		Targets:     targets,
+		Generations: claimGenerations,
 	})
 	if err != nil {
 		return err
@@ -128,7 +150,7 @@ func ConsumeRetest(db *gorm.DB, tag string, runID uuid.UUID, nodeIDs []uuid.UUID
 			return err
 		}
 		// A stale POST must not clear a newer delivery for the same tag.
-		if claim.Version != retestClaimVersion {
+		if claim.Version != 2 && claim.Version != retestClaimVersion {
 			return nil
 		}
 		if runID == uuid.Nil {
@@ -185,6 +207,24 @@ func ConsumeRetest(db *gorm.DB, tag string, runID uuid.UUID, nodeIDs []uuid.UUID
 				// are dropped below.
 				if !allRetestTargetsPersisted(claim.Targets[row.ID], persisted) {
 					delete(consumed, row.ID)
+				}
+			}
+			generationRaw, generationFound, err := lockedConfig(tx, RetestGenerationsKey)
+			if err != nil {
+				return err
+			}
+			currentGenerations := make(map[uuid.UUID]uint64)
+			if generationFound && generationRaw != "" {
+				if err := json.Unmarshal([]byte(generationRaw), &currentGenerations); err != nil {
+					return fmt.Errorf("parse retest generations: %w", err)
+				}
+				if currentGenerations == nil {
+					currentGenerations = make(map[uuid.UUID]uint64)
+				}
+			}
+			for id := range consumed {
+				if currentGenerations[id] != claim.Generations[id] {
+					delete(consumed, id)
 				}
 			}
 			// The current value, not the claim, is the subtraction baseline.

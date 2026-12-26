@@ -301,7 +301,7 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 	// are eligible then acted on that stale verdict, with nothing in the log to
 	// show it had been rolled back. No transaction and no version column, so the
 	// later write simply won.
-	enabledChanged, hostsChanged := false, false
+	enabledChanged, hostsChanged, tagChanged := false, false, false
 	updates := map[string]any{}
 	if req.Name != nil {
 		// Mirror CreateAccount: a name is required, and the stored form
@@ -372,12 +372,13 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 				lock = lock.Clauses(clause.Locking{Strength: "UPDATE"})
 			}
 			var current model.CFAccount
-			if err := lock.Select("id, enabled, node_hosts").
+			if err := lock.Select("id, enabled, node_hosts, account_tag").
 				First(&current, "id = ?", id).Error; err != nil {
 				return err
 			}
 			enabledChanged = req.Enabled != nil && row.Enabled != current.Enabled
 			hostsChanged = req.NodeHosts != nil && row.NodeHosts != current.NodeHosts
+			tagChanged = req.AccountTag != nil && row.AccountTag != current.AccountTag
 			// Existence is already proven by the locked First above; a
 			// same-value UPDATE reports RowsAffected differently across
 			// dialects, so it cannot double as the not-found signal.
@@ -407,9 +408,10 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 		// answer until the next checker round (audit 5-11).
 		h.triggerRebuild(c.Request.Context())
 	}
-	if req.AccountTag != nil {
+	if tagChanged {
 		// A rebound tag invalidates the cached usage reading: it may have
 		// been billed to the previously resolved CF account (audit 6-1).
+		// Keeping the same tag does not invalidate the cache (audit F06).
 		if err := h.db.WithContext(c).Where("key = ?", cfquota.CacheKey(id)).Delete(&model.Config{}).Error; err != nil {
 			log.Warn().Err(err).Str("account", id.String()).Msg("cf: drop usage cache after tag change failed")
 		}
@@ -757,20 +759,26 @@ func (h *CFHandler) SetToken(c *gin.Context) {
 		}
 		return
 	}
+	existing, readErr := os.ReadFile(cfTokenPath(id))
+	sameToken := readErr == nil && strings.TrimSpace(string(existing)) == strings.TrimSpace(body.Token)
 	if err := writeTokenFile(id, body.Token); err != nil {
 		log.Error().Err(err).Str("account", id.String()).Msg("cf: write token file failed")
 		response.InternalError(c, "failed to store account token")
 		return
 	}
 	// A new token may resolve to a different CF account; the cached usage
-	// reading belongs to the old credential (audit 6-1).
-	if err := h.db.WithContext(c).Where("key = ?", cfquota.CacheKey(id)).Delete(&model.Config{}).Error; err != nil {
-		// The token is already on disk. Leaving the old cache entry would
-		// serve a reading bound to the previous credential, so report the
-		// partial failure instead of claiming success (R14/A1-2).
-		log.Error().Err(err).Str("account", id.String()).Msg("cf: drop usage cache after token change failed")
-		response.InternalError(c, "token stored but usage cache cleanup failed; please retry")
-		return
+	// reading belongs to the old credential (audit 6-1). Re-saving the same
+	// token must not invalidate it: a refresh failure after the cache was
+	// cleared would publish as a quota recovery (audit F06).
+	if !sameToken {
+		if err := h.db.WithContext(c).Where("key = ?", cfquota.CacheKey(id)).Delete(&model.Config{}).Error; err != nil {
+			// The token is already on disk. Leaving the old cache entry would
+			// serve a reading bound to the previous credential, so report the
+			// partial failure instead of claiming success (R14/A1-2).
+			log.Error().Err(err).Str("account", id.String()).Msg("cf: drop usage cache after token change failed")
+			response.InternalError(c, "token stored but usage cache cleanup failed; please retry")
+			return
+		}
 	}
 	// 记录 has_token 标记（不写 token 本体）。列级 SQL 一次算好：读 acc.Note 再
 	// 整串写回会覆盖并发写入的 note（P1-F）。

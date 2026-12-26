@@ -101,6 +101,7 @@ func TestConsumeRetestPreservesPostSnapshotAppend(t *testing.T) {
 			SQL: "SELECT a.id FROM cf_accounts", Columns: "id",
 			Rows: []dbtest.Row{{first.String()}},
 		},
+		lockedRetestStep(t, RetestGenerationsKey, nil),
 		dbtest.Step{
 			SQL: "UPDATE configs", Write: true,
 		},
@@ -142,6 +143,7 @@ func TestConsumeRetestKeepsUntestedAndDropsUnprobeableAccounts(t *testing.T) {
 			SQL: "SELECT a.id FROM cf_accounts", Columns: "id",
 			Rows: []dbtest.Row{{tested.String()}, {untested.String()}},
 		},
+		lockedRetestStep(t, RetestGenerationsKey, nil),
 		dbtest.Step{
 			SQL: "UPDATE configs", Write: true,
 		},
@@ -205,6 +207,7 @@ func TestConsumeRetestFailureRollsBackClaimAndQueueTogether(t *testing.T) {
 		lockedRetestStep(t, RetestClaimKey("edge"), []dbtest.Row{{claim}}),
 		lockedRetestStep(t, RetestKey, []dbtest.Row{{account}}),
 		dbtest.Step{SQL: "SELECT a.id FROM cf_accounts", Columns: "id"},
+		lockedRetestStep(t, RetestGenerationsKey, nil),
 		dbtest.Step{
 			SQL: "UPDATE configs", Write: true,
 		},
@@ -227,7 +230,7 @@ func TestClaimRetestOverwritesEmptySnapshotAndDefaultsTag(t *testing.T) {
 		db := dbtest.Open(t, dbtest.Step{
 			SQL: "INSERT INTO configs", Write: true,
 		})
-		if err := ClaimRetest(db, "", uuid.New(), targets); err != nil {
+		if err := ClaimRetest(db, "", uuid.New(), targets, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -252,6 +255,7 @@ func TestConsumeRetestSuccessiveTagsUseCurrentQueue(t *testing.T) {
 			lockedRetestStep(t, RetestClaimKey(tag), []dbtest.Row{{claim}}),
 			lockedRetestStep(t, RetestKey, []dbtest.Row{{current}}),
 			dbtest.Step{SQL: "SELECT a.id FROM cf_accounts", Columns: "id"},
+			lockedRetestStep(t, RetestGenerationsKey, nil),
 			dbtest.Step{
 				SQL: "UPDATE configs", Write: true,
 			},
@@ -286,8 +290,12 @@ func TestStoreRetestDeduplicatesUnion(t *testing.T) {
 	}
 	db := dbtest.Open(t,
 		lockedRetestStep(t, RetestKey, []dbtest.Row{{existing}}),
+		lockedRetestStep(t, RetestGenerationsKey, nil),
+		dbtest.Step{SQL: "INSERT INTO configs", Write: true, Check: noConcat},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true, Check: noConcat},
 		lockedRetestStep(t, RetestKey, []dbtest.Row{{merged}}),
+		lockedRetestStep(t, RetestGenerationsKey, []dbtest.Row{{`{"` + b.String() + `":1,"` + c.String() + `":1}`}}),
+		dbtest.Step{SQL: "INSERT INTO configs", Write: true, Check: noConcat},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true, Check: noConcat},
 	)
 

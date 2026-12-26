@@ -405,7 +405,7 @@ func (h *Handler) GetNodes(c *gin.Context) {
 	ctx := c.Request.Context()
 	cfg, err := settings.Load(ctx, h.db,
 		"check_dead_proof_rounds", "check_dead_probation_hours", "check_rep_per_server", "check_rep_min_group",
-		"check_explore_slots", "check_unverified_min_score_pct", "check_speed_refresh_hours", "check_speed_group_top", "grade_s_min", cfquota.RetestKey)
+		"check_explore_slots", "check_unverified_min_score_pct", "check_speed_refresh_hours", "check_speed_group_top", "grade_s_min", cfquota.RetestKey, cfquota.RetestGenerationsKey)
 	if err != nil {
 		checkDBError(c, "failed to read check settings", err)
 		return
@@ -491,6 +491,8 @@ func (h *Handler) GetNodes(c *gin.Context) {
 	// every round. 0 disables the rule and restores pure sampling.
 	unverifiedMinScorePct := cfg.Int("check_unverified_min_score_pct", 70)
 	retestSnapshot := cfg[cfquota.RetestKey]
+	// F05: use generations from the same settings snapshot.
+	retestGenerationsSnapshot := cfg[cfquota.RetestGenerationsKey]
 	probationCutoff := time.Now().UTC().Add(-time.Duration(proofHours) * time.Hour)
 	utcDay := time.Now().UTC().Format("2006-01-02")
 	if err := h.db.WithContext(ctx).Raw(probeSetQuery(h.db.Dialector.Name()), repMinGroup, repPerServer, repPerServer, repMinGroup, exploreSlots, unverifiedMinScorePct > 0, unverifiedMinScorePct, gradeSMin, proofRounds, probationCutoff, retestSnapshot, utcDay).Scan(&nodes).Error; err != nil {
@@ -631,7 +633,7 @@ func (h *Handler) GetNodes(c *gin.Context) {
 	if !hasID && len(retestAccounts) > 0 {
 		log.Warn().Str("tag", middleware.CheckerTagFromCtx(c)).Msg("checker: retest delivery without X-Check-Run-Id; consumption will use the legacy unbound path")
 	}
-	h.claimRoundRetest(ctx, middleware.CheckerTagFromCtx(c), retestRunID, retestTargets)
+	h.claimRoundRetest(ctx, middleware.CheckerTagFromCtx(c), retestRunID, retestTargets, cfquota.RetestGenerations(retestGenerationsSnapshot))
 	// Snapshot identities only once the dispatch is actually being sent:
 	// an earlier failure must not overwrite the previous round's snapshot.
 	h.recordDispatchIdentities(middleware.CheckerTagFromCtx(c), nodes)

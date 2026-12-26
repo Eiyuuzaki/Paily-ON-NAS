@@ -134,10 +134,10 @@ func TestRetestV2RequiresAllTargetsSQLite(t *testing.T) {
 	insertRetestConfig(t, db, RetestKey, account.String())
 	targets := map[uuid.UUID][]uuid.UUID{account: {a, b}}
 	run := uuid.New()
-	if err := ClaimRetest(db, "edge", run, targets); err != nil {
+	if err := ClaimRetest(db, "edge", run, targets, nil); err != nil {
 		t.Fatal(err)
 	}
-	want := fmt.Sprintf(`{"v":2,"run":"%s","targets":{"%s":["%s","%s"]}}`, run, account, a, b)
+	want := fmt.Sprintf(`{"v":3,"run":"%s","targets":{"%s":["%s","%s"]},"generations":{"%s":0}}`, run, account, a, b, account)
 	checkRetestV2Config(t, db, RetestClaimKey("edge"), want)
 
 	// Seeing A twice must not count as covering A and B.
@@ -149,7 +149,7 @@ func TestRetestV2RequiresAllTargetsSQLite(t *testing.T) {
 
 	// A claim is single-use. The next round must persist both targets.
 	run = uuid.New()
-	if err := ClaimRetest(db, "edge", run, targets); err != nil {
+	if err := ClaimRetest(db, "edge", run, targets, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := ConsumeRetest(db, "edge", run, []uuid.UUID{b, a}); err != nil {
@@ -179,7 +179,7 @@ func TestRetestV2RunBindingSQLite(t *testing.T) {
 			seedRetestV2Account(t, db, account, node)
 			insertRetestConfig(t, db, RetestKey, account.String())
 			targets := map[uuid.UUID][]uuid.UUID{account: {node}}
-			if err := ClaimRetest(db, "edge", tc.get, targets); err != nil {
+			if err := ClaimRetest(db, "edge", tc.get, targets, nil); err != nil {
 				t.Fatal(err)
 			}
 			claim := readConfig(t, db, RetestClaimKey("edge"))
@@ -214,7 +214,7 @@ func TestRetestV2EmptyTargetsSQLite(t *testing.T) {
 	insertRetestConfig(t, db, RetestKey, snapshot)
 
 	targets := RetestTargets(snapshot, map[uuid.UUID][]uuid.UUID{deliveredAcct: {nodeA}})
-	if err := ClaimRetest(db, "edge", run, targets); err != nil {
+	if err := ClaimRetest(db, "edge", run, targets, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := ConsumeRetest(db, "edge", run, []uuid.UUID{nodeA}); err != nil {
@@ -249,7 +249,7 @@ func TestRetestV2CleansInactiveAndKeepsLaterAppendSQLite(t *testing.T) {
 	insertRetestConfig(t, db, RetestKey, deleted.String()+","+archived.String()+","+done.String())
 	run := uuid.New()
 	targets := map[uuid.UUID][]uuid.UUID{deleted: {a}, archived: {b}, done: {d}}
-	if err := ClaimRetest(db, "edge", run, targets); err != nil {
+	if err := ClaimRetest(db, "edge", run, targets, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Exec("DELETE FROM cf_accounts WHERE id = ?", deleted.String()).Error; err != nil {
@@ -336,7 +336,7 @@ func TestClaimAndConsumeRetestWriteComputedValuesSQLite(t *testing.T) {
 		nodeLess: {nodeLessNodeID},
 		deleted:  {},
 	}
-	if err := ClaimRetest(db, "edge", run, targets); err != nil {
+	if err := ClaimRetest(db, "edge", run, targets, nil); err != nil {
 		t.Fatalf("ClaimRetest: %v", err)
 	}
 

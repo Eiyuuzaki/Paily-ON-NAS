@@ -81,6 +81,10 @@ func TestOrdinaryRoundConsumesClaimWithoutDroppingLaterAppend(t *testing.T) {
 			SQL: "SELECT a.id FROM cf_accounts", Columns: "id",
 			Rows: []dbtest.Row{{account}},
 		},
+		dbtest.Step{
+			SQL: "FOR UPDATE", Columns: "value",
+			Args: dbtest.Row{cfquota.RetestGenerationsKey},
+		},
 		// Args dropped: ConsumeRetest updates now bind a Go timestamp (F1-4).
 		dbtest.Step{SQL: "UPDATE configs", Write: true},
 		dbtest.Step{SQL: "UPDATE configs", Write: true},

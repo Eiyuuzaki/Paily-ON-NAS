@@ -97,6 +97,7 @@ const HIDE_KEYS = [
 // Astra-19：旧后端没有所有权响应头时，仍须隐藏全部当前系统维护键。
 const FALLBACK_MACHINE_KEYS = [
   'check_urgent_ids', 'cf_exhausted_ids', 'cf_exhausted_day', 'cf_retest_ids',
+  'cf_retest_generations', 'cf_exhausted_state',
   'cf_module', 'subscribe_token', 'extaccess_public_host',
   'cf_usage_*', 'cf_retest_claim_*',
 ]
