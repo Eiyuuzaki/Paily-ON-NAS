@@ -136,6 +136,7 @@ openssl rand -hex 16   # POSTGRES_PASSWORD
 openssl rand -hex 16   # PAILY_ADMIN_PASSWORD
 openssl rand -hex 24   # PAILY_SERVICE_SECRET
 openssl rand -hex 32   # PAILY_JWT_SECRET
+openssl rand -hex 24   # PAILY_AUTH_SUBSCRIBE_TOKEN（必填，未设 compose 拒绝启动）
 # 测活后端密钥单独生成，并把同一个值写入下面两份 YAML 的对应字段：
 #   etc/core.yaml  -> checkers[0].secret
 #   etc/check.yaml -> secret
@@ -166,9 +167,11 @@ http://<NAS-IP>:21380/base64?token=<token>     通用 Base64
 
 可选参数：`?tag=local`（测活视角）。地区策略已由「分区分源配额」取代，`?preset=` 参数保留但不再改变选点。
 
-> ⚠️ **订阅需要订阅 token**（`?token=` 或 `Authorization: Bearer`），token 存 `configs.subscribe_token`，
-> 可在管理界面轮换。**该键为空时不设防**，core 启动会打印 warning —— 此时任何能访问到端口的人
-> 都能拿到全部订阅。请只在内网使用，**不要做公网端口映射**。
+> ⚠️ **订阅必须带订阅 token**（`?token=` 或 `Authorization: Bearer`），token 存 `configs.subscribe_token`，
+> 可在管理界面轮换。compose 部署强制在 `.env` 设置 `PAILY_AUTH_SUBSCRIBE_TOKEN`（未设拒绝启动），
+> 且库内 token 为空时订阅返回 401，不无鉴权放行。升级旧部署：`.env` 新增该值——数据库已有 token 时
+> 填面板现值（或在面板轮换成 `.env` 的值）；库内为空时先在管理界面设置 token。请只在内网使用，
+> **不要做公网端口映射**。
 
 **管理界面**（可选）
 
@@ -318,8 +321,23 @@ Base64 订阅被加了换行或多余字符。确认用 `/base64` 而不是 `/cl
 
 ## 开发
 
-接口采用 **spec-first**：`api/openapi/spec.yaml` 是 API 契约的唯一来源，
-服务端代码由 `oapi-codegen` 生成。
+接口以 **spec-first** 为主：`api/openapi/spec.yaml` 是生成路由的契约来源，
+服务端代码由 `oapi-codegen` 生成。**但 spec 不是全部接口的清单**：下列 27 条
+手写路由注册在 `cmd/server/main.go`，不在 spec 内（改动时同步更新本清单）：
+
+- CF 模块（13，管理员 JWT）：`GET /api/v1/cf/module`、`GET /api/v1/cf/summary`、
+  `POST /api/v1/cf/accounts/:id/token`、`GET /api/v1/cf/accounts/:id/usage`、
+  `POST /api/v1/cf/selfcheck`、`GET /api/v1/cf/accounts/:id/token`、
+  `POST /api/v1/cf/module/activate`、`POST /api/v1/cf/module/deactivate`、
+  `GET /api/v1/cf/accounts`、`POST /api/v1/cf/accounts`、`PUT /api/v1/cf/accounts/:id`、
+  `DELETE /api/v1/cf/accounts/:id`、`POST /api/v1/cf/accounts/:id/check`
+- 外部访问（5，管理员 JWT）：`GET /api/v1/extaccess`、`PUT /api/v1/extaccess/token`、
+  `POST /api/v1/extaccess/token/rotate`、`PUT /api/v1/extaccess/host`、`POST /api/v1/extaccess/test`
+- 急测与配置说明（3）：`POST /api/v1/check/urgent`（管理员 JWT 或 service_secret）、
+  `GET /api/v1/check/pending`（测活密钥）、`GET /api/v1/config/docs`（管理员 JWT）
+- 健康与可观测（6）：`GET /health`（公开）、`GET /api/v1/traffic/stats`、
+  `GET /api/v1/observability/fail-reasons`、`GET /api/v1/observability/path-coverage`、
+  `GET /api/v1/observability/consistency`、`GET /api/v1/observability/health-trend`（后五条管理员 JWT）
 
 ```bash
 go install github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.6.0
@@ -330,10 +348,11 @@ oapi-codegen -config oapi-codegen.yaml api/openapi/spec.yaml
 
 - 不手动修改 `internal/api/generated/` 下的生成文件
 - 业务实现在 `internal/api/handler/`，实现 `ServerInterface`
-- 变更接口先改 `spec.yaml`，再生成，最后补齐 handler
+- 变更生成接口先改 `spec.yaml`，再生成，最后补齐 handler；手写路由变更同步上面清单
 
-**CI**（`.github/workflows/build.yml`）：每次 push/PR 跑 `gofmt`、`go build`、`go vet`、`go test ./...`，以及
-`ui/` 下的 UI 回归测试（`npm ci && npm test`，Node 22）；再构建 5 个平台；打 `v*` 标签自动发 Release。
+**CI**（`.github/workflows/build.yml`）：每次 push/PR 跑 `gofmt`、`go build`、`go vet`、`go test ./...`、
+PostgreSQL 隔离套件（`test-postgres`），以及 `ui/` 下的 UI 回归测试（`npm ci && npm test`，Node 22）；
+再构建 5 个平台；打 `v*` 标签自动发 Release，Release 以 verify 与 test-postgres 全绿为门禁。
 
 ---
 

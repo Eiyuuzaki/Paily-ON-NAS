@@ -8,9 +8,11 @@ info:
     Fetcher and Checker use the service credential (Bearer <redacted>) for the
     /api/v1/fetch/* and /api/v1/check/* endpoints; POST /api/v1/sources and
     POST /api/v1/check/urgent accept either credential. Subscription
-    downloads (GET /{format}) use the SubscribeToken scheme, and the urgent
-    endpoints are served outside this generated interface; the runtime
-    middleware enforces the same matrix this spec declares.
+    downloads (GET /{format}) use the SubscribeToken scheme. This spec covers
+    only the generated routes: 27 hand-written routes (CF module, extaccess,
+    urgent check, config docs, health, traffic stats, observability) are
+    registered in cmd/server/main.go and inventoried in README's 开发 section;
+    the runtime middleware enforces the same auth matrix this spec declares.
 
 servers:
   - url: /

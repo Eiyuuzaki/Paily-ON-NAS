@@ -63,15 +63,29 @@ jobs:
         run: go test ./...
         continue-on-error: false
 
-      # companions.lock 的 URL/ref 失效要到发版才暴露：verify 阶段先 ls-remote 探活。
+      # companions.lock 的 URL/ref 失效要到发版才暴露：verify 阶段先探活。
+      # 不能用 ls-remote 比对钉住的 SHA：ls-remote 只列 ref tip，fork 的 main
+      # 一前进，钉住的旧 SHA 就不在输出里，探活必误红堵 PR/发版。改与
+      # build-companions 相同的按 SHA fetch（--depth 1），能取到才算可达。
       - name: companions.lock refs reachable
         run: |
           set -euo pipefail
           source .github/companions.lock
-          for pair in "$FETCH_URL $FETCH_REF" "$CHECK_URL $CHECK_REF"; do
-            set -- $pair
-            git ls-remote "$1" | grep -q "^$2" || { echo "companions.lock ref unreachable: $1 $2"; exit 1; }
-          done
+          probe() {
+            url="$1"; ref="$2"
+            dir=$(mktemp -d)
+            git -C "$dir" init -q
+            git -C "$dir" remote add origin "$url"
+            if ! git -C "$dir" fetch -q --depth 1 origin "$ref"; then
+              echo "companions.lock ref unreachable: $url $ref"
+              rm -rf "$dir"
+              exit 1
+            fi
+            rm -rf "$dir"
+            echo "companions.lock ok: $url $ref"
+          }
+          probe "$FETCH_URL" "$FETCH_REF"
+          probe "$CHECK_URL" "$CHECK_REF"
 
       # UI 回归套件此前未纳入 CI：CI 绿不代表 UI 测试绿。
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -239,7 +253,8 @@ jobs:
 
   # ── 4. 打标签时自动发布 Release ─────────────────────────────────────────────
   release:
-    needs: [build, build-companions]
+    # test-postgres 与 verify 也是发版门禁：PG 套件红时不许照常发版。
+    needs: [build, build-companions, test-postgres, verify]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -334,8 +349,9 @@ jobs:
             - 本项目**不提供、不托管、不分发任何代理节点**，所有节点来自互联网公开源，合法性由源方负责
             - 严禁用于违反所在国家或地区法律法规的用途，使用者承担全部责任
             - 订阅接口需要订阅 token（`?token=` 或 `Authorization: Bearer`），token 存
-              `configs.subscribe_token`，可在管理界面轮换。**该键为空时不设防**，core 启动会打印
-              warning —— 此时任何能访问到端口的人都能拿到全部订阅。请仅在内网使用，**不要做公网映射**
+              `configs.subscribe_token`，可在管理界面轮换。compose 部署强制在 `.env` 设置
+              `PAILY_AUTH_SUBSCRIBE_TOKEN`（未设直接拒绝启动），且空 token 时订阅返回 401 不放行。
+              请仅在内网使用，**不要做公网映射**
             - 本项目按「现状」提供，不附带任何明示或暗示担保
 
             详见 [README](https://github.com/Eiyuuzaki/Paily-ON-NAS#️-免责声明请务必阅读)。
@@ -358,10 +374,10 @@ jobs:
             tar -xzf paily-on-nas-arm64-bundle.tar.gz
             cd paily-on-nas
 
-            # 1. 改密钥（把 CHANGE_ME 换掉）
+            # 1. 改密钥（把 CHANGE_ME 换掉，含订阅 token PAILY_AUTH_SUBSCRIBE_TOKEN）
             cp .env.example .env
             vi .env
-            # 生成密钥：openssl rand -hex 24
+            # 生成密钥：openssl rand -hex 24（订阅 token 也用这个，订阅地址带 ?token=<该值>）
 
             # 2. 准备配置
             cp etc/core.yaml.example  etc/core.yaml
