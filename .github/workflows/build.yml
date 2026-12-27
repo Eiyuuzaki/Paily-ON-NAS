@@ -70,7 +70,7 @@ jobs:
           source .github/companions.lock
           for pair in "$FETCH_URL $FETCH_REF" "$CHECK_URL $CHECK_REF"; do
             set -- $pair
-            git ls-remote "$1" "$2" | grep -q "$2" || { echo "companions.lock ref unreachable: $1 $2"; exit 1; }
+            git ls-remote "$1" | grep -q "^$2" || { echo "companions.lock ref unreachable: $1 $2"; exit 1; }
           done
 
       # UI 回归套件此前未纳入 CI：CI 绿不代表 UI 测试绿。
