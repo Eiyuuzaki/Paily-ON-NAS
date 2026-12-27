@@ -66,6 +66,10 @@ func (h *CFHandler) triggerRebuild(ctx context.Context) {
 // DeleteAccount removed it, resurrecting an orphan token (audit 6-3).
 var tokenFileMu sync.Mutex
 
+// cfModuleStateMu serialises Activate/Deactivate load-modify-save so a
+// concurrent pair cannot resurrect a stale activated/repo_url pair.
+var cfModuleStateMu sync.Mutex
+
 type cfModuleState struct {
 	Activated   bool   `json:"activated"`
 	RepoURL     string `json:"repo_url"`
@@ -79,19 +83,24 @@ type cfModuleState struct {
 // reported activated:false and invited the operator to activate again, which
 // overwrites repo_url. The two cases are separated here.
 func (h *CFHandler) loadState(c *gin.Context) (cfModuleState, error) {
+	st, _, err := h.loadStateExists(c)
+	return st, err
+}
+
+func (h *CFHandler) loadStateExists(c *gin.Context) (cfModuleState, bool, error) {
 	var st cfModuleState
 	var rec model.Config
 	err := h.db.WithContext(c).Where("key = ?", cfModuleConfigKey).First(&rec).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return st, nil
+		return st, false, nil
 	}
 	if err != nil {
-		return st, fmt.Errorf("read %s: %w", cfModuleConfigKey, err)
+		return st, false, fmt.Errorf("read %s: %w", cfModuleConfigKey, err)
 	}
 	if err := json.Unmarshal([]byte(rec.Value), &st); err != nil {
-		return st, fmt.Errorf("parse %s: %w", cfModuleConfigKey, err)
+		return st, true, fmt.Errorf("parse %s: %w", cfModuleConfigKey, err)
 	}
-	return st, nil
+	return st, true, nil
 }
 
 func (h *CFHandler) saveState(c *gin.Context, st cfModuleState) error {
@@ -124,6 +133,8 @@ func (h *CFHandler) Activate(c *gin.Context) {
 		return
 	}
 	url := strings.TrimSpace(req.RepoURL)
+	cfModuleStateMu.Lock()
+	defer cfModuleStateMu.Unlock()
 	if !strings.HasPrefix(url, "https://github.com/") {
 		response.BadRequest(c, "repo_url must be a GitHub repository URL")
 		return
@@ -138,9 +149,17 @@ func (h *CFHandler) Activate(c *gin.Context) {
 
 // Deactivate handles POST /api/v1/cf/module/deactivate.
 func (h *CFHandler) Deactivate(c *gin.Context) {
-	st, err := h.loadState(c)
+	cfModuleStateMu.Lock()
+	defer cfModuleStateMu.Unlock()
+	st, exists, err := h.loadStateExists(c)
 	if err != nil {
 		response.InternalError(c, "failed to read cf module state")
+		return
+	}
+	if !exists {
+		// Never activated: do not insert an activated:false row that
+		// masks the missing state.
+		response.OK(c, gin.H{"activated": false})
 		return
 	}
 	st.Activated = false
@@ -190,15 +209,15 @@ func (h *CFHandler) CreateAccount(c *gin.Context) {
 		return
 	}
 	req := model.CFAccount{
-		Name:       body.Name,
+		Name:       strings.TrimSpace(body.Name),
 		Role:       body.Role,
-		WorkerURL:  body.WorkerURL,
-		WorkerName: body.WorkerName,
-		Subdomain:  body.Subdomain,
-		NodeHosts:  body.NodeHosts,
-		UUID:       body.UUID,
-		RepoURL:    body.RepoURL,
-		Note:       body.Note,
+		WorkerURL:  strings.TrimSpace(body.WorkerURL),
+		WorkerName: strings.TrimSpace(body.WorkerName),
+		Subdomain:  strings.TrimSpace(body.Subdomain),
+		NodeHosts:  strings.TrimSpace(body.NodeHosts),
+		UUID:       strings.TrimSpace(body.UUID),
+		RepoURL:    strings.TrimSpace(body.RepoURL),
+		Note:       strings.TrimSpace(body.Note),
 		AccountTag: strings.TrimSpace(body.AccountTag),
 		Enabled:    true, // default lives here, not in a DB default (audit 8-1)
 	}
@@ -325,27 +344,27 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 		updates["role"] = row.Role
 	}
 	if req.WorkerURL != nil {
-		row.WorkerURL = *req.WorkerURL
+		row.WorkerURL = strings.TrimSpace(*req.WorkerURL)
 		updates["worker_url"] = row.WorkerURL
 	}
 	if req.WorkerName != nil {
-		row.WorkerName = *req.WorkerName
+		row.WorkerName = strings.TrimSpace(*req.WorkerName)
 		updates["worker_name"] = row.WorkerName
 	}
 	if req.Subdomain != nil {
-		row.Subdomain = *req.Subdomain
+		row.Subdomain = strings.TrimSpace(*req.Subdomain)
 		updates["subdomain"] = row.Subdomain
 	}
 	if req.NodeHosts != nil {
-		row.NodeHosts = *req.NodeHosts
+		row.NodeHosts = strings.TrimSpace(*req.NodeHosts)
 		updates["node_hosts"] = row.NodeHosts
 	}
 	if req.UUID != nil {
-		row.UUID = *req.UUID
+		row.UUID = strings.TrimSpace(*req.UUID)
 		updates["uuid"] = row.UUID
 	}
 	if req.RepoURL != nil {
-		row.RepoURL = *req.RepoURL
+		row.RepoURL = strings.TrimSpace(*req.RepoURL)
 		updates["repo_url"] = row.RepoURL
 	}
 	if req.Enabled != nil {
@@ -353,7 +372,7 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 		updates["enabled"] = row.Enabled
 	}
 	if req.Note != nil {
-		row.Note = *req.Note
+		row.Note = strings.TrimSpace(*req.Note)
 		updates["note"] = row.Note
 	}
 	if req.AccountTag != nil {
@@ -388,8 +407,18 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 			}
 			if hostsChanged {
 				// A failed convergence must also undo the host edit (audit D-21).
-				_, err := cfhealth.ConvergeAssignmentsTx(tx)
-				return err
+				if _, err := cfhealth.ConvergeAssignmentsTx(tx); err != nil {
+					return err
+				}
+			}
+			if tagChanged {
+				// Drop the cached usage reading in the same transaction:
+				// a post-commit delete failure would leave the old
+				// account's reading readable with no retry trigger
+				// (a same-tag retry no longer counts as a change).
+				if err := tx.Where("key = ?", cfquota.CacheKey(id)).Delete(&model.Config{}).Error; err != nil {
+					return err
+				}
 			}
 			return nil
 		})
@@ -408,13 +437,11 @@ func (h *CFHandler) UpdateAccount(c *gin.Context) {
 		// answer until the next checker round (audit 5-11).
 		h.triggerRebuild(c.Request.Context())
 	}
-	if tagChanged {
-		// A rebound tag invalidates the cached usage reading: it may have
-		// been billed to the previously resolved CF account (audit 6-1).
-		// Keeping the same tag does not invalidate the cache (audit F06).
-		if err := h.db.WithContext(c).Where("key = ?", cfquota.CacheKey(id)).Delete(&model.Config{}).Error; err != nil {
-			log.Warn().Err(err).Str("account", id.String()).Msg("cf: drop usage cache after tag change failed")
-		}
+	// Re-read so the response reflects concurrent edits to other fields,
+	// not the pre-update snapshot overlaid with this request.
+	var fresh model.CFAccount
+	if err := h.db.WithContext(c).First(&fresh, "id = ?", id).Error; err == nil {
+		row = fresh
 	}
 	response.OK(c, row)
 }
@@ -760,6 +787,14 @@ func (h *CFHandler) SetToken(c *gin.Context) {
 		return
 	}
 	existing, readErr := os.ReadFile(cfTokenPath(id))
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		// The prior state is unreadable: overwriting it would destroy the
+		// only copy we could roll back to, and any later "rolled back"
+		// claim would be unfounded (R1).
+		log.Error().Err(readErr).Str("account", id.String()).Msg("cf: read existing token file failed")
+		response.InternalError(c, "令牌状态未确认 (token state unconfirmed): existing token unreadable, check storage and reconfigure")
+		return
+	}
 	sameToken := readErr == nil && strings.TrimSpace(string(existing)) == strings.TrimSpace(body.Token)
 	if err := writeTokenFile(id, body.Token); err != nil {
 		log.Error().Err(err).Str("account", id.String()).Msg("cf: write token file failed")
@@ -786,7 +821,11 @@ func (h *CFHandler) SetToken(c *gin.Context) {
 				}
 			}
 			if rollbackErr != nil {
+				// Double fault: do not claim a rollback that did not
+				// happen; the stored credential is unconfirmed (R1).
 				log.Error().Err(rollbackErr).Str("account", id.String()).Msg("cf: roll back token file after cache cleanup failure failed")
+				response.InternalError(c, "令牌状态未确认 (token state unconfirmed): usage cache cleanup and token rollback both failed, check storage and reconfigure")
+				return
 			}
 			response.InternalError(c, "usage cache cleanup failed; token change rolled back, please retry")
 			return
@@ -796,7 +835,12 @@ func (h *CFHandler) SetToken(c *gin.Context) {
 	// 整串写回会覆盖并发写入的 note（P1-F）。
 	if err := h.db.WithContext(c).Model(&model.CFAccount{}).Where("id = ?", id).
 		Update("note", gorm.Expr(cfTokenNoteSQL(h.db.Dialector.Name()))).Error; err != nil {
-		log.Warn().Err(err).Str("account", id.String()).Msg("cf: token stored but note marker update failed")
+		// The token is stored but has_token would keep reporting the old
+		// state; say so instead of a clean success. Re-saving the same
+		// token retries only this marker (sameToken skips cache cleanup).
+		log.Error().Err(err).Str("account", id.String()).Msg("cf: token stored but note marker update failed")
+		response.InternalError(c, "token stored but has_token marker update failed, please retry")
+		return
 	}
 	response.OK(c, gin.H{"account_id": id.String(), "has_token": true})
 }
@@ -1105,7 +1149,7 @@ func (h *CFHandler) accountUsage(ctx context.Context, id uuid.UUID, force bool) 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("cf accounts API returned %d", resp.StatusCode)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&accts); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&accts); err != nil {
 		resp.Body.Close()
 		return nil, fmt.Errorf("decode CF accounts: %w", err)
 	}

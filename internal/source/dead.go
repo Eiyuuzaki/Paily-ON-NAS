@@ -48,7 +48,8 @@ func CheckFetchDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool,
 		return false, nil // disabled, not an observation window starting now
 	}
 	windowDur := time.Duration(limits["fetch_dead_window_days"]) * 24 * time.Hour
-	windowStart := time.Now().Add(-windowDur)
+	now := time.Now()
+	windowStart := now.Add(-windowDur)
 
 	// Find the oldest fetch record to verify window coverage.
 	var oldest model.SourceFetchHistory
@@ -76,7 +77,7 @@ func CheckFetchDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool,
 		var windowCount int64
 		if err := db.WithContext(ctx).
 			Model(&model.SourceFetchHistory{}).
-			Where("source_id = ? AND fetched_at >= ?", sourceID, windowStart).
+			Where("source_id = ? AND fetched_at >= ? AND fetched_at <= ?", sourceID, windowStart, now).
 			Count(&windowCount).Error; err != nil {
 			return false, err
 		}
@@ -84,7 +85,7 @@ func CheckFetchDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool,
 			var successRow model.SourceFetchHistory
 			err := db.WithContext(ctx).
 				Select("id").
-				Where("source_id = ? AND fetched_at >= ? AND success = ?", sourceID, windowStart, true).
+				Where("source_id = ? AND fetched_at >= ? AND fetched_at <= ? AND success = ?", sourceID, windowStart, now, true).
 				Take(&successRow).Error
 			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 				return false, err

@@ -135,7 +135,11 @@ func groupRegionObservations(
 		for _, c := range cands[1:] {
 			if c.region != winner.region {
 				conflict = true
-				if regionSourceRank(c.source) > regionSourceRank(winner.source) {
+				// Stronger rank wins; equal rank goes to the fresher
+				// observation instead of candidate order.
+				if regionSourceRank(c.source) > regionSourceRank(winner.source) ||
+					(regionSourceRank(c.source) == regionSourceRank(winner.source) &&
+						c.checkedAt.After(winner.checkedAt)) {
 					winner = c
 				}
 				continue
@@ -569,6 +573,7 @@ func (h *Handler) applyRegionUpdates(
 	//    finding N1): the node's own observation outranks whatever the group
 	//    disagreed about.
 	rejected := make(map[uuid.UUID]struct{})
+	evidenceRefreshed := false
 	for id, observation := range grouped.measured {
 		next, has := regionUpdates[id]
 		if !has {
@@ -664,12 +669,24 @@ func (h *Handler) applyRegionUpdates(
 			case current.Region == next && current.Source == observation.source &&
 				current.CheckedAt != nil && current.CheckedAt.Equal(observation.checkedAt):
 				// Identical triple: distinct-guard no-op, not a rejection.
+			case current.Region == next && current.CheckedAt != nil &&
+				current.CheckedAt.After(observation.checkedAt):
+				// Same region, newer stored evidence: propagation should
+				// carry the stored freshness, not this older reading.
+				if current.Source != "" {
+					regionSources[id] = current.Source
+				}
+				evidenceTimes[id] = *current.CheckedAt
+				evidenceRefreshed = true
 			case current.Region != next:
 				rejected[id] = struct{}{}
 			}
 		}
 	}
 
+	if evidenceRefreshed && len(rejected) == 0 {
+		grouped = groupRegionObservations(probes, regionUpdates, regionSources, evidenceTimes)
+	}
 	if len(rejected) > 0 {
 		for id := range rejected {
 			delete(regionUpdates, id)

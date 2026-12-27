@@ -294,9 +294,10 @@ curl -s "https://api.github.com/repos/<owner>/<repo>/git/trees/<branch>?recursiv
 
 **教训**：加入前先用样本估算存活率，别一次性灌进来。
 
-### 4. 不要给容器指定自定义 `dns:`
+### 4. 不要给 core/check/postgres 指定自定义 `dns:`
 
-会导致容器无法解析 `core` 这类服务名。Docker 内嵌 DNS（127.0.0.11）必须保留。详见 README 故障排查第 1 条。
+会导致容器无法解析 `core` 这类服务名。Docker 内嵌 DNS（127.0.0.11）必须保留。
+唯一例外是 compose 里 `fetch` 的公共 DNS（绕订阅域名解析超时，有意保留）。
 
 ---
 

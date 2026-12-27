@@ -108,7 +108,7 @@ func TestMarkDeadAndCleanReevaluatesVerdict(t *testing.T) {
 			}
 			if alive {
 				if err := db.Create(&model.NodeInitialCheck{
-					NodeID: nodeID, LatencyMs: 0, CheckedAt: time.Now(),
+					NodeID: nodeID, LatencyMs: 0, CheckedAt: time.Now().UTC(),
 				}).Error; err != nil {
 					t.Fatal(err)
 				}

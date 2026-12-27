@@ -102,11 +102,23 @@ func compareCFAccounts(src, dst []model.CFAccount) (conflicts, skipped []string)
 	return conflicts, skipped
 }
 
+// defaultedString treats an empty legacy value as the model default, so a
+// NULL/” origin or status in either database compares equal to the
+// default the other side stored (F12). Explicit values still conflict.
+func defaultedString(v, def string) string {
+	if v == "" {
+		return def
+	}
+	return v
+}
+
 func sameSourceContent(a, b model.Source) bool {
 	return a.Type == b.Type && a.Identifier == b.Identifier &&
 		a.Info == b.Info && a.Content == b.Content &&
-		a.Status == b.Status && a.IgnoreDead == b.IgnoreDead &&
-		a.Origin == b.Origin && a.Priority == b.Priority
+		defaultedString(a.Status, "active") == defaultedString(b.Status, "active") &&
+		a.IgnoreDead == b.IgnoreDead &&
+		defaultedString(a.Origin, "free-list") == defaultedString(b.Origin, "free-list") &&
+		a.Priority == b.Priority
 }
 
 func sameSponsorContent(a, b model.Sponsor) bool {

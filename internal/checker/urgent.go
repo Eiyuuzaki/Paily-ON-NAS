@@ -93,6 +93,12 @@ func (h *Handler) UrgentEnqueue(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
 		return
 	}
+	// Bound parsing work up front: the 8MiB body alone admits ~200k
+	// UUID strings, and source expansion would query per batch.
+	if len(req.NodeIDs) > maxUrgentNodeIDs || len(req.SourceIDs) > maxUrgentNodeIDs {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "too many node ids (max 5000)"})
+		return
+	}
 
 	ids := make([]uuid.UUID, 0, len(req.NodeIDs)+8)
 	seenIDs := make(map[uuid.UUID]struct{}, len(req.NodeIDs))

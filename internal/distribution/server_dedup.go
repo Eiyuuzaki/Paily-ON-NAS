@@ -59,8 +59,20 @@ func dedupeKey(e *cache.NodeCacheEntry) string {
 	if _, ok := entryPort(e); !ok {
 		return ""
 	}
-	return net.JoinHostPort(strings.ToLower(e.Server), e.Region) + "|" +
-		strings.ToLower(entrySNI(e)) + "|" + entryBackendIdentity(e) + "|" + e.Protocol
+	return net.JoinHostPort(normalizeDedupeServer(e.Server), e.Region) + "|" +
+		strings.ToLower(strings.TrimSuffix(entrySNI(e), ".")) + "|" + entryBackendIdentity(e) + "|" + e.Protocol
+}
+
+// normalizeDedupeServer folds equivalent server spellings: hostname
+// case and trailing dot, and IP literal forms (IPv6 compression/case,
+// IPv4-in-IPv6) via net.ParseIP's canonical text.
+func normalizeDedupeServer(server string) string {
+	s := strings.ToLower(strings.TrimSpace(server))
+	s = strings.TrimSuffix(s, ".")
+	if ip := net.ParseIP(strings.Trim(s, "[]")); ip != nil {
+		return ip.String()
+	}
+	return s
 }
 
 // preferEntry reports whether candidate should replace current as the survivor

@@ -465,10 +465,13 @@ func aggregatePathQuality(observations []pathQualityObservation) []pathQualityIt
 			item.jitterSamples++
 		}
 		var failures map[string]int
-		if json.Unmarshal([]byte(observation.FailReasonsJSON), &failures) == nil {
+		if err := json.Unmarshal([]byte(observation.FailReasonsJSON), &failures); err == nil {
 			for reason, count := range failures {
 				item.FailReasons[reason] += count
 			}
+		} else {
+			log.Warn().Err(err).Str("path_key", observation.PathKey).
+				Msg("path quality: fail reasons not parseable; omitting")
 		}
 		if observation.CheckedAt.After(item.LastObserved) {
 			item.LastObserved = observation.CheckedAt

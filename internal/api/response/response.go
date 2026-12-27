@@ -24,8 +24,9 @@ type Paginated struct {
 // NewPagination computes pagination metadata from raw counts.
 func NewPagination(page, limit int, total int64) Pagination {
 	totalPages := 0
-	if limit > 0 {
-		totalPages = int((total + int64(limit) - 1) / int64(limit))
+	if limit > 0 && total > 0 {
+		// (total-1)/limit+1 cannot overflow, unlike total+limit-1.
+		totalPages = int((total-1)/int64(limit) + 1)
 	}
 	return Pagination{
 		Page:       page,

@@ -45,7 +45,7 @@ func TestOutboundFields(t *testing.T) {
 		{"ss-udp-fraction", "ss", map[string]any{"udp-over-tcp": true, "udp-over-tcp-version": 1.5}, nil, 0},
 		{"ss-plugin-mode-null", "ss", map[string]any{"plugin": "obfs", "plugin-opts": map[string]any{"mode": nil}}, checkOutboundFields(map[string]any{"plugin": "obfs-local", "plugin_opts": ""}), 1},
 		{"http-headers-null", "http", map[string]any{"headers": nil}, checkOutboundFields(nil, "headers"), 1},
-		{"http-headers-nonmap", "http", map[string]any{"headers": "bad"}, checkOutboundFields(nil, "headers"), 1},
+		{"http-headers-nonmap", "http", map[string]any{"headers": "bad"}, nil, 0}, // malformed headers reject, not silently drop
 		{"http-headers-mixed", "http", map[string]any{"headers": map[string]any{"X-Good": []any{"a", "b"}, "X-Scalar": "ok", "X-Bad": []any{"a", 1}, "X-Null": nil}}, checkOutboundFields(map[string]any{"headers": map[string]any{"X-Good": []string{"a", "b"}, "X-Scalar": "ok"}}), 1},
 		{"vmess-packet-invalid", "vmess", map[string]any{"packet-encoding": "bad"}, checkOutboundFields(nil, "packet_encoding"), 1},
 		{"ss-fingerprint", "ss", map[string]any{"fingerprint": "fixture"}, checkOutboundFields(nil, "tls"), 1},

@@ -10,19 +10,20 @@ import (
 // Format: sudoku://base64url_nopad(json)
 //
 // JSON field mapping (clash → sudoku link):
-//   server → h
-//   port → p
-//   key → k
-//   table-type ("prefer_ascii"→"ascii", "prefer_entropy"→"entropy") → a
-//   aead-method → e
-//   multiplexing → m
-//   enable-pure-downlink → x
-//   httpmask.disable → hd
-//   httpmask.mode → hm
-//   httpmask.tls → ht
-//   httpmask.host → hh
-//   httpmask.multiplex → hx
-//   httpmask.path-root → hy
+//
+//	server → h
+//	port → p
+//	key → k
+//	table-type ("prefer_ascii"→"ascii", "prefer_entropy"→"entropy") → a
+//	aead-method → e
+//	multiplexing → m
+//	enable-pure-downlink → x
+//	httpmask.disable → hd
+//	httpmask.mode → hm
+//	httpmask.tls → ht
+//	httpmask.host → hh
+//	httpmask.multiplex → hx
+//	httpmask.path-root → hy
 func emitSudoku(clash map[string]any, name string) (string, bool) {
 	server, ok := validateServer(lStr(clash, "server"))
 	port := lInt(clash, "port")

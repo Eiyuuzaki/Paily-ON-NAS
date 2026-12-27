@@ -18,6 +18,13 @@ func newF10Service(t *testing.T) (*Service, *gorm.DB) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Close the pool before TempDir cleanup: Windows cannot delete a
+	// SQLite file that is still open (backlog B5).
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sqlDB.Close() })
 	if err := db.AutoMigrate(&model.Source{}); err != nil {
 		t.Fatal(err)
 	}

@@ -103,7 +103,7 @@ location / {
 }
 ```
 
-Vercel 部署时，仓库中的 `vercel.json` 已包含重写规则；在项目的环境变量中添加 `VITE_API_BASE` 后部署即可。
+Vercel 部署时，仓库中的 `vercel.json` 已包含重写规则；在项目的环境变量中添加 `VITE_API_BASE` 后部署即可。注意后端必须提供 HTTPS：Vercel 页面是 HTTPS，指向 HTTP API 会被浏览器混合内容拦截。
 
 跨域策略请在 Paily 主服务配置。
 
@@ -114,7 +114,7 @@ Vercel 部署时，仓库中的 `vercel.json` 已包含重写规则；在项目�
 | `npm run dev` | 启动开发服务器。 |
 | `npm run type-check` | 执行 TypeScript 类型检查。 |
 | `npm run build` | 构建生产产物。 |
-| `npm test` | 运行 UI 回归测试（`node --test tests/audit.mjs`，CI 同样执行）。 |
+| `npm test` | 运行 UI 回归测试（`node --test tests/audit.mjs tests/share-regression.mjs`，CI 同样执行）。 |
 | `npm run preview` | 本地预览生产构建。 |
 
 ## 许可证

@@ -34,7 +34,7 @@ const features = [
   {
     icon: 'mdi-chart-donut',
     title: '存活可视与流量统计',
-    desc: '每个来源展示「存活 / 抓取」数量；可选接入 mihomo，统计机场与公益节点的实际流量占比。',
+    desc: '每个来源展示「存活 / 抓取」数量；流量占比来自订阅用量上报与可选的 mihomo 计数器采集（两者独立，见流量设置指南）。',
   },
   {
     icon: 'mdi-code-braces',

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import {
   getExtAccess,
   setExtToken,
@@ -48,6 +48,9 @@ const mode = ref<'public' | 'lan'>('public')
 // configured", and a failed test left the button spinning back to idle with no
 // verdict at all - the operator could not tell "not tested" from "test failed".
 const loadError = ref('')
+// Switching public/LAN changes every row URL; a lingering 已复制 would
+// describe the previous mode's link.
+watch(mode, () => { copiedKey.value = '' })
 const testError = ref('')
 
 
@@ -137,6 +140,7 @@ async function load(resync: { token?: boolean; host?: boolean } = {}) {
     // R16 E-3: dirty drafts survive a failed reload too.
     tokenDraft.value = keptTokenDraft ?? ''
     hostDraft.value = keptHostDraft ?? ''
+    clearTestResult()
     loadError.value = errMsg(e)
     console.warn('[ExtAccessCard] load failed')
   } finally {
@@ -159,7 +163,9 @@ async function saveToken() {
     clearTestResult()
     await load({ token: true })
   } catch (e) {
+    const keptHostError = hostError.value
     await load()
+    if (keptHostError) hostError.value = keptHostError
     // Saving used to fail silently: the input kept the old value and nothing
     // said why, which reads as "saved but not applied".
     console.warn('[ExtAccessCard] saveToken failed')
@@ -260,11 +266,12 @@ onMounted(load)
       >
         {{ testResult.ok ? `公网可达 · ${testResult.latency_ms}ms` : `不可达 · ${testResult.http_code}` }}
       </v-chip>
-      <v-btn variant="text" size="small" :loading="testing" @click="runTest">测试</v-btn>
+      <v-btn variant="text" size="small" :loading="testing" :disabled="!info || !!loadError" @click="runTest">测试</v-btn>
     </v-card-title>
     <v-card-text>
       <v-alert v-if="loadError" type="error" variant="tonal" density="compact" class="mb-3">
         读取配置失败：{{ loadError }}
+        <v-btn variant="text" size="x-small" class="ml-2" @click="load()">重试</v-btn>
       </v-alert>
       <v-alert v-if="testError" type="warning" variant="tonal" density="compact" class="mb-3">
         测试请求失败：{{ testError }}

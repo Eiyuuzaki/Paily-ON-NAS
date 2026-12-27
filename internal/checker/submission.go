@@ -138,6 +138,13 @@ func resultsHash(results []api.CheckResult) string {
 		canonical = append(canonical, entry)
 	}
 
+	// Total order over the canonical encoding itself: duplicate node
+	// ids (rejected upstream today) still hash order-independently.
+	sort.Slice(canonical, func(i, j int) bool {
+		a, _ := json.Marshal(canonical[i])
+		b, _ := json.Marshal(canonical[j])
+		return string(a) < string(b)
+	})
 	// Marshal cannot fail on this all-plain-fields struct.
 	encoded, _ := json.Marshal(canonical)
 	sum := sha256.Sum256(encoded)

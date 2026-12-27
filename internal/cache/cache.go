@@ -111,9 +111,14 @@ type AliveCache struct {
 // RecordDistributionSelection stores the ids a distribution response just
 // served. Called by the distribution handler after selection.
 func (c *AliveCache) RecordDistributionSelection(ids map[uuid.UUID]struct{}) {
+	// Copy: the caller may reuse or mutate its map after publishing.
+	copied := make(map[uuid.UUID]struct{}, len(ids))
+	for id := range ids {
+		copied[id] = struct{}{}
+	}
 	c.distMu.Lock()
 	defer c.distMu.Unlock()
-	c.distSelected = ids
+	c.distSelected = copied
 }
 
 // DistributionSelection returns a copy of the last served node set.

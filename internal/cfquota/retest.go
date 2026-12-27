@@ -151,7 +151,11 @@ func ConsumeRetest(db *gorm.DB, tag string, runID uuid.UUID, nodeIDs []uuid.UUID
 		}
 		// A stale POST must not clear a newer delivery for the same tag.
 		if claim.Version != 2 && claim.Version != retestClaimVersion {
-			return nil
+			// A claim no current code can interpret would otherwise
+			// sit in configs forever; clear it and leave the queue.
+			log.Warn().Str("tag", tag).Int("version", claim.Version).
+				Msg("cfquota: clearing retest claim with unknown version")
+			return clearClaim()
 		}
 		if runID == uuid.Nil {
 			return nil

@@ -27,7 +27,7 @@ func rawServerExpr(rawCol, serverCol, dialect string) string {
 func egressKeyExpr(dialect string) string {
 	ipPredicate := `(server ~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' OR server LIKE '%:%')`
 	if dialect == "sqlite" {
-		ipPredicate = `((server GLOB '*.*.*.*' AND server NOT GLOB '*[^0-9.]*') OR server LIKE '%:%')`
+		ipPredicate = `((server GLOB '[0-9]*.[0-9]*.[0-9]*.[0-9]*' AND server NOT GLOB '*[^0-9.]*' AND server NOT GLOB '*..*' AND server NOT GLOB '*.*.*.*.*' AND server NOT GLOB '.*' AND server NOT GLOB '*.') OR server LIKE '%:%')`
 	}
 
 	return fmt.Sprintf(`CASE

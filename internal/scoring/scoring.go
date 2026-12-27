@@ -438,7 +438,7 @@ WHERE n.archived_at IS NULL AND n.alive AND (n.score <= 0 OR n.grade = '')
 		// FORMULA changes, because a stored score is only rewritten for the nodes
 		// the checker deep-checks that cycle — without this, old and new scores
 		// would mix for days while the checker works through the pool, and the
-		// ranking would be a blend of two formulas. Reads only node_deep_checks:
+		// ranking would be a blend of two formulas. Reads only stored check/score rows:
 		// no network, no Worker quota.
 		query = `
 SELECT DISTINCT d.node_id, d.checker_tag
@@ -500,13 +500,17 @@ func (s *Service) RecomputeUnmeasuredCappedScores(ctx context.Context) (int, err
 		return 0, err
 	}
 	updated := 0
+	var errs []error
 	for _, r := range rows {
+		// One bad row must not strand the rest above the cap until the
+		// next startup (this runs only from the startup path).
 		if err := s.ComputeAndUpdateTagScore(ctx, r.NodeID, r.CheckerTag); err != nil {
-			return updated, err
+			errs = append(errs, err)
+			continue
 		}
 		updated++
 	}
-	return updated, nil
+	return updated, errors.Join(errs...)
 }
 
 // scoreAffectingKeys are the config keys whose change invalidates a stored
@@ -1349,7 +1353,9 @@ func computeScore(
 	// unmeasured one 0.800 for the same latency profile. Every node the checker
 	// reached was penalised for having been measured.
 	//
-	// Now quality is the baseline and speed scales it inside [multMin, multMax].
+	// Now quality is the baseline and speed scales it by a multiplier whose
+	// spread is multMax-multMin, anchored so the neutral reading maps to 1.0
+	// (the band is [lo, lo+spread], not [multMin, multMax]; see speedMultiplier).
 	// An unmeasured node is scored as if it sat at the pool median
 	// (score_speed_neutral_kbps), so it is neither rewarded for ignorance nor
 	// punished for it, and it stays comparable with measured nodes.
@@ -1371,11 +1377,24 @@ func computeScore(
 	// 1.062 and 1.070 before this clamp.
 	score := math.Min(1.0, qualityScore*speedMultiplier(float64(speed), snap))
 	// No throughput evidence cannot be top grade: see defaultUnmeasuredScoreCap.
-	if cap := snap.unmeasuredCap(); cap > 0 && speed <= 0 {
+	cap := snap.unmeasuredCap()
+	capped := cap > 0 && speed <= 0
+	if capped {
 		score = math.Min(score, cap)
 	}
+	return quantizeScore(score, cap, capped)
+}
 
-	return math.Round(score*1e6) / 1e6 // 6 decimal places
+// quantizeScore rounds to 6 decimal places without ever rounding a capped
+// score above its cap: cap 0.8499999 must stay below the 0.85 S line, not
+// round up to it (F11). Shared by computeScore and ExplainScore so the
+// stored score and its explanation cannot disagree.
+func quantizeScore(score, cap float64, capped bool) float64 {
+	rounded := math.Round(score*1e6) / 1e6
+	if capped && rounded > cap {
+		rounded = math.Floor(cap*1e6) / 1e6
+	}
+	return rounded
 }
 
 // speedMultiplier maps a throughput reading (kbps) onto the multiplier applied
@@ -1384,8 +1403,9 @@ func computeScore(
 // Log10, not sqrt: throughput spans four orders of magnitude in this pool, and a
 // sqrt curve spends nearly all its range on the top decade.
 //
-// The ratio is measured RELATIVE TO the neutral (pool-median) reading and then
-// clamped to [multMin, multMax]. That makes the neutral case exactly 1.0 by
+// The ratio is measured RELATIVE TO the neutral (pool-median) reading; the
+// band width is the spread multMax-multMin, shifted so neutral maps to
+// exactly 1.0. That makes the neutral case exactly 1.0 by
 // construction. An unnormalised band does not: with 0.45..1.15 over a 500 kbps
 // neutral the neutral point lands at 0.869, so every unmeasured node silently
 // loses 13% of its quality score — measured on 2026-12-05, the subscription
@@ -1602,12 +1622,12 @@ func ExplainScore(records []model.NodeDeepCheck, params BreakdownParams, snap *s
 	score := math.Min(1.0, quality*mult)
 	// Mirror computeScore exactly: the explanation must not disagree with the
 	// number stored for the same node.
-	if cap := snap.unmeasuredCap(); cap > 0 && speed <= 0 {
+	cap := snap.unmeasuredCap()
+	capped := cap > 0 && speed <= 0
+	if capped {
 		score = math.Min(score, cap)
 	}
-
-	cap := snap.unmeasuredCap()
-	capApplied := cap > 0 && speed <= 0 && score < math.Min(1.0, quality*mult)
+	capApplied := capped && score < math.Min(1.0, quality*mult)
 	return Breakdown{
 		Quality:           quality,
 		LatencyScore:      scoreLatency,
@@ -1620,7 +1640,7 @@ func ExplainScore(records []model.NodeDeepCheck, params BreakdownParams, snap *s
 		CapApplied:        capApplied,
 		// Same 6-decimal rounding as the stored score, so the explanation
 		// never disagrees with the number beside it (audit 4-7).
-		Score: math.Round(score*1e6) / 1e6,
+		Score: quantizeScore(score, cap, capped),
 	}
 }
 

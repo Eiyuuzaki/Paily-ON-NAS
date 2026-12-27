@@ -190,6 +190,9 @@ func buildSelectionConfig(values map[string]string) *selectionConfig {
 	if other < 0 {
 		other = 0
 	}
+	if other > 1 {
+		other = 1
+	}
 	self := cfgFloat(values, "dist_selfbuilt_min_score", DefaultSelfBuiltMinScore)
 	if self < 0 {
 		self = 0
@@ -200,6 +203,9 @@ func buildSelectionConfig(values map[string]string) *selectionConfig {
 	fb := cfgFloat(values, "dist_other_fallback_min", DefaultOtherFallbackMin)
 	if fb < 0 {
 		fb = 0
+	}
+	if fb > 1 {
+		fb = 1
 	}
 	return &selectionConfig{
 		PerEgressCap:      int32(perCap),
@@ -383,8 +389,20 @@ func (h *Handler) Distribute(
 			}
 		}
 	}
-	if params.Preset != nil && params.Preset.Valid() {
+	if params.Preset != nil && *params.Preset != "" {
+		if !params.Preset.Valid() {
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "invalid preset"})
+			return
+		}
 		preset = string(*params.Preset)
+	}
+	switch preset {
+	case "common", "all", "other":
+	default:
+		// A misconfigured default_preset must not silently select
+		// with unknown semantics.
+		log.Warn().Str("preset", preset).Msg("distribution: unknown default preset; using common")
+		preset = "common"
 	}
 	maxDistribute := cfgInt(values, "dist_max_nodes", 200)
 	// Selection knobs (per-egress cap, score floors, same-server dedupe) are
@@ -542,7 +560,7 @@ func (h *Handler) Distribute(
 	originPrefix := h.originPrefixResolver(c.Request.Context(), selected)
 	// ECH is added only for this node's fresh, same-path A/B evidence.
 	// DNS capability alone never enables it; source-supplied ECH is preserved.
-	proofs, err := h.loadECHProofs(c.Request.Context(), selected, tag)
+	proofs, err := h.loadECHProofs(c.Request.Context(), selected, tag, values)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ECH policy lookup failed"})
 		log.Error().Err(err).Msg("distribution: ECH policy lookup failed")
@@ -900,7 +918,7 @@ func (h *Handler) originPrefixResolver(ctx context.Context, selected []SelectedN
 		}
 		switch best {
 		case "self-built":
-			if strings.Contains(entry.Raw, "ech-opts") {
+			if entry.ProxyNode != nil && hasSourceECH(entry.ProxyNode.ClashMap()) {
 				return "[自建🔒]"
 			}
 			return "[自建]"

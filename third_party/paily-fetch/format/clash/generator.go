@@ -82,6 +82,9 @@ func (g *Generator) AddRegionMember(name, region string) {
 // PushFallback emits internal proxy leaves, exposes one logical fallback group
 // name, and returns the final names assigned to its leaves.
 func (g *Generator) PushFallback(n *node.ProxyNode, name string, servers []string) []string {
+	if name == "" {
+		name = n.Name()
+	}
 	if len(servers) == 0 {
 		g.Push(n, name)
 		if name == "" {
@@ -148,12 +151,13 @@ func (g *Generator) PushWithRegion(n *node.ProxyNode, name, region string) {
 	if region == "" || region == "CN" {
 		return
 	}
+	if name == "" {
+		name = n.Name()
+	}
 	if g.regionNames == nil {
 		g.regionNames = make(map[string][]string)
 	}
-	if name != "" {
-		g.regionNames[region] = append(g.regionNames[region], name)
-	}
+	g.regionNames[region] = append(g.regionNames[region], name)
 }
 
 // PushSmart registers a pushed node name as a member of its region's "·智能"

@@ -26,6 +26,7 @@ let previewSourcesSeq = 0
 
 async function previewNodes() {
   if (!nodeExpr.value.trim()) {
+    previewNodesSeq++
     notify('请输入表达式', 'warning')
     return
   }
@@ -52,6 +53,7 @@ async function previewNodes() {
 
 async function previewSources() {
   if (!sourceExpr.value.trim()) {
+    previewSourcesSeq++
     notify('请输入表达式', 'warning')
     return
   }

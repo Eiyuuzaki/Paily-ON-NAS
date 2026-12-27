@@ -483,6 +483,7 @@ func retryPersistedScoringFailures(ctx context.Context, db *gorm.DB, scorer tagS
 		WHERE cw.scoring_failed_ids <> ''`).Scan(&works).Error; err != nil {
 		return err
 	}
+	var errs []error
 	for _, work := range works {
 		// Only the current tag's deep set supersedes that tag's retry record;
 		// a foreign tag's failure must be retried now under its own tag or it
@@ -502,10 +503,11 @@ func retryPersistedScoringFailures(ctx context.Context, db *gorm.DB, scorer tagS
 				Err(err).
 				Str("run_id", work.RunID.String()).
 				Msg("checker: failed to persist scoring retry result")
+			errs = append(errs, err)
 			continue
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // clearPersistedScoringFailuresForDeep removes the current round's deep

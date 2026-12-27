@@ -31,7 +31,7 @@ func openCFUsageTestDB(t *testing.T) *gorm.DB {
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	if err := db.Exec(`CREATE TABLE cf_accounts (
 		id text PRIMARY KEY, name text NOT NULL DEFAULT '', account_tag text NOT NULL DEFAULT '',
-		enabled boolean NOT NULL DEFAULT true, updated_at datetime
+		enabled boolean NOT NULL DEFAULT true, note text NOT NULL DEFAULT '', updated_at datetime
 	)`).Error; err != nil {
 		t.Fatal(err)
 	}

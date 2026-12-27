@@ -288,14 +288,26 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, identifier, info, co
 // UpdateUsage stores subscription quota info from the subscription-userinfo header.
 //
 // 同时承担"机场自动识别"：subscription-userinfo 是 sing-box / clash 生态里
-// 付费机场的事实标准，公益订阅基本不会返回它。因此只要走到这里，就认为该源
-// 是机场，把 priority 提升到 1（仅当它当前还是 0，即用户没有手动标记过）。
+// 付费机场的事实标准，公益订阅基本不会返回它。报告带 total 或 expire
+// （计费证据）时认为该源是机场，把 priority 提升到 1（仅当它当前还是 0）；
+// 仅含 upload/download 或全零的报告不触发识别。
 //
 // 这个判定很保守 —— 不带额度头的机场不会被识别，需要导入后在前端手动切换
 // 优先级。这是有意的：误判的代价比漏判高（机场被当公益会稀释订阅质量）。
 func (s *Service) UpdateUsage(ctx context.Context, id uuid.UUID, contentHash string, upload, download, total, expire int64) error {
 	if upload < 0 || download < 0 || total < 0 || expire < 0 {
 		return fmt.Errorf("usage values must be non-negative: %w", ErrInvalidUsage)
+	}
+	// Clamp absurd counters: repeated near-MaxInt64 reset reports would
+	// overflow the daily ledger addition in PostgreSQL and wedge this
+	// source's baseline forever. 2^55 bytes is far beyond any real plan.
+	const maxUsageCounter = int64(1) << 55
+	for _, v := range []*int64{&upload, &download, &total} {
+		if *v > maxUsageCounter {
+			log.Warn().Str("source_id", id.String()).Int64("reported", *v).
+				Msg("source: usage counter clamped to sane ceiling")
+			*v = maxUsageCounter
+		}
 	}
 	// One transaction, and on PostgreSQL the source row is locked first. Two
 	// reports for the same source used to read the same previous values and
@@ -554,13 +566,6 @@ func (s *Service) SetIgnoreDead(ctx context.Context, id uuid.UUID, ignoreDead bo
 		return nil, err
 	}
 	return source, nil
-}
-
-// MarkDead marks a source as dead without calling cleanup.
-func (s *Service) MarkDead(ctx context.Context, id uuid.UUID) error {
-	return s.db.WithContext(ctx).Model(&model.Source{}).
-		Where("id = ?", id).
-		Updates(map[string]any{"status": "dead", "updated_at": time.Now()}).Error
 }
 
 // MarkDeadAndClean marks a source as dead and triggers node cleanup.

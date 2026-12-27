@@ -33,11 +33,16 @@ func toSingboxHysteria2(clash map[string]any, tag string) map[string]any {
 		}
 		obfsObj := map[string]any{"type": obfsType, "password": obfsPass}
 		if obfsType == "gecko" {
-			if size := clashInt(clash, "obfs-min-packet-size"); size > 0 {
-				obfsObj["min_packet_size"] = size
+			minSize := clashInt(clash, "obfs-min-packet-size")
+			maxSize := clashInt(clash, "obfs-max-packet-size")
+			if minSize > 0 && maxSize > 0 && minSize > maxSize {
+				return nil
 			}
-			if size := clashInt(clash, "obfs-max-packet-size"); size > 0 {
-				obfsObj["max_packet_size"] = size
+			if minSize > 0 {
+				obfsObj["min_packet_size"] = minSize
+			}
+			if maxSize > 0 {
+				obfsObj["max_packet_size"] = maxSize
 			}
 		}
 		ob["obfs"] = obfsObj

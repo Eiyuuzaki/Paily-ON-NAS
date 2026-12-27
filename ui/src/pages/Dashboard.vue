@@ -150,14 +150,20 @@ const overview = computed(() => [
   },
 ])
 
-const aliveRatio = computed(() => {
-  const t = stats.value.totalNodes || 0
-  const a = stats.value.aliveNodes || 0
-  return t > 0 ? Math.round((a / t) * 100) : 0
+// Null until both counts are known (and for a genuinely empty pool,
+// where the ratio is undefined): a failed first stats load must not
+// render as a red 0% (UI-6). All-dead with nodes present stays 0%.
+const aliveRatio = computed<number | null>(() => {
+  const t = stats.value.totalNodes
+  const a = stats.value.aliveNodes
+  if (t == null || a == null || t === 0) return null
+  return Math.round((a / t) * 100)
 })
 
 const ratioColor = computed(() =>
-  aliveRatio.value >= 50 ? 'success' : aliveRatio.value >= 20 ? 'warning' : 'error',
+  aliveRatio.value == null
+    ? 'surface-container-high'
+    : aliveRatio.value >= 50 ? 'success' : aliveRatio.value >= 20 ? 'warning' : 'error',
 )
 
 const trafficSplit = computed(() => {
@@ -272,20 +278,18 @@ async function fetchObservability() {
   const mySeq = ++obsSeq
   obsLoading.value = true
   try {
-    const [f, t] = await Promise.all([
+    const [f, t] = await Promise.allSettled([
       getFailReasons(obsHours.value),
       getHealthTrend(obsHours.value),
     ])
     if (mySeq !== obsSeq) return
-    failData.value = f.data
-    trendData.value = t.data
-    obsError.value = ''
-  } catch (e: unknown) {
-    if (mySeq !== obsSeq) return
-    failData.value = null
-    trendData.value = null
-    obsError.value = errMsg(e)
-    console.warn('[Dashboard] observability failed', e)
+    const errors: string[] = []
+    if (f.status === 'fulfilled') failData.value = f.value.data
+    else { failData.value = null; errors.push(errMsg(f.reason)) }
+    if (t.status === 'fulfilled') trendData.value = t.value.data
+    else { trendData.value = null; errors.push(errMsg(t.reason)) }
+    obsError.value = errors.join('；')
+    if (errors.length) console.warn('[Dashboard] observability partial failure', errors)
   } finally {
     if (mySeq === obsSeq) obsLoading.value = false
   }

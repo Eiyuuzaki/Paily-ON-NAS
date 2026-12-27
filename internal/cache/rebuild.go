@@ -240,7 +240,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 	for _, r := range joinRows {
 		sourcesByNode[r.NodeID] = append(sourcesByNode[r.NodeID], r.Source)
 		sourceIDsByNode[r.NodeID] = append(sourceIDsByNode[r.NodeID], r.Source.ID.String())
-		if r.Source.Priority > priorityByNode[r.NodeID] {
+		if cur, ok := priorityByNode[r.NodeID]; !ok || r.Source.Priority > cur {
 			priorityByNode[r.NodeID] = r.Source.Priority
 		}
 		if model.OriginRank(r.Source.Origin) > model.OriginRank(originByNode[r.NodeID]) {
@@ -311,6 +311,20 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 			if v, ok := sharedRawConfig[n.ID][k].(string); ok && strings.TrimSpace(v) != "" {
 				sni = v
 				break
+			}
+		}
+		if sni == "" {
+			// Nested ws-opts Host header shape: the Worker host may
+			// live only there.
+			if ws, ok := sharedRawConfig[n.ID]["ws-opts"].(map[string]any); ok {
+				if headers, ok := ws["headers"].(map[string]any); ok {
+					for _, k := range []string{"Host", "host"} {
+						if v, ok := headers[k].(string); ok && strings.TrimSpace(v) != "" {
+							sni = v
+							break
+						}
+					}
+				}
 			}
 		}
 		workerSNIByNode[n.ID] = cfhost.NormalizeHost(sni)
@@ -695,15 +709,26 @@ func hasDeepEvidence(e *NodeCacheEntry) bool {
 // streamingDecodeFailures counts malformed streaming_result rows so a
 // corrupt row is distinguishable from "no result" in the logs (audit 6-8).
 var streamingDecodeFailures atomic.Int64
+var pathVerdictDecodeFailures atomic.Int64
 
 func decodeStreaming(raw string) map[string]bool {
 	if raw == "" || raw == "{}" {
 		return nil
 	}
+	if raw == "null" {
+		// Stored JSON null is corrupt/absent evidence, not an empty
+		// result set; count it like other malformed rows.
+		streamingDecodeFailures.Add(1)
+		return nil
+	}
 	var m map[string]bool
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
-		log.Warn().Err(err).Int64("total", streamingDecodeFailures.Add(1)).
-			Msg("cache rebuild: invalid streaming result JSON")
+		// Throttle: a table full of bad rows must not flood the log on
+		// every rebuild. First failure and every 100th are logged.
+		if total := streamingDecodeFailures.Add(1); total == 1 || total%100 == 0 {
+			log.Warn().Err(err).Int64("total", total).
+				Msg("cache rebuild: invalid streaming result JSON")
+		}
 		return nil
 	}
 	return m
@@ -845,7 +870,14 @@ func ParsePathVerdict(metadata string) (checked, ok bool) {
 	var m struct {
 		PathOK *bool `json:"path_ok"`
 	}
-	if err := json.Unmarshal([]byte(metadata), &m); err != nil || m.PathOK == nil {
+	if err := json.Unmarshal([]byte(metadata), &m); err != nil {
+		if total := pathVerdictDecodeFailures.Add(1); total == 1 || total%100 == 0 {
+			log.Warn().Err(err).Int64("total", total).
+				Msg("cache rebuild: path verdict metadata not parseable; treating as unprobed")
+		}
+		return false, false
+	}
+	if m.PathOK == nil {
 		return false, false
 	}
 	return true, *m.PathOK

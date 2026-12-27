@@ -63,6 +63,16 @@ jobs:
         run: go test ./...
         continue-on-error: false
 
+      # companions.lock 的 URL/ref 失效要到发版才暴露：verify 阶段先 ls-remote 探活。
+      - name: companions.lock refs reachable
+        run: |
+          set -euo pipefail
+          source .github/companions.lock
+          for pair in "$FETCH_URL $FETCH_REF" "$CHECK_URL $CHECK_REF"; do
+            set -- $pair
+            git ls-remote "$1" | grep -q "^$2" || { echo "companions.lock ref unreachable: $1 $2"; exit 1; }
+          done
+
       # UI 回归套件此前未纳入 CI：CI 绿不代表 UI 测试绿。
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
@@ -76,6 +86,25 @@ jobs:
           npm ci
           npm test
           npm run build
+
+  # ── 1b. PostgreSQL 隔离集群测试（opt-in 套件显式开启）──────────────────────
+  test-postgres:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.12'
+          cache: true
+      - name: Install PostgreSQL binaries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql
+          echo "$(ls -d /usr/lib/postgresql/*/bin | tail -1)" >> "$GITHUB_PATH"
+      - name: go test (PostgreSQL suites)
+        env:
+          CHECKER_TEST_POSTGRES: '1'
+        run: go test ./internal/checker/ ./internal/fetcher/ -count=1
 
   # ── 2. 交叉编译 paily-core 多架构二进制 ─────────────────────────────────────
   build:
@@ -374,7 +403,7 @@ jobs:
             | `paily-on-nas-source.tar.gz` | 完整源码快照 |
             | `SHA256SUMS.txt` | 校验文件 |
 
-            > 配套服务与主服务只通过 HTTP API 通信，无代码依赖。它们从 fork 构建并钉住
+            > 配套服务与主服务运行时只通过 HTTP API 通信（主仓内联了 paily-fetch 的 format/node 代码）。它们从 fork 构建并钉住
             > commit（见 `.github/companions.lock`）：上游 openpaily 已停更，此前从上游
             > 初始版本构建的产物缺少 userinfo 上报、下载重试、单轮 deadline 等功能。
             > macOS 版只含主服务，配套服务需在 Linux 上运行。
@@ -383,8 +412,7 @@ jobs:
 
             ## 运行要求
 
-            - **数据库必须用 PostgreSQL**：静态编译不含 sqlite 驱动，配 sqlite 会报
-              `go-sqlite3 requires cgo to work`
+            - **数据库**：PostgreSQL 或 SQLite（纯 Go glebarez/modernc 驱动，静态编译可用）
             - 需要 `paily-core` + `paily-fetch` + `paily-check` + PostgreSQL 四个组件
             - 环境变量前缀 `PAILY_`，优先级高于配置文件
 

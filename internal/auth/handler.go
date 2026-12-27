@@ -133,6 +133,9 @@ func (t *loginThrottle) acquire(key string, now time.Time) (time.Duration, uint6
 	defer t.mu.Unlock()
 	e := t.seen[key]
 	if e == nil {
+		// Evict before inserting: cleanup after insert protects the
+		// new key and leaves the map one over its cap.
+		t.cleanupLocked(key, now)
 		e = &loginThrottleEntry{reservations: make(map[uint64]struct{})}
 		t.seen[key] = e
 	}

@@ -163,7 +163,12 @@ func containsIDExpr(dialect string) string {
 
 func Count(db *gorm.DB) (int, error) {
 	var n int64
-	err := db.Model(&model.UrgentCheck{}).Where(available, time.Now().UTC()).Count(&n).Error
+	// Archived nodes can never be claimed; counting their rows inflates
+	// the queue depth. Delayed (exhausted) rows carry a future
+	// lease_until and are already excluded by `available`.
+	err := db.Model(&model.UrgentCheck{}).
+		Joins("JOIN nodes ON nodes.id = urgent_checks.node_id AND nodes.archived_at IS NULL").
+		Where(available, time.Now().UTC()).Count(&n).Error
 	return int(n), err
 }
 
@@ -278,7 +283,9 @@ func Acknowledge(tx *gorm.DB, tag string, run uuid.UUID, ids []uuid.UUID) error 
 	if res.RowsAffected == 0 && ours == 0 {
 		return ErrLease
 	}
-	if err := tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ? AND version = claimed_version", run, tag).Updates(map[string]any{
+	// Only still-leased rows get the one-minute delay; an expired,
+	// not-yet-reclaimed lease must not be pushed back by this ack.
+	if err := tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ? AND version = claimed_version AND lease_until > ?", run, tag, now).Updates(map[string]any{
 		"run_id": nil, "checker_tag": "", "lease_until": now.Add(time.Minute),
 	}).Error; err != nil {
 		return err

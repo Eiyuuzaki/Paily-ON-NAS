@@ -22,8 +22,8 @@ function formatTrafficShare(share: number, intPct: number): string { return shar
 
 const props = defineProps<{
   stats: { aliveNodes: number | null; totalNodes: number | null }
-  aliveRatio: number
-  ratioColor: 'success' | 'warning' | 'error'
+  aliveRatio: number | null
+  ratioColor: string
   traffic: TrafficStatsResponse | null
   trafficSplit: TrafficSplit
   trafficLoading: boolean
@@ -62,16 +62,16 @@ watch(
       </div>
       <div class="ring-wrap">
         <v-progress-circular
-          :model-value="aliveRatio"
+          :model-value="aliveRatio ?? 0"
           :size="140"
           :width="16"
           :color="ratioColor"
           bg-color="surface-container-high"
         >
-          <div class="ring-num md3-headline-medium">{{ aliveRatio }}%</div>
+          <div class="ring-num md3-headline-medium">{{ aliveRatio == null ? '—' : aliveRatio + '%' }}</div>
         </v-progress-circular>
         <div class="ring-caption md3-body-small">
-          {{ stats.aliveNodes ?? 0 }} / {{ stats.totalNodes ?? 0 }} 个节点存活
+          {{ stats.aliveNodes ?? '—' }} / {{ stats.totalNodes ?? '—' }} 个节点存活
         </div>
       </div>
     </v-card>

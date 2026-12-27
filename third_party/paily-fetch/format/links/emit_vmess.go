@@ -15,7 +15,7 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 	server, ok := validateServer(lStr(clash, "server"))
 	port := lInt(clash, "port")
 	uuid := lStr(clash, "uuid")
-	if !ok || port == 0 || uuid == "" {
+	if !ok || port < 1 || port > 65535 || uuid == "" {
 		return "", false
 	}
 
@@ -71,7 +71,17 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 	}
 	switch network {
 	case "ws", "httpupgrade":
+		if raw, present := clash["ws-opts"]; present && raw != nil {
+			if _, isMap := raw.(map[string]any); !isMap {
+				return "", false
+			}
+		}
 		if wsOpts := lMap(clash, "ws-opts"); wsOpts != nil {
+			if raw, present := wsOpts["headers"]; present && raw != nil {
+				if _, isMap := raw.(map[string]any); !isMap {
+					return "", false
+				}
+			}
 			if lHasUnrepresentableHeader(lMap(wsOpts, "headers")) {
 				return "", false // R16 B-8: VMess links can carry only the Host header.
 			}
@@ -218,8 +228,14 @@ func emitVMess(clash map[string]any, name, _ string) (string, bool) {
 		}
 		obj["tls"] = "reality"
 		obj["pbk"] = pbk
-		if sid := lStr(ro, "short-id"); sid != "" {
-			obj["sid"] = sid
+		if raw, present := ro["short-id"]; present && raw != nil {
+			sid, isStr := raw.(string)
+			if !isStr {
+				return "", false
+			}
+			if sid != "" {
+				obj["sid"] = sid
+			}
 		}
 	}
 

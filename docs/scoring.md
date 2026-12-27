@@ -71,7 +71,8 @@ jitterX = 加权抖动 / score_max_jitter_ms          // 代码默认 400ms；�
 
 exp（生产库当前）：稳定性分 = exp(-jitterX)
 
-log：t = clamp(score_jitter_linear_threshold_ms / score_max_jitter_ms, 0, 1)
+log：jitterX 先 clamp 到 [0, 1]
+     t = clamp(score_jitter_linear_threshold_ms / score_max_jitter_ms, 0, 1)
      当 jitterX <= t：稳定性分 = 1 - jitterX
      否则：         稳定性分 = (1 - t) × sqrt((1 - jitterX) / (1 - t))
 ```
