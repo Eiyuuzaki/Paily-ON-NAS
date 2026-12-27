@@ -109,6 +109,9 @@ type nodeFields struct {
 	SourcePriority int             `expr:"source_priority"` // 0=公益, 1=机场/付费, 2=最高
 	EntryRegion    string          `expr:"entry_region"`    // 入口地区（CF 名字前缀推断，非CF=出口）
 	EntryFlag      string          `expr:"entry_flag"`
+	// EntryRegionKnown distinguishes a measured/inferred entry region
+	// from the exit-region fallback used when the colo is unknown.
+	EntryRegionKnown bool `expr:"entry_region_known"`
 	// Speed is the measured single-flow throughput of the entry ("18M"),
 	// empty when unmeasured. Latency cannot stand in for it: see speedLabel.
 	Speed string `expr:"speed"`
@@ -148,7 +151,7 @@ const legacyDefaultTemplate = `(unlock_flags != "" ? "[" + unlock_flags + "] " :
 
 // cfNameRe extracts the region from a self-built CF node name like CF-HKG-245
 // (optional single-letter account segment, e.g. CF-C-SG-01).
-var cfNameRe = regexp.MustCompile(`"name":"CF-(?:[A-Z]-)?([A-Z]{2,3})-`)
+var cfNameRe = regexp.MustCompile(`"name"\s*:\s*"CF-(?:[A-Z]-)?([A-Z]{2,3})-`)
 
 // coloRegion maps a CF edge colo code to an ISO region code.
 var coloRegion = map[string]string{
@@ -223,6 +226,13 @@ var cfOfficialV4 = mustCIDRs(
 	"104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
 )
 
+// cfOfficialV6 are Cloudflare's published IPv6 anycast ranges
+// (GET /client/v4/ips); a CF IPv6 entry is first-party, not a relay.
+var cfOfficialV6 = mustCIDRs(
+	"2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32",
+	"2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
+)
+
 // IsCFWorkerHost reports whether sni names a Cloudflare-hosted Worker or Pages
 // project.
 //
@@ -289,6 +299,11 @@ func entryKind(server, sni string) string {
 		return ""
 	}
 	for _, n := range cfOfficialV4 {
+		if n.Contains(a) {
+			return "cf"
+		}
+	}
+	for _, n := range cfOfficialV6 {
 		if n.Contains(a) {
 			return "cf"
 		}
@@ -526,6 +541,7 @@ func Render(ctx context.Context, entry *cache.NodeCacheEntry, seqNo int, unlockF
 		region = "UN"
 	}
 	entryRegion := entryRegionOf(entry.Raw, entry.Server)
+	entryRegionKnown := entryRegion != ""
 	if entryRegion == "" {
 		entryRegion = region
 	}
@@ -549,22 +565,23 @@ func Render(ctx context.Context, entry *cache.NodeCacheEntry, seqNo int, unlockF
 
 	env := namingEnv{
 		Node: nodeFields{
-			Region:         regionDisplay,
-			RegionFlag:     flagFor(region),
-			Grade:          nodeGrade(entry, cfg.GradeS, cfg.GradeA, cfg.GradeB, cfg.GradeC),
-			Confidence:     entry.Confidence,
-			Score:          entry.Score,
-			Seq:            seqID(region, seqNo),
-			Server:         entry.Server,
-			Speed:          speedLabel(entry.SpeedKbps),
-			EntryKind:      entryKind(entry.Server, entrySNI(entry)),
-			Protocol:       entry.Protocol,
-			Alive:          entry.Alive,
-			Streaming:      entry.StreamingResult,
-			Sponsor:        entry.SponsorText,
-			SourcePriority: entry.SourcePriority,
-			EntryRegion:    entryRegionDisplay,
-			EntryFlag:      flagFor(entryRegion),
+			Region:           regionDisplay,
+			RegionFlag:       flagFor(region),
+			Grade:            nodeGrade(entry, cfg.GradeS, cfg.GradeA, cfg.GradeB, cfg.GradeC),
+			Confidence:       entry.Confidence,
+			Score:            entry.Score,
+			Seq:              seqID(region, seqNo),
+			Server:           entry.Server,
+			Speed:            speedLabel(entry.SpeedKbps),
+			EntryKind:        entryKind(entry.Server, entrySNI(entry)),
+			Protocol:         entry.Protocol,
+			Alive:            entry.Alive,
+			Streaming:        entry.StreamingResult,
+			Sponsor:          entry.SponsorText,
+			SourcePriority:   entry.SourcePriority,
+			EntryRegion:      entryRegionDisplay,
+			EntryFlag:        flagFor(entryRegion),
+			EntryRegionKnown: entryRegionKnown,
 		},
 		UnlockFlags: unlockFlags,
 		FilterMode:  filterMode,

@@ -114,7 +114,7 @@ async function fetchNodes() {
     commit(token)
   } catch (e) {
     fail(token)
-    throw e
+    notify('加载节点失败：' + errMsg(e), 'error')
   } finally {
     finish(token)
   }
@@ -184,7 +184,7 @@ const pageOptions = [20, 50, 100]
 
 let copyShareSeq = 0
 
-async function getShareUri(id: string, seq: number): Promise<{ uri: string; protocolSupported: boolean } | null> {
+async function getShareUri(id: string, seq: number): Promise<{ uri: string; protocolSupported: boolean; malformed?: boolean } | null> {
   try {
     const res = await getNode(id)
     if (seq !== copyShareSeq) return null
@@ -196,7 +196,7 @@ async function getShareUri(id: string, seq: number): Promise<{ uri: string; prot
         if (value && typeof value === 'object' && !Array.isArray(value)) {
           parsed = value as Record<string, unknown>
         }
-      } catch { /* rawToShareUri reports malformed input as an empty URI */ }
+      } catch { return { uri: '', protocolSupported: false, malformed: true } }
     } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
       parsed = raw as Record<string, unknown>
     }
@@ -207,7 +207,6 @@ async function getShareUri(id: string, seq: number): Promise<{ uri: string; prot
     // The caller reads an empty link as "protocol not supported", which sent
     // people looking at the node when the request itself had failed.
     console.warn('[Nodes] share link: node detail failed', e)
-    notify('获取节点详情失败：' + errMsg(e), 'error')
     return null
   }
 }
@@ -221,7 +220,7 @@ async function copyShare(item: { id: string }) {
   if (!uri.uri) {
     // A supported protocol whose parameters cannot be expressed must
     // not be copied as a silently degraded link (audit A21).
-    alert(uri.protocolSupported ? '该节点参数无法完整导出为分享链接' : '仅支持 vless/trojan 节点导出')
+    alert(uri.malformed ? '该节点原始配置损坏，无法导出分享链接' : uri.protocolSupported ? '该节点参数无法完整导出为分享链接' : '仅支持 vless/trojan 节点导出')
     return
   }
   // copyText falls back to execCommand when the Clipboard API is
@@ -248,6 +247,7 @@ onMounted(async () => {
     // The checker filter dropdown would just be empty, which reads as "there are
     // no checkers" rather than "the list failed to load".
     console.warn('[Nodes] getCheckers failed', errMsg(e))
+    notify('检查器列表加载失败：' + errMsg(e), 'warning')
   }
 })
 </script>
@@ -405,7 +405,7 @@ onMounted(async () => {
             </div>
             <div v-if="item.latest_avg_latency_ms != null">
               <span class="text-disabled">平均</span> {{ formatLatency(item.latest_avg_latency_ms) }}
-              <span v-if="item.latest_jitter_ms != null" class="text-disabled">±{{ item.latest_jitter_ms }}ms</span>
+              <span v-if="item.latest_jitter_ms != null" class="text-disabled">±{{ Math.round(item.latest_jitter_ms) }}ms</span>
             </div>
             <span v-if="item.latest_latency_ms == null && item.latest_avg_latency_ms == null" class="text-disabled">—</span>
           </div>
@@ -484,6 +484,7 @@ onMounted(async () => {
       :source-id="selectedSourceId"
       @open-node="openNodeDrawer"
       @deleted="fetchNodes()"
+      @updated="fetchNodes()"
     />
   </div>
 </template>

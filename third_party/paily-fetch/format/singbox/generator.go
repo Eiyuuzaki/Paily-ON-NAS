@@ -128,9 +128,9 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 	}
 	seenTags := make(map[string]bool)
 	checkTag := func(ob map[string]any) error {
-		tag, _ := ob["tag"].(string)
-		if tag == "" {
-			return nil
+		tag, ok := ob["tag"].(string)
+		if !ok || tag == "" {
+			return fmt.Errorf("singbox generator: outbound without a string tag")
 		}
 		if seenTags[tag] {
 			return fmt.Errorf("singbox generator: duplicate outbound tag %q", tag)
@@ -144,8 +144,12 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 				return nil, err
 			}
 		}
+		items := g.items
+		if items == nil {
+			items = []map[string]any{}
+		}
 		out := map[string]any{
-			"outbounds": g.items,
+			"outbounds": items,
 			// sing-box 1.12+ deprecates dialing a domain without an explicit
 			// resolver, and 1.14 turns that into a startup error. ECH lookup
 			// also needs DNS: the ECHConfigList lives in the HTTPS record.

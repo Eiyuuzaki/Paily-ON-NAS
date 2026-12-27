@@ -89,7 +89,12 @@ func (g *Group) Wait(d time.Duration) bool {
 			// A new task may have started after this drain notification.
 			// Recheck the count and, if needed, wait on the new drain cycle.
 		case <-timer.C:
-			return false
+			// Both may be ready at once and select picks randomly:
+			// a group that did drain must not report false.
+			g.mu.Lock()
+			drainedNow := g.count == 0
+			g.mu.Unlock()
+			return drainedNow
 		}
 	}
 }

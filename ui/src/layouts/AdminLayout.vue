@@ -148,6 +148,7 @@ const menuItems = [
         rounded="pill"
         color="secondary-container"
         class="nav-item"
+        @click="() => { if (!isDesktop) drawer = false }"
       />
     </v-list>
 

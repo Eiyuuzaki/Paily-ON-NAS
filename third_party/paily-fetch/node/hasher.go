@@ -177,7 +177,9 @@ var identityCanonicalKeys = map[string]string{
 	"sni": "sni", "servername": "servername", "network": "network",
 	"security": "security", "flow": "flow", "tls": "tls",
 	"auth": "auth", "auth-str": "auth-str",
-	"ech": "ech",
+	"private-key-passphrase": "private-key-passphrase",
+	"host-key":               "host-key",
+	"ech":                    "ech",
 }
 
 // identityOptsCanonicalKeys maps lower-cased transport option keys to their
@@ -484,19 +486,21 @@ func HashIdentityServer(server string) string {
 }
 
 func normalizeIdentityServer(server string) string {
-	server = strings.ToLower(strings.TrimSpace(server))
-	server = strings.TrimSuffix(server, ".")
+	server = strings.TrimSpace(server)
 	if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") {
 		server = strings.TrimSuffix(strings.TrimPrefix(server, "["), "]")
 	}
+	// The IPv6 zone is an interface name and can be case-sensitive;
+	// only the address/host part is case-folded.
 	zone, address := "", server
 	if i := strings.LastIndex(server, "%"); i >= 0 {
 		address, zone = server[:i], server[i:]
 	}
+	address = strings.TrimSuffix(strings.ToLower(address), ".")
 	if ip := net.ParseIP(address); ip != nil {
-		server = ip.String() + zone
+		return ip.String() + zone
 	}
-	return server
+	return address + zone
 }
 
 func hashIdentityServer(server string) string {

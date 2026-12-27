@@ -32,6 +32,9 @@ const initialChecks = ref<InitialCheckRecord[]>([])
 const initialTotal = ref(0)
 const initialPage = ref(1)
 const displayedInitialPage = ref(1)
+// The tag whose records are actually on screen; a failed tag switch
+// rolls the filter back to it, not just the page (UI-2).
+const displayedInitialTag = ref('')
 const loadingInitial = ref(false)
 const initialTagFilter = ref('')
 
@@ -39,6 +42,7 @@ const deepChecks = ref<DeepCheckRecord[]>([])
 const deepTotal = ref(0)
 const deepPage = ref(1)
 const displayedDeepPage = ref(1)
+const displayedDeepTag = ref('')
 const loadingDeep = ref(false)
 const deepTagFilter = ref('')
 
@@ -69,19 +73,22 @@ async function loadInitialChecks(p = 1) {
   const version = requestVersion
   const nodeId = props.nodeId
   loadingInitial.value = true
+  const requestedTag = initialTagFilter.value
   try {
     const params: Record<string, unknown> = { page: p, limit: 20 }
-    if (initialTagFilter.value) params.tag = initialTagFilter.value
+    if (requestedTag) params.tag = requestedTag
     const res = await getInitialChecks(nodeId, params)
     if (seq === loadInitialChecksSeq && version === requestVersion && nodeId === props.nodeId) {
       initialChecks.value = res.data.data
       initialTotal.value = res.data.pagination.total
       initialPage.value = p
       displayedInitialPage.value = p
+      displayedInitialTag.value = requestedTag
     }
   } catch (e) {
     if (seq === loadInitialChecksSeq && version === requestVersion && nodeId === props.nodeId) {
       initialPage.value = displayedInitialPage.value
+      initialTagFilter.value = displayedInitialTag.value
       console.warn('[NodeDetailDrawer] initial checks failed', e)
       notify('加载初筛记录失败：' + errMsg(e), 'error')
     }
@@ -97,19 +104,22 @@ async function loadDeepChecks(p = 1) {
   const version = requestVersion
   const nodeId = props.nodeId
   loadingDeep.value = true
+  const requestedTag = deepTagFilter.value
   try {
     const params: Record<string, unknown> = { page: p, limit: 20 }
-    if (deepTagFilter.value) params.tag = deepTagFilter.value
+    if (requestedTag) params.tag = requestedTag
     const res = await getDeepChecks(nodeId, params)
     if (seq === loadDeepChecksSeq && version === requestVersion && nodeId === props.nodeId) {
       deepChecks.value = res.data.data
       deepTotal.value = res.data.pagination.total
       deepPage.value = p
       displayedDeepPage.value = p
+      displayedDeepTag.value = requestedTag
     }
   } catch (e) {
     if (seq === loadDeepChecksSeq && version === requestVersion && nodeId === props.nodeId) {
       deepPage.value = displayedDeepPage.value
+      deepTagFilter.value = displayedDeepTag.value
       console.warn('[NodeDetailDrawer] deep checks failed', e)
       notify('加载复筛记录失败：' + errMsg(e), 'error')
     }
@@ -142,6 +152,8 @@ watch(
       deepPage.value = 1
       displayedInitialPage.value = 1
       displayedDeepPage.value = 1
+      displayedInitialTag.value = ''
+      displayedDeepTag.value = ''
       loadingInitial.value = false
       loadingDeep.value = false
       loadDetail()

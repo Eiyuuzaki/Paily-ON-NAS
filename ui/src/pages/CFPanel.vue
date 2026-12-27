@@ -204,14 +204,21 @@ async function save() {
   }
 }
 
+const removing = ref<Set<string>>(new Set())
 async function remove(a: CFAccount) {
+  if (removing.value.has(a.id)) return
   if (!confirm(`删除账号 ${a.name}？`)) return
+  removing.value = new Set(removing.value).add(a.id)
   try {
     await deleteCFAccount(a.id)
     notify("已删除")
   } catch (e: unknown) {
     notify("删除失败：" + errMsg(e), "error")
     return
+  } finally {
+    const next = new Set(removing.value)
+    next.delete(a.id)
+    removing.value = next
   }
   // Keep a successful delete distinct from a failed follow-up refresh (E-5).
   const { ok: refreshed, failures } = await reloadAll()
@@ -264,6 +271,7 @@ async function check(a: CFAccount, refreshSummary = true) {
 // ── summary ──────────────────────────────────────────────────────────
 const summary = ref<CFSummary | null>(null)
 const summaryLoaded = ref(false)
+const summaryStale = ref(false)
 
 let summarySeq = 0
 
@@ -276,10 +284,12 @@ async function loadSummary(isCurrent: () => boolean = () => true, sink?: string[
     if (seq !== summarySeq) return null
     summary.value = res.data
     summaryLoaded.value = true
+    summaryStale.value = false
     return true
   } catch (e) {
     if (seq !== summarySeq) return null
     summaryLoaded.value = false
+    summaryStale.value = summary.value !== null
     // The previous numbers stay on screen; say that they are no longer fresh.
     console.warn('[CFPanel] summary failed', e)
     noteLoadFailure('加载 CF 统计失败：' + errMsg(e), sink)
@@ -403,6 +413,7 @@ async function loadExtToken(isCurrent: () => boolean = () => true, sink?: string
   extAccessReady.value = false
   qrSession++
   qrDataUrl.value = ''
+  qrDialog.value = false
   try {
     const info = (await getExtAccess({ suppressGlobalError: true })).data
     if (seq !== extAccessSeq) return null
@@ -432,12 +443,12 @@ async function openQr() {
     const dataUrl = await QR.toDataURL(url, { width: 260, margin: 2 })
     if (session === qrSession && url === subUrl.value) {
       qrDataUrl.value = dataUrl
-    } else {
+    } else if (qrDialog.value) {
       notify('链接已更新，请重新打开二维码', 'warning')
     }
   } catch (e) {
     if (session !== qrSession || url !== subUrl.value) {
-      notify('链接已更新，请重新打开二维码', 'warning')
+      if (qrDialog.value) notify('链接已更新，请重新打开二维码', 'warning')
       return
     }
     if (session === qrSession) {
@@ -512,6 +523,7 @@ function openTokenDialog(acc: CFAccount) {
   tokenSession++
   tokenAccount.value = acc
   tokenInput.value = ''
+  showToken.value = false
   tokenDialog.value = true
 }
 
@@ -566,10 +578,12 @@ async function saveToken() {
 const remainingQuota = computed(() => {
   if (!(accountsLoaded.value && summaryLoaded.value)) return null
   if (zeroQuota.value) return 0
-  if (!summary.value || (poolUsage.value.partial && poolUsage.value.known > 0)) return null
-  // 有 analytics 就用真实用量算剩余；没有时退回探针数，并已在条上标明口径。
-  const used = haveUsage.value ? poolUsage.value.sum : (summary.value.probes_today ?? 0)
-  return Math.max(0, quotaTotal.value - used)
+  // Any enabled account without a real usage reading (all missing or
+  // only some) makes the exact remainder unknown: probe counts are a
+  // subset of real usage, so subtracting them overstates the remainder
+  // (UI-5). The probe total stays visible in the quota row below.
+  if (!summary.value || poolUsage.value.partial) return null
+  return Math.max(0, quotaTotal.value - poolUsage.value.sum)
 })
 
 async function checkAll() {
@@ -588,8 +602,9 @@ async function bootstrap() {
   const isCurrent = () => seq === bootstrapSeq
   loadError.value = ""
   try {
-    await loadExtToken(isCurrent)
+    const extResult = await loadExtToken(isCurrent)
     if (!isCurrent()) return
+    if (extResult === false) loadError.value = '外部访问配置加载失败，订阅链接暂不可用'
     await loadStatus(isCurrent)
     if (!isCurrent()) return
     if (activated.value) {
@@ -681,6 +696,7 @@ onMounted(bootstrap)
     <template v-if="activated === true">
       <!-- 统计指标行：3 个等高指标 + ECH 降为辅助 chip -->
       <v-card color="surface-container" rounded="lg" elevation="0" class="pa-5 mb-4">
+        <div v-if="summaryStale" class="text-caption text-warning mb-2">统计刷新失败，以下为上次数据（可能已过期）</div>
         <div class="stats-row">
           <div class="stat-cell">
             <div class="text-caption text-medium-emphasis">存活</div>
@@ -717,7 +733,7 @@ onMounted(bootstrap)
             </template>
             <template v-else-if="summary && summaryLoaded && haveUsage">
               <b>全池</b> {{ poolUsage.sum.toLocaleString() }}{{ poolUsage.partial ? '+' : '' }} / {{ quotaTotalK }}k（{{ poolUsagePct.toFixed(1) }}%）
-              · 其中探针 {{ summary?.probes_today?.toLocaleString() ?? 0 }}（斜纹段 {{ probeSharePct.toFixed(1) }}%）
+              · 其中探针 {{ summary?.probes_today?.toLocaleString() ?? 0 }}（斜纹段 {{ barProbePct.toFixed(1) }}%）
             </template>
             <template v-else-if="summary && summaryLoaded">
               <b>全池探针</b> {{ summary?.probes_today?.toLocaleString() ?? 0 }} / {{ quotaTotalK }}k（{{ probeSharePct.toFixed(1) }}%）
@@ -734,7 +750,7 @@ onMounted(bootstrap)
           v-if="summary && summaryLoaded"
           class="quota-track"
           role="img"
-          :aria-label="zeroQuota ? '全池无可用额度' : `全池额度 ${quotaTotalK}k，已用 ${barUsagePct.toFixed(1)}%，其中探针 ${probeSharePct.toFixed(1)}%`"
+          :aria-label="zeroQuota ? '全池无可用额度' : `全池额度 ${quotaTotalK}k，已用 ${barUsagePct.toFixed(1)}%，其中探针 ${barProbePct.toFixed(1)}%`"
         >
           <div class="quota-seg quota-seg--usage" :class="`tone-${barTone}`" :style="{ width: barUsagePct + '%' }" />
           <div v-if="barProbePct > 0" class="quota-seg quota-seg--probe" :style="{ width: barProbePct + '%' }" />
@@ -816,7 +832,7 @@ onMounted(bootstrap)
                 </v-tooltip>
                 <v-tooltip text="删除账号（节点保留，仅移除登记）" location="top">
                   <template #activator="{ props }">
-                    <v-btn v-bind="props" icon="mdi-delete-outline" size="small" variant="text" color="error" @click="remove(item)" />
+                    <v-btn v-bind="props" icon="mdi-delete-outline" size="small" variant="text" color="error" :loading="removing.has(item.id)" :disabled="removing.has(item.id)" @click="remove(item)" />
                   </template>
                 </v-tooltip>
               </div>

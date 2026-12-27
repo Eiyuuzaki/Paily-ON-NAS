@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, nextTick } from 'vue'
+import { ref, nextTick, watch } from 'vue'
 import NodeDetailDrawer from './NodeDetailDrawer.vue'
 import SourceDetailDrawer from './SourceDetailDrawer.vue'
 
@@ -16,8 +16,16 @@ const activeSourceId = ref<string | null>(null)
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const errorMsg = ref('')
 
+// A stale validation error must not greet the next open.
+watch(menuOpen, (openNow) => {
+  if (openNow) errorMsg.value = ''
+})
+
 function open() {
-  const id = (uuid.value ?? '').trim()
+  // Canonicalize to lowercase: the API returns lowercase UUIDs and the
+  // detail drawer compares ids strictly, so an uppercase paste loaded
+  // the detail but left editing disabled (UI-3).
+  const id = (uuid.value ?? '').trim().toLowerCase()
   if (!UUID_RE.test(id)) {
     errorMsg.value = '请输入有效的 UUID'
     return

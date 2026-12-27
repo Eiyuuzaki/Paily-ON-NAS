@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
@@ -77,7 +78,11 @@ func (h *NodeHandler) GetDeepChecks(c *gin.Context, id openapi_types.UUID, param
 func deepCheckToRecord(ch *model.NodeDeepCheck) api.DeepCheckRecord {
 	var streaming map[string]bool
 	corruptStreaming := false
-	if ch.StreamingResult != "" {
+	if strings.TrimSpace(ch.StreamingResult) == "null" {
+		// A stored JSON null is not "no data": keep it null on the
+		// wire instead of flattening to an empty object.
+		corruptStreaming = true
+	} else if ch.StreamingResult != "" {
 		if err := json.Unmarshal([]byte(ch.StreamingResult), &streaming); err != nil {
 			// Corrupt stored JSON must not look like "no streaming data"
 			// (audit 7-9, R15/A-5): keep the map nil so it serializes as

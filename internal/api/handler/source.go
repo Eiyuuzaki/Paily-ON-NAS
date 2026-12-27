@@ -180,7 +180,15 @@ func (h *SourceHandler) Get(c *gin.Context, id openapi_types.UUID) {
 		return
 	}
 	alive := aliveCounts[id]
-	c.JSON(http.StatusOK, sourceToDetail(src, &alive))
+	var latest *int
+	if counts, err := h.svc.LatestFetchNodeCounts(c.Request.Context(), []openapi_types.UUID{id}); err == nil {
+		if n, ok := counts[id]; ok {
+			latest = &n
+		}
+	} else {
+		log.Warn().Err(err).Msg("sources: latest fetch count failed")
+	}
+	c.JSON(http.StatusOK, sourceToDetail(src, &alive, latest))
 }
 
 // Update handles PUT /api/v1/sources/{id}.
@@ -283,7 +291,7 @@ func (h *SourceHandler) IgnoreDead(c *gin.Context, id openapi_types.UUID) {
 // are only meaningful when the caller actually queried them.
 func ptr[T any](v T) *T { return &v }
 
-func sourceToDetail(s *model.Source, aliveNodeCount *int) api.SourceDetail {
+func sourceToDetail(s *model.Source, aliveNodeCount *int, latestFetchNodeCount ...*int) api.SourceDetail {
 	st := api.SourceDetailStatus(s.Status)
 	tp := api.SourceDetailType(s.Type)
 	p := s.Priority
@@ -291,22 +299,27 @@ func sourceToDetail(s *model.Source, aliveNodeCount *int) api.SourceDetail {
 	dn := s.Download
 	tt := s.Total
 	ex := s.Expire
+	var latest *int
+	if len(latestFetchNodeCount) > 0 {
+		latest = latestFetchNodeCount[0]
+	}
 	return api.SourceDetail{
-		Id:             openapi_types.UUID(s.ID),
-		Identifier:     s.Identifier,
-		Info:           s.Info,
-		Content:        &s.Content,
-		Status:         st,
-		Type:           tp,
-		IgnoreDead:     &s.IgnoreDead,
-		CreatedAt:      &s.CreatedAt,
-		UpdatedAt:      &s.UpdatedAt,
-		Priority:       &p,
-		Upload:         &up,
-		Download:       &dn,
-		Total:          &tt,
-		Expire:         &ex,
-		AliveNodeCount: aliveNodeCount,
+		Id:                   openapi_types.UUID(s.ID),
+		Identifier:           s.Identifier,
+		Info:                 s.Info,
+		Content:              &s.Content,
+		Status:               st,
+		Type:                 tp,
+		IgnoreDead:           &s.IgnoreDead,
+		CreatedAt:            &s.CreatedAt,
+		UpdatedAt:            &s.UpdatedAt,
+		Priority:             &p,
+		Upload:               &up,
+		Download:             &dn,
+		Total:                &tt,
+		Expire:               &ex,
+		AliveNodeCount:       aliveNodeCount,
+		LatestFetchNodeCount: latest,
 	}
 }
 
@@ -321,11 +334,20 @@ func previewSourceContent(content string) *string {
 	if content == "" {
 		return nil
 	}
-	flat := strings.ReplaceAll(content, "\r\n", "\n")
-	flat = strings.ReplaceAll(flat, "\n", " ")
+	// Bound the work before converting: a preview needs at most
+	// previewLen runes, so cap the input at 4 bytes per rune plus
+	// slack for newline pairs instead of flattening the whole body.
+	limit := sourceContentPreviewLen*4 + 8
+	truncated := len(content) > limit
+	if truncated {
+		content = content[:limit]
+	}
+	flat := strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(content)
 	runes := []rune(flat)
 	if len(runes) > sourceContentPreviewLen {
 		flat = string(runes[:sourceContentPreviewLen]) + "…"
+	} else if truncated {
+		flat = string(runes) + "…"
 	}
 	return &flat
 }

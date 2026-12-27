@@ -178,9 +178,11 @@ func splitList(v string) []string {
 // envIntOr reads an integer environment override, falling back to def.
 func envIntOr(key string, def int) int {
 	if v := os.Getenv(key); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
 			return n
 		}
+		log.Warn().Str("key", key).Str("value", v).Int("default", def).
+			Msg("environment value is not an integer; using default")
 	}
 	return def
 }
@@ -266,7 +268,8 @@ func main() {
 		// remember MaxRTTMs then has to rise with them: a HKG lander answers in
 		// 50-80 ms while LAX/SJC/SEA answer in 900-1600 ms, so a 250 ms ceiling
 		// silently drops every western address.
-		found, probed, err := entryip.Discover(context.Background(), database, entryip.ScanOptions{
+		scanCtx, stopScan := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		found, probed, err := entryip.Discover(scanCtx, database, entryip.ScanOptions{
 			Candidates:      cands,
 			Pinned:          inUse,
 			Limit:           limit,
@@ -276,6 +279,7 @@ func main() {
 			StabilityRounds: envIntOr("IPSCAN_STABILITY_ROUNDS", 0),
 			VerifyLimit:     envIntOr("IPSCAN_VERIFY_LIMIT", 30),
 		})
+		stopScan()
 		if err != nil {
 			log.Fatal().Err(err).Msg("ipscan failed")
 		}
@@ -572,6 +576,8 @@ func main() {
 		if v := c.Query("hours"); v != "" {
 			if n, err := strconv.Atoi(v); err == nil && n >= 1 && n <= 720 {
 				h = n
+			} else {
+				log.Warn().Str("hours", v).Msg("observability hours out of range; using 48")
 			}
 		}
 		return h
@@ -764,8 +770,12 @@ func readCandidateFile(path string) []string {
 	}
 	out := make([]string, 0, 256)
 	for _, line := range strings.Split(string(data), "\n") {
+		// Strip inline comments too: "1.2.3.4 # note" is not an address.
+		if i := strings.Index(line, "#"); i >= 0 {
+			line = line[:i]
+		}
 		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+		if line == "" {
 			continue
 		}
 		out = append(out, line)

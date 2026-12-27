@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Service provides sponsor matching and CRUD operations.
@@ -227,14 +228,37 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, name, text, filterEx
 	if priority != nil {
 		fields["priority"] = *priority
 	}
-	result := s.db.WithContext(ctx).Model(&model.Sponsor{}).Where("id = ?", id).Updates(fields)
-	if result.Error != nil {
-		return nil, result.Error
+	// Update and read-back in one transaction under the row lock, so a
+	// concurrent delete cannot turn a successful update into
+	// ErrRecordNotFound and the response is this write's row.
+	var updated *model.Sponsor
+	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		lock := tx
+		if tx.Dialector.Name() == "postgres" {
+			lock = lock.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		var current model.Sponsor
+		if err := lock.Select("id").Where("id = ?", id).First(&current).Error; err != nil {
+			return err
+		}
+		result := tx.Model(&model.Sponsor{}).Where("id = ?", id).Updates(fields)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		var row model.Sponsor
+		if err := tx.Where("id = ?", id).First(&row).Error; err != nil {
+			return err
+		}
+		updated = &row
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	if result.RowsAffected == 0 {
-		return nil, gorm.ErrRecordNotFound
-	}
-	return s.Get(ctx, id)
+	return updated, nil
 }
 
 // Delete removes a sponsor by ID.

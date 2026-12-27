@@ -188,7 +188,7 @@ func workerSNISQL(dialect, raw string) string {
 
 func workerIPShapeSQL(dialect, server string) string {
 	if dialect == "sqlite" {
-		return "((" + server + " GLOB '*.*.*.*' AND " + server + " NOT GLOB '*[^0-9.]*') OR " + server + " LIKE '%:%')"
+		return "((" + server + " GLOB '[0-9]*.[0-9]*.[0-9]*.[0-9]*' AND " + server + " NOT GLOB '*[^0-9.]*' AND " + server + " NOT GLOB '*..*' AND " + server + " NOT GLOB '*.*.*.*.*' AND " + server + " NOT GLOB '.*' AND " + server + " NOT GLOB '*.') OR " + server + " LIKE '%:%')"
 	}
 	return "(" + server + " ~ '^[0-9]{1,3}([.][0-9]{1,3}){3}$' OR " + server + " LIKE '%:%')"
 }

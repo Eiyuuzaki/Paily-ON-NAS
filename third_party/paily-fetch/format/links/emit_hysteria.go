@@ -336,6 +336,8 @@ func emitWireGuard(clash map[string]any, name string) (string, bool) {
 				}
 				q.Set("reserved", strings.Join(normalized, ","))
 			}
+		default:
+			return "", false
 		}
 	}
 

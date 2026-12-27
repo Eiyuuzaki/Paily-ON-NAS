@@ -277,7 +277,7 @@ docker network ls | grep paily
 docker compose up -d
 ```
 
-另外**不要给容器配自定义 `dns:`**，那会破坏 Docker 内嵌 DNS 的服务名解析。
+另外**不要给 core/check/postgres 配自定义 `dns:`**，那会破坏 Docker 内嵌 DNS 的服务名解析；compose 里仅 `fetch` 有意配公共 DNS 绕订阅域名解析超时，不要照搬也不要随手删。
 </details>
 
 <details>

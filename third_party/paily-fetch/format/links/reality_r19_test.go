@@ -4,10 +4,10 @@ import "testing"
 
 func TestEmitLinkRealityR19(t *testing.T) {
 	tests := []struct {
-		name       string
-		fields     map[string]any
-		reality    any
-		wantOK     bool
+		name    string
+		fields  map[string]any
+		reality any
+		wantOK  bool
 	}{
 		{name: "hysteria", fields: map[string]any{"up": 10, "down": 10}, reality: map[string]any{"public-key": "fixture"}, wantOK: false},
 		{name: "hysteria", fields: map[string]any{"up": 10, "down": 10}, reality: map[string]any{}, wantOK: true},

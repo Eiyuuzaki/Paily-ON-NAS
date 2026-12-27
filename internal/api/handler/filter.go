@@ -96,10 +96,7 @@ func (h *FilterHandler) Preview(c *gin.Context) {
 				summaries[i].RegionSource = &n.RegionSource
 			}
 		}
-		c.JSON(http.StatusOK, struct {
-			api.FilterPreviewResponse
-			Truncated bool `json:"truncated"`
-		}{FilterPreviewResponse: api.FilterPreviewResponse{Nodes: &summaries}, Truncated: truncated})
+		c.JSON(http.StatusOK, api.FilterPreviewResponse{Nodes: &summaries, Truncated: &truncated})
 
 	case api.FilterPreviewRequestTargetSource:
 		sources, err := previewSources(c.Request.Context(), h.db, req.Expr, maxPreview+1)
@@ -123,10 +120,7 @@ func (h *FilterHandler) Preview(c *gin.Context) {
 			// 预览接口只做匹配测试，不做节点统计。
 			summaries[i] = sourceToSummary(&s, nil, nil)
 		}
-		c.JSON(http.StatusOK, struct {
-			api.FilterPreviewResponse
-			Truncated bool `json:"truncated"`
-		}{FilterPreviewResponse: api.FilterPreviewResponse{Sources: &summaries}, Truncated: truncated})
+		c.JSON(http.StatusOK, api.FilterPreviewResponse{Sources: &summaries, Truncated: &truncated})
 	}
 }
 

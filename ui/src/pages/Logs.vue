@@ -49,6 +49,7 @@ const displayedFetchPage = ref(1)
 const fetchPageSize = ref(20)
 const displayedFetchPageSize = ref(20)
 const fetchLoading = ref(false)
+const fetchLoaded = ref(false)
 const fetchFilter = reactive({ source_id: '' })
 
 // Separate guards for the two tabs: fetch and check logs page independently, and
@@ -71,6 +72,7 @@ async function loadFetchLogs(p = fetchPage.value) {
       return loadFetchLogs(lastPage)
     }
     fetchLogs.value = res.data.data
+    fetchLoaded.value = true
     fetchTotal.value = res.data.pagination.total
     displayedFetchPage.value = p
     displayedFetchPageSize.value = fetchPageSize.value
@@ -81,7 +83,9 @@ async function loadFetchLogs(p = fetchPage.value) {
       // the pager math runs on the new size over the old rows (R11).
       fetchPageSize.value = displayedFetchPageSize.value
     }
-    throw e
+    // Global interceptor already notified; a superseded request must
+    // not surface as an unhandled rejection after a newer success.
+    console.warn('[Logs] load failed', e)
   } finally {
     if (mySeq === fetchLogsSeq) fetchLoading.value = false
   }
@@ -95,6 +99,7 @@ const displayedCheckPage = ref(1)
 const checkPageSize = ref(20)
 const displayedCheckPageSize = ref(20)
 const checkLoading = ref(false)
+const checkLoaded = ref(false)
 const checkFilter = reactive({ node_id: '' })
 
 async function loadCheckLogs(p = checkPage.value) {
@@ -111,6 +116,7 @@ async function loadCheckLogs(p = checkPage.value) {
       return loadCheckLogs(lastPage)
     }
     checkLogs.value = res.data.data
+    checkLoaded.value = true
     checkTotal.value = res.data.pagination.total
     displayedCheckPage.value = p
     displayedCheckPageSize.value = checkPageSize.value
@@ -119,14 +125,16 @@ async function loadCheckLogs(p = checkPage.value) {
       checkPage.value = displayedCheckPage.value
       checkPageSize.value = displayedCheckPageSize.value
     }
-    throw e
+    // Global interceptor already notified; a superseded request must
+    // not surface as an unhandled rejection after a newer success.
+    console.warn('[Logs] load failed', e)
   } finally {
     if (mySeq === checkLogsSeq) checkLoading.value = false
   }
 }
 
 function onTabChange(tab: unknown) {
-  if (tab === 'check' && checkLogs.value.length === 0) loadCheckLogs(1)
+  if (tab === 'check' && !checkLoaded.value && !checkLoading.value) loadCheckLogs(1)
 }
 
 const fetchHeaders = [

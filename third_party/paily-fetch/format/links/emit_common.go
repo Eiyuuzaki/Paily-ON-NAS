@@ -42,6 +42,9 @@ func lInt(m map[string]any, key string) int {
 	case int:
 		return v
 	case float64:
+		if v != float64(int64(v)) {
+			return 0
+		}
 		return int(v)
 	case int64:
 		return int(v)
@@ -354,7 +357,7 @@ func validateServer(server string) (string, bool) {
 // hostPort formats server:port, quoting IPv6 hosts.
 func hostPort(server string, port int) (string, bool) {
 	server, ok := validateServer(server)
-	if !ok {
+	if !ok || port < 1 || port > 65535 {
 		return "", false
 	}
 	return net.JoinHostPort(server, strconv.Itoa(port)), true
@@ -415,8 +418,14 @@ func setTLSParams(q url.Values, clash map[string]any, sniKey string) bool {
 		}
 		q.Set("security", "reality")
 		q.Set("pbk", pbk)
-		if sid := lStr(ro, "short-id"); sid != "" {
-			q.Set("sid", sid)
+		if raw, present := ro["short-id"]; present && raw != nil {
+			sid, isStr := raw.(string)
+			if !isStr {
+				return false
+			}
+			if sid != "" {
+				q.Set("sid", sid)
+			}
 		}
 	}
 	return true

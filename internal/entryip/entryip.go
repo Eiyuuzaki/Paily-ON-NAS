@@ -87,8 +87,10 @@ func RefreshPassive(ctx context.Context, db *gorm.DB, window time.Duration) (int
     ORDER BY n.id, d.checked_at DESC, d.id DESC`
 	if db.Dialector.Name() == "sqlite" {
 		verdict = `CASE WHEN COALESCE(CASE
-                WHEN json_valid(metadata) AND json_type(metadata, '$.path_ok') IN ('true','false')
-                THEN json_extract(metadata, '$.path_ok')
+                WHEN json_valid(metadata) THEN CASE
+                    WHEN json_type(metadata, '$.path_ok') IN ('true','false')
+                    THEN json_extract(metadata, '$.path_ok')
+                END
                 END, 1) = 1 THEN 1 ELSE 0 END`
 		latest = `SELECT server, lat, metadata FROM (
         SELECT n.server AS server, d.avg_latency_ms AS lat, d.metadata AS metadata,
@@ -369,7 +371,7 @@ dispatch:
 
 			if err := db.WithContext(ctx).Exec(`
 INSERT INTO entry_ips (ip, colo, scan_rtt_ms, success_rate, samples, source, measured_at)
-VALUES (?, ?, ?, 1, 0, 'scan', ?)
+VALUES (?, ?, ?, 0, 0, 'scan', ?)
 ON CONFLICT (ip) DO UPDATE
 SET colo = EXCLUDED.colo,
     scan_rtt_ms = EXCLUDED.scan_rtt_ms,

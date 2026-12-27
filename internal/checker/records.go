@@ -2,10 +2,12 @@ package checker
 
 import (
 	"encoding/json"
+	"time"
+
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/google/uuid"
-	"time"
+	"github.com/rs/zerolog/log"
 )
 
 // normalizeRegionSource prevents unknown wire values from becoming trusted provenance.
@@ -45,6 +47,10 @@ func (h *Handler) buildCheckRecords(
 	regionUpdates = make(map[uuid.UUID]string)
 	regionSources = make(map[uuid.UUID]string)
 	seen := make(map[uuid.UUID]struct{}, len(results))
+	// One row per node per submission: a duplicated result replaces the
+	// earlier one instead of inserting duplicate history rows.
+	initialIndex := make(map[uuid.UUID]int, len(results))
+	deepIndex := make(map[uuid.UUID]int, len(results))
 
 	for _, result := range results {
 		nodeID := uuid.UUID(result.NodeId)
@@ -53,14 +59,20 @@ func (h *Handler) buildCheckRecords(
 		}
 		checkedAt := checkTimestamp(result.CheckedAt, now)
 
-		initialChecks = append(initialChecks, model.NodeInitialCheck{
+		initial := model.NodeInitialCheck{
 			NodeID:     nodeID,
 			CheckRunID: checkRunID,
 			CheckerTag: tag,
 			LatencyMs:  clampIntRange(result.Initial.LatencyMs, -1, maxCheckLatencyMs),
 			FailReason: stringValue(result.Initial.FailReason),
 			CheckedAt:  checkedAt,
-		})
+		}
+		if idx, dup := initialIndex[nodeID]; dup {
+			initialChecks[idx] = initial
+		} else {
+			initialIndex[nodeID] = len(initialChecks)
+			initialChecks = append(initialChecks, initial)
+		}
 
 		if _, ok := seen[nodeID]; !ok {
 			seen[nodeID] = struct{}{}
@@ -73,12 +85,18 @@ func (h *Handler) buildCheckRecords(
 			if d.Streaming != nil {
 				if b, err := json.Marshal(d.Streaming); err == nil {
 					streamJSON = string(b)
+				} else {
+					log.Warn().Err(err).Str("node_id", nodeID.String()).
+						Msg("checker: streaming result not serializable; storing {}")
 				}
 			}
 			metaJSON := "{}"
 			if d.Metadata != nil {
 				if b, err := json.Marshal(d.Metadata); err == nil {
 					metaJSON = string(b)
+				} else {
+					log.Warn().Err(err).Str("node_id", nodeID.String()).
+						Msg("checker: metadata not serializable; storing {}")
 				}
 			}
 			speedKbps := 0
@@ -86,7 +104,7 @@ func (h *Handler) buildCheckRecords(
 				speedKbps = *d.SpeedKbps
 			}
 
-			deepChecks = append(deepChecks, model.NodeDeepCheck{
+			deep := model.NodeDeepCheck{
 				NodeID:     nodeID,
 				CheckRunID: checkRunID,
 				CheckerTag: tag,
@@ -98,7 +116,13 @@ func (h *Handler) buildCheckRecords(
 				StreamingResult: streamJSON,
 				Metadata:        metaJSON,
 				CheckedAt:       checkedAt,
-			})
+			}
+			if idx, dup := deepIndex[nodeID]; dup {
+				deepChecks[idx] = deep
+			} else {
+				deepIndex[nodeID] = len(deepChecks)
+				deepChecks = append(deepChecks, deep)
+			}
 
 			if d.Region != nil {
 				if region := normalizeRegionValue(*d.Region); region != "" {

@@ -387,11 +387,48 @@ func refreshTimeHealth(ctx context.Context, db *gorm.DB) error {
 		if len(rows) == 0 {
 			return nil
 		}
+		// The aggregation above ran outside this transaction: a node
+		// deleted since then must not get its summary re-inserted as an
+		// orphan (F13). Re-check parent existence here, locking parents
+		// FOR SHARE on PostgreSQL (ordered by id, the same order node
+		// deletion locks its single row) so a concurrent delete either
+		// commits first and the row is filtered out, or waits and then
+		// deletes the summary we just wrote. SQLite serializes writers,
+		// so the in-transaction check alone is enough there.
+		ids := make([]uuid.UUID, 0, len(rows))
+		seen := make(map[uuid.UUID]struct{}, len(rows))
+		for _, r := range rows {
+			if _, ok := seen[r.NodeID]; !ok {
+				seen[r.NodeID] = struct{}{}
+				ids = append(ids, r.NodeID)
+			}
+		}
+		existing := make(map[uuid.UUID]struct{}, len(ids))
+		for start := 0; start < len(ids); start += 5000 {
+			end := min(start+5000, len(ids))
+			q := tx.Table("nodes").Select("id").Where("id IN ?", ids[start:end]).Order("id")
+			if tx.Dialector.Name() == "postgres" {
+				q = q.Clauses(clause.Locking{Strength: "SHARE"})
+			}
+			var found []uuid.UUID
+			if err := q.Pluck("id", &found).Error; err != nil {
+				return err
+			}
+			for _, id := range found {
+				existing[id] = struct{}{}
+			}
+		}
 		now := time.Now().UTC()
 		recs := make([]model.NodeTimeHealth, 0, len(rows))
 		for _, r := range rows {
+			if _, ok := existing[r.NodeID]; !ok {
+				continue
+			}
 			recs = append(recs, model.NodeTimeHealth{NodeID: r.NodeID, Hour: r.Hour,
 				AliveCount: int(r.AliveCount), TotalCount: int(r.TotalCount), UpdatedAt: now})
+		}
+		if len(recs) == 0 {
+			return nil
 		}
 		return tx.CreateInBatches(recs, 1000).Error
 	})

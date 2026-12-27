@@ -63,7 +63,7 @@ export function buildTrendOption(data: HealthTrendResponse | null): EChartsOptio
     xAxis: {
       type: 'category',
       data: runs.map((r) =>
-        new Date(r.completed_at).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit' }),
+        new Date(r.completed_at).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }),
       ),
       axisLabel: { fontSize: 10 },
     },

@@ -219,24 +219,39 @@ func readRows[T any](src *gorm.DB, tableName string, rows *[]T) error {
 }
 
 // normalizeMissingDefaults fills model defaults for columns the source
-// table does not have. Without it the first insert stores the target's
-// default while the in-memory row keeps the zero value, and an
-// identical re-run then reports a phantom conflict (audit A9).
+// table does not have, and for present string columns whose value is empty
+// (a NULL origin/status/role in an old table reads back as ""). Without it
+// the first insert stores the target's default while the in-memory row
+// keeps the zero value, and an identical re-run then reports a phantom
+// conflict (audit A9, F12). An explicit non-default value is untouched.
 func normalizeMissingDefaults[T any](stmt *gorm.Statement, available map[string]bool, rows *[]T) error {
 	ctx := stmt.Context
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	for _, field := range stmt.Schema.Fields {
-		if available[field.DBName] || field.DefaultValue == "" {
+		if field.DefaultValue == "" {
 			continue
 		}
 		value, ok := defaultFieldValue(field.FieldType, field.DefaultValue)
 		if !ok {
 			continue
 		}
+		present := available[field.DBName]
+		// Only empty strings are normalized in a present column: an
+		// explicit 0/false is a real value, but "" for a defaulted
+		// enum-like string (origin, status, role, health) means unset.
+		if present && (field.FieldType.Kind() != reflect.String || value.String() == "") {
+			continue
+		}
 		for i := range *rows {
 			row := reflect.ValueOf(&(*rows)[i]).Elem()
+			if present {
+				current, _ := field.ValueOf(ctx, row)
+				if s, isStr := current.(string); !isStr || s != "" {
+					continue
+				}
+			}
 			if err := field.Set(ctx, row, value.Interface()); err != nil {
 				return fmt.Errorf("set default for field %q: %w", field.Name, err)
 			}
@@ -369,13 +384,13 @@ func dedupeSources(sources []model.Source) ([]model.Source, error) {
 			if first.Info != duplicate.Info {
 				fields = append(fields, "Info")
 			}
-			if first.Status != duplicate.Status {
+			if defaultedString(first.Status, "active") != defaultedString(duplicate.Status, "active") {
 				fields = append(fields, "Status")
 			}
 			if first.IgnoreDead != duplicate.IgnoreDead {
 				fields = append(fields, "IgnoreDead")
 			}
-			if first.Origin != duplicate.Origin {
+			if defaultedString(first.Origin, "free-list") != defaultedString(duplicate.Origin, "free-list") {
 				fields = append(fields, "Origin")
 			}
 			if first.Priority != duplicate.Priority {

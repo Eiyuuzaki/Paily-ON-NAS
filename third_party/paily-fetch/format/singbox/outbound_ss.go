@@ -189,7 +189,7 @@ func ssPluginOptsString(plugin string, opts map[string]any) string {
 		case bool:
 			parts = append(parts, option(key, strconv.FormatBool(value)))
 		case float64:
-			if value == float64(int64(value)) {
+			if value >= -9.007199254740992e15 && value <= 9.007199254740992e15 && value == float64(int64(value)) {
 				parts = append(parts, option(key, strconv.FormatInt(int64(value), 10)))
 			} else {
 				parts = append(parts, option(key, fmt.Sprint(value)))

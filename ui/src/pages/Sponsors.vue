@@ -48,7 +48,7 @@ async function fetchSponsors() {
     commit(token)
   } catch (e) {
     fail(token)
-    throw e
+    notify('加载失败：' + errMsg(e), 'error')
   } finally {
     finish(token)
   }
@@ -108,6 +108,8 @@ async function submitForm() {
     notify(editing ? '已保存' : '已创建')
     fetchSponsors()
     if (session === formSession) closeForm()
+  } catch (e: unknown) {
+    notify('保存失败：' + errMsg(e), 'error')
   } finally {
     if (session === formSession) formLoading.value = false
   }

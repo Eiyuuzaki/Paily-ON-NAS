@@ -66,6 +66,9 @@ func dispatchableNodes(
 				reservedLiteral++
 				continue
 			}
+			// Dispatch the trimmed value that was validated, not the
+			// raw whitespace-padded stored string.
+			n.Server = server
 			out = append(out, n)
 			continue
 		}

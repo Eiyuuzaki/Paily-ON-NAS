@@ -24,6 +24,7 @@ export function useListRequest() {
   function begin(page = pageRef?.value) {
     loading.value = true
     requestedPage = page ?? 1
+    if (pageRef) pageRef.value = requestedPage
     if (pageSizeRef) requestedPageSize = pageSizeRef.value
     return ++sequence
   }

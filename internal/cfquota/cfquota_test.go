@@ -1,8 +1,11 @@
 package cfquota
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // A reading only describes the UTC day it was taken in: Workers quota resets at
@@ -54,15 +57,46 @@ func TestUTCDayStart(t *testing.T) {
 	}
 }
 
-// The boundary itself must count as the new day, not the old one.
+// The boundary itself must count as the new day, not the old one:
+// exercise the actual cache read across UTC midnight.
 func TestStaleReadingIsDroppedAtBoundary(t *testing.T) {
-	dayStart := utcDayStart(time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC))
-	justBefore := dayStart.Add(-time.Second)
-	atBoundary := dayStart
-	if !justBefore.Before(dayStart) {
-		t.Fatal("a reading from yesterday must be considered stale")
+	db := openAccountTagQuotaTestDB(t)
+	id := uuid.New()
+	if err := db.Exec(`INSERT INTO cf_accounts (id, name, account_tag, enabled) VALUES (?, ?, ?, ?)`,
+		id.String(), "example account", "bound-tag", true).Error; err != nil {
+		t.Fatal(err)
 	}
-	if atBoundary.Before(dayStart) {
-		t.Fatal("a reading taken exactly at the boundary must not be stale")
+	write := func(fetched time.Time) {
+		body, err := json.Marshal(map[string]any{
+			"fetched_at": fetched.Format(time.RFC3339Nano),
+			"usage_date": fetched.UTC().Format("2006-01-02"),
+			"payload":    map[string]any{"total_today": 100, "quota_daily": 100, "account_tag": "bound-tag"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Exec(`INSERT INTO configs (key, value) VALUES (?, ?)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, CacheKey(id), string(body)).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	dayStart := time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC)
+	// Yesterday 23:59:59 reading, read at today's boundary: stale.
+	write(dayStart.Add(-time.Second))
+	got, err := exhaustedAt(db, dayStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got[id]; ok {
+		t.Fatal("yesterday's exhausted reading must not filter today")
+	}
+	// Reading taken exactly at the boundary counts as today.
+	write(dayStart)
+	got, err = exhaustedAt(db, dayStart)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got[id]; !ok {
+		t.Fatal("boundary reading must count as today and filter")
 	}
 }

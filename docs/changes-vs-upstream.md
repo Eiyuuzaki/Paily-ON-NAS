@@ -185,7 +185,8 @@ subscription-userinfo: upload=0; download=0; total=58339622912; expire=210801977
 ### 机场自动识别
 
 `subscription-userinfo` 是付费机场的事实标准，公益订阅基本不会返回它。因此
-**只要抓取时收到该头，就自动把该源的 priority 提升到 1**。
+**抓取时收到该头且报告带 total 或 expire（计费证据）时，自动把该源的 priority 提升到 1**；
+仅含 upload/download 或全零的报告不触发。
 
 判定条件很保守：
 
@@ -193,8 +194,8 @@ subscription-userinfo: upload=0; download=0; total=58339622912; expire=210801977
 UPDATE sources SET priority = 1 WHERE id = ? AND priority = 0
 ```
 
-`priority = 0` 这个 guard 是核心——**用户手动标记过的源永不被覆盖**（包括手动设为
-2 的"最高"），重复抓取也是幂等的。
+`priority = 0` 这个 guard 是核心——手动设为 1/2 的源不会被覆盖；但手动设回 0
+与从未标记不可区分，下次带计费证据的报告仍会升为 1。重复抓取是幂等的。
 
 > **局限**：不带额度头的机场不会被识别，需要导入后在前端手动切换优先级。
 > 这是有意的取舍——误判的代价比漏判高。

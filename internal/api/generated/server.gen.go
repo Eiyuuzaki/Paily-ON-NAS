@@ -506,8 +506,10 @@ type FilterPreviewRequestTarget string
 
 // FilterPreviewResponse defines model for FilterPreviewResponse.
 type FilterPreviewResponse struct {
-	Nodes   *[]NodeSummary   `json:"nodes,omitempty"`
-	Sources *[]SourceSummary `json:"sources,omitempty"`
+	Nodes *[]NodeSummary `json:"nodes,omitempty"`
+	// Sources Truncated True when more matches exist than the preview cap returned
+	Sources   *[]SourceSummary `json:"sources,omitempty"`
+	Truncated *bool            `json:"truncated,omitempty"`
 }
 
 // FormatConfigEntry defines model for FormatConfigEntry.
@@ -799,7 +801,6 @@ type SourceSearchRequest struct {
 // SourceSummary defines model for SourceSummary.
 type SourceSummary struct {
 	AliveNodeCount *int               `json:"alive_node_count,omitempty"`
-	Content        *string            `json:"content,omitempty"`
 	ContentPreview *string            `json:"content_preview,omitempty"`
 	Download       *int64             `json:"download,omitempty"`
 	Expire         *int64             `json:"expire,omitempty"`

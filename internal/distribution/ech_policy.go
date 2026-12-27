@@ -68,18 +68,22 @@ func validECHConfig(config string) bool {
 	body := data[2:]
 	configs := 0
 	for len(body) > 0 {
-		if len(body) < 4 || binary.BigEndian.Uint16(body[:2]) != 0xfe0d {
+		if len(body) < 4 {
 			return false
 		}
 		n := int(binary.BigEndian.Uint16(body[2:4]))
 		if n > len(body)-4 {
 			return false
 		}
-		if !validECHConfigContents(body[4 : 4+n]) {
-			return false
+		// Unknown versions are skipped, not fatal: a mixed list with
+		// one usable 0xfe0d entry is still a usable ECH config.
+		if binary.BigEndian.Uint16(body[:2]) == 0xfe0d {
+			if !validECHConfigContents(body[4 : 4+n]) {
+				return false
+			}
+			configs++
 		}
 		body = body[4+n:]
-		configs++
 	}
 	return configs > 0
 }
@@ -119,10 +123,8 @@ func validECHConfigContents(c []byte) bool {
 	if nameLen == 0 || nameLen > len(c) {
 		return false
 	}
-	for _, b := range c[:nameLen] {
-		if b == 0 {
-			return false
-		}
+	if !validECHPublicName(string(c[:nameLen])) {
+		return false
 	}
 	c = c[nameLen:]
 	// extensions<0..2^16-1>: sequence of { type(2), length(2), data }.
@@ -134,15 +136,41 @@ func validECHConfigContents(c []byte) bool {
 	if extLen != len(c) {
 		return false
 	}
+	seenExt := make(map[uint16]struct{})
 	for len(c) > 0 {
 		if len(c) < 4 {
 			return false
 		}
+		extType := binary.BigEndian.Uint16(c[:2])
+		if _, dup := seenExt[extType]; dup {
+			return false
+		}
+		seenExt[extType] = struct{}{}
 		dataLen := int(binary.BigEndian.Uint16(c[2:4]))
 		if dataLen > len(c)-4 {
 			return false
 		}
 		c = c[4+dataLen:]
+	}
+	return true
+}
+
+// validECHPublicName checks the public_name is a plausible DNS hostname:
+// dot-separated LDH labels, no empty label, no leading/trailing hyphen.
+func validECHPublicName(name string) bool {
+	if name == "" || len(name) > 253 || strings.HasSuffix(name, ".") {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			b := label[i]
+			if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-') {
+				return false
+			}
+		}
 	}
 	return true
 }
@@ -177,10 +205,10 @@ func parseECHProof(row echProofRow, now time.Time) (echAssessment, bool) {
 
 // latest initial -> same run's direct deep prevents an older ECH success from
 // overriding a newer plaintext success, failed check, or a legacy checker report.
-func (h *Handler) loadECHProofs(ctx context.Context, selected []SelectedNode, tag string) (map[uuid.UUID]echAssessment, error) {
+func (h *Handler) loadECHProofs(ctx context.Context, selected []SelectedNode, tag string, values map[string]string) (map[uuid.UUID]echAssessment, error) {
 	proofs := make(map[uuid.UUID]echAssessment)
-	// Reuse the request's config snapshot (already cached, no extra query).
-	values, _, _ := h.configSnapshot(ctx)
+	// The caller passes its request snapshot: re-reading here could
+	// pair a newer ech_enabled generation with the request's selection.
 	if cfgInt(values, "ech_enabled", 1) == 0 {
 		return proofs, nil
 	}

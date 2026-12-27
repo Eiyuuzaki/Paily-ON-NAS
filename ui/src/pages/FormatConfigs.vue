@@ -73,14 +73,16 @@ interface TabState {
   loading: boolean
   saving: boolean
   loaded: boolean
+  loadError: string
+  savedSnapshot: string
 }
 
 const activeTab = ref<FormatName>('clash')
 const copied = ref<string | null>(null)
 const tabs = reactive<Record<FormatName, TabState>>({
-  clash: { config: {}, loading: false, saving: false, loaded: false },
-  singbox: { config: {}, loading: false, saving: false, loaded: false },
-  base64: { config: {}, loading: false, saving: false, loaded: false },
+  clash: { config: {}, loading: false, saving: false, loaded: false, loadError: '', savedSnapshot: '' },
+  singbox: { config: {}, loading: false, saving: false, loaded: false, loadError: '', savedSnapshot: '' },
+  base64: { config: {}, loading: false, saving: false, loaded: false, loadError: '', savedSnapshot: '' },
 })
 
 async function loadTab(fmt: FormatName) {
@@ -93,8 +95,11 @@ async function loadTab(fmt: FormatName) {
     Object.assign(t.config, res.data.config)
     if ((fmt === 'clash' || fmt === 'singbox') && !('template' in t.config)) t.config['template'] = ''
     t.loaded = true
+    t.loadError = ''
+    t.savedSnapshot = JSON.stringify(t.config)
   } catch (error) {
     console.warn('[FormatConfigs] load failed', error)
+    t.loadError = errMsg(error)
     notify('格式配置加载失败，请重新加载：' + errMsg(error), 'error')
   } finally {
     t.loading = false
@@ -103,7 +108,11 @@ async function loadTab(fmt: FormatName) {
 
 async function reloadTab(fmt: FormatName) {
   if (tabs[fmt].loading || tabs[fmt].saving) return
-  tabs[fmt].loaded = false
+  const t = tabs[fmt]
+  if (t.loaded && JSON.stringify(t.config) !== t.savedSnapshot) {
+    if (!confirm('有未保存修改，重新加载将丢弃，确定继续？')) return
+  }
+  t.loaded = false
   await Promise.all([loadTab(fmt), loadExtToken()])
 }
 
@@ -118,6 +127,7 @@ async function saveTab(fmt: FormatName) {
   const snapshot = JSON.parse(JSON.stringify(t.config)) as Record<string, unknown>
   try {
     await updateFormatConfig(fmt, { config: snapshot })
+    t.savedSnapshot = JSON.stringify(snapshot)
     if (JSON.stringify(t.config) !== JSON.stringify(snapshot)) {
       notify(`${formatLabels[fmt]} 配置已保存，但保存期间有新的未保存修改`, 'warning')
     } else {
@@ -219,7 +229,11 @@ onMounted(() => { loadTab('clash'); loadExtToken() })
               </v-col>
             </v-row>
 
-            <div v-if="Object.keys(tabs[fmt].config).length === 0 && !tabs[fmt].loading" class="text-disabled py-6 text-center">
+            <v-alert v-if="tabs[fmt].loadError" type="error" variant="tonal" density="compact" class="mb-3">
+              加载失败：{{ tabs[fmt].loadError }}
+              <v-btn variant="text" size="x-small" class="ml-2" @click="reloadTab(fmt)">重试</v-btn>
+            </v-alert>
+            <div v-else-if="Object.keys(tabs[fmt].config).length === 0 && !tabs[fmt].loading" class="text-disabled py-6 text-center">
               暂无字段
             </div>
 
@@ -286,7 +300,7 @@ onMounted(() => { loadTab('clash'); loadExtToken() })
   filter: blur(5px);
   transition: filter 0.15s ease;
 }
-.link-row:hover .url-hidden, .url-hidden:hover {
+.url-hidden:hover {
   filter: none;
 }
 </style>

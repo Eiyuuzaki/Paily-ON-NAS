@@ -269,7 +269,7 @@ async function saveConfig() {
     notify(messages.length ? messages.join('；') : '配置已保存', warnings.length || discarded.length ? 'warning' : 'success')
   } catch (err) {
     console.warn('保存配置失败', err)
-    notify('保存失败，请检查配置值：' + errMsg(err), 'error')
+    notify('保存失败：' + errMsg(err), 'error')
   } finally {
     saving.value = false
   }
@@ -313,7 +313,7 @@ onMounted(loadConfig)
         <v-text-field
           v-model="search"
           prepend-inner-icon="mdi-magnify"
-          label="搜索配置项"
+          label="搜索配置项（仅下方列表，分发规则/表达式面板始终显示）"
           density="compact"
           hide-details
           clearable

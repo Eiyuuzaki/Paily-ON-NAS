@@ -51,6 +51,10 @@ func NewSubscribeTokenManager(db *gorm.DB, yamlVal string) *SubscribeTokenManage
 // configuration store. Serialize cache misses with rotation, so an older read
 // cannot publish its result after Set has returned.
 func (m *SubscribeTokenManager) Get() (string, error) {
+	return m.getContext(context.Background())
+}
+
+func (m *SubscribeTokenManager) getContext(ctx context.Context) (string, error) {
 	if s := m.snap.Load(); s != nil && time.Now().Before(s.until) {
 		return s.value, nil
 	}
@@ -61,7 +65,7 @@ func (m *SubscribeTokenManager) Get() (string, error) {
 	}
 	var stored string
 	read := func() *gorm.DB {
-		return m.db.Raw("SELECT value FROM configs WHERE key = ?", subscribeTokenKey).Scan(&stored)
+		return m.db.WithContext(ctx).Raw("SELECT value FROM configs WHERE key = ?", subscribeTokenKey).Scan(&stored)
 	}
 	res := read()
 	if res.Error != nil {
@@ -69,7 +73,7 @@ func (m *SubscribeTokenManager) Get() (string, error) {
 	}
 	if res.RowsAffected == 0 && m.yamlVal != "" {
 		// Another process may have set the token since the initial read.
-		result := m.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING", subscribeTokenKey, m.yamlVal, time.Now())
+		result := m.db.WithContext(ctx).Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING", subscribeTokenKey, m.yamlVal, time.Now())
 		if result.Error != nil {
 			return "", result.Error
 		}
@@ -119,8 +123,12 @@ const defaultPublicHost = ""
 // probes whatever this returns, so a silent fallback made the operator see
 // "unreachable" for a domain problem that was really a database one.
 func (m *SubscribeTokenManager) publicHost() (string, error) {
+	return m.publicHostContext(context.Background())
+}
+
+func (m *SubscribeTokenManager) publicHostContext(ctx context.Context) (string, error) {
 	var host string
-	if err := m.db.Raw("SELECT value FROM configs WHERE key = ?", extAccessHostKey).Scan(&host).Error; err != nil {
+	if err := m.db.WithContext(ctx).Raw("SELECT value FROM configs WHERE key = ?", extAccessHostKey).Scan(&host).Error; err != nil {
 		return "", fmt.Errorf("read %s: %w", extAccessHostKey, err)
 	}
 	if host == "" {
@@ -166,12 +174,12 @@ func NewExtAccessHandler(db *gorm.DB, mgr *SubscribeTokenManager) *ExtAccessHand
 // GET /api/v1/extaccess — full token included: the card copies URLs for the
 // admin, and the route is behind adminJWT.
 func (h *ExtAccessHandler) Root(c *gin.Context) {
-	tok, err := h.mgr.Get()
+	tok, err := h.mgr.getContext(c.Request.Context())
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "subscription settings unavailable"})
 		return
 	}
-	host, err := h.mgr.publicHost()
+	host, err := h.mgr.publicHostContext(c.Request.Context())
 	if err != nil {
 		response.InternalError(c, "failed to read public host")
 		return
@@ -199,6 +207,10 @@ func (h *ExtAccessHandler) SetToken(c *gin.Context) {
 	tok := strings.TrimSpace(req.Token)
 	if len(tok) < 16 {
 		response.BadRequest(c, "token must be at least 16 characters")
+		return
+	}
+	if len(tok) > 256 {
+		response.BadRequest(c, "token must be at most 256 characters")
 		return
 	}
 	if err := h.mgr.Set(tok); err != nil {

@@ -79,6 +79,7 @@ func familyEntryFresh(ent familyEntry, now time.Time) bool {
 // briefly without asserting DNS facts (F1-15), and a result obtained
 // for a cancelled parent is not shared.
 func lookupFamily(parent context.Context, host string) (familyEntry, error) {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	familyMu.Lock()
 	ent, ok := familyCache[host]
 	familyMu.Unlock()
@@ -134,6 +135,7 @@ func lookupFamily(parent context.Context, host string) (familyEntry, error) {
 // positive evidence (reserved / AAAA-only) already being cached —
 // must not overwrite it.
 func storeFamilyEntry(host string, ent familyEntry, started time.Time) familyEntry {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	familyMu.Lock()
 	defer familyMu.Unlock()
 

@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { registerHooks } from 'node:module'
-import { ref, reactive, computed, createSSRApp, h } from 'vue'
+import { ref, reactive, computed, watch, createSSRApp, h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import ts from 'typescript'
 
@@ -23,7 +23,7 @@ function block(source, from, until) {
 }
 // Execute the component's own setup functions with controlled API promises.
 function setup(code, names, api = {}) {
-  const deps = { ref, reactive, computed, ...api }
+  const deps = { ref, reactive, computed, watch, ...api }
   const js = ts.transpile(code, {target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext})
   return Function(...Object.keys(deps), js + '\nreturn {' + names + '}')(...Object.values(deps))
 }
@@ -854,7 +854,7 @@ const seqStub = responses => {
 const pageRes = (rows, total) => ({ data: { data: rows, pagination: { total } } })
 
 test('R12 nginx /api/ body limit matches core 8MiB', () => {
-  const conf = readFileSync(new URL('../nginx.conf', import.meta.url), 'utf8')
+  const conf = readFileSync(new URL('../nginx.conf', import.meta.url), 'utf8').replaceAll('\r\n', '\n')
   // Strip # comments first: a commented-out directive (or location)
   // must not satisfy the assertion.
   const active = conf.split('\n').map(l => l.replace(/#.*$/, '')).join('\n')
@@ -1402,7 +1402,7 @@ test('listRequest restores pageSize on failed page-size change', () => {
 })
 
 test('subscription proxy access logs omit query arguments', () => {
-  const conf = readFileSync(new URL('../nginx.conf', import.meta.url), 'utf8')
+  const conf = readFileSync(new URL('../nginx.conf', import.meta.url), 'utf8').replaceAll('\r\n', '\n')
   const fmt = block(conf, 'log_format subscription_no_args', ';\n\nserver')
   assert.match(fmt, /\$uri/)
   assert.doesNotMatch(fmt, /\$args\b|\$request\b/)
@@ -1425,4 +1425,115 @@ test('Nodes and Dashboard refresh source data after quick drawer changes', () =>
     assert.match(s, /removeEventListener\('paily-entity-changed'/)
     assert.match(s, /detail\?\.kind === 'source'/)
   }
+})
+
+test('UI-2 failed tag switch rolls back filter and page', async () => {
+  const s = src('components/NodeDetailDrawer.vue')
+  // Execute the loader with a failing API after a successful A page 2.
+  let fail = false
+  const e = setup(
+    block(s, 'const initialChecks', 'async function loadInitialChecks') +
+      block(s, 'async function loadInitialChecks', 'async function loadDeepChecks'),
+    'initialChecks,initialPage,initialTagFilter,displayedInitialPage,displayedInitialTag,loadInitialChecks',
+    {
+      props: { nodeId: 'n1' },
+      getInitialChecks: async () => {
+        if (fail) throw new Error('boom')
+        return { data: { data: [{ id: 1 }], pagination: { total: 40 } } }
+      },
+      notify() {}, errMsg: String,
+    },
+  )
+  e.initialTagFilter.value = 'A'
+  await e.loadInitialChecks(2)
+  assert.equal(e.displayedInitialTag.value, 'A')
+  assert.equal(e.initialPage.value, 2)
+  // Switch to B page 1, request fails: filter and page return to A/2.
+  fail = true
+  e.initialTagFilter.value = 'B'
+  await e.loadInitialChecks(1)
+  assert.equal(e.initialTagFilter.value, 'A')
+  assert.equal(e.initialPage.value, 2)
+  // Clearing the tag and failing likewise restores A.
+  e.initialTagFilter.value = ''
+  await e.loadInitialChecks(1)
+  assert.equal(e.initialTagFilter.value, 'A')
+  assert.match(s, /deepTagFilter\.value = displayedDeepTag\.value/)
+})
+
+test('UI-3 quick open canonicalizes UUID case', () => {
+  const s = src('components/QuickOpenDrawer.vue')
+  const e = setup(block(s, 'const type', 'function openSourceFromNode'),
+    'uuid,type,activeSourceId,activeNodeId,sourceDrawerVisible,nodeDrawerVisible,errorMsg,open,menuOpen',
+    { watch() {}, nextTick: fn => fn() })
+  e.type.value = 'source'
+  e.uuid.value = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
+  e.open()
+  assert.equal(e.activeSourceId.value, 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee')
+  assert.equal(e.sourceDrawerVisible.value, true)
+})
+
+test('UI-4 nodes page refreshes on source drawer update', () => {
+  const s = src('pages/Nodes.vue')
+  const drawer = block(s, '<SourceDetailDrawer', '/>')
+  assert.match(drawer, /@updated="fetchNodes\(\)"/)
+  assert.match(drawer, /@deleted="fetchNodes\(\)"/)
+})
+
+test('UI-5 remaining quota unknown when any usage missing', () => {
+  const s = src('pages/CFPanel.vue')
+  const code = block(s, 'const remainingQuota', 'async function checkAll')
+  const mk = (partial, known, sum) => setup(code, 'remainingQuota', {
+    computed,
+    accountsLoaded: ref(true), summaryLoaded: ref(true), zeroQuota: ref(false),
+    summary: ref({ probes_today: 123 }), quotaTotal: ref(100000),
+    poolUsage: ref({ partial, known, sum, enabled: 1 }),
+    haveUsage: ref(known > 0),
+  }).remainingQuota.value
+  assert.equal(mk(true, 0, 0), null) // all missing: not 100000-123
+  assert.equal(mk(true, 1, 500), null) // partial
+  assert.equal(mk(false, 1, 0), 100000) // real zero usage
+  assert.equal(mk(false, 1, 123), 99877)
+})
+
+test('UI-6 alive ratio unknown until counts known', () => {
+  const s = src('pages/Dashboard.vue')
+  const code = block(s, 'const aliveRatio', 'const trafficSplit')
+  const mk = (totalNodes, aliveNodes) => setup(code, 'aliveRatio,ratioColor', {
+    computed, stats: ref({ totalNodes, aliveNodes }),
+  })
+  assert.equal(mk(null, null).aliveRatio.value, null) // stats load failed
+  assert.equal(mk(0, 0).aliveRatio.value, null) // genuinely empty pool
+  assert.equal(mk(10, 0).aliveRatio.value, 0) // all dead is a real 0%
+  assert.equal(mk(10, 0).ratioColor.value, 'error')
+  assert.equal(mk(10, 8).aliveRatio.value, 80)
+  const card = src('components/DashboardTraffic.vue')
+  assert.match(card, /aliveRatio == null \? '—'/)
+  assert.match(card, /stats\.aliveNodes \?\? '—'/)
+})
+
+test('batched UI lows: stale/optimistic/retry guards present', () => {
+  assert.match(src('components/SourceDetailDrawer.vue'), /currentDetail\.ignore_dead = val/)
+  assert.match(src('components/SourceDetailDrawer.vue'), /加载详情失败/)
+  assert.match(src('components/SourceDetailDrawer.vue'), /Promise\.allSettled\(pending\)/)
+  assert.match(src('pages/Sponsors.vue'), /保存失败：' \+ errMsg\(e\)/)
+  assert.doesNotMatch(src('pages/Sponsors.vue'), /fail\(token\)\s*\n\s*throw e/)
+  assert.match(src('utils/listRequest.ts'), /pageRef\.value = requestedPage/)
+  assert.match(src('utils/observabilityOptions.ts'), /minute: '2-digit'/)
+  assert.match(src('pages/Dashboard.vue'), /Promise\.allSettled/)
+  assert.match(src('pages/Filter.vue'), /previewNodesSeq\+\+/)
+  assert.match(src('components/ExtAccessCard.vue'), /watch\(mode/)
+  assert.match(src('components/ExtAccessCard.vue'), /:disabled="!info \|\| !!loadError"/)
+  assert.match(src('pages/CFPanel.vue'), /summaryStale/)
+  assert.match(src('pages/CFPanel.vue'), /removing\.has\(item\.id\)/)
+  assert.match(src('pages/CFPanel.vue'), /qrDialog\.value = false/)
+  assert.doesNotMatch(src('pages/Nodes.vue'), /fail\(token\)\s*\n\s*throw e/)
+  assert.match(src('pages/Nodes.vue'), /Math\.round\(item\.latest_jitter_ms\)/)
+  assert.match(src('pages/Logs.vue'), /checkLoaded/)
+  assert.doesNotMatch(src('pages/Logs.vue'), /throw e/)
+  assert.match(src('components/StatusTag.vue'), /exhausted: '配额耗尽'/)
+  assert.match(src('components/ExprEditor.vue'), /name: 'Content'/)
+  assert.match(src('pages/FormatConfigs.vue'), /有未保存修改/)
+  assert.doesNotMatch(src('pages/FormatConfigs.vue'), /\.link-row/)
+  assert.match(src('layouts/AdminLayout.vue'), /if \(!isDesktop\) drawer = false/)
 })

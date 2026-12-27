@@ -191,7 +191,6 @@ async function handleIgnoreDead(row: SourceSummary, val: boolean) {
   } catch (e) {
     if (row.ignore_dead === val) row.ignore_dead = prev
     console.warn('[Sources] ignore-dead failed', e)
-    notify('修改失败：' + errMsg(e), 'error')
   } finally {
     ignoreDeadInFlight.delete(id)
     void fetchSources().catch(() => {})

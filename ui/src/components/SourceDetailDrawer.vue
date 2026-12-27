@@ -98,7 +98,7 @@ function finishDetailWrite() {
   detailWritesCompleted++
   if (detailWritesInFlight === 0 && detailReloadNeeded && props.modelValue) {
     detailReloadNeeded = false
-    void loadDetail()
+    void loadDetail().catch(() => {})
   }
 }
 
@@ -182,13 +182,18 @@ async function loadDetail() {
       detailReloadNeeded = true
       if (detailWritesInFlight === 0 && props.modelValue) {
         detailReloadNeeded = false
-        void loadDetail()
+        void loadDetail().catch(() => {})
       }
       return
     }
     detail.value = res.data
     lastSavedPriorities.set(sourceId, res.data.priority ?? 0)
     lastSavedIgnoreDead.set(sourceId, res.data.ignore_dead ?? false)
+  } catch (e: unknown) {
+    if (version === requestVersion && sequence === detailLoadSequence && sourceId === props.sourceId) {
+      notify('加载详情失败：' + errMsg(e), 'error')
+    }
+    throw e
   } finally {
     if (sequence === detailLoadSequence && sourceId === props.sourceId) loadingDetail.value = false
   }
@@ -211,6 +216,10 @@ async function loadFetchLogs() {
     if (sequence === fetchLogsSequence && version === requestVersion && sourceId === props.sourceId) {
       fetchLogs.value = res.data.data
     }
+  } catch (e: unknown) {
+    if (sequence === fetchLogsSequence && version === requestVersion && sourceId === props.sourceId) {
+      notify('加载抓取日志失败：' + errMsg(e), 'error')
+    }
   } finally {
     if (sequence === fetchLogsSequence && version === requestVersion && sourceId === props.sourceId) {
       loadingLogs.value = false
@@ -228,6 +237,10 @@ async function loadSourceNodes() {
     if (sequence === sourceNodesSequence && version === requestVersion && sourceId === props.sourceId) {
       sourceNodes.value = res.data.data
       nodesTotal.value = res.data.pagination.total
+    }
+  } catch (e: unknown) {
+    if (sequence === sourceNodesSequence && version === requestVersion && sourceId === props.sourceId) {
+      notify('加载节点失败：' + errMsg(e), 'error')
     }
   } finally {
     if (sequence === sourceNodesSequence && version === requestVersion && sourceId === props.sourceId) {
@@ -255,7 +268,7 @@ watch(
       sourceNodesSequence++
       loadingLogs.value = false
       loadingNodes.value = false
-      loadDetail()
+      void loadDetail().catch(() => {})
     } else {
       detailSessionSourceId.value = null
     }
@@ -357,6 +370,10 @@ async function submitEdit() {
 async function handleDelete() {
   if (!confirm('确定删除该来源？此操作不可恢复。')) return
   const sourceId = props.sourceId
+  // Let queued priority/ignore-dead writes settle first; deleting under
+  // them makes their PUTs land on a gone row and report false failures.
+  const pending = [priorityQueues.get(sourceId), ignoreDeadQueues.get(sourceId)].filter(Boolean)
+  if (pending.length) await Promise.allSettled(pending)
   // Closing the drawer and emitting 'deleted' only on success: otherwise the
   // parent reloads a list that still contains the row and the user believes the
   // delete worked because the dialog went away.
@@ -380,6 +397,9 @@ async function handleIgnoreDead(val: boolean) {
   // on the last request's result, not whichever response lands last.
   const sequence = (ignoreDeadSequences.get(sourceId) ?? 0) + 1
   ignoreDeadSequences.set(sourceId, sequence)
+  // Optimistic: reflect the toggle immediately so rapid clicks compute
+  // the next target from the new value, not the stale one.
+  currentDetail.ignore_dead = val
   const operation = enqueueIgnoreDeadOperation(sourceId, async () => {
     try {
       await ignoreDeadSource(sourceId, val)
@@ -455,7 +475,9 @@ async function changePriority(val: number) {
       ) {
         currentDetail.priority = lastSavedPriorities.get(sourceId) ?? 0
       }
-      notify('保存失败：' + errMsg(e), 'error')
+      if (prioritySequences.get(sourceId) === sequence) {
+        notify('保存失败：' + errMsg(e), 'error')
+      }
     }
   }).finally(() => finishDetailWrite())
   try {

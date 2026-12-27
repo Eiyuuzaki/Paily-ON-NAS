@@ -7,6 +7,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 	"net/http"
+	"sort"
 	"time"
 )
 
@@ -84,13 +85,21 @@ func trafficStats(database *gorm.DB, configured bool) gin.HandlerFunc {
 			for id := range perSource {
 				ids = append(ids, id)
 			}
+			// Chunk the IN list: range=all can carry more distinct
+			// (including deleted) sources than PostgreSQL's 65535 bind
+			// parameter ceiling, which failed the whole endpoint (F14).
 			var sources []model.Source
-			if err := database.WithContext(c.Request.Context()).Where("id IN ?", ids).Find(&sources).Error; err != nil {
-				// A failed lookup is not "all sources deleted": returning
-				// blank identifiers would present a DB failure as data (9-10).
-				log.Error().Err(err).Msg("traffic stats: failed to query sources")
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "query failed"})
-				return
+			for start := 0; start < len(ids); start += 5000 {
+				end := min(start+5000, len(ids))
+				var batch []model.Source
+				if err := database.WithContext(c.Request.Context()).Where("id IN ?", ids[start:end]).Find(&batch).Error; err != nil {
+					// A failed lookup is not "all sources deleted": returning
+					// blank identifiers would present a DB failure as data (9-10).
+					log.Error().Err(err).Msg("traffic stats: failed to query sources")
+					c.JSON(http.StatusInternalServerError, gin.H{"error": "query failed"})
+					return
+				}
+				sources = append(sources, batch...)
 			}
 			srcMap := make(map[uuid.UUID]model.Source, len(sources))
 			for _, s := range sources {
@@ -111,6 +120,8 @@ func trafficStats(database *gorm.DB, configured bool) gin.HandlerFunc {
 				totalDown += it.Download
 			}
 		}
+
+		sort.Slice(items, func(i, j int) bool { return items[i].SourceID < items[j].SourceID })
 
 		// Retained for older clients only.
 		c.JSON(http.StatusOK, gin.H{

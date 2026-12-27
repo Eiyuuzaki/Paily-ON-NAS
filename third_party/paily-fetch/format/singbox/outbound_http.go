@@ -23,9 +23,14 @@ func toSingboxHTTP(clash map[string]any, tag string) map[string]any {
 		ob["password"] = pass
 	}
 
-	// Headers are optional; malformed entries must not discard valid siblings.
+	// Headers are optional; a non-map headers value is malformed input,
+	// not "no headers" — dropping it silently changes the request.
 	if value, exists := clash["headers"]; exists && value != nil {
-		if headers, ok := value.(map[string]any); ok {
+		headers, ok := value.(map[string]any)
+		if !ok {
+			return nil
+		}
+		{
 			normalized := map[string]any{}
 			for key, value := range headers {
 				if header, ok := normalizedHeaderEntry(key, value); ok {
