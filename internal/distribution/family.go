@@ -49,7 +49,22 @@ var (
 	familyCache = map[string]familyEntry{}
 	// familyOrder is insertion order, for bounded eviction (audit 2-9).
 	familyOrder []string
+	// familyInflight singleflights concurrent lookups of the same host:
+	// without it a cold-cache subscription (or several at once) resolved
+	// every candidate serially and duplicated same-host lookups.
+	familyInflight = map[string]*familyCall{}
 )
+
+// familyCall is one in-flight lookup shared by every waiter on its host.
+type familyCall struct {
+	done chan struct{}
+	ent  familyEntry
+	err  error
+	// leaderCancelled marks a result obtained for a cancelled parent:
+	// it was not stored as shared state, so waiters retry as leader
+	// instead of inheriting another request's cancellation.
+	leaderCancelled bool
+}
 
 const (
 	familyTTL     = time.Hour
@@ -77,19 +92,50 @@ func familyEntryFresh(ent familyEntry, now time.Time) bool {
 // lookupFamily returns the cached DNS facts for a hostname (A-record
 // presence and reserved-space membership). Lookup errors are cached
 // briefly without asserting DNS facts (F1-15), and a result obtained
-// for a cancelled parent is not shared.
+// for a cancelled parent is not shared. Concurrent lookups of the same
+// host share one resolver call (singleflight).
 func lookupFamily(parent context.Context, host string) (familyEntry, error) {
 	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	familyMu.Lock()
-	ent, ok := familyCache[host]
-	familyMu.Unlock()
-	if ok && familyEntryFresh(ent, time.Now()) {
-		if ent.failed {
-			return familyEntry{}, errFamilyLookupFailed
+	for {
+		familyMu.Lock()
+		if ent, ok := familyCache[host]; ok && familyEntryFresh(ent, time.Now()) {
+			familyMu.Unlock()
+			if ent.failed {
+				return familyEntry{}, errFamilyLookupFailed
+			}
+			return ent, nil
 		}
-		return ent, nil
-	}
+		if call, ok := familyInflight[host]; ok {
+			familyMu.Unlock()
+			select {
+			case <-call.done:
+			case <-parent.Done():
+				return familyEntry{}, parent.Err()
+			}
+			if call.leaderCancelled && parent.Err() == nil {
+				continue
+			}
+			return call.ent, call.err
+		}
+		call := &familyCall{done: make(chan struct{})}
+		familyInflight[host] = call
+		familyMu.Unlock()
 
+		ent, err := lookupFamilyOnce(parent, host)
+
+		familyMu.Lock()
+		delete(familyInflight, host)
+		call.ent, call.err = ent, err
+		call.leaderCancelled = parent.Err() != nil
+		close(call.done)
+		familyMu.Unlock()
+		return ent, err
+	}
+}
+
+// lookupFamilyOnce performs one resolver call for a cache-missed host and
+// publishes the result under the storeFamilyEntry ordering rules.
+func lookupFamilyOnce(parent context.Context, host string) (familyEntry, error) {
 	started := time.Now()
 	ctx, cancel := context.WithTimeout(parent, familyTimeout)
 	defer cancel()
@@ -99,7 +145,7 @@ func lookupFamily(parent context.Context, host string) (familyEntry, error) {
 	ips, err := lookupIP(ctx, "ip", host)
 	if err != nil {
 		if parent.Err() == nil {
-			ent = storeFamilyEntry(host, familyEntry{failed: true}, started)
+			ent := storeFamilyEntry(host, familyEntry{failed: true}, started)
 			if familyEntryFresh(ent, time.Now()) && !ent.failed {
 				return ent, nil
 			}
@@ -107,7 +153,7 @@ func lookupFamily(parent context.Context, host string) (familyEntry, error) {
 		return familyEntry{}, err
 	}
 
-	ent = familyEntry{}
+	ent := familyEntry{}
 	for _, ip := range ips {
 		if ip.To4() != nil {
 			ent.hasV4 = true
@@ -227,6 +273,62 @@ func resolvesToReserved(ctx context.Context, server string) bool {
 	}
 	ent, err := lookupFamily(ctx, server)
 	return err == nil && ent.reserved
+}
+
+// familyPrefetchWorkers bounds parallel DNS resolution during prefetch:
+// enough to collapse a cold-cache candidate sweep from serial timeouts to
+// a few rounds, small enough not to stampede the resolver.
+const familyPrefetchWorkers = 16
+
+// prefetchFamily resolves every distinct hostname in servers with bounded
+// concurrency, warming the cache so the candidate loops that follow read
+// verdicts instead of resolving serially. It changes no semantics: the
+// loops still apply resolvesToReserved/reachableByFamily per node, in
+// their original order, and fail-open handling is untouched. IP literals
+// and blanks need no lookup; duplicates resolve once.
+func prefetchFamily(ctx context.Context, servers []string) {
+	seen := make(map[string]struct{}, len(servers))
+	hosts := make([]string, 0, len(servers))
+	for _, server := range servers {
+		host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(server), "."))
+		if host == "" || net.ParseIP(host) != nil {
+			continue
+		}
+		if _, dup := seen[host]; dup {
+			continue
+		}
+		seen[host] = struct{}{}
+		hosts = append(hosts, host)
+	}
+	if len(hosts) == 0 {
+		return
+	}
+	workers := familyPrefetchWorkers
+	if len(hosts) < workers {
+		workers = len(hosts)
+	}
+	jobs := make(chan string)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for host := range jobs {
+				_, _ = lookupFamily(ctx, host)
+			}
+		}()
+	}
+	for _, host := range hosts {
+		select {
+		case jobs <- host:
+		case <-ctx.Done():
+			close(jobs)
+			wg.Wait()
+			return
+		}
+	}
+	close(jobs)
+	wg.Wait()
 }
 
 // reachableByFamily reports whether the node's endpoint can be dialled over IPv4.

@@ -2,6 +2,7 @@ package distribution
 
 import (
 	"context"
+	"strings"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cache"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/naming"
@@ -75,29 +76,52 @@ func buildChainPlan(
 	return assignment, usedEntries, usedNames
 }
 
-// applyChain returns a copy of the node's clash map with the chain field added.
-// Field name follows mihomo's "dialer-proxy" convention.
+// hasDialerProxy reports whether the map carries a source-supplied
+// dialer-proxy under any key spelling.
+func hasDialerProxy(clashMap map[string]any) bool {
+	for k := range clashMap {
+		if strings.EqualFold(k, "dialer-proxy") || strings.EqualFold(k, "dialer_proxy") {
+			return true
+		}
+	}
+	return false
+}
+
+// applyChain returns a copy of the node's clash map with the chain field
+// set to entryName. Field name follows mihomo's "dialer-proxy" convention.
+//
+// A source-supplied dialer-proxy is always removed first: it names a proxy
+// in the source's config, Paily renames nodes at distribution, and the
+// dangling reference makes mihomo reject the whole clash subscription
+// while sing-box/links silently dial direct. With no entry assigned the
+// node therefore ships as a plain direct node in every format (ingest
+// strips the field too; this covers rows stored before that).
 //
 // A copy is mandatory: cache.rebuild shares one *node.ProxyNode pointer across
 // every request (rebuild.go sharedProxy), so mutating ClashMap in place would
 // leak the chain setting into later requests and permanently alter the cache.
-// Returns the original map untouched when no entry is assigned.
+// Returns the original map untouched when nothing needs to change.
 func applyChain(clashMap map[string]any, entryName string) map[string]any {
-	if entryName == "" {
+	if entryName == "" && !hasDialerProxy(clashMap) {
 		return clashMap
 	}
 	out := make(map[string]any, len(clashMap)+1)
 	for k, v := range clashMap {
+		if strings.EqualFold(k, "dialer-proxy") || strings.EqualFold(k, "dialer_proxy") {
+			continue
+		}
 		out[k] = v
 	}
-	out["dialer-proxy"] = entryName
+	if entryName != "" {
+		out["dialer-proxy"] = entryName
+	}
 	return out
 }
 
 // proxyWithChain builds a throwaway ProxyNode whose raw map carries the chain
 // field, leaving the cached node untouched.
 func proxyWithChain(orig *node.ProxyNode, entryName string) *node.ProxyNode {
-	if entryName == "" {
+	if entryName == "" && !hasDialerProxy(orig.ClashMap()) {
 		return orig
 	}
 	clone, err := node.New(applyChain(orig.ClashMap(), entryName))

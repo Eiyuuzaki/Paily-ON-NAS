@@ -168,10 +168,25 @@ func (g *Generator) EmittedNames() []string {
 	return append([]string(nil), g.emittedNames...)
 }
 
+// pinUnrepresentableTypes are the TLS-capable protocols whose link format
+// has no certificate-pin parameter. This mirrors sing-box's
+// tlsOutboundUsable gate: a clash "fingerprint" is a DER certificate pin,
+// and emitting the node without it silently downgrades the client's
+// authentication to ordinary CA verification (or none, with
+// skip-cert-verify). Hysteria2 is absent because hy2 links carry the pin
+// as pinSHA256; non-TLS protocols ignore the field, as in sing-box.
+var pinUnrepresentableTypes = map[string]bool{
+	"vmess": true, "vless": true, "trojan": true, "hysteria": true,
+	"tuic": true, "anytls": true, "http": true,
+}
+
 // emitLink dispatches to the per-protocol emit function.
 // Returns (link, true) on success or ("", false) when the protocol has no link format.
 func emitLink(clash map[string]any, name, pref string) (string, bool) {
 	ptype, _ := clash["type"].(string)
+	if pinUnrepresentableTypes[ptype] && lStr(clash, "fingerprint") != "" {
+		return "", false
+	}
 	switch ptype {
 	case "vmess":
 		return emitVMess(clash, name, pref)

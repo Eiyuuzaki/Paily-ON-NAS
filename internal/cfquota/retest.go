@@ -81,6 +81,16 @@ func RetestGenerations(snapshot string) map[uuid.UUID]uint64 {
 // are preserved verbatim so a consumed account is not redelivered.
 // B-L10: claiming never removes queue entries before results have landed.
 func ClaimRetest(db *gorm.DB, tag string, runID uuid.UUID, targets map[uuid.UUID][]uuid.UUID, generations map[uuid.UUID]uint64) error {
+	if runID == uuid.Nil {
+		// An unbound claim cannot be matched to the POST that is supposed
+		// to consume it (F05): recording one would let a later run's
+		// results consume this delivery's queue entries, and would
+		// overwrite a bound claim still awaiting its own POST. Skip the
+		// claim entirely — delivery still happens, the queue stays, and
+		// the next bound round re-delivers and consumes normally.
+		log.Warn().Str("tag", tag).Msg("cfquota: retest delivery without a run id; not recording an unbound claim (upgrade paily-check to bind deliveries)")
+		return nil
+	}
 	if targets == nil {
 		targets = make(map[uuid.UUID][]uuid.UUID)
 	}
@@ -161,10 +171,14 @@ func ConsumeRetest(db *gorm.DB, tag string, runID uuid.UUID, nodeIDs []uuid.UUID
 			return nil
 		}
 		if claim.Run == uuid.Nil {
-			// Legacy checkers send no run id on the ordinary GET, so the
-			// delivery cannot be bound to this POST by run. The claimed
-			// targets still bound what may be removed.
-			log.Warn().Str("tag", tag).Msg("cfquota: consuming retest claim recorded without a run id (legacy checker); upgrade paily-check to bind deliveries")
+			// A claim recorded without a run id (legacy checker, or one
+			// stored before unbound claims stopped being recorded) cannot
+			// be bound to this POST: consuming it would let one run's
+			// results clear another delivery's queue entries (F05).
+			// Leave queue and claim untouched; the next bound claim
+			// replaces it.
+			log.Warn().Str("tag", tag).Msg("cfquota: retest claim recorded without a run id; leaving queue unconsumed (upgrade paily-check to bind deliveries)")
+			return nil
 		} else if claim.Run != runID {
 			log.Debug().Str("tag", tag).Msg("cfquota: retest claim run mismatch; leaving queue for the claiming round")
 			return nil

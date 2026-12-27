@@ -631,7 +631,7 @@ func (h *Handler) GetNodes(c *gin.Context) {
 		retestRunID = runID
 	}
 	if !hasID && len(retestAccounts) > 0 {
-		log.Warn().Str("tag", middleware.CheckerTagFromCtx(c)).Msg("checker: retest delivery without X-Check-Run-Id; consumption will use the legacy unbound path")
+		log.Warn().Str("tag", middleware.CheckerTagFromCtx(c)).Msg("checker: retest delivery without X-Check-Run-Id; no claim recorded, queue stays until a bound round consumes it")
 	}
 	h.claimRoundRetest(ctx, middleware.CheckerTagFromCtx(c), retestRunID, retestTargets, cfquota.RetestGenerations(retestGenerationsSnapshot))
 	// Snapshot identities only once the dispatch is actually being sent:

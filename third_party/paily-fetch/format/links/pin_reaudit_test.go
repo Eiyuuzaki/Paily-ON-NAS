@@ -1,0 +1,45 @@
+package links
+
+import (
+	"strings"
+	"testing"
+)
+
+// A clash certificate pin ("fingerprint") must not be silently dropped:
+// TLS protocols whose link format cannot carry it are rejected, matching
+// sing-box. Hysteria2 carries it as pinSHA256; non-TLS protocols ignore
+// the field, also matching sing-box.
+func TestEmitLinkCertificatePinPolicy(t *testing.T) {
+	const pin = "AA:BB:CC"
+	uuid := "11111111-1111-4111-8111-111111111111"
+	rejected := []map[string]any{
+		{"type": "vless", "server": "exit.example", "port": 443, "uuid": uuid, "tls": true, "fingerprint": pin},
+		{"type": "vmess", "server": "exit.example", "port": 443, "uuid": uuid, "tls": true, "fingerprint": pin},
+		{"type": "trojan", "server": "exit.example", "port": 443, "password": "pw", "fingerprint": pin},
+		{"type": "tuic", "server": "exit.example", "port": 443, "uuid": uuid, "password": "pw", "fingerprint": pin},
+		{"type": "anytls", "server": "exit.example", "port": 443, "password": "pw", "fingerprint": pin},
+		{"type": "hysteria", "server": "exit.example", "port": 443, "auth-str": "pw", "fingerprint": pin},
+		{"type": "http", "server": "exit.example", "port": 443, "tls": true, "fingerprint": pin},
+	}
+	for _, clash := range rejected {
+		if link, ok := emitLink(clash, "n", prefV2rayN); ok {
+			t.Fatalf("%s with pin emitted %q, want rejection", clash["type"], link)
+		}
+	}
+
+	hy2 := map[string]any{"type": "hysteria2", "server": "exit.example", "port": 443, "password": "pw", "fingerprint": pin}
+	link, ok := emitLink(hy2, "n", prefV2rayN)
+	if !ok || !strings.Contains(link, "pinSHA256=") {
+		t.Fatalf("hysteria2 pin must be carried as pinSHA256, got %q ok=%v", link, ok)
+	}
+
+	ss := map[string]any{"type": "ss", "server": "exit.example", "port": 443, "cipher": "aes-128-gcm", "password": "pw", "fingerprint": pin}
+	if _, ok := emitLink(ss, "n", prefV2rayN); !ok {
+		t.Fatal("non-TLS protocol must ignore a stray fingerprint, as sing-box does")
+	}
+
+	plain := map[string]any{"type": "vless", "server": "exit.example", "port": 443, "uuid": uuid, "tls": true}
+	if _, ok := emitLink(plain, "n", prefV2rayN); !ok {
+		t.Fatal("vless without pin must still emit")
+	}
+}

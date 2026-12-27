@@ -125,6 +125,35 @@ func fallbackMemberName(name string, index int) string {
 	return name + " · " + label
 }
 
+// stripDanglingDialerProxies removes per-entry "dialer-proxy" references
+// that cannot resolve inside this document: a non-string value, a
+// self-reference, or a name no emitted leaf/group carries. One such entry
+// (typically a source-supplied relay name that distribution renaming
+// orphaned) makes mihomo reject the entire subscription; dropping just
+// the field degrades that node to direct dialling, matching sing-box and
+// links, which cannot express the reference at all. Built-in targets
+// (DIRECT and friends) always resolve and are kept.
+func (g *Generator) stripDanglingDialerProxies(targets map[string]bool) {
+	builtins := map[string]bool{
+		"DIRECT": true, "REJECT": true, "REJECT-DROP": true,
+		"PASS": true, "COMPATIBLE": true,
+	}
+	for _, entry := range g.items {
+		for k, v := range entry {
+			if !strings.EqualFold(k, "dialer-proxy") && !strings.EqualFold(k, "dialer_proxy") {
+				continue
+			}
+			target, ok := v.(string)
+			self, _ := entry["name"].(string)
+			// Only the canonical spelling is a mihomo field; variants are
+			// dead weight other formats ignore, so drop them outright.
+			if k != "dialer-proxy" || !ok || target == "" || target == self || (!targets[target] && !builtins[target]) {
+				delete(entry, k)
+			}
+		}
+	}
+}
+
 func (g *Generator) recordEmittedName(name string) {
 	if g.emittedNames == nil {
 		g.emittedNames = make(map[string]struct{})
@@ -216,6 +245,7 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 		leafNames[name] = true
 	}
 	if c.Template == "" {
+		g.stripDanglingDialerProxies(leafNames)
 		out := map[string][]map[string]any{"proxies": g.items}
 		data, err := yaml.Marshal(out)
 		if err != nil {
@@ -308,6 +338,17 @@ func (g *Generator) Generate(cfg format.FormatConfig) ([]byte, error) {
 			}
 			groupNames[name] = true
 		}
+
+		// Dialer references may target leaves or any group that will be
+		// emitted (template, region, smart, fallback, all-nodes).
+		dialerTargets := make(map[string]bool, len(leafNames)+len(groupNames))
+		for name := range leafNames {
+			dialerTargets[name] = true
+		}
+		for name := range groupNames {
+			dialerTargets[name] = true
+		}
+		g.stripDanglingDialerProxies(dialerTargets)
 
 		if g.regionMainEnabled && firstSelect < 0 {
 			return nil, fmt.Errorf("clash generator: region-main requires a select proxy-group in template")

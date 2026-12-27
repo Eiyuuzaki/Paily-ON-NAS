@@ -40,6 +40,25 @@ func TestStripIdentityAliases(t *testing.T) {
 	}
 }
 
+// A source-supplied dialer-proxy references the source's own config and
+// dangles after distribution renaming; ingest strips every spelling so
+// the stored raw is a plain direct node in all formats.
+func TestStripDialerProxy(t *testing.T) {
+	fields := map[string]interface{}{
+		"server": "exit.example", "type": "vless", "port": float64(443),
+		"dialer-proxy": "source-relay", "Dialer_Proxy": "other-relay",
+	}
+	stripDialerProxy(fields)
+	for k := range fields {
+		if k == "dialer-proxy" || k == "Dialer_Proxy" {
+			t.Fatalf("dialer-proxy spelling %q survived ingest", k)
+		}
+	}
+	if fields["server"] != "exit.example" || fields["type"] != "vless" {
+		t.Fatalf("unrelated fields removed: %v", fields)
+	}
+}
+
 func TestEndpointKeyNormalizesServer(t *testing.T) {
 	if endpointKey("Example.COM.", 443) != endpointKey("example.com", 443) {
 		t.Fatal("endpointKey must normalize server spelling")
