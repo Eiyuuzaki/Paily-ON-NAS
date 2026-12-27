@@ -167,9 +167,10 @@ func TestRetestV2RunBindingSQLite(t *testing.T) {
 		consumes  bool
 	}{
 		{"different run", run, uuid.New(), false},
-		// Legacy checkers send no run id on the ordinary GET; the claim
-		// they leave is unbound and the POST consumes it by targets.
-		{"missing GET id consumes (legacy checker)", uuid.Nil, run, true},
+		// Legacy checkers send no run id on the ordinary GET; no claim
+		// is recorded for them (F05), so no POST can consume the queue
+		// on behalf of an unbound delivery.
+		{"missing GET id does not consume (legacy checker)", uuid.Nil, run, false},
 		{"missing POST id", run, uuid.Nil, false},
 		{"both missing", uuid.Nil, uuid.Nil, false},
 	} {
@@ -183,8 +184,11 @@ func TestRetestV2RunBindingSQLite(t *testing.T) {
 				t.Fatal(err)
 			}
 			claim := readConfig(t, db, RetestClaimKey("edge"))
-			if claim == "" {
+			if tc.get != uuid.Nil && claim == "" {
 				t.Fatal("missing claim")
+			}
+			if tc.get == uuid.Nil && claim != "" {
+				t.Fatalf("unbound delivery recorded a claim: %q", claim)
 			}
 			if err := ConsumeRetest(db, "edge", tc.post, []uuid.UUID{node}); err != nil {
 				t.Fatal(err)

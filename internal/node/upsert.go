@@ -158,6 +158,7 @@ func (u *UpsertService) UpsertFromFetchResultVersioned(
 			continue
 		}
 		stripIdentityAliases(fields)
+		stripDialerProxy(fields)
 		parsed = append(parsed, parsedFields{fields: fields})
 	}
 
@@ -729,6 +730,22 @@ func normalizeIngestProtocol(raw string) string {
 
 func stripIdentityAliases(fields map[string]interface{}) {
 	pailyfetchnode.NormalizeIdentityKeys(fields)
+}
+
+// stripDialerProxy drops a source-supplied "dialer-proxy" (any key spelling)
+// at ingest. The value names a proxy in the *source's* config; Paily renames
+// every node at distribution, so the reference dangles in the clash output
+// and mihomo rejects the whole subscription, while sing-box/links ignore
+// the field and dial direct. Stripping here makes all three formats agree
+// on direct dialling — the same path the checker probed. Paily's own chain
+// relays re-add the field at distribution time (see distribution/chain.go);
+// distribution and the clash generator also strip stored legacy rows.
+func stripDialerProxy(fields map[string]interface{}) {
+	for k := range fields {
+		if strings.EqualFold(k, "dialer-proxy") || strings.EqualFold(k, "dialer_proxy") {
+			delete(fields, k)
+		}
+	}
 }
 
 func endpointKey(server string, port int) string {

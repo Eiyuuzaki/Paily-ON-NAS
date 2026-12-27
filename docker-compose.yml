@@ -2,7 +2,7 @@
 # Paily ON NAS —— Docker Compose 编排
 #
 # 快速开始：
-#   cp .env.example .env                 # 修改里面的 CHANGE_ME 密钥
+#   cp .env.example .env                 # 修改里面的 CHANGE_ME 密钥（含订阅 token）
 #   cp etc/core.yaml.example  etc/core.yaml
 #   cp etc/check.yaml.example etc/check.yaml
 #   # 测活后端密钥不在 .env 生效：同一个值手工写进
@@ -10,10 +10,18 @@
 #   #   etc/check.yaml 的 core.secret
 #   docker compose up -d
 #
-# 订阅地址（CORE_PORT 默认 21380）：
-#   http://<NAS-IP>:21380/clash       Clash / mihomo
-#   http://<NAS-IP>:21380/singbox     Sing-box
-#   http://<NAS-IP>:21380/base64      通用 Base64
+# 订阅地址（CORE_PORT 默认 21380，必须带订阅 token）：
+#   http://<NAS-IP>:21380/clash?token=<PAILY_AUTH_SUBSCRIBE_TOKEN>
+#   http://<NAS-IP>:21380/singbox?token=<PAILY_AUTH_SUBSCRIBE_TOKEN>
+#   http://<NAS-IP>:21380/base64?token=<PAILY_AUTH_SUBSCRIBE_TOKEN>
+#
+# 升级迁移（旧部署）：
+#   - .env 必须新增 PAILY_AUTH_SUBSCRIBE_TOKEN（openssl rand -hex 24）；
+#     数据库已有订阅 token 时填面板里的现值（或在面板轮换成 .env 的值），
+#     否则客户端用的 token 与库内值不一致会 401。库内为空时订阅直接 401，
+#     在管理界面设置 token 后恢复，不再无鉴权放行。
+#   - core 不再挂载整个 ./data（那含 PGDATA 原始目录）：只挂 ./data/core。
+#     旧的 ./data/cfst-candidates.txt 请移到 ./data/core/cfst-candidates.txt。
 #
 # 免责声明：仅供个人学习研究自用，严禁商业用途或对外提供服务，详见 README。
 # =====================================================================
@@ -72,8 +80,17 @@ services:
       MIHOMO_API_URL: ${MIHOMO_API_URL:-}
       MIHOMO_API_SECRET: ${MIHOMO_API_SECRET:-}
       CF_TOKEN_DIR: /app/tokens
-      # 订阅令牌可只从环境变量维护；为空时回落到 configs 表里的值。
-      PAILY_AUTH_SUBSCRIBE_TOKEN: ${PAILY_AUTH_SUBSCRIBE_TOKEN:-}
+      # 订阅令牌必填：未设置时 compose 直接拒绝启动，不再默认无鉴权放行。
+      # 该值是首次启动种子，运行期以 configs 表为准（面板可轮换）。
+      PAILY_AUTH_SUBSCRIBE_TOKEN: ${PAILY_AUTH_SUBSCRIBE_TOKEN:?请在 .env 中设置 PAILY_AUTH_SUBSCRIBE_TOKEN（openssl rand -hex 24）}
+      # 库内 token 为空时订阅返回 401（fail-closed），而不是开放全部节点凭证。
+      PAILY_AUTH_SUBSCRIBE_REQUIRE_TOKEN: "true"
+      # 只信任 ui(nginx) 这一个固定地址转发的 X-Forwarded-For：登录节流按
+      # 真实客户端 IP 计数，不再把所有经 UI 的登录合并成 nginx 一个 IP
+      # （他人错 5 次锁死管理员）。不要放宽成整个 compose 网段：同网段其它
+      # 容器、以及经网关进来的直连请求都能伪造 XFF 绕过节流。
+      # 改了下方 networks 网段时，同步改 ui 的固定 IP 与这里。
+      PAILY_SERVER_TRUSTED_PROXIES: ${PAILY_SERVER_TRUSTED_PROXIES:-172.20.0.250,fd00:beef:10::250}
       # -ipscan 的外部候选地址文件（cfst 之类的扫描器产出）。文件不存在时该路自动跳过。
       IPSCAN_EXTRA_FILE: ${IPSCAN_EXTRA_FILE:-/app/data/cfst-candidates.txt}
       # 一次性全量重算开关，默认关；改完评分参数临时启用一次即可。
@@ -96,7 +113,10 @@ services:
         bind:
           create_host_path: false
       - ./tokens:/app/tokens
-      - ./data:/app/data
+      # 只挂 core 自己的子目录：./data 下还有 postgres 的 PGDATA 原始目录，
+      # 整个挂进来等于 core 被攻破即可读写/删整个数据库文件。
+      # ipscan 候选文件放宿主 ./data/core/cfst-candidates.txt。
+      - ./data/core:/app/data
     ports:
       - "${CORE_PORT:-21380}:21380"
     # /health 在 HTTP 起来时即已完成 DB 初始化；配套服务等 healthy 而非
@@ -250,7 +270,10 @@ services:
     ports:
       - "${UI_PORT:-21381}:80"
     networks:
-      - paily
+      paily:
+        # 固定 IP：core 的 trusted_proxies 只信任这一个地址（见 core 环境变量）。
+        ipv4_address: 172.20.0.250
+        ipv6_address: fd00:beef:10::250
 
 networks:
   paily:

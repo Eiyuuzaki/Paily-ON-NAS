@@ -304,6 +304,21 @@ func (h *Handler) Distribute(
 
 	// Time-of-day alive rates for the current UTC hour (pre-aggregated by cleanup).
 	timeHealth := h.loadTimeHealth(c.Request.Context())
+	// Warm the DNS verdict cache in parallel (bounded, deduped by host)
+	// before the candidate and chain-entry loops below consult it per
+	// node: serial resolution made cold-cache subscriptions pay one
+	// resolver round trip — or, on resolver failure, one 3s timeout —
+	// per candidate. Only entries some loop can reach are prefetched.
+	{
+		servers := make([]string, 0, len(all))
+		for _, e := range all {
+			if e.TrustTier == "T0" || (e.ChainEntryOnly && e.Region != "CN") {
+				continue
+			}
+			servers = append(servers, e.Server)
+		}
+		prefetchFamily(c.Request.Context(), servers)
+	}
 	var candidates []*cache.NodeCacheEntry
 	for _, e := range all {
 		// T0 infrastructure is probed for observation only, never shipped.
@@ -547,10 +562,13 @@ func (h *Handler) Distribute(
 			break
 		}
 		if i < len(usedEntries) && usedEntries[i].ProxyNode != nil {
-			if deferredEncoding && !linkEncodable(usedEntries[i].ProxyNode, name, fmtConfig) {
+			// A relay must not carry its own source-supplied dialer-proxy:
+			// it would dangle under the rendered entry name (see chain.go).
+			entryProxy := proxyWithChain(usedEntries[i].ProxyNode, "")
+			if deferredEncoding && !linkEncodable(entryProxy, name, fmtConfig) {
 				continue
 			}
-			gen.Push(usedEntries[i].ProxyNode, name)
+			gen.Push(entryProxy, name)
 			budget.pushed()
 		}
 	}

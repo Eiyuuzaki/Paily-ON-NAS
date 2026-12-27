@@ -32,6 +32,9 @@ func serveCheck(t *testing.T, path, body string, steps ...dbtest.Step) *httptest
 	case "/urgent":
 		h.UrgentEnqueue(c)
 	case "/nodes":
+		if c.Query("run_id") != "" {
+			c.Request.Header.Set("X-Check-Run-Id", sampleID)
+		}
 		if c.Query("mode") == "urgent" {
 			c.Request.Header.Set("X-Check-Run-Id", sampleID)
 			c.Request.Header.Set("X-Check-Lease-Minutes", "45")
@@ -104,7 +107,9 @@ func TestEmptyAndPopulatedQueues(t *testing.T) {
 }
 
 func TestSuccessfulEmptyRankingPreservesFirstRound(t *testing.T) {
-	w := serveCheck(t, "/nodes", "",
+	// Bound delivery (run_id) so the retest claim INSERT below is expected;
+	// unbound deliveries record no claim (F05).
+	w := serveCheck(t, "/nodes?run_id=1", "",
 		dbtest.Step{SQL: "configs", Columns: "key value"},
 		dbtest.Step{SQL: "WITH eg AS", Columns: "id", Rows: []dbtest.Row{{sampleID}}},
 		dbtest.Step{SQL: "node_deep_checks", Columns: "node_id"},

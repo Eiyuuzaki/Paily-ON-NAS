@@ -73,10 +73,15 @@ paily-on-nas/
 ├── ui/                          # 管理界面源码
 │   ├── dist/                    # 构建产物（npm run build 生成，不入库）
 │   └── nginx.conf               # 管理界面反代配置
-└── data/postgres/               # 数据库存储（自动创建）
+├── data/postgres/               # 数据库存储 PGDATA（自动创建，只挂给 postgres）
+└── data/core/                   # core 自己的数据目录（如 ipscan 候选文件）
 ```
 
 ---
+
+> **升级迁移**：core 不再挂载整个 `./data`（含 PGDATA），只挂 `./data/core`；
+> 旧的 `./data/cfst-candidates.txt` 移到 `./data/core/cfst-candidates.txt`。
+> `.env` 必须新增 `PAILY_AUTH_SUBSCRIBE_TOKEN`，见 README 快速开始。
 
 ## 各架构的启动方式
 

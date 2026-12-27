@@ -14,10 +14,11 @@ import (
 
 // B-L10: the eleventh bind is the settings snapshot, and successful ordinary
 // delivery records it even when either the snapshot or the node list is empty.
+// The delivery must carry a run id: unbound deliveries record no claim (F05).
 func TestGetNodesBindsAndClaimsRetestSnapshot(t *testing.T) {
 	for _, snapshot := range []string{"", uuid.NewString()} {
 		t.Run("snapshot="+snapshot, func(t *testing.T) {
-			w := serveCheck(t, "/nodes", "",
+			w := serveCheck(t, "/nodes?run_id=1", "",
 				dbtest.Step{
 					SQL: "configs", Columns: "key value",
 					Rows: []dbtest.Row{{cfquota.RetestKey, snapshot}},
@@ -47,13 +48,29 @@ func TestGetNodesBindsAndClaimsRetestSnapshot(t *testing.T) {
 }
 
 func TestGetNodesClaimFailureDoesNotFailDelivery(t *testing.T) {
-	w := serveCheck(t, "/nodes", "",
+	w := serveCheck(t, "/nodes?run_id=1", "",
 		dbtest.Step{SQL: "configs", Columns: "key value"},
 		dbtest.Step{SQL: "WITH eg AS", Columns: "id"},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true, Err: dbtest.ErrRead},
 	)
 	if w.Code != http.StatusOK {
 		t.Fatalf("claim failure blocked delivery: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// F05: a delivery without X-Check-Run-Id still succeeds but records no
+// claim — the scripted steps contain no INSERT, so any claim write fails
+// the test — leaving the queue for the next bound round.
+func TestGetNodesUnboundDeliveryRecordsNoClaim(t *testing.T) {
+	w := serveCheck(t, "/nodes", "",
+		dbtest.Step{
+			SQL: "configs", Columns: "key value",
+			Rows: []dbtest.Row{{cfquota.RetestKey, uuid.NewString()}},
+		},
+		dbtest.Step{SQL: "WITH eg AS", Columns: "id"},
+	)
+	if w.Code != http.StatusOK {
+		t.Fatalf("unbound delivery: %d %s", w.Code, w.Body.String())
 	}
 }
 

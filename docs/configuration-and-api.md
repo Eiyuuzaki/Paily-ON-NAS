@@ -23,14 +23,14 @@ Paily 主服务的配置分为两层：
 | --- | --- | --- |
 | `server.port` | `PAILY_SERVER_PORT` | HTTP 监听端口（1–65535），内置默认值 `21380`。 |
 | `server.cors_origins` | `PAILY_SERVER_CORS_ORIGINS` | 精确允许的浏览器 Origin；`*` 会被忽略。 |
-| `server.trusted_proxies` | `PAILY_SERVER_TRUSTED_PROXIES` | 可信反向代理 IP/CIDR 列表；默认空 = 不信任任何代理，ClientIP 取连接地址，登录节流不会被伪造 `X-Forwarded-For` 绕过；非法 IP/CIDR 启动失败。 |
+| `server.trusted_proxies` | `PAILY_SERVER_TRUSTED_PROXIES` | 可信反向代理 IP/CIDR 列表；二进制默认空 = 不信任任何代理，ClientIP 取连接地址，登录节流不会被伪造 `X-Forwarded-For` 绕过；非法 IP/CIDR 启动失败。compose 部署注入 ui(nginx) 的固定 IP（`172.20.0.250,fd00:beef:10::250`），经 UI 的登录按真实客户端 IP 节流；不要放宽成整个网段。 |
 | `server.verbose` | `PAILY_SERVER_VERBOSE` | 是否记录全部请求。 |
 | `database.type` | `PAILY_DATABASE_TYPE` | `postgres`（默认）或 `sqlite`；sqlite 驱动为纯 Go 实现，`CGO_ENABLED=0` 的发布二进制也可用，生产仍推荐 `postgres`。 |
 | `database.dsn` | `PAILY_DATABASE_DSN` | 数据库 DSN；内置默认为空，必须通过配置文件或环境变量显式提供，为空时启动失败。 |
 | `auth.admin_password` | `PAILY_AUTH_ADMIN_PASSWORD` | 管理员密码或 bcrypt 哈希；必填且不可为占位值。明文至少 8 字符；bcrypt 哈希 cost 至少 10。 |
 | `auth.service_secret` | `PAILY_AUTH_SERVICE_SECRET` | Paily Fetch、Paily 测活后端和源提交器使用的服务密钥；必填，至少 16 字符，不可为占位值。 |
 | `auth.jwt_secret` | `PAILY_AUTH_JWT_SECRET` | JWT HMAC 密钥；必填，至少 32 字符，不可为占位值。 |
-| `auth.subscribe_token` | `PAILY_AUTH_SUBSCRIBE_TOKEN` | `/clash` `/singbox` `/base64` 的订阅 token 初始值；运行期以 `configs.subscribe_token` 为准（可热改）。留空 = 订阅不设防；非空时至少 16 字符，不可为占位值。 |
+| `auth.subscribe_token` | `PAILY_AUTH_SUBSCRIBE_TOKEN` | `/clash` `/singbox` `/base64` 的订阅 token 初始值；运行期以 `configs.subscribe_token` 为准（可热改）。compose 部署必填（未设拒绝启动）且强制 `subscribe_require_token=true`，空 token 时订阅 401；非空时至少 16 字符，不可为占位值。 |
 | `checkers[].tag` | 配置文件 | 测活后端 tag；必填非空。 |
 | `checkers[].secret` | 配置文件 | 该测活后端专用密钥；必填，至少 16 字符，不可为占位值。 |
 | `checkers[].default_preset` | 配置文件 | 该 tag 订阅未指定 preset 时的默认预设。 |
@@ -239,4 +239,4 @@ curl -X PUT http://127.0.0.1:21380/api/v1/config \
 
 配置 GET 会返回 ETag；PUT 可携带 `If-Match`，若配置已被其他窗口修改则返回 409，客户端应重新 GET 后再保存。配置成功后评分和缓存按类型异步刷新，无需重启。
 
-完整接口定义见 [`../api/openapi/spec.yaml`](../api/openapi/spec.yaml)。
+生成路由的接口定义见 [`../api/openapi/spec.yaml`](../api/openapi/spec.yaml)；另有 27 条手写路由不在 spec 内，清单见 [README 开发一节](../README.md#开发)。

@@ -19,6 +19,11 @@ server:
     - "http://localhost:21381"
   # 记录全部请求（排查问题时临时改为 true）
   verbose: false
+  # 可信反向代理：compose 部署时由 PAILY_SERVER_TRUSTED_PROXIES 注入，
+  # 只含 ui(nginx) 的固定 IP，登录节流按真实客户端 IP 计数。
+  # 脱离 compose、经自己的反代部署时才在这里填反代的具体 IP，
+  # 不要填整个网段（同网段请求可伪造 X-Forwarded-For 绕过节流）。
+  trusted_proxies: []
 
 database:
   # 只支持 postgres（sqlite 驱动需要 cgo，本部署为静态编译，未启用）
@@ -34,13 +39,13 @@ auth:
   admin_password: "CHANGE_ME_ADMIN_PASSWORD"
   service_secret: "CHANGE_ME_SERVICE_SECRET"
   jwt_secret: "CHANGE_ME"
-  # 订阅令牌：留空 = /clash、/singbox、/base64 开放（启动时打印一次提醒）。
-  # 这些响应里是可直接使用的节点凭证，端口能被动到就该设一个。
-  # 也可用环境变量 PAILY_AUTH_SUBSCRIBE_TOKEN 覆盖。
+  # 订阅令牌：compose 部署时由 .env 的 PAILY_AUTH_SUBSCRIBE_TOKEN 注入（必填，
+  # 未设 compose 拒绝启动），这里留空即可。脱离 compose 手动运行时必须自己填
+  # 强随机值（openssl rand -hex 24）：这些响应里是可直接使用的节点凭证。
+  # 首次启动写入数据库，运行期以数据库为准（管理界面可轮换）。
   subscribe_token: ""
-  # 设为 true 时，上面为空会直接 401（拒绝服务而不是放行）。
-  subscribe_require_token: false
-
+  # true（默认）：token 为空时订阅直接 401（拒绝服务而不是放行）。
+  subscribe_require_token: true  # 空 token 时订阅 401，不无鉴权放行（compose 同样强制 true）
 # 测活后端列表。tag 是测活视角的标识，secret 必须与 etc/check.yaml 对应
 checkers:
   - tag: "local"

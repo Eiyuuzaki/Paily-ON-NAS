@@ -49,6 +49,15 @@ auth:
   # JWT 签名密钥，至少 32 字符。环境变量：PAILY_AUTH_JWT_SECRET
   jwt_secret: "CHANGE_ME"
 
+  # 订阅 token：/clash、/singbox、/base64 的访问令牌（?token= 或 Bearer）。
+  # 必须替换为强随机值（openssl rand -hex 24），占位值会拒绝启动；
+  # 首次启动写入数据库，运行期以数据库为准（管理界面可轮换）。
+  # 环境变量：PAILY_AUTH_SUBSCRIBE_TOKEN
+  subscribe_token: "CHANGE_ME_subscribe_token"
+  # true（默认）：token 为空时订阅返回 401，不无鉴权放行全部节点凭证。
+  # 环境变量：PAILY_AUTH_SUBSCRIBE_REQUIRE_TOKEN
+  subscribe_require_token: true
+
 # 测活后端列表。每个 tag 使用独立且随机的密钥。
 checkers:
   - tag: "local"
