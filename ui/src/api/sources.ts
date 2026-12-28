@@ -30,7 +30,9 @@ export function deleteSource(id: string): Promise<AxiosResponse<void>> {
 }
 
 export function searchSources(data: { expr: string; page?: number; limit?: number }): Promise<AxiosResponse<SourceListResponse>> {
-  return request.post<SourceListResponse>('/api/v1/sources/search', data, { suppressGlobalError: true })
+  // Same full-scan search as nodes: widen past the global 10s timeout
+  // (reaudit4 frontend M2), staying under nginx's 120s proxy timeout.
+  return request.post<SourceListResponse>('/api/v1/sources/search', data, { suppressGlobalError: true, timeout: 110000 })
 }
 
 export function ignoreDeadSource(id: string, ignore_dead: boolean): Promise<AxiosResponse<void>> {

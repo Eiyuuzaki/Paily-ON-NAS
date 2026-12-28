@@ -29,6 +29,11 @@
 #       sudo truncate -s 0 "$(docker inspect -f '{{.LogPath}}' <容器名>)"
 #     完整命令见 docs/build-and-deploy.md「升级迁移」。
 #
+# 镜像钉版（reaudit4 部署 M1）：五处 image 均钉到具体版本 + digest，
+# 部署可复现；alpine:3.21 已于 2026-11 过支持期，现用 3.24（支持到
+# 2028-06）。钉版意味着 up -d 不会自动拿到新镜像：升级本文件后先
+# docker compose pull 再 up -d；更新钉版时同步改 CI 的 nginx 镜像。
+#
 # 免责声明：仅供个人学习研究自用，严禁商业用途或对外提供服务，详见 README。
 # =====================================================================
 name: paily-on-nas
@@ -44,7 +49,7 @@ x-logging: &default-logging
 services:
   # ─────────────────────────────────────────────────────────────── 数据库
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16.16-alpine3.24@sha256:42914b05f8e415ea80eb523e0e969468b03c9275dbe9de3fe7d465d2b0f3b7c9
     container_name: paily-postgres
     logging: *default-logging
     restart: unless-stopped
@@ -72,7 +77,7 @@ services:
   # 二进制来自 Release 页面，按架构下载后放到 ./bin/ 下。
   # 不再用 Docker build，避免在 NAS 上需要 Go 工具链。
   core:
-    image: alpine:3.21
+    image: alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
     container_name: paily-core
     logging: *default-logging
     restart: unless-stopped
@@ -110,7 +115,8 @@ services:
       # 面板订阅链接携带的宿主侧端口：跟随 CORE_PORT 映射，改 .env 的
       # CORE_PORT 时面板复制的链接端口自动跟随，不再写死 21380。
       # CORE_PORT 只能是纯数字端口：带绑定地址（127.0.0.1:31380）会原样
-      # 注入此处使 core 解析失败；0 时面板链接回落 21380 与实际映射不符。
+      # 注入此处使 core 解析失败——绑定地址改用下方 ports 的 CORE_BIND；
+      # 0 时面板链接回落 21380 与实际映射不符。
       # 此注入静默覆盖 .env 的 PAILY_SERVER_LAN_PORT 与 etc/core.yaml 的
       # lan_port，经反代改外部端口无覆盖入口（见 .env.example）。
       PAILY_SERVER_LAN_PORT: ${CORE_PORT:-21380}
@@ -141,7 +147,11 @@ services:
       # ipscan 候选文件放宿主 ./data/core/cfst-candidates.txt。
       - ./data/core:/app/data
     ports:
-      - "${CORE_PORT:-21380}:21380"
+      # CORE_BIND 可选绑定地址（reaudit4 部署 M3）：不设 = 全网卡
+      # （IPv4+IPv6，旧行为）；设 127.0.0.1 只本机、设 NAS 的 LAN IP
+      # 只内网，IPv6 地址需带方括号（如 [::1]）。CORE_PORT 本身仍须
+      # 纯数字（注入 lan_port），绑定地址走这个独立变量。
+      - "${CORE_BIND:+${CORE_BIND}:}${CORE_PORT:-21380}:21380"
     # /health 在 HTTP 起来时即已完成 DB 初始化；配套服务等 healthy 而非
     # started，避免 core 慢启动/崩溃重启窗口里先起先报错（R13/E-13）。
     healthcheck:
@@ -157,7 +167,7 @@ services:
   # paily-fetch 的服务端不在本仓库（third_party 里只有它的库代码）。
   # 二进制来自本仓库的 Release 页面，按架构下载后放到 ./bin/ 下。
   fetch:
-    image: alpine:3.21
+    image: alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
     container_name: paily-fetch
     logging: *default-logging
     restart: unless-stopped
@@ -195,7 +205,7 @@ services:
   # ───────────────────────────────────────────────────────────── 测活服务
   # 同上，二进制来自 Release，放到 ./bin/ 下
   check:
-    image: alpine:3.21
+    image: alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
     container_name: paily-check
     logging: *default-logging
     # 关闭时给 checker 收尾的时间：先取消在途周期、最多等 60s 再退出。
@@ -269,7 +279,7 @@ services:
   # 需要先把 paily-frontend 的构建产物放到 ./ui/dist
   ui:
     profiles: ["ui"]
-    image: nginx:alpine
+    image: nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
     container_name: paily-ui
     logging: *default-logging
     restart: unless-stopped
