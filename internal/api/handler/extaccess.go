@@ -165,10 +165,15 @@ func subURLs(host, token string) map[string]string {
 type ExtAccessHandler struct {
 	db  *gorm.DB
 	mgr *SubscribeTokenManager
+	// lanPort is the host-side port panel subscription links carry. It
+	// is injected (compose CORE_PORT via server.lan_port), not the
+	// container listen port: hardcoding 21380 here sent every copied
+	// link to a dead port once CORE_PORT was remapped.
+	lanPort int
 }
 
-func NewExtAccessHandler(db *gorm.DB, mgr *SubscribeTokenManager) *ExtAccessHandler {
-	return &ExtAccessHandler{db: db, mgr: mgr}
+func NewExtAccessHandler(db *gorm.DB, mgr *SubscribeTokenManager, lanPort int) *ExtAccessHandler {
+	return &ExtAccessHandler{db: db, mgr: mgr, lanPort: lanPort}
 }
 
 // GET /api/v1/extaccess — full token included: the card copies URLs for the
@@ -189,7 +194,7 @@ func (h *ExtAccessHandler) Root(c *gin.Context) {
 		"enabled":     tok != "",
 		"public_host": host,
 		"urls":        subURLs(host, tok),
-		"lan_port":    21380,
+		"lan_port":    h.lanPort,
 	})
 }
 

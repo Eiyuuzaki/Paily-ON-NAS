@@ -31,7 +31,7 @@ https://your-domain.example/base64
 ## 鉴权
 
 订阅正文包含可直接使用的节点凭据，因此三个地址在 `configs.subscribe_token` 非空时都需要 token（`internal/auth/bearer.go` 的
-`SubscribeTokenMiddleware`）；该键为空且未启用强制鉴权时接口不设防（compose 部署强制启用，见下），但若 `auth.subscribe_require_token=true`，空 token 会返回 `401`（订阅禁用）。两种传法等价：
+`SubscribeTokenMiddleware`）；该键为空时默认返回 401（订阅禁用）：`auth.subscribe_require_token` 代码默认 true，compose 亦强制 true；仅显式设为 false 时接口才不设防。
 
 ```text
 /clash?token=<token>                       # 查询参数，Clash 客户端可直接用完整 URL
@@ -39,7 +39,7 @@ Authorization: Bearer <token>              # 或放在请求头
 ```
 
 token 存在数据库 `configs` 表的 `subscribe_token` 键（可在管理界面轮换，无需重启 core），
-启动配置 `auth.subscribe_token` 仅作为首次启动的初始值。compose 部署强制设置该 token 并启用 `auth.subscribe_require_token`，空 token 时订阅端点逐请求返回 401（订阅禁用）；脱离 compose 且未启用强制鉴权时，空 token 不设防，启动时打印 warning 提示订阅已暴露。
+启动配置 `auth.subscribe_token` 仅作为首次启动的初始值。compose 部署强制设置该 token，`auth.subscribe_require_token` 代码默认 true（compose 亦强制），空 token 时订阅端点逐请求返回 401（订阅禁用），脱离 compose 直跑同样 fail-closed；仅显式设为 false 时空 token 才不设防，启动时打印 warning 提示订阅已暴露。
 基础链接可在管理界面的仪表盘和格式配置页面复制。
 
 ## 查询参数

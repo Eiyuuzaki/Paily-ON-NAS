@@ -22,6 +22,7 @@ Paily 主服务的配置分为两层：
 | YAML 键 | 环境变量 | 说明 |
 | --- | --- | --- |
 | `server.port` | `PAILY_SERVER_PORT` | HTTP 监听端口（1–65535），内置默认值 `21380`。 |
+| `server.lan_port` | `PAILY_SERVER_LAN_PORT` | 面板订阅链接携带的宿主侧端口；0（默认）= 与 `server.port` 相同。compose 把 `.env` 的 `CORE_PORT` 注入此项，改 `CORE_PORT` 时面板复制的链接端口自动跟随。 |
 | `server.cors_origins` | `PAILY_SERVER_CORS_ORIGINS` | 精确允许的浏览器 Origin；`*` 会被忽略。 |
 | `server.trusted_proxies` | `PAILY_SERVER_TRUSTED_PROXIES` | 可信反向代理 IP/CIDR 列表；二进制默认空 = 不信任任何代理，ClientIP 取连接地址，登录节流不会被伪造 `X-Forwarded-For` 绕过；非法 IP/CIDR 启动失败。compose 部署注入 ui(nginx) 的固定 IP（`172.20.0.250,fd00:beef:10::250`），经 UI 的登录按真实客户端 IP 节流；不要放宽成整个网段。 |
 | `server.verbose` | `PAILY_SERVER_VERBOSE` | 是否记录全部请求。 |
@@ -30,7 +31,7 @@ Paily 主服务的配置分为两层：
 | `auth.admin_password` | `PAILY_AUTH_ADMIN_PASSWORD` | 管理员密码或 bcrypt 哈希；必填且不可为占位值。明文至少 8 字符；bcrypt 哈希 cost 至少 10。 |
 | `auth.service_secret` | `PAILY_AUTH_SERVICE_SECRET` | Paily Fetch、Paily 测活后端和源提交器使用的服务密钥；必填，至少 16 字符，不可为占位值。 |
 | `auth.jwt_secret` | `PAILY_AUTH_JWT_SECRET` | JWT HMAC 密钥；必填，至少 32 字符，不可为占位值。 |
-| `auth.subscribe_token` | `PAILY_AUTH_SUBSCRIBE_TOKEN` | `/clash` `/singbox` `/base64` 的订阅 token 初始值；运行期以 `configs.subscribe_token` 为准（可热改）。compose 部署必填（未设拒绝启动）且强制 `subscribe_require_token=true`，空 token 时订阅 401；非空时至少 16 字符，不可为占位值。 |
+| `auth.subscribe_token` | `PAILY_AUTH_SUBSCRIBE_TOKEN` | `/clash` `/singbox` `/base64` 的订阅 token 初始值；运行期以 `configs.subscribe_token` 为准（可热改）。compose 部署必填（未设拒绝启动）；`auth.subscribe_require_token` 代码默认即为 true，空 token 时订阅返回 401，不无鉴权放行（脱离 compose 直跑同样如此），开放必须显式写 false。 |
 | `checkers[].tag` | 配置文件 | 测活后端 tag；必填非空。 |
 | `checkers[].secret` | 配置文件 | 该测活后端专用密钥；必填，至少 16 字符，不可为占位值。 |
 | `checkers[].default_preset` | 配置文件 | 该 tag 订阅未指定 preset 时的默认预设。 |
@@ -201,7 +202,7 @@ curl -X PUT http://127.0.0.1:21380/api/v1/config \
 | 身份 | 凭据 | 可访问范围 |
 | --- | --- | --- |
 | 终端用户 | 无 | `/health`、登录和刷新。 |
-| 终端用户 | 订阅 token | `/clash`、`/singbox`、`/base64`；通过 `?token=<token>` 查询参数或 `Authorization: Bearer <token>` 携带。`subscribe_token` 非空时必须提供且匹配，否则返回 401；留空时允许匿名访问，除非 `auth.subscribe_require_token=true`，此时订阅被禁用并返回 401。 |
+| 终端用户 | 订阅 token | `/clash`、`/singbox`、`/base64`；通过 `?token=<token>` 查询参数或 `Authorization: Bearer <token>` 携带。`subscribe_token` 非空时必须提供且匹配，否则返回 401；留空时默认返回 401（`auth.subscribe_require_token` 默认 true）；仅显式设为 false 才允许匿名访问。 |
 | 管理员 | access JWT | 全部管理 API。 |
 | Paily Fetch / 源提交器 | `service_secret` | `/api/v1/fetch/*` 与 `POST /api/v1/sources`。 |
 | Paily 测活后端 | 专用测活密钥或 `service_secret` | `/api/v1/check/*`。专用密钥对应配置的 tag；`service_secret` 使用 `default` tag。 |

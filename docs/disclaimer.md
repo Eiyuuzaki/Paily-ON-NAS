@@ -23,7 +23,7 @@
 
 ## 3. 严禁对外公开提供服务
 
-本项目的订阅接口需要 `configs.subscribe_token`（初始值来自 `auth.subscribe_token`）认证：compose 部署强制在 `.env` 设置强 token 且空 token 时订阅返回 401；脱离 compose 手动运行若把 token 留空又未启用 `auth.subscribe_require_token`，任何能访问到端口的人都能获取全部订阅内容，请务必设置非空的强 token。
+本项目的订阅接口需要 `configs.subscribe_token`（初始值来自 `auth.subscribe_token`）认证：compose 部署强制在 `.env` 设置强 token 且空 token 时订阅返回 401；脱离 compose 手动运行同样默认 fail-closed（`auth.subscribe_require_token` 代码默认 true，空 token 返回 401）；若显式把它设为 false 且 token 留空，任何能访问到端口的人都能获取全部订阅内容，请务必设置非空的强 token。
 
 请务必仅在**本地内网或受控的私有网络**中使用，**不要做公网端口映射**。将本服务
 暴露到公网属于高风险行为，可能导致服务被滥用、数据泄露，并可能触及法律红线。

@@ -65,3 +65,48 @@ func TestValidateTrustedProxiesAcceptsIPAndCIDR(t *testing.T) {
 		t.Fatalf("valid trusted proxies returned error: %v", err)
 	}
 }
+
+// Fail-closed is the binary default, not only compose's env guard: a
+// minimal env-only run with no subscribe token and no require-token key
+// must refuse subscriptions (401), and opening them takes an explicit
+// false.
+func TestSubscribeRequireTokenDefaultsTrue(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  string // "" = unset
+		want bool
+	}{
+		{"unset defaults to required", "", true},
+		{"explicit false opens", "false", false},
+		{"explicit true requires", "true", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			t.Setenv("PAILY_AUTH_JWT_SECRET", strings.Repeat("k", 32))
+			t.Setenv("PAILY_AUTH_SERVICE_SECRET", "svc-token-value-long")
+			t.Setenv("PAILY_AUTH_ADMIN_PASSWORD", "admin-pass-value")
+			t.Setenv("PAILY_DATABASE_DSN", "host=db.example dbname=example")
+			if tc.env != "" {
+				t.Setenv("PAILY_AUTH_SUBSCRIBE_REQUIRE_TOKEN", tc.env)
+			}
+			cfg, err := Load("")
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.Auth.SubscribeRequireToken != tc.want {
+				t.Fatalf("subscribe_require_token = %v, want %v", cfg.Auth.SubscribeRequireToken, tc.want)
+			}
+		})
+	}
+}
+
+// The panel link port follows the injected host-side port and falls
+// back to the listen port when unset (direct binary runs).
+func TestEffectiveLanPort(t *testing.T) {
+	if got := (ServerConfig{Port: 21380}).EffectiveLanPort(); got != 21380 {
+		t.Fatalf("unset lan_port: got %d, want listen port 21380", got)
+	}
+	if got := (ServerConfig{Port: 21380, LanPort: 31380}).EffectiveLanPort(); got != 31380 {
+		t.Fatalf("injected lan_port: got %d, want 31380", got)
+	}
+}

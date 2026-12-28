@@ -74,12 +74,11 @@ func AdminOrServiceMiddleware(jwtSecret, adminPassword, serviceSecret string) gi
 // expected is a provider so the panel can rotate the token at runtime
 // (configs-table backed) without a core restart.
 //
-// With no token configured the endpoints stay open. That is a deliberate
-// product choice for a personal/LAN deployment: requiring a credential by
-// default is friction the operator may not want. The exposure is announced
-// once at startup (see main.go) rather than repeated per request, and
-// auth.subscribe_require_token turns the endpoints into 401s for deployments
-// that prefer to enforce it.
+// With no token configured the endpoints answer 401 by default
+// (auth.subscribe_require_token defaults true in the binary, not only in
+// compose). Only an explicit subscribe_require_token=false keeps them
+// open, for an operator who deliberately runs credential-free on a
+// private network; that exposure is announced once at startup (main.go).
 func SubscribeTokenMiddleware(expected func() (string, error), requireToken bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// The subscription URL carries the token in its query string; a browser

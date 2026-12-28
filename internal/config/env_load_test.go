@@ -13,6 +13,7 @@ import (
 func TestLoadEnvironmentOnly(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("PAILY_SERVER_PORT", "23456")
+	t.Setenv("PAILY_SERVER_LAN_PORT", "23457")
 	t.Setenv("PAILY_SERVER_CORS_ORIGINS", "https://panel.example,https://status.example")
 	t.Setenv("PAILY_SERVER_TRUSTED_PROXIES", "127.0.0.1,192.0.2.0/24")
 	t.Setenv("PAILY_SERVER_VERBOSE", "true")
@@ -35,6 +36,7 @@ func TestLoadEnvironmentOnly(t *testing.T) {
 	want := &Config{
 		Server: ServerConfig{
 			Port:           23456,
+			LanPort:        23457,
 			CORSOrigins:    []string{"https://panel.example", "https://status.example"},
 			TrustedProxies: []string{"127.0.0.1", "192.0.2.0/24"},
 			Verbose:        true,

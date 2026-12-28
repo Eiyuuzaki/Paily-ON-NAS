@@ -13,6 +13,9 @@
 server:
   # HTTP 监听端口（容器内固定 21380，不要在容器里改）
   port: 21380
+  # 面板订阅链接的宿主侧端口：compose 把 .env 的 CORE_PORT 经
+  # PAILY_SERVER_LAN_PORT 注入，改 CORE_PORT 时链接端口自动跟随，这里不用填。
+  lan_port: 0
   # 浏览器跨域白名单；界面走同源反代时用不到，留作本地调试
   cors_origins:
     - "http://localhost:5173"
@@ -45,7 +48,7 @@ auth:
   # 首次启动写入数据库，运行期以数据库为准（管理界面可轮换）。
   subscribe_token: ""
   # true（默认）：token 为空时订阅直接 401（拒绝服务而不是放行）。
-  subscribe_require_token: true  # 空 token 时订阅 401，不无鉴权放行（compose 同样强制 true）
+  subscribe_require_token: true  # 代码默认即 true：空 token 时订阅 401；开放必须显式改 false（compose 强制 true）
 # 测活后端列表。tag 是测活视角的标识，secret 必须与 etc/check.yaml 对应
 checkers:
   - tag: "local"
