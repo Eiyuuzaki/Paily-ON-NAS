@@ -227,9 +227,18 @@ func TestClaimRetestOverwritesEmptySnapshotAndDefaultsTag(t *testing.T) {
 		{uuid.New(): {uuid.New()}},
 		{},
 	} {
-		db := dbtest.Open(t, dbtest.Step{
-			SQL: "INSERT INTO configs", Write: true,
-		})
+		steps := []dbtest.Step{{SQL: "INSERT INTO configs", Write: true}}
+		if len(targets) > 0 {
+			// Non-empty deliveries first prune expired queue entries in
+			// their own transaction (queue -> queued_at), then claim.
+			steps = append([]dbtest.Step{
+				{SQL: "BEGIN", Write: true},
+				lockedRetestStep(t, RetestKey, nil),
+				lockedRetestStep(t, RetestQueuedAtKey, nil),
+				{SQL: "COMMIT", Write: true},
+			}, steps...)
+		}
+		db := dbtest.Open(t, steps...)
 		if err := ClaimRetest(db, "", uuid.New(), targets, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -291,10 +300,14 @@ func TestStoreRetestDeduplicatesUnion(t *testing.T) {
 	db := dbtest.Open(t,
 		lockedRetestStep(t, RetestKey, []dbtest.Row{{existing}}),
 		lockedRetestStep(t, RetestGenerationsKey, nil),
+		lockedRetestStep(t, RetestQueuedAtKey, nil),
+		dbtest.Step{SQL: "INSERT INTO configs", Write: true, Check: noConcat},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true, Check: noConcat},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true, Check: noConcat},
 		lockedRetestStep(t, RetestKey, []dbtest.Row{{merged}}),
 		lockedRetestStep(t, RetestGenerationsKey, []dbtest.Row{{`{"` + b.String() + `":1,"` + c.String() + `":1}`}}),
+		lockedRetestStep(t, RetestQueuedAtKey, nil),
+		dbtest.Step{SQL: "INSERT INTO configs", Write: true, Check: noConcat},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true, Check: noConcat},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true, Check: noConcat},
 	)

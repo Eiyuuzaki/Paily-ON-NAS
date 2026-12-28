@@ -747,6 +747,22 @@ func (h *Handler) PostResults(c *gin.Context) {
 				c.JSON(http.StatusConflict, gin.H{"error": "check run id conflicts with committed submission"})
 				return
 			}
+			// The first POST persisted, then consumption is best-effort:
+			// if it crashed or failed between the two, this exact retry
+			// is the chance to finish it instead of re-delivering the
+			// retest queue for another round. Only on a content-hash
+			// match, where the submitted node ids are exactly the ones
+			// already persisted; the legacy no-hash rule cannot prove
+			// that, so it must not consume. Idempotent: a claim already
+			// consumed (or replaced by a newer round) is left alone by
+			// ConsumeRetest's run binding.
+			if hashesMatched {
+				ids := make([]uuid.UUID, 0, len(req.Results))
+				for _, r := range req.Results {
+					ids = append(ids, uuid.UUID(r.NodeId))
+				}
+				h.consumeRoundRetest(ctx, tag, urgent == "1", retestRunID, ids)
+			}
 			c.JSON(http.StatusOK, gin.H{"duplicate": true, "accepted": 0})
 			return
 		}

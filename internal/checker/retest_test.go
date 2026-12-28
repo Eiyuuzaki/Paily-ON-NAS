@@ -15,15 +15,28 @@ import (
 // B-L10: the eleventh bind is the settings snapshot, and successful ordinary
 // delivery records it even when either the snapshot or the node list is empty.
 // The delivery must carry a run id: unbound deliveries record no claim (F05).
+// pruneSteps scripts ClaimRetest's queue-TTL prune for a one-account
+// snapshot with no queued-at stamp yet: lock queue and stamps, write
+// the first-sighting stamp, commit. The claim write follows separately.
+func pruneSteps(snapshot string) []dbtest.Step {
+	return []dbtest.Step{
+		{SQL: "BEGIN", Write: true},
+		{SQL: "FOR UPDATE", Columns: "value", Args: dbtest.Row{cfquota.RetestKey}, Rows: []dbtest.Row{{snapshot}}},
+		{SQL: "FOR UPDATE", Columns: "value", Args: dbtest.Row{cfquota.RetestQueuedAtKey}},
+		{SQL: "INSERT INTO configs", Write: true},
+		{SQL: "COMMIT", Write: true},
+	}
+}
+
 func TestGetNodesBindsAndClaimsRetestSnapshot(t *testing.T) {
 	for _, snapshot := range []string{"", uuid.NewString()} {
 		t.Run("snapshot="+snapshot, func(t *testing.T) {
-			w := serveCheck(t, "/nodes?run_id=1", "",
-				dbtest.Step{
+			steps := []dbtest.Step{
+				{
 					SQL: "configs", Columns: "key value",
 					Rows: []dbtest.Row{{cfquota.RetestKey, snapshot}},
 				},
-				dbtest.Step{
+				{
 					SQL: "WITH eg AS", Columns: "id",
 					// Args dropped: the probation cutoff is now a Go-bound
 					// timestamp (R3-01); the snapshot position is pinned
@@ -37,9 +50,13 @@ func TestGetNodesBindsAndClaimsRetestSnapshot(t *testing.T) {
 						}
 					},
 				},
-				// Args dropped: putConfig now also binds a Go timestamp (F1-4).
-				dbtest.Step{SQL: "INSERT INTO configs", Write: true},
-			)
+			}
+			if snapshot != "" {
+				steps = append(steps, pruneSteps(snapshot)...)
+			}
+			// Args dropped: putConfig now also binds a Go timestamp (F1-4).
+			steps = append(steps, dbtest.Step{SQL: "INSERT INTO configs", Write: true})
+			w := serveCheck(t, "/nodes?run_id=1", "", steps...)
 			if w.Code != http.StatusOK {
 				t.Fatalf("delivery: %d %s", w.Code, w.Body.String())
 			}
@@ -59,16 +76,20 @@ func TestGetNodesClaimFailureDoesNotFailDelivery(t *testing.T) {
 }
 
 // F05: a delivery without X-Check-Run-Id still succeeds but records no
-// claim — the scripted steps contain no INSERT, so any claim write fails
-// the test — leaving the queue for the next bound round.
+// claim — after the queue-TTL prune steps there is no claim INSERT, so
+// any claim write fails the test — leaving the queue for the next bound
+// round (or for TTL expiry).
 func TestGetNodesUnboundDeliveryRecordsNoClaim(t *testing.T) {
-	w := serveCheck(t, "/nodes", "",
-		dbtest.Step{
+	snapshot := uuid.NewString()
+	steps := []dbtest.Step{
+		{
 			SQL: "configs", Columns: "key value",
-			Rows: []dbtest.Row{{cfquota.RetestKey, uuid.NewString()}},
+			Rows: []dbtest.Row{{cfquota.RetestKey, snapshot}},
 		},
-		dbtest.Step{SQL: "WITH eg AS", Columns: "id"},
-	)
+		{SQL: "WITH eg AS", Columns: "id"},
+	}
+	steps = append(steps, pruneSteps(snapshot)...)
+	w := serveCheck(t, "/nodes", "", steps...)
 	if w.Code != http.StatusOK {
 		t.Fatalf("unbound delivery: %d %s", w.Code, w.Body.String())
 	}

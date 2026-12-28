@@ -405,21 +405,40 @@ func storeRetest(db *gorm.DB, ids []uuid.UUID) error {
 			generations = make(map[uuid.UUID]uint64)
 		}
 	}
+	// Lock order queue -> generations -> queued_at (pruneExpiredRetest
+	// takes queue -> queued_at; ConsumeRetest claim -> queue ->
+	// generations; no cycle).
+	queuedRaw, _, err := lockedConfig(db, RetestQueuedAtKey)
+	if err != nil {
+		return err
+	}
+	queuedAt := parseQueuedAt(queuedRaw)
 	merged := parseIDs(current)
+	now := time.Now().Unix()
 	for _, id := range ids {
 		merged[id] = struct{}{}
 		// Generations are never deleted or reset: a delayed claim from
 		// another tag may still carry an older generation (audit F05).
 		generations[id]++
+		// A re-enqueue is a new recovery: its TTL restarts, matching
+		// the generation bump above.
+		queuedAt[id] = now
 	}
 	generationJSON, err := json.Marshal(generations)
+	if err != nil {
+		return err
+	}
+	queuedJSON, err := json.Marshal(queuedAt)
 	if err != nil {
 		return err
 	}
 	if err := putConfig(db, RetestKey, formatIDs(merged)); err != nil {
 		return err
 	}
-	return putConfig(db, RetestGenerationsKey, string(generationJSON))
+	if err := putConfig(db, RetestGenerationsKey, string(generationJSON)); err != nil {
+		return err
+	}
+	return putConfig(db, RetestQueuedAtKey, string(queuedJSON))
 }
 
 // chunkUUIDs splits IDs so callers can bound the parameters in each query.

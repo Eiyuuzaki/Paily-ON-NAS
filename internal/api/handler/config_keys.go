@@ -16,6 +16,7 @@ var machineConfigExactKeys = []string{
 	"cf_exhausted_day",
 	"cf_retest_ids",
 	"cf_retest_generations",
+	"cf_retest_queued_at",
 	"cf_exhausted_state",
 	"cf_module",
 	"subscribe_token",
