@@ -221,9 +221,9 @@ extract: https://example.com/landing-page
 # 1. 验证（在 NAS 上跑，确认格式与节点量，避开链接农场/HTML）
 curl -sL https://fastly.jsdelivr.net/gh/<owner>/<repo>@main/<file> | head -c 300
 
-# 2. 入库（secret 在 /mnt/data/paily/.env 的 PAILY_SERVICE_SECRET）
-SECRET=$(grep '^PAILY_SERVICE_SECRET=' /mnt/data/paily/.env | cut -d= -f2)
-curl -X POST -H "Authorization: Bearer $SECRET" -H 'Content-Type: application/json' \
+# 2. 入库前在当前 shell 中通过凭据管理工具注入 PAILY_SERVICE_SECRET，勿将实际值写入脚本。
+: "${PAILY_SERVICE_SECRET:?请先设置服务凭据}"
+curl -X POST -H "Authorization: Bearer $PAILY_SERVICE_SECRET" -H 'Content-Type: application/json' \
   -d '{"type":"subscribe","identifier":"<唯一名>","info":"<备注>","content":"<jsdelivr URL>"}' \
   http://127.0.0.1:21380/api/v1/sources        # 201=新建 200=已存在
 

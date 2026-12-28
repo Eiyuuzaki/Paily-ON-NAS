@@ -4,8 +4,8 @@ import type { AxiosRequestConfig } from 'axios'
 export interface ExtAccessInfo {
   token: string
   enabled: boolean
-  // auth.subscribe_require_token: with an empty token, true means the
-  // subscription endpoints refuse everything (401), false means open.
+  // When the token is empty, require_token determines whether subscription
+  // endpoints reject all requests (true, HTTP 401) or allow access (false).
   require_token: boolean
   public_host: string
   urls: { clash: string; singbox: string; base64: string }

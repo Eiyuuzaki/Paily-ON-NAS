@@ -23,7 +23,7 @@ const extRequireToken = ref(false)
 const extAccessReady = ref(false)
 
 const subUrls = computed<Record<FormatName, string>>(() => {
-  // Empty token + require_token: links would be 401 dead links; the
+  // With an empty token and require_token enabled, links would be 401 dead links; the
   // ExtAccessCard below explains and owns the fix.
   if (!extAccessReady.value || (!extToken.value && extRequireToken.value)) return { clash: '', singbox: '', base64: '' }
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''
