@@ -734,12 +734,16 @@ func cfTokenPath(id uuid.UUID) string {
 // syncTokenDir fsyncs the token directory so a rename/remove inside it
 // survives a crash; rename alone is atomic for readers but not durable.
 func syncTokenDir() error {
+	// Best effort: callers invoke this after a successful rename/remove,
+	// so a sync failure (e.g. filesystem without directory fsync) must
+	// not report the already-committed change as failed.
 	d, err := os.Open(cfTokenDir())
 	if err != nil {
-		return err
+		return nil
 	}
 	defer d.Close()
-	return d.Sync()
+	_ = d.Sync()
+	return nil
 }
 
 // writeTokenFile replaces the token atomically and keeps 0600 permissions.

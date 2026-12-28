@@ -532,7 +532,7 @@ func seedFamilyNegativeCache(exhausted map[string]struct{}, started time.Time) {
 		} else if len(familyCache) >= familyMaxEntries {
 			// Full of fresh verdicts: seed the subset that fit and
 			// stop; the rest fail open through the exhausted set.
-			break
+			continue
 		}
 		if _, exists := familyCache[host]; !exists {
 			familyOrder = append(familyOrder, host)
