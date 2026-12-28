@@ -115,6 +115,34 @@ func TestSkippedIdentical(t *testing.T) {
 	assert("cf_accounts", conflicts, skipped)
 }
 
+// Cross-ID equivalent sponsor/account rows skip instead of duplicating
+// into a non-empty target; a differing same-ID row still conflicts even
+// when an equivalent cross-ID row exists.
+func TestCrossIDEquivalentSponsorAndAccountSkipped(t *testing.T) {
+	sponsor := model.Sponsor{ID: uuid.New(), Name: "example", Text: "t", FilterExpr: "true", Priority: 1}
+	sponsorCross := sponsor
+	sponsorCross.ID = uuid.New()
+	if conflicts, skipped := compareSponsors([]model.Sponsor{sponsorCross}, []model.Sponsor{sponsor}); len(conflicts) != 0 || !slices.Equal(skipped, []string{sponsorCross.ID.String()}) {
+		t.Fatalf("sponsor cross-ID equivalent: conflicts=%v skipped=%v", conflicts, skipped)
+	}
+	sponsorChanged := sponsor
+	sponsorChanged.Text = "other"
+	if conflicts, skipped := compareSponsors([]model.Sponsor{sponsorChanged}, []model.Sponsor{sponsor, sponsorCross}); !slices.Equal(conflicts, []string{sponsor.ID.String()}) || len(skipped) != 0 {
+		t.Fatalf("sponsor same-ID differing: conflicts=%v skipped=%v", conflicts, skipped)
+	}
+	account := model.CFAccount{ID: uuid.New(), Name: "example", Role: "backup", Enabled: true}
+	accountCross := account
+	accountCross.ID = uuid.New()
+	if conflicts, skipped := compareCFAccounts([]model.CFAccount{accountCross}, []model.CFAccount{account}); len(conflicts) != 0 || !slices.Equal(skipped, []string{accountCross.ID.String()}) {
+		t.Fatalf("account cross-ID equivalent: conflicts=%v skipped=%v", conflicts, skipped)
+	}
+	accountChanged := account
+	accountChanged.Enabled = false
+	if conflicts, skipped := compareCFAccounts([]model.CFAccount{accountChanged}, []model.CFAccount{account, accountCross}); !slices.Equal(conflicts, []string{account.ID.String()}) || len(skipped) != 0 {
+		t.Fatalf("account same-ID differing: conflicts=%v skipped=%v", conflicts, skipped)
+	}
+}
+
 func TestMigrateTables(t *testing.T) {
 	want := []string{"sources", "configs", "sponsors", "format_configs", "cf_accounts"}
 	if !slices.Equal(migrateTables, want) {

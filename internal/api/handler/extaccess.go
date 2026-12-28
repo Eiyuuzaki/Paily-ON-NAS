@@ -51,10 +51,14 @@ func NewSubscribeTokenManager(db *gorm.DB, yamlVal string) *SubscribeTokenManage
 // configuration store. Serialize cache misses with rotation, so an older read
 // cannot publish its result after Set has returned.
 func (m *SubscribeTokenManager) Get() (string, error) {
-	return m.getContext(context.Background())
+	return m.GetContext(context.Background())
 }
 
-func (m *SubscribeTokenManager) getContext(ctx context.Context) (string, error) {
+// GetContext is Get on the caller's context: the subscription middleware
+// passes the request context so a disconnected client cancels the cache-miss
+// database read instead of leaving it running under context.Background()
+// while holding the manager mutex (reaudit3 storage low-8).
+func (m *SubscribeTokenManager) GetContext(ctx context.Context) (string, error) {
 	if s := m.snap.Load(); s != nil && time.Now().Before(s.until) {
 		return s.value, nil
 	}
@@ -95,9 +99,14 @@ func (m *SubscribeTokenManager) getContext(ctx context.Context) (string, error) 
 
 // Set publishes the new value only after a successful write.
 func (m *SubscribeTokenManager) Set(tok string) error {
+	return m.SetContext(context.Background(), tok)
+}
+
+// SetContext is Set on the caller's context (see GetContext).
+func (m *SubscribeTokenManager) SetContext(ctx context.Context, tok string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := m.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+	if err := m.db.WithContext(ctx).Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
 		subscribeTokenKey, tok, time.Now()).Error; err != nil {
 		return err
 	}
@@ -117,15 +126,11 @@ func (m *SubscribeTokenManager) Set(tok string) error {
 // link that cannot work.
 const defaultPublicHost = ""
 
-// publicHost returns the configured public host.
-//
-// The error is returned rather than folded into the fallback: /extaccess/test
-// probes whatever this returns, so a silent fallback made the operator see
-// "unreachable" for a domain problem that was really a database one.
-func (m *SubscribeTokenManager) publicHost() (string, error) {
-	return m.publicHostContext(context.Background())
-}
-
+// publicHostContext returns the configured public host on the caller's
+// context. The error is returned rather than folded into the fallback:
+// /extaccess/test probes whatever this returns, so a silent fallback made
+// the operator see "unreachable" for a domain problem that was really a
+// database one.
 func (m *SubscribeTokenManager) publicHostContext(ctx context.Context) (string, error) {
 	var host string
 	if err := m.db.WithContext(ctx).Raw("SELECT value FROM configs WHERE key = ?", extAccessHostKey).Scan(&host).Error; err != nil {
@@ -170,16 +175,21 @@ type ExtAccessHandler struct {
 	// container listen port: hardcoding 21380 here sent every copied
 	// link to a dead port once CORE_PORT was remapped.
 	lanPort int
+	// requireToken mirrors auth.subscribe_require_token so the panel can
+	// tell "open because explicitly allowed" apart from "disabled: empty
+	// token + require on" — without it both rendered as copyable links
+	// that answer 401 (reaudit3 storage low-1).
+	requireToken bool
 }
 
-func NewExtAccessHandler(db *gorm.DB, mgr *SubscribeTokenManager, lanPort int) *ExtAccessHandler {
-	return &ExtAccessHandler{db: db, mgr: mgr, lanPort: lanPort}
+func NewExtAccessHandler(db *gorm.DB, mgr *SubscribeTokenManager, lanPort int, requireToken bool) *ExtAccessHandler {
+	return &ExtAccessHandler{db: db, mgr: mgr, lanPort: lanPort, requireToken: requireToken}
 }
 
 // GET /api/v1/extaccess — full token included: the card copies URLs for the
 // admin, and the route is behind adminJWT.
 func (h *ExtAccessHandler) Root(c *gin.Context) {
-	tok, err := h.mgr.getContext(c.Request.Context())
+	tok, err := h.mgr.GetContext(c.Request.Context())
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "subscription settings unavailable"})
 		return
@@ -190,11 +200,12 @@ func (h *ExtAccessHandler) Root(c *gin.Context) {
 		return
 	}
 	response.OK(c, gin.H{
-		"token":       tok,
-		"enabled":     tok != "",
-		"public_host": host,
-		"urls":        subURLs(host, tok),
-		"lan_port":    h.lanPort,
+		"token":         tok,
+		"enabled":       tok != "",
+		"require_token": h.requireToken,
+		"public_host":   host,
+		"urls":          subURLs(host, tok),
+		"lan_port":      h.lanPort,
 	})
 }
 
@@ -218,7 +229,7 @@ func (h *ExtAccessHandler) SetToken(c *gin.Context) {
 		response.BadRequest(c, "token must be at most 256 characters")
 		return
 	}
-	if err := h.mgr.Set(tok); err != nil {
+	if err := h.mgr.SetContext(c.Request.Context(), tok); err != nil {
 		log.Error().Err(err).Msg("extaccess: store subscribe token failed")
 		response.InternalError(c, "failed to store token")
 		return
@@ -235,7 +246,7 @@ func (h *ExtAccessHandler) RotateToken(c *gin.Context) {
 		return
 	}
 	tok := base64.RawURLEncoding.EncodeToString(buf)
-	if err := h.mgr.Set(tok); err != nil {
+	if err := h.mgr.SetContext(c.Request.Context(), tok); err != nil {
 		log.Error().Err(err).Msg("extaccess: store rotated token failed")
 		response.InternalError(c, "failed to store token")
 		return
@@ -338,7 +349,7 @@ func (h *ExtAccessHandler) SetHost(c *gin.Context) {
 			}
 		}
 	}
-	if err := h.db.Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+	if err := h.db.WithContext(c.Request.Context()).Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
 		extAccessHostKey, host, time.Now()).Error; err != nil {
 		log.Error().Err(err).Str("host", host).Msg("extaccess: store public host failed")
 		response.InternalError(c, "failed to store host")
@@ -461,7 +472,7 @@ func pinnedProbeTransport(host string, addrs []string) *http.Transport {
 // browser cannot test it directly (cross-origin without CORS on the tunnel),
 // so core does the fetch and reports status plus latency.
 func (h *ExtAccessHandler) Test(c *gin.Context) {
-	host, err := h.mgr.publicHost()
+	host, err := h.mgr.publicHostContext(c.Request.Context())
 	if err != nil {
 		response.InternalError(c, "failed to read public host")
 		return
@@ -482,7 +493,7 @@ func (h *ExtAccessHandler) Test(c *gin.Context) {
 			"error": err.Error()})
 		return
 	}
-	tok, err := h.mgr.Get()
+	tok, err := h.mgr.GetContext(c.Request.Context())
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "subscription settings unavailable"})
 		return

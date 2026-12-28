@@ -384,6 +384,7 @@ const qrDataUrl = ref('')
 // subscription link (Dashboard, FormatConfigs, ExtAccessCard) append it; this
 // one did not, which made the QR code a dead link.
 const extToken = ref('')
+const extRequireToken = ref(false)
 const extAccessReady = ref(false)
 let qrSession = 0
 // The core reports the port it listens on. A literal here was wrong as soon
@@ -399,7 +400,8 @@ function safeHref(value: string): string {
 }
 
 const subUrl = computed(() => {
-  if (!extAccessReady.value) return ''
+  // Empty token + require_token: the QR would encode a 401 dead link.
+  if (!extAccessReady.value || (!extToken.value && extRequireToken.value)) return ''
   const base = linkBase(lanPort.value)
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''
   return `${base}/clash${q}`
@@ -418,6 +420,7 @@ async function loadExtToken(isCurrent: () => boolean = () => true, sink?: string
     const info = (await getExtAccess({ suppressGlobalError: true })).data
     if (seq !== extAccessSeq) return null
     extToken.value = info.token ?? ''
+    extRequireToken.value = info.require_token ?? false
     lanPort.value = info.lan_port ?? lanPort.value
     extAccessReady.value = true
     return true

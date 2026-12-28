@@ -16,6 +16,7 @@ import (
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/cfquota"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/filter"
@@ -573,11 +574,12 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 		// FOR UPDATE cannot lock a row that does not exist yet (a brand-new
 		// key), so two concurrent first-writes both saw an empty beforeRows and
 		// the If-Match check passed both. Serialize config writers first
-		// (P1-A; same advisory-lock pattern as checkqueue.lock).
-		if tx.Dialector.Name() == "postgres" {
-			if err := tx.Exec("SELECT pg_advisory_xact_lock(733922, 2)").Error; err != nil {
-				return err
-			}
+		// (P1-A; same advisory-lock pattern as checkqueue.lock). This is
+		// also the lock cfquota.PublishExhausted takes before its own
+		// publish lock, so the PUT's key-order row locks below can never
+		// deadlock against publish's write order (reaudit3 storage low-3).
+		if err := cfquota.ConfigWriteLock(tx); err != nil {
+			return err
 		}
 		var beforeRows []model.Config
 		// F1-18 sweep: lock rows in key order so concurrent config

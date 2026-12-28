@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -16,7 +17,7 @@ const configured = "CHANGE_ME"
 func newSubscribeEngine(token func() string, require bool) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	r.GET("/:format", SubscribeTokenMiddleware(func() (string, error) { return token(), nil }, require), func(c *gin.Context) { c.String(http.StatusOK, "ok") })
+	r.GET("/:format", SubscribeTokenMiddleware(func(context.Context) (string, error) { return token(), nil }, require), func(c *gin.Context) { c.String(http.StatusOK, "ok") })
 	return r
 }
 

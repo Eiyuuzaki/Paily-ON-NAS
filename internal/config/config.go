@@ -273,7 +273,7 @@ func isWeakSecret(v string) bool {
 // depend on that: config files, misspelled env vars and direct runs all reach
 // here.
 func (c *Config) validate() error {
-	if err := validateTrustedProxies(c.Server.TrustedProxies); err != nil {
+	if err := c.normalizeTrustedProxies(); err != nil {
 		return err
 	}
 	if c.Server.Port < 1 || c.Server.Port > 65535 {
@@ -384,17 +384,33 @@ func (c *Config) validate() error {
 	return nil
 }
 
-// validateTrustedProxies fails closed on any entry that is neither a valid
-// IP nor a valid CIDR, so a typo cannot silently widen proxy trust.
-func validateTrustedProxies(proxies []string) error {
-	for i, proxy := range proxies {
-		if net.ParseIP(proxy) != nil {
+// normalizeTrustedProxies trims each entry (env lists are routinely
+// written "a, b" and the space used to fail startup), drops empties, and
+// fails closed on any entry that is neither a valid IP nor a valid CIDR,
+// so a typo cannot silently widen proxy trust. A /0 entry trusts every
+// peer's X-Forwarded-For — legal only as a deliberate choice, so it is
+// announced at startup rather than refused (reaudit3 storage low-4).
+func (c *Config) normalizeTrustedProxies() error {
+	normalized := make([]string, 0, len(c.Server.TrustedProxies))
+	for i, proxy := range c.Server.TrustedProxies {
+		proxy = strings.TrimSpace(proxy)
+		if proxy == "" {
 			continue
 		}
-		if _, _, err := net.ParseCIDR(proxy); err != nil {
+		if net.ParseIP(proxy) != nil {
+			normalized = append(normalized, proxy)
+			continue
+		}
+		_, ipnet, err := net.ParseCIDR(proxy)
+		if err != nil {
 			return fmt.Errorf("config: server.trusted_proxies[%d] %q: must be a valid IP address or CIDR", i, proxy)
 		}
+		if ones, _ := ipnet.Mask.Size(); ones == 0 {
+			fmt.Fprintf(os.Stderr, "warning: server.trusted_proxies contains %q — every peer is trusted to set X-Forwarded-For, so login throttling keys on a client-supplied address; list only the reverse proxy's own IP/CIDR\n", proxy)
+		}
+		normalized = append(normalized, proxy)
 	}
+	c.Server.TrustedProxies = normalized
 	return nil
 }
 

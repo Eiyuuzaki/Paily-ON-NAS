@@ -70,6 +70,10 @@ func TestIsUnroutableServerZonesAndDocumentationRanges(t *testing.T) {
 		"fe80::1%eth0", "fd00::1%eth0", "::1%lo",
 		"192.0.2.1", "198.51.100.1", "203.0.113.1", "192.0.0.1",
 		"2001:db8::1", "100::1",
+		// IPv4-embedding transition ranges: NAT64 (well-known and
+		// local-use), 6to4, Teredo.
+		"64:ff9b::a9fe:a9fe", "64:ff9b::808:808", "64:ff9b:1::1",
+		"2002:7f00:1::1", "2002:808:808::1", "2001:0::1",
 	} {
 		if !IsUnroutableServer(srv) {
 			t.Fatalf("%s should be unroutable", srv)
@@ -80,5 +84,12 @@ func TestIsUnroutableServerZonesAndDocumentationRanges(t *testing.T) {
 	}
 	if IsUnroutableServer("93.184.216.34") {
 		t.Fatal("public IP should be routable")
+	}
+	// Neighbours of the transition prefixes stay routable: Teredo is
+	// only 2001:0000::/32, not the whole 2001::/16.
+	for _, srv := range []string{"2001:4860:4860::8888", "2001:db9::1", "64:ff9c::1"} {
+		if IsUnroutableServer(srv) {
+			t.Fatalf("%s should be routable", srv)
+		}
 	}
 }
