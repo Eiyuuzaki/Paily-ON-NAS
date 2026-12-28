@@ -53,19 +53,19 @@ func (h *SourceHandler) Create(c *gin.Context) {
 
 	// 新建的源还没有节点，存活数直接给 0；已存在的源要回真实存活数，
 	// 不能永远报 0（P1-G）。
-	alive := 0
+	var count sourcePkg.NodeCounts
 	if existed {
 		// A failed count must not masquerade as "no alive nodes" (reaudit
 		// RA-10): the detail would contradict the list endpoint, which
 		// already fails the request on the same error.
-		counts, err := h.svc.AliveNodeCounts(c.Request.Context(), []openapi_types.UUID{src.ID})
+		counts, err := h.svc.CurrentNodeCounts(c.Request.Context(), []openapi_types.UUID{src.ID})
 		if err != nil {
 			response.InternalError(c, "failed to query alive counts")
 			return
 		}
-		alive = counts[src.ID]
+		count = counts[src.ID]
 	}
-	detail := sourceToDetail(src, ptr(alive))
+	detail := sourceToDetail(src, &count, nil)
 	if existed {
 		c.JSON(http.StatusOK, detail)
 	} else {
@@ -88,26 +88,12 @@ func (h *SourceHandler) List(c *gin.Context, params api.SourceListParams) {
 	if params.Info != nil {
 		f.Info = *params.Info
 	}
-	if params.Page != nil {
-		f.Page = *params.Page
-	}
-	if params.Limit != nil {
-		f.Limit = *params.Limit
-	}
+	f.Page, f.Limit = handlerNormalise(params.Page, params.Limit)
 	if params.SortBy != nil {
 		f.SortBy = string(*params.SortBy)
 	}
 	if params.SortDir != nil {
 		f.SortDir = string(*params.SortDir)
-	}
-	if f.Page < 1 {
-		f.Page = 1
-	}
-	if f.Limit < 1 {
-		f.Limit = 20
-	}
-	if f.Limit > 200 {
-		f.Limit = 200
 	}
 
 	srcs, total, err := h.svc.List(c.Request.Context(), f)
@@ -116,49 +102,14 @@ func (h *SourceHandler) List(c *gin.Context, params api.SourceListParams) {
 		return
 	}
 
-	// Batch-fetch the latest successful fetch node count for each source.
-	uuidIDs := make([]openapi_types.UUID, len(srcs))
-	for i := range srcs {
-		uuidIDs[i] = openapi_types.UUID(srcs[i].ID)
-	}
-	fetchCounts, err := h.svc.LatestFetchNodeCounts(c.Request.Context(), uuidIDs)
-	if err != nil {
-		response.InternalError(c, "failed to query fetch counts")
+	summaries, ok := sourceSummaries(c, h.svc, srcs)
+	if !ok {
 		return
-	}
-
-	// 同时批量查出每个源当前存活的节点数，供列表页展示「存活 / 总数」。
-	aliveCounts, err := h.svc.AliveNodeCounts(c.Request.Context(), uuidIDs)
-	if err != nil {
-		response.InternalError(c, "failed to query alive counts")
-		return
-	}
-
-	summaries := make([]api.SourceSummary, 0, len(srcs))
-	for i := range srcs {
-		var cnt *int
-		if n, ok := fetchCounts[openapi_types.UUID(srcs[i].ID)]; ok {
-			cnt = &n
-		}
-		// 没有存活节点时也要给出 0，前端才能区分「确实 0」和「没有数据」。
-		alive := aliveCounts[openapi_types.UUID(srcs[i].ID)]
-		summaries = append(summaries, sourceToSummary(&srcs[i], cnt, &alive))
-	}
-
-	page, limit := f.Page, f.Limit
-	totalPages := 0
-	if limit > 0 {
-		totalPages = int((total + int64(limit) - 1) / int64(limit))
 	}
 
 	c.JSON(http.StatusOK, api.SourceListResponse{
-		Data: summaries,
-		Pagination: api.PaginationInfo{
-			Page:       page,
-			Limit:      limit,
-			Total:      total,
-			TotalPages: totalPages,
-		},
+		Data:       summaries,
+		Pagination: paginationInfo(f.Page, f.Limit, total),
 	})
 }
 
@@ -174,12 +125,12 @@ func (h *SourceHandler) Get(c *gin.Context, id openapi_types.UUID) {
 		return
 	}
 	// 详情页同样需要存活数，单个查询即可。
-	aliveCounts, err := h.svc.AliveNodeCounts(c.Request.Context(), []openapi_types.UUID{id})
+	counts, err := h.svc.CurrentNodeCounts(c.Request.Context(), []openapi_types.UUID{id})
 	if err != nil {
 		response.InternalError(c, "failed to query alive counts")
 		return
 	}
-	alive := aliveCounts[id]
+	count := counts[id]
 	var latest *int
 	if counts, err := h.svc.LatestFetchNodeCounts(c.Request.Context(), []openapi_types.UUID{id}); err == nil {
 		if n, ok := counts[id]; ok {
@@ -188,7 +139,8 @@ func (h *SourceHandler) Get(c *gin.Context, id openapi_types.UUID) {
 	} else {
 		log.Warn().Err(err).Msg("sources: latest fetch count failed")
 	}
-	c.JSON(http.StatusOK, sourceToDetail(src, &alive, latest))
+	detail := sourceToDetail(src, &count, latest)
+	c.JSON(http.StatusOK, detail)
 }
 
 // Update handles PUT /api/v1/sources/{id}.
@@ -219,16 +171,7 @@ func (h *SourceHandler) Update(c *gin.Context, id openapi_types.UUID) {
 	if h.cache != nil {
 		h.cache.TriggerRebuild(c.Request.Context())
 	}
-	aliveCounts, err := h.svc.AliveNodeCounts(c.Request.Context(), []openapi_types.UUID{id})
-	if err != nil {
-		// Partial success: the update landed and the snapshot was triggered;
-		// only the auxiliary count is missing from the response.
-		log.Warn().Err(err).Msg("sources: alive count failed after update")
-		c.JSON(http.StatusOK, sourceToDetail(src, nil))
-		return
-	}
-	alive := aliveCounts[id]
-	c.JSON(http.StatusOK, sourceToDetail(src, &alive))
+	h.respondAfterWrite(c, src)
 }
 
 // Delete handles DELETE /api/v1/sources/{id}.
@@ -271,27 +214,23 @@ func (h *SourceHandler) IgnoreDead(c *gin.Context, id openapi_types.UUID) {
 		}
 		return
 	}
-	aliveCounts, err := h.svc.AliveNodeCounts(c.Request.Context(), []openapi_types.UUID{id})
-	if err != nil {
-		// Partial success, mirroring Update: the toggle already
-		// committed; only the auxiliary count is missing. Returning
-		// 500 here made the UI roll back its optimistic switch while
-		// the DB kept the new value (audit A20).
-		log.Warn().Err(err).Msg("sources: alive count failed after ignore-dead toggle")
-		c.JSON(http.StatusOK, sourceToDetail(src, nil))
-		return
-	}
-	alive := aliveCounts[id]
-	c.JSON(http.StatusOK, sourceToDetail(src, &alive))
+	h.respondAfterWrite(c, src)
 }
 
-// ── helpers ──────────────────────────────────────────────────────────────────
+// The mutation has already committed. A failed aggregate must not make the
+// client undo its edit or display a partial ratio.
+func (h *SourceHandler) respondAfterWrite(c *gin.Context, src *model.Source) {
+	counts, err := h.svc.CurrentNodeCounts(c.Request.Context(), []openapi_types.UUID{src.ID})
+	if err != nil {
+		log.Warn().Err(err).Msg("sources: node counts failed after write")
+		c.JSON(http.StatusOK, sourceToDetail(src, nil, nil))
+		return
+	}
+	count := counts[src.ID]
+	c.JSON(http.StatusOK, sourceToDetail(src, &count, nil))
+}
 
-// ptr returns a pointer to v. Used for the *int / *int64 response fields that
-// are only meaningful when the caller actually queried them.
-func ptr[T any](v T) *T { return &v }
-
-func sourceToDetail(s *model.Source, aliveNodeCount *int, latestFetchNodeCount ...*int) api.SourceDetail {
+func sourceToDetail(s *model.Source, counts *sourcePkg.NodeCounts, latest *int) api.SourceDetail {
 	st := api.SourceDetailStatus(s.Status)
 	tp := api.SourceDetailType(s.Type)
 	p := s.Priority
@@ -299,9 +238,9 @@ func sourceToDetail(s *model.Source, aliveNodeCount *int, latestFetchNodeCount .
 	dn := s.Download
 	tt := s.Total
 	ex := s.Expire
-	var latest *int
-	if len(latestFetchNodeCount) > 0 {
-		latest = latestFetchNodeCount[0]
+	var alive, total *int
+	if counts != nil {
+		alive, total = &counts.Alive, &counts.Total
 	}
 	return api.SourceDetail{
 		Id:                   openapi_types.UUID(s.ID),
@@ -318,7 +257,8 @@ func sourceToDetail(s *model.Source, aliveNodeCount *int, latestFetchNodeCount .
 		Download:             &dn,
 		Total:                &tt,
 		Expire:               &ex,
-		AliveNodeCount:       aliveNodeCount,
+		AliveNodeCount:       alive,
+		CurrentNodeCount:     total,
 		LatestFetchNodeCount: latest,
 	}
 }
@@ -376,4 +316,39 @@ func sourceToSummary(s *model.Source, latestFetchNodeCount *int, aliveNodeCount 
 		Expire:               &ex,
 		AliveNodeCount:       aliveNodeCount,
 	}
+}
+
+func sourceSummaries(c *gin.Context, svc *sourcePkg.Service, srcs []model.Source) ([]api.SourceSummary, bool) {
+	// Batch-fetch the latest successful fetch node count for each source.
+	uuidIDs := make([]openapi_types.UUID, len(srcs))
+	for i := range srcs {
+		uuidIDs[i] = openapi_types.UUID(srcs[i].ID)
+	}
+	fetchCounts, err := svc.LatestFetchNodeCounts(c.Request.Context(), uuidIDs)
+	if err != nil {
+		response.InternalError(c, "failed to query fetch counts")
+		return nil, false
+	}
+
+	// 同时批量查出每个源当前存活的节点数，供列表页展示「存活 / 总数」。
+	counts, err := svc.CurrentNodeCounts(c.Request.Context(), uuidIDs)
+	if err != nil {
+		response.InternalError(c, "failed to query alive counts")
+		return nil, false
+	}
+
+	summaries := make([]api.SourceSummary, 0, len(srcs))
+	for i := range srcs {
+		var cnt *int
+		if n, ok := fetchCounts[openapi_types.UUID(srcs[i].ID)]; ok {
+			cnt = &n
+		}
+		// 没有存活节点时也要给出 0，前端才能区分「确实 0」和「没有数据」。
+		count := counts[srcs[i].ID]
+		item := sourceToSummary(&srcs[i], cnt, &count.Alive)
+		item.CurrentNodeCount = &count.Total
+		summaries = append(summaries, item)
+	}
+
+	return summaries, true
 }

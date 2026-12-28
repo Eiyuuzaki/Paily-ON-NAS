@@ -754,17 +754,20 @@ type SourceCreateRequestType string
 
 // SourceDetail defines model for SourceDetail.
 type SourceDetail struct {
-	AliveNodeCount *int               `json:"alive_node_count,omitempty"`
-	Content        *string            `json:"content,omitempty"`
-	ContentHash    *string            `json:"content_hash,omitempty"`
-	ContentPreview *string            `json:"content_preview,omitempty"`
-	CreatedAt      *time.Time         `json:"created_at,omitempty"`
-	Download       *int64             `json:"download,omitempty"`
-	Expire         *int64             `json:"expire,omitempty"`
-	Id             openapi_types.UUID `json:"id"`
-	Identifier     string             `json:"identifier"`
-	IgnoreDead     *bool              `json:"ignore_dead,omitempty"`
-	Info           string             `json:"info"`
+	AliveNodeCount *int       `json:"alive_node_count,omitempty"`
+	Content        *string    `json:"content,omitempty"`
+	ContentHash    *string    `json:"content_hash,omitempty"`
+	ContentPreview *string    `json:"content_preview,omitempty"`
+	CreatedAt      *time.Time `json:"created_at,omitempty"`
+
+	// CurrentNodeCount Current unarchived nodes linked to this source
+	CurrentNodeCount *int               `json:"current_node_count,omitempty"`
+	Download         *int64             `json:"download,omitempty"`
+	Expire           *int64             `json:"expire,omitempty"`
+	Id               openapi_types.UUID `json:"id"`
+	Identifier       string             `json:"identifier"`
+	IgnoreDead       *bool              `json:"ignore_dead,omitempty"`
+	Info             string             `json:"info"`
 
 	// LatestFetchNodeCount Node count from the most recent successful fetch (subscribe sources only)
 	LatestFetchNodeCount *int               `json:"latest_fetch_node_count,omitempty"`
@@ -802,14 +805,17 @@ type SourceSearchRequest struct {
 
 // SourceSummary defines model for SourceSummary.
 type SourceSummary struct {
-	AliveNodeCount *int               `json:"alive_node_count,omitempty"`
-	ContentPreview *string            `json:"content_preview,omitempty"`
-	Download       *int64             `json:"download,omitempty"`
-	Expire         *int64             `json:"expire,omitempty"`
-	Id             openapi_types.UUID `json:"id"`
-	Identifier     string             `json:"identifier"`
-	IgnoreDead     *bool              `json:"ignore_dead,omitempty"`
-	Info           string             `json:"info"`
+	AliveNodeCount *int    `json:"alive_node_count,omitempty"`
+	ContentPreview *string `json:"content_preview,omitempty"`
+
+	// CurrentNodeCount Current unarchived nodes linked to this source
+	CurrentNodeCount *int               `json:"current_node_count,omitempty"`
+	Download         *int64             `json:"download,omitempty"`
+	Expire           *int64             `json:"expire,omitempty"`
+	Id               openapi_types.UUID `json:"id"`
+	Identifier       string             `json:"identifier"`
+	IgnoreDead       *bool              `json:"ignore_dead,omitempty"`
+	Info             string             `json:"info"`
 
 	// LatestFetchNodeCount Node count from the most recent successful fetch (subscribe sources only)
 	LatestFetchNodeCount *int                `json:"latest_fetch_node_count,omitempty"`

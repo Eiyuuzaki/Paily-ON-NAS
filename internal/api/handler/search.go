@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/filter"
-	"github.com/Eiyuuzaki/paily-on-nas/internal/paging"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/source"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	openapi_types "github.com/oapi-codegen/runtime/types"
@@ -32,83 +33,28 @@ func (h *SearchHandler) NodeSearch(c *gin.Context) {
 		return
 	}
 
-	page, limit := 1, 20
-	if req.Page != nil && *req.Page > 0 {
-		page = *req.Page
-	}
-	if req.Limit != nil && *req.Limit > 0 {
-		limit = *req.Limit
-		if limit > 200 {
-			limit = 200
-		}
-	}
-
-	var nodes []model.Node
-	// Only the columns the filter can address are read. raw is needed for
-	// RawConfig parity with distribution; unrelated columns stay out.
-	// Retired nodes are kept as rows so their hash keeps blocking re-ingestion;
-	// without the archived_at condition they stay searchable and stay counted.
-	if err := h.db.WithContext(c.Request.Context()).
-		Select("id, server, protocol, password, hash, region, region_source, alive, score, raw").
-		Where("archived_at IS NULL").
-		Order("id ASC"). // stable pagination order (audit 7-3)
-		Find(&nodes).Error; err != nil {
-		response.InternalError(c, "failed to query nodes")
-		return
-	}
-
-	var matched []model.Node
-	if req.Expr == nil || *req.Expr == "" {
-		matched = nodes
-	} else {
-		// Compile first: an empty pool would otherwise accept a broken
-		// expression, and the auxiliary maps are only needed when an
-		// expression actually reads them (audit 7-5).
-		if err := filter.ValidateBool(*req.Expr, filter.NodeFilterEnv{}); err != nil {
+	page, limit := handlerNormalise(req.Page, req.Limit)
+	ctx := c.Request.Context()
+	expr := expressionValue(req.Expr)
+	if expr != "" {
+		if err := filter.ValidateBool(expr, filter.NodeFilterEnv{}); err != nil {
 			response.BadRequest(c, "filter expression error: "+err.Error())
 			return
 		}
-		streamMap, sourceMap, latencyMap, err := loadNodeMaps(c.Request.Context(), h.db)
-		if err != nil {
-			// Empty maps would make every Latency/Streaming/SourceIDs expression
-			// match nothing, which the caller could not tell from an empty result.
-			log.Warn().Err(err).Msg("search: failed to load node filter maps")
-			response.InternalError(c, "failed to load node filter data")
-			return
-		}
-		sources, err := loadFilterSources(c.Request.Context(), h.db)
-		if err != nil {
-			log.Warn().Err(err).Msg("search: failed to load node filter sources")
-			response.InternalError(c, "failed to load node filter data")
-			return
-		}
-		for _, n := range nodes {
-			// A disconnected client must not keep the whole pool evaluated:
-			// check the request context between rows (audit M32 residual).
-			if c.Request.Context().Err() != nil {
-				return
-			}
-			nid := n.ID.String()
-			lat, hasLatency := latencyMap[nid]
-			env := handlerNodeEnv(n, sourceMap[nid], sources, lat, hasLatency, streamMap[nid])
-			ok, err := filter.EvalBool(*req.Expr, env)
-			if err != nil {
-				response.BadRequest(c, "filter expression error: "+err.Error())
-				return
-			}
-			if ok {
-				matched = append(matched, n)
-			}
-		}
 	}
-
-	total := int64(len(matched))
-	start, end := pageBounds(page, limit, len(matched))
-	page_ := matched[start:end]
-
-	pageIDs := make([]uuid.UUID, len(page_))
-	for i, n := range page_ {
-		pageIDs[i] = n.ID
+	base := h.db.WithContext(ctx).Model(&model.Node{}).Where("archived_at IS NULL").Session(&gorm.Session{})
+	pageIDs, total, ok := searchIDs(c, base, expr, page, limit, func(match func(uuid.UUID)) error {
+		return scanNodes(ctx, h.db, expr, func(n model.Node) bool { match(n.ID); return true })
+	})
+	if !ok {
+		return
+	}
+	var page_ []model.Node
+	if len(pageIDs) > 0 {
+		if err := base.Select(nodeSummaryColumns).Where("id IN ?", pageIDs).Order("id").Find(&page_).Error; err != nil {
+			response.InternalError(c, "failed to query nodes")
+			return
+		}
 	}
 	initChecks, deepChecks, nodeSrcs, err := loadNodeBatches(c.Request.Context(), h.db, pageIDs)
 	if err != nil {
@@ -123,7 +69,7 @@ func (h *SearchHandler) NodeSearch(c *gin.Context) {
 
 	c.JSON(http.StatusOK, api.NodeListResponse{
 		Data:       data,
-		Pagination: api.PaginationInfo{Page: page, Limit: limit, Total: total, TotalPages: totalPages(total, limit)},
+		Pagination: paginationInfo(page, limit, total),
 	})
 }
 
@@ -135,82 +81,99 @@ func (h *SearchHandler) SourceSearch(c *gin.Context) {
 		return
 	}
 
-	page, limit := 1, 20
-	if req.Page != nil && *req.Page > 0 {
-		page = *req.Page
-	}
-	if req.Limit != nil && *req.Limit > 0 {
-		limit = *req.Limit
-		if limit > 200 {
-			limit = 200
-		}
-	}
-
-	var sources []model.Source
-	if err := h.db.WithContext(c.Request.Context()).Order("id ASC").Find(&sources).Error; err != nil {
-		response.InternalError(c, "failed to query sources")
-		return
-	}
-
-	var matched []model.Source
-	if req.Expr == nil || *req.Expr == "" {
-		matched = sources
-	} else {
-		if err := filter.ValidateBool(*req.Expr, filter.SourceFilterEnv{}); err != nil {
+	page, limit := handlerNormalise(req.Page, req.Limit)
+	ctx := c.Request.Context()
+	expr := expressionValue(req.Expr)
+	if expr != "" {
+		if err := filter.ValidateBool(expr, filter.SourceFilterEnv{}); err != nil {
 			response.BadRequest(c, "filter expression error: "+err.Error())
 			return
 		}
-		for _, s := range sources {
-			if c.Request.Context().Err() != nil {
-				return
-			}
-			env := filter.SourceFilterEnv{
-				ID:         s.ID.String(),
-				Identifier: s.Identifier,
-				Info:       s.Info,
-				Status:     s.Status,
-				Type:       s.Type,
-				Origin:     s.Origin,
-			}
-			ok, err := filter.EvalBool(*req.Expr, env)
-			if err != nil {
-				response.BadRequest(c, "filter expression error: "+err.Error())
-				return
-			}
-			if ok {
-				matched = append(matched, s)
-			}
+	}
+	base := h.db.WithContext(ctx).Model(&model.Source{}).Session(&gorm.Session{})
+	ids, total, ok := searchIDs(c, base, expr, page, limit, func(match func(uuid.UUID)) error {
+		return scanSources(ctx, h.db, expr, func(s model.Source) bool { match(s.ID); return true })
+	})
+	if !ok {
+		return
+	}
+	var rows []model.Source
+	if len(ids) > 0 {
+		if err := base.Where("id IN ?", ids).Order("id").Find(&rows).Error; err != nil {
+			response.InternalError(c, "failed to query sources")
+			return
 		}
 	}
-
-	total := int64(len(matched))
-	start, end := pageBounds(page, limit, len(matched))
-	page_ := matched[start:end]
-
-	data := make([]api.SourceSummary, len(page_))
-	for i, s := range page_ {
-		// expr 搜索只按表达式筛源，不做节点统计。
-		data[i] = sourceToSummary(&s, nil, nil)
+	data, ok := sourceSummaries(c, source.NewService(h.db, nil), rows)
+	if !ok {
+		return
 	}
 
 	c.JSON(http.StatusOK, api.SourceListResponse{
 		Data:       data,
-		Pagination: api.PaginationInfo{Page: page, Limit: limit, Total: total, TotalPages: totalPages(total, limit)},
+		Pagination: paginationInfo(page, limit, total),
 	})
+}
+
+type expressionError struct{ error }
+
+func expressionValue(expr *string) string {
+	if expr == nil {
+		return ""
+	}
+	return *expr
+}
+
+// A literal mentioning a field may cause a redundant read. Dynamic environment
+// access must conservatively load every field, even for computed keys.
+func usesField(expr string, fields ...string) bool {
+	if strings.Contains(expr, "$env") {
+		return true
+	}
+	for _, name := range fields {
+		if strings.Contains(expr, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// searchIDs retains only the requested page. FindInBatches advances by primary
+// key, keeping the same UUID order as the direct SQL pagination path.
+func searchIDs(c *gin.Context, base *gorm.DB, expr string, page, limit int,
+	scan func(func(uuid.UUID)) error) ([]uuid.UUID, int64, bool) {
+	ids := make([]uuid.UUID, 0, limit)
+	var total int64
+	var err error
+	if expr == "" {
+		err = base.Count(&total).Error
+		if err == nil && int64(page-1) <= total/int64(limit) {
+			err = base.Order("id").Offset((page-1)*limit).Limit(limit).Pluck("id", &ids).Error
+		}
+	} else {
+		err = scan(func(id uuid.UUID) {
+			if total/int64(limit) == int64(page-1) {
+				ids = append(ids, id)
+			}
+			total++
+		})
+	}
+	if err == nil {
+		return ids, total, true
+	}
+	var invalid expressionError
+	if errors.As(err, &invalid) {
+		response.BadRequest(c, "filter expression error: "+err.Error())
+	} else if c.Request.Context().Err() == nil {
+		log.Warn().Err(err).Msg("search: query failed")
+		response.InternalError(c, "failed to query search data")
+	}
+	return nil, 0, false
 }
 
 // SourceGetNodes handles GET /api/v1/sources/{id}/nodes.
 func (h *SearchHandler) SourceGetNodes(c *gin.Context, id openapi_types.UUID, params api.SourceGetNodesParams) {
-	page, limit := 1, paging.DefaultLimit
-	if params.Page != nil {
-		page = *params.Page
-	}
-	if params.Limit != nil {
-		limit = *params.Limit
-	}
-	// Clamp through the shared helper: page comes straight from the request, and
-	// a large enough value makes (page-1)*limit overflow into a negative OFFSET.
-	page, limit = paging.Normalise(page, limit)
+	page, limit := handlerNormalise(params.Page, params.Limit)
 
 	sourceID := uuid.UUID(id)
 	if err := h.db.WithContext(c.Request.Context()).
@@ -269,36 +232,28 @@ func (h *SearchHandler) SourceGetNodes(c *gin.Context, id openapi_types.UUID, pa
 
 	c.JSON(http.StatusOK, api.NodeListResponse{
 		Data:       data,
-		Pagination: api.PaginationInfo{Page: page, Limit: limit, Total: total, TotalPages: totalPages(total, limit)},
+		Pagination: paginationInfo(page, limit, total),
 	})
 }
 
 // loadNodeMaps returns streaming, source ID and initial-latency maps keyed by node UUID string.
 // A non-nil error means the maps are unusable: filters must not run against
 // partial ones, which would look like "no matching nodes".
-func loadNodeMaps(ctx context.Context, db *gorm.DB) (streamMap map[string]string, sourceMap map[string][]string, latencyMap map[string]int, err error) {
+func loadNodeMaps(ctx context.Context, db *gorm.DB, ids []uuid.UUID, expr string) (streamMap map[string]string, sourceMap map[string][]string, latencyMap map[string]int, err error) {
 	streamMap = make(map[string]string)
 	sourceMap = make(map[string][]string)
 	latencyMap = make(map[string]int)
 
-	// Latest deep check per node.
-	//
-	// GROUP BY aggregate + JOIN, not
-	//   WHERE checked_at = (SELECT MAX(...) WHERE node_id = ...)
-	// The correlated form recomputes the maximum once per row; on the 650k-row
-	// check tables this project measured 5.9s, against ~150ms for the aggregate
-	// form (same note as filter.go, which already uses it). "Latest" means
-	// checked_at DESC, id DESC — the same definition the node list/detail
-	// batches use; MAX(id) alone disagreed whenever id order and checked_at
-	// order diverged (audit 7-6).
-	type streamRow struct {
-		NodeID          uuid.UUID `gorm:"column:node_id"`
-		StreamingResult string    `gorm:"column:streaming_result"`
-	}
-	var rows []streamRow
-	if err := db.WithContext(ctx).Model(&model.NodeDeepCheck{}).
-		Select("dc.node_id, dc.streaming_result").
-		Joins(`INNER JOIN (
+	// Rank only checks belonging to this batch, with the list's tie breaker.
+	if usesField(expr, "Streaming") {
+		type streamRow struct {
+			NodeID          uuid.UUID `gorm:"column:node_id"`
+			StreamingResult string    `gorm:"column:streaming_result"`
+		}
+		var rows []streamRow
+		if err := db.WithContext(ctx).Model(&model.NodeDeepCheck{}).
+			Select("dc.node_id, dc.streaming_result").
+			Joins(`INNER JOIN (
 			SELECT id
 			FROM (
 				SELECT id,
@@ -306,26 +261,27 @@ func loadNodeMaps(ctx context.Context, db *gorm.DB) (streamMap map[string]string
 						PARTITION BY node_id
 						ORDER BY checked_at DESC, id DESC
 					) AS rn
-				FROM node_deep_checks
+				FROM node_deep_checks WHERE node_id IN ?
 			) ranked
 			WHERE rn = 1
-		) t ON dc.id = t.id`).
-		Table("node_deep_checks dc").
-		Scan(&rows).Error; err != nil {
-		return nil, nil, nil, err
+		) t ON dc.id = t.id`, ids).
+			Table("node_deep_checks dc").
+			Scan(&rows).Error; err != nil {
+			return nil, nil, nil, err
+		}
+		for _, r := range rows {
+			streamMap[r.NodeID.String()] = r.StreamingResult
+		}
 	}
-	for _, r := range rows {
-		streamMap[r.NodeID.String()] = r.StreamingResult
-	}
-
-	type latRow struct {
-		NodeID    uuid.UUID `gorm:"column:node_id"`
-		LatencyMs int       `gorm:"column:latency_ms"`
-	}
-	var latRows []latRow
-	if err := db.WithContext(ctx).Model(&model.NodeInitialCheck{}).
-		Select("ic.node_id, ic.latency_ms").
-		Joins(`INNER JOIN (
+	if usesField(expr, "Latency") {
+		type latRow struct {
+			NodeID    uuid.UUID `gorm:"column:node_id"`
+			LatencyMs int       `gorm:"column:latency_ms"`
+		}
+		var latRows []latRow
+		if err := db.WithContext(ctx).Model(&model.NodeInitialCheck{}).
+			Select("ic.node_id, ic.latency_ms").
+			Joins(`INNER JOIN (
 			SELECT id
 			FROM (
 				SELECT id,
@@ -333,25 +289,27 @@ func loadNodeMaps(ctx context.Context, db *gorm.DB) (streamMap map[string]string
 						PARTITION BY node_id
 						ORDER BY checked_at DESC, id DESC
 					) AS rn
-				FROM node_initial_checks
+				FROM node_initial_checks WHERE node_id IN ?
 			) ranked
 			WHERE rn = 1
-		) t ON ic.id = t.id`).
-		Table("node_initial_checks ic").
-		Scan(&latRows).Error; err != nil {
-		return nil, nil, nil, err
+		) t ON ic.id = t.id`, ids).
+			Table("node_initial_checks ic").
+			Scan(&latRows).Error; err != nil {
+			return nil, nil, nil, err
+		}
+		for _, r := range latRows {
+			latencyMap[r.NodeID.String()] = r.LatencyMs
+		}
 	}
-	for _, r := range latRows {
-		latencyMap[r.NodeID.String()] = r.LatencyMs
-	}
-
-	var mappings []model.NodeSource
-	if err := db.WithContext(ctx).Select("node_id, source_id").Find(&mappings).Error; err != nil {
-		return nil, nil, nil, err
-	}
-	for _, m := range mappings {
-		nid := m.NodeID.String()
-		sourceMap[nid] = append(sourceMap[nid], m.SourceID.String())
+	if usesField(expr, "Sources", "SourceIDs", "SourcePriority") {
+		var mappings []model.NodeSource
+		if err := db.WithContext(ctx).Select("node_id, source_id").Where("node_id IN ?", ids).Find(&mappings).Error; err != nil {
+			return nil, nil, nil, err
+		}
+		for _, m := range mappings {
+			nid := m.NodeID.String()
+			sourceMap[nid] = append(sourceMap[nid], m.SourceID.String())
+		}
 	}
 	return streamMap, sourceMap, latencyMap, nil
 }
@@ -371,10 +329,14 @@ type nodeFilterSourceRow struct {
 // confident empty result. Callers must not evaluate with a partial index:
 // an empty Sources list is exactly how preview/search used to disagree with
 // distribution (A-02).
-func loadFilterSources(ctx context.Context, db *gorm.DB) (map[string]filter.SourceData, error) {
+func loadFilterSources(ctx context.Context, db *gorm.DB, details bool) (map[string]filter.SourceData, error) {
 	var rows []nodeFilterSourceRow
+	columns := "id, priority"
+	if details {
+		columns = "id, type, identifier, info, status, content, priority"
+	}
 	if err := db.WithContext(ctx).Model(&model.Source{}).
-		Select("id, type, identifier, info, status, content, priority").
+		Select(columns).
 		Find(&rows).Error; err != nil {
 		return nil, err
 	}

@@ -3,7 +3,7 @@ import type { AxiosResponse } from 'axios'
 import type { NodeListResponse, NodeDetail, InitialCheckListResponse, DeepCheckListResponse } from '../types/api'
 
 export function getNodes(params?: Record<string, unknown>): Promise<AxiosResponse<NodeListResponse>> {
-  return request.get<NodeListResponse>('/api/v1/nodes', { params })
+  return request.get<NodeListResponse>('/api/v1/nodes', { params, suppressGlobalError: true })
 }
 
 export function getNode(id: string): Promise<AxiosResponse<NodeDetail>> {
@@ -11,7 +11,7 @@ export function getNode(id: string): Promise<AxiosResponse<NodeDetail>> {
 }
 
 export function searchNodes(data: { expr: string; page?: number; limit?: number }): Promise<AxiosResponse<NodeListResponse>> {
-  return request.post<NodeListResponse>('/api/v1/nodes/search', data)
+  return request.post<NodeListResponse>('/api/v1/nodes/search', data, { suppressGlobalError: true })
 }
 
 export function deleteNode(id: string): Promise<AxiosResponse<void>> {

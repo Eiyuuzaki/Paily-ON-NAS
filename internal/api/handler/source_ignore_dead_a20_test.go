@@ -88,6 +88,9 @@ func TestSourceHandlerIgnoreDead(t *testing.T) {
 		if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
 			t.Fatalf("decode response: %v", err)
 		}
+		if _, ok := response["current_node_count"]; ok {
+			t.Fatal("unexpected total after query failure")
+		}
 		if _, ok := response["alive_node_count"]; ok {
 			t.Fatalf("response contains alive_node_count after count query failure: %s", recorder.Body.String())
 		}
@@ -170,4 +173,49 @@ func callIgnoreDead(handler *SourceHandler, sourceID, body string) *httptest.Res
 	parsedID, _ := uuid.Parse(sourceID)
 	handler.IgnoreDead(context, openapi_types.UUID(parsedID))
 	return recorder
+}
+
+func TestSourceWriteCounts(t *testing.T) {
+	checkSourceWriteCounts(t, openIgnoreDeadTestDB(t))
+}
+
+func checkSourceWriteCounts(t *testing.T, db *gorm.DB) {
+	t.Helper()
+	h := &SourceHandler{svc: sourcePkg.NewService(db, nil)}
+	request := func(name, method, body string, run gin.HandlerFunc, status, alive, total int) uuid.UUID {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(method, "/", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		run(c)
+		var got struct {
+			ID    uuid.UUID
+			Alive *int `json:"alive_node_count"`
+			Total *int `json:"current_node_count"`
+		}
+		if w.Code != status || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.ID == uuid.Nil {
+			t.Fatalf("%s: unexpected response status or body (%d)", name, w.Code)
+		}
+		if got.Alive == nil || got.Total == nil || *got.Alive != alive || *got.Total != total {
+			t.Errorf("%s: expected counts %d/%d", name, alive, total)
+		}
+		return got.ID
+	}
+	const create = `{"type":"subscribe","content":"https://example.invalid/write-counts"}`
+	id := request("create", "POST", create, h.Create, 201, 0, 0)
+	for i := 0; i < 2; i++ {
+		node := model.Node{ID: uuid.New(), Hash: uuid.NewString(), Server: "example.invalid", Protocol: "http", Raw: "{}", Alive: i == 0}
+		if err := db.Create(&node).Error; err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Create(&model.NodeSource{NodeID: node.ID, SourceID: id}).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if request("dedup", "POST", create, h.Create, 200, 1, 2) != id {
+		t.Fatal("duplicate created")
+	}
+	request("update", "PUT", `{"identifier":"changed"}`, func(c *gin.Context) { h.Update(c, id) }, 200, 1, 2)
+	request("toggle", "POST", `{"ignore_dead":true}`, func(c *gin.Context) { h.IgnoreDead(c, id) }, 200, 1, 2)
 }

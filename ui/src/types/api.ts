@@ -33,6 +33,7 @@ export interface SourceSummary {
     ignore_dead?: boolean
     // 列表只返回截断预览；完整正文见 SourceDetail（GET /sources/{id}）。
     content_preview?: string
+    current_node_count?: number
     latest_fetch_node_count?: number
     alive_node_count?: number
     priority?: number

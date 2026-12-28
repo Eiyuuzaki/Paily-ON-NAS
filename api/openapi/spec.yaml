@@ -114,6 +114,7 @@ components:
         total: { type: integer, format: int64 }
         expire: { type: integer, format: int64 }
         alive_node_count: { type: integer }
+        current_node_count: { type: integer, description: Current unarchived nodes linked to this source }
         latest_fetch_node_count:
           {
             type: integer,

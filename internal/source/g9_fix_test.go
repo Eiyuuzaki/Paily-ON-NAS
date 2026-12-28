@@ -265,9 +265,6 @@ func TestCheckNodeDeadRespectsMappingCreatedAt(t *testing.T) {
 }
 
 func TestG9ListNodeCountPostgresOrderBy(t *testing.T) {
-	const subquery = "(SELECT node_count FROM source_fetch_histories" +
-		" WHERE source_id = sources.id AND success = true" +
-		" ORDER BY id DESC LIMIT 1)"
 	const wantTotal int64 = 7
 
 	for _, dir := range []string{"desc", "asc"} {
@@ -283,16 +280,12 @@ func TestG9ListNodeCountPostgresOrderBy(t *testing.T) {
 					Columns: "id",
 					Rows:    []dbtest.Row{},
 					Check: func(sql string) {
-						orderedSubquery := subquery
-						if dir == "desc" {
-							orderedSubquery += " DESC"
+						if strings.Contains(sql, "WHERE source_id = sources.id") {
+							t.Fatal("correlated sort")
 						}
 						for _, fragment := range []string{
-							"ORDER BY",
-							subquery,
-							"IS NULL",
-							"ORDER BY (" + subquery + " IS NULL)",
-							orderedSubquery + `,"id"`,
+							"MAX(id) AS latest_id", "WHERE success = true GROUP BY source_id",
+							"ORDER BY (latest.node_count IS NULL), latest.node_count " + strings.ToUpper(dir) + ", sources.id",
 						} {
 							if !strings.Contains(sql, fragment) {
 								t.Fatalf("node_count %s SQL missing %q:\n%s",

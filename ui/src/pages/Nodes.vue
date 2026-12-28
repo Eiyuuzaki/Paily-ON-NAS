@@ -113,7 +113,9 @@ async function fetchNodes() {
     total.value = res.data.pagination.total
     commit(token)
   } catch (e) {
+    if (!isCurrent(token)) return
     fail(token)
+    console.warn('[Nodes] list request failed', e)
     notify('加载节点失败：' + errMsg(e), 'error')
   } finally {
     finish(token)
@@ -272,10 +274,10 @@ onMounted(async () => {
     <v-expand-transition>
       <v-card flat v-show="filtersOpen" rounded="xl" class="mb-4">
         <v-card-text>
-          <v-row dense>
+          <v-row density="compact">
             <v-col cols="6" sm="4" md="2">
               <v-select
-                v-model="filters.alive"
+                v-model="filters.alive" :disabled="advancedMode && !!exprValue.trim()"
                 :items="[{ title: '全部', value: '' }, { title: '存活', value: 'true' }, { title: '死亡', value: 'false' }]"
                 label="存活"
                 density="compact"
@@ -283,20 +285,20 @@ onMounted(async () => {
               />
             </v-col>
             <v-col cols="6" sm="4" md="2">
-              <v-text-field v-model="filters.region" label="区域" placeholder="HK/US" density="compact" hide-details clearable />
+              <v-text-field v-model="filters.region" :disabled="advancedMode && !!exprValue.trim()" label="区域" placeholder="HK/US" density="compact" hide-details clearable />
             </v-col>
             <v-col cols="6" sm="4" md="2">
-              <v-text-field v-model="filters.protocol" label="协议" placeholder="vmess" density="compact" hide-details clearable />
+              <v-text-field v-model="filters.protocol" :disabled="advancedMode && !!exprValue.trim()" label="协议" placeholder="vmess" density="compact" hide-details clearable />
             </v-col>
             <v-col cols="6" sm="4" md="2">
-              <v-text-field v-model="filters.server" label="服务器" placeholder="domain/ip" density="compact" hide-details clearable />
+              <v-text-field v-model="filters.server" :disabled="advancedMode && !!exprValue.trim()" label="服务器" placeholder="domain/ip" density="compact" hide-details clearable />
             </v-col>
             <v-col cols="6" sm="4" md="2">
-              <v-text-field v-model="filters.source_id" label="来源 ID" placeholder="uuid" density="compact" hide-details clearable />
+              <v-text-field v-model="filters.source_id" :disabled="advancedMode && !!exprValue.trim()" label="来源 ID" placeholder="uuid" density="compact" hide-details clearable />
             </v-col>
             <v-col cols="6" sm="4" md="2">
               <v-select
-                v-model="filters.tag"
+                v-model="filters.tag" :disabled="advancedMode && !!exprValue.trim()"
                 :items="checkerTags"
                 label="Checker"
                 density="compact"
@@ -305,17 +307,17 @@ onMounted(async () => {
               />
             </v-col>
             <v-col cols="6" sm="4" md="2">
-              <v-text-field v-model.number="filters.min_score" type="number" label="最低分" step="0.1" min="0" max="1" density="compact" hide-details clearable />
+              <v-text-field v-model.number="filters.min_score" :disabled="advancedMode && !!exprValue.trim()" type="number" label="最低分" step="0.1" min="0" max="1" density="compact" hide-details clearable />
             </v-col>
             <v-col cols="6" sm="4" md="2">
-              <v-text-field v-model.number="filters.max_score" type="number" label="最高分" step="0.1" min="0" max="1" density="compact" hide-details clearable />
+              <v-text-field v-model.number="filters.max_score" :disabled="advancedMode && !!exprValue.trim()" type="number" label="最高分" step="0.1" min="0" max="1" density="compact" hide-details clearable />
             </v-col>
             <v-col cols="6" sm="4" md="2">
-              <v-text-field v-model="filters.has_streaming" label="流媒体" placeholder="netflix" density="compact" hide-details clearable />
+              <v-text-field v-model="filters.has_streaming" :disabled="advancedMode && !!exprValue.trim()" label="流媒体" placeholder="netflix" density="compact" hide-details clearable />
             </v-col>
             <v-col cols="6" sm="4" md="2">
               <v-select
-                v-model="filters.sort_by"
+                v-model="filters.sort_by" :disabled="advancedMode && !!exprValue.trim()"
                 :items="[{ title: '默认', value: '' }, { title: '区域', value: 'region' }, { title: '分数', value: 'score' }]"
                 label="排序"
                 density="compact"
@@ -324,7 +326,7 @@ onMounted(async () => {
             </v-col>
             <v-col cols="6" sm="4" md="2">
               <v-select
-                v-model="filters.sort_dir"
+                v-model="filters.sort_dir" :disabled="advancedMode && !!exprValue.trim()"
                 :items="[{ title: '降序', value: 'desc' }, { title: '升序', value: 'asc' }]"
                 label="方向"
                 density="compact"
@@ -344,9 +346,10 @@ onMounted(async () => {
               :prepend-icon="advancedMode ? 'mdi-chevron-up' : 'mdi-code-braces'"
               @click="advancedMode = !advancedMode"
             >
-              {{ advancedMode ? '隐藏高级搜索' : '高级搜索（expr-lang）' }}
+              {{ advancedMode ? '关闭高级搜索' : '高级搜索（expr-lang）' }}
             </v-btn>
             <div v-if="advancedMode" class="mt-2">
+              <div v-if="exprValue.trim()" class="text-body-2 mb-2">仅按表达式查询，普通筛选和排序已暂停。清空表达式或关闭高级搜索可恢复。</div>
               <ExprEditor v-model="exprValue" placeholder="输入 expr-lang 表达式，例如 Region == 'HK'" />
             </div>
           </div>

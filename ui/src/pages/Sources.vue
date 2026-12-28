@@ -126,8 +126,10 @@ async function fetchSources() {
     total.value = res.data.pagination.total
     commit(token)
   } catch (e) {
+    if (!isCurrent(token)) return
     fail(token)
-    throw e
+    console.warn('[Sources] list request failed', e)
+    notify('加载来源失败：' + errMsg(e), 'error')
   } finally {
     finish(token)
   }
@@ -175,7 +177,7 @@ async function changePriority(row: SourceSummary, val: number) {
     // invalidate() discarded any in-flight list response; without a
     // refetch the rows can stay pre-write (or a rollback lands on a
     // detached row object) (R11).
-    void fetchSources().catch(() => {})
+    void fetchSources()
   }
 }
 
@@ -193,7 +195,7 @@ async function handleIgnoreDead(row: SourceSummary, val: boolean) {
     console.warn('[Sources] ignore-dead failed', e)
   } finally {
     ignoreDeadInFlight.delete(id)
-    void fetchSources().catch(() => {})
+    void fetchSources()
   }
 }
 
@@ -369,7 +371,7 @@ const headers = [
   { title: '优先级', key: 'priority', minWidth: 116, sortable: false },
   { title: '额度', key: 'quota', minWidth: 190, sortable: false },
   { title: '内容', key: 'content', minWidth: 160, sortable: false },
-  { title: '存活 / 节点数', key: 'node_count', minWidth: 110, sortable: false },
+  { title: '存活 / 当前关联', key: 'node_count', minWidth: 110, sortable: false },
   { title: '状态', key: 'status', minWidth: 88, sortable: false },
   { title: '忽略死亡', key: 'ignore_dead', minWidth: 92, sortable: false },
   { title: '操作', key: 'actions', minWidth: 120, sortable: false, align: 'end' as const },
@@ -427,10 +429,10 @@ onUnmounted(() => window.removeEventListener('paily-entity-changed', onEntityCha
     <v-expand-transition>
       <v-card flat v-show="filtersOpen" rounded="xl" class="mb-4">
         <v-card-text>
-          <v-row dense>
+          <v-row density="compact">
             <v-col cols="6" sm="4" md="2">
               <v-select
-                v-model="filters.type"
+                v-model="filters.type" :disabled="advancedMode && !!exprValue.trim()"
                 :items="[{ title: '全部', value: '' }, { title: '订阅', value: 'subscribe' }, { title: '节点', value: 'node' }]"
                 label="类型"
                 density="compact"
@@ -439,7 +441,7 @@ onUnmounted(() => window.removeEventListener('paily-entity-changed', onEntityCha
             </v-col>
             <v-col cols="6" sm="4" md="2">
               <v-select
-                v-model="filters.status"
+                v-model="filters.status" :disabled="advancedMode && !!exprValue.trim()"
                 :items="[{ title: '全部', value: '' }, { title: '活跃', value: 'active' }, { title: '死亡', value: 'dead' }]"
                 label="状态"
                 density="compact"
@@ -447,15 +449,15 @@ onUnmounted(() => window.removeEventListener('paily-entity-changed', onEntityCha
               />
             </v-col>
             <v-col cols="6" sm="4" md="2">
-              <v-text-field v-model="filters.identifier" label="标识符" density="compact" hide-details clearable />
+              <v-text-field v-model="filters.identifier" :disabled="advancedMode && !!exprValue.trim()" label="标识符" density="compact" hide-details clearable />
             </v-col>
             <v-col cols="6" sm="4" md="2">
-              <v-text-field v-model="filters.info" label="描述" density="compact" hide-details clearable />
+              <v-text-field v-model="filters.info" :disabled="advancedMode && !!exprValue.trim()" label="描述" density="compact" hide-details clearable />
             </v-col>
             <v-col cols="6" sm="4" md="2">
               <v-select
-                v-model="filters.sort_by"
-                :items="[{ title: '默认', value: '' }, { title: '节点数', value: 'node_count' }]"
+                v-model="filters.sort_by" :disabled="advancedMode && !!exprValue.trim()"
+                :items="[{ title: '默认', value: '' }, { title: '最近抓取数', value: 'node_count' }]"
                 label="排序"
                 density="compact"
                 hide-details
@@ -463,7 +465,7 @@ onUnmounted(() => window.removeEventListener('paily-entity-changed', onEntityCha
             </v-col>
             <v-col cols="6" sm="4" md="2">
               <v-select
-                v-model="filters.sort_dir"
+                v-model="filters.sort_dir" :disabled="advancedMode && !!exprValue.trim()"
                 :items="[{ title: '降序', value: 'desc' }, { title: '升序', value: 'asc' }]"
                 label="方向"
                 density="compact"
@@ -479,11 +481,12 @@ onUnmounted(() => window.removeEventListener('paily-entity-changed', onEntityCha
                 :prepend-icon="advancedMode ? 'mdi-chevron-up' : 'mdi-code-braces'"
                 @click="advancedMode = !advancedMode"
               >
-                expr
+                {{ advancedMode ? '关闭高级搜索' : '高级搜索' }}
               </v-btn>
             </v-col>
           </v-row>
           <div v-if="advancedMode" class="mt-2">
+            <div v-if="exprValue.trim()" class="text-body-2 mb-2">仅按表达式查询，普通筛选和排序已暂停。清空表达式或关闭高级搜索可恢复。</div>
             <ExprEditor v-model="exprValue" placeholder="输入 expr-lang 表达式筛选来源…" target="source" />
           </div>
         </v-card-text>
@@ -564,17 +567,14 @@ onUnmounted(() => window.removeEventListener('paily-entity-changed', onEntityCha
         </template>
 
         <template #item.node_count="{ item }">
-          <!--
-            「存活 / 总数」：total 是最近一次成功抓取到的节点数，
-            alive 是其中当前仍存活的。两者都不可用时显示 —。
-          -->
-          <div v-if="item.type === 'subscribe' && item.latest_fetch_node_count != null" class="node-count">
+          <div v-if="item.alive_node_count != null && item.current_node_count != null" class="node-count">
             <span class="alive-num" :class="{ 'alive-num--zero': (item.alive_node_count ?? 0) === 0 }">
               {{ item.alive_node_count ?? 0 }}
             </span>
-            <span class="text-disabled"> / {{ item.latest_fetch_node_count }}</span>
+            <span class="text-disabled"> / {{ item.current_node_count }}</span>
           </div>
-          <span v-else class="text-disabled">—</span>
+          <span v-else>{{ item.alive_node_count ?? '—' }} / —</span>
+          <div v-if="item.latest_fetch_node_count != null" class="text-caption text-disabled">最近抓取 {{ item.latest_fetch_node_count }}</div>
         </template>
 
         <template #item.status="{ item }">
@@ -668,7 +668,7 @@ onUnmounted(() => window.removeEventListener('paily-entity-changed', onEntityCha
             <v-textarea v-model="nodeForm.nodeContent" label="节点内容" rows="6" class="mono" placeholder="粘贴节点配置内容…" :disabled="createLoading" />
           </template>
 
-          <v-row dense class="mt-1">
+          <v-row density="compact" class="mt-1">
             <v-col cols="12" sm="6">
               <v-text-field v-model="createForm.identifier" label="标识符（可选）" :disabled="createLoading" />
             </v-col>
@@ -690,7 +690,7 @@ onUnmounted(() => window.removeEventListener('paily-entity-changed', onEntityCha
       <v-card flat rounded="xl" class="bg-surface-container-low">
         <v-card-title>编辑来源</v-card-title>
         <v-card-text>
-          <v-row dense>
+          <v-row density="compact">
             <v-col cols="12" sm="6">
               <v-text-field v-model="editForm.identifier" label="标识符" :disabled="editDetailLoading || editLoading" />
             </v-col>

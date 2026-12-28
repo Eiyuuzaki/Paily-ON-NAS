@@ -575,21 +575,21 @@ const logHeaders = [
             </v-list>
 
             <!-- 节点存活概览 -->
-            <v-row v-if="detail.latest_fetch_node_count != null" dense class="mt-1">
+            <v-row v-if="detail.alive_node_count != null || detail.latest_fetch_node_count != null" density="compact" class="mt-1">
               <v-col cols="6">
                 <div class="text-caption text-disabled">最近抓取节点</div>
-                <div class="text-h6">{{ detail.latest_fetch_node_count }}</div>
+                <div class="text-h6">{{ detail.latest_fetch_node_count ?? '—' }}</div>
               </v-col>
               <v-col cols="6">
-                <div class="text-caption text-disabled">当前存活</div>
+                <div class="text-caption text-disabled">存活 / 当前关联</div>
                 <div class="text-h6" :class="(detail.alive_node_count ?? 0) > 0 ? 'text-success' : 'text-error'">
-                  {{ detail.alive_node_count ?? 0 }}
+                  {{ detail.alive_node_count ?? '—' }} / {{ detail.current_node_count ?? '—' }}
                 </div>
               </v-col>
-              <v-col cols="12">
+              <v-col v-if="detail.current_node_count != null && detail.alive_node_count != null" cols="12">
                 <v-progress-linear
-                  :model-value="detail.latest_fetch_node_count > 0
-                    ? Math.round(((detail.alive_node_count ?? 0) / detail.latest_fetch_node_count) * 100)
+                  :model-value="detail.current_node_count > 0
+                    ? Math.round(((detail.alive_node_count ?? 0) / detail.current_node_count) * 100)
                     : 0"
                   :color="(detail.alive_node_count ?? 0) > 0 ? 'success' : 'error'"
                   height="8"
@@ -625,7 +625,7 @@ const logHeaders = [
               rounded
               class="mb-3"
             />
-            <v-row dense>
+            <v-row density="compact">
               <v-col cols="6">
                 <div class="text-caption text-disabled">已用</div>
                 <div class="text-h6">{{ formatBytes(quotaUsed) }}</div>

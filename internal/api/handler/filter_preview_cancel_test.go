@@ -63,7 +63,7 @@ func TestPreviewNodesStopsLoopOnContextCancellation(t *testing.T) {
 	if err := db.Callback().Row().After("gorm:row").Register("test_cancel_after_preload_row", hook); err != nil {
 		t.Fatal(err)
 	}
-	res, err := previewNodes(ctx, db, "Score > 99", 101)
+	res, err := previewNodes(ctx, db, "Latency > 99", 101)
 	if !cancelled {
 		t.Fatal("fixture callback did not cancel context during preloads")
 	}

@@ -154,18 +154,15 @@ func (s *Service) List(ctx context.Context, f ListFilter) ([]model.Source, int64
 	}
 	switch f.SortBy {
 	case "node_count":
-		// Astra-07: ORDER BY id DESC matches LatestFetchNodeCounts' MAX(id)
-		// for this autoincrement PK, including fetched_at ties. Raw columns
-		// keep GORM from quoting the subquery or silently dropping an Expr.
-		const subquery = "(SELECT node_count FROM source_fetch_histories" +
-			" WHERE source_id = sources.id AND success = true" +
-			" ORDER BY id DESC LIMIT 1)"
-		// NULLs sort last in both directions on PostgreSQL and SQLite.
-		q = q.Order(clause.OrderBy{Columns: []clause.OrderByColumn{
-			{Column: clause.Column{Name: "(" + subquery + " IS NULL)", Raw: true}},
-			{Column: clause.Column{Name: subquery, Raw: true}, Desc: dir == "DESC"},
-			{Column: clause.Column{Name: "id"}},
-		}})
+		// Keep the latest successful history by id, matching LatestFetchNodeCounts.
+		// Project only source_id and node_count so source filters stay unambiguous.
+		q = q.Joins(`LEFT JOIN (
+			SELECT h.source_id, h.node_count FROM source_fetch_histories h
+			JOIN (SELECT source_id, MAX(id) AS latest_id FROM source_fetch_histories
+			      WHERE success = true GROUP BY source_id) last_success
+			  ON h.id = last_success.latest_id
+		) latest ON latest.source_id = sources.id`).
+			Order("(latest.node_count IS NULL), latest.node_count " + dir + ", sources.id")
 	default:
 		// Astra-07: timestamps can tie; id keeps pagination deterministic.
 		q = q.Order(clause.OrderBy{Columns: []clause.OrderByColumn{
@@ -778,31 +775,45 @@ func (s *Service) LatestFetchNodeCounts(ctx context.Context, sourceIDs []uuid.UU
 // Nodes and sources are many-to-many (node_sources), so a node shared by two
 // sources counts once for each of them -- the same way the node list reports it.
 func (s *Service) AliveNodeCounts(ctx context.Context, sourceIDs []uuid.UUID) (map[uuid.UUID]int, error) {
-	if len(sourceIDs) == 0 {
-		return map[uuid.UUID]int{}, nil
-	}
-
-	type row struct {
-		SourceID uuid.UUID
-		Count    int
-	}
-	var rows []row
-	err := s.db.WithContext(ctx).Raw(`
-		SELECT ns.source_id, COUNT(*) AS count
-		FROM node_sources ns
-		INNER JOIN nodes n ON n.id = ns.node_id
-		WHERE ns.source_id IN (?) AND n.alive = true AND n.archived_at IS NULL
-		GROUP BY ns.source_id
-	`, sourceIDs).Scan(&rows).Error
+	counts, err := s.CurrentNodeCounts(ctx, sourceIDs)
 	if err != nil {
 		return nil, err
 	}
-
-	m := make(map[uuid.UUID]int, len(rows))
-	for _, r := range rows {
-		m[r.SourceID] = r.Count
+	alive := make(map[uuid.UUID]int, len(counts))
+	for id, count := range counts {
+		if count.Alive > 0 {
+			alive[id] = count.Alive
+		}
 	}
-	return m, nil
+	return alive, nil
+}
+
+type NodeCounts struct {
+	SourceID uuid.UUID
+	Alive    int
+	Total    int
+}
+
+// CurrentNodeCounts measures both sides of the ratio in the same snapshot.
+func (s *Service) CurrentNodeCounts(ctx context.Context, sourceIDs []uuid.UUID) (map[uuid.UUID]NodeCounts, error) {
+	counts := make(map[uuid.UUID]NodeCounts, len(sourceIDs))
+	if len(sourceIDs) == 0 {
+		return counts, nil
+	}
+	var rows []NodeCounts
+	err := s.db.WithContext(ctx).Raw(`
+		SELECT ns.source_id, COUNT(*) AS total,
+		       SUM(CASE WHEN n.alive THEN 1 ELSE 0 END) AS alive
+		FROM node_sources ns JOIN nodes n ON n.id = ns.node_id
+		WHERE ns.source_id IN (?) AND n.archived_at IS NULL
+		GROUP BY ns.source_id`, sourceIDs).Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		counts[row.SourceID] = row
+	}
+	return counts, nil
 }
 
 // ActiveSources returns all non-dead sources (for the fetcher to poll).

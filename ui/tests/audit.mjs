@@ -1098,10 +1098,11 @@ test('R12 CFPanel ECH unknown state and single-check summary refresh', async () 
     { id: 'b', name: 'b', worker_url: 'https://b.example.com', health: 'down' },
   ])
   let summaryCalls = 0
+  let discarded = false
   const panel = setup(code, 'check,checkAll', {
     accounts,
     accountHealthVersions: new Map(),
-    checkCFAccount: async () => ({ data: { health: 'ok', checked_at: 't' } }),
+    checkCFAccount: async () => discarded ? { data: { discarded: true } } : { data: { health: 'ok', checked_at: 't' } },
     loadSummary: async () => { summaryCalls++ },
     notify: () => {}, errMsg: e => e.message, healthText: h => h,
   })
@@ -1109,6 +1110,11 @@ test('R12 CFPanel ECH unknown state and single-check summary refresh', async () 
   assert.equal(summaryCalls, 1)
   await panel.checkAll()
   assert.equal(summaryCalls, 2) // once for the whole loop, not per account
+  discarded = true
+  accounts.value[0].health = 'unknown'
+  await panel.check(accounts.value[0])
+  assert.equal(accounts.value[0].health, 'unknown')
+  assert.equal(summaryCalls, 2)
 })
 
 test('R12 CFPanel token save surfaces server reason and refresh failure', async () => {
@@ -1467,9 +1473,11 @@ test('UI-3 quick open canonicalizes UUID case', () => {
     'uuid,type,activeSourceId,activeNodeId,sourceDrawerVisible,nodeDrawerVisible,errorMsg,open,menuOpen',
     { watch() {}, nextTick: fn => fn() })
   e.type.value = 'source'
-  e.uuid.value = 'AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE'
+  // Force a letter so even an all-digit random value tests case conversion.
+  const sourceId = 'a' + crypto.randomUUID().slice(1)
+  e.uuid.value = sourceId.toUpperCase()
   e.open()
-  assert.equal(e.activeSourceId.value, 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee')
+  assert.equal(e.activeSourceId.value, sourceId)
   assert.equal(e.sourceDrawerVisible.value, true)
 })
 
@@ -1536,4 +1544,48 @@ test('batched UI lows: stale/optimistic/retry guards present', () => {
   assert.match(src('pages/FormatConfigs.vue'), /有未保存修改/)
   assert.doesNotMatch(src('pages/FormatConfigs.vue'), /\.link-row/)
   assert.match(src('layouts/AdminLayout.vue'), /if \(!isDesktop\) drawer = false/)
+})
+
+test('node and source lists isolate expression mode and handle only the current error', async () => {
+  for (const name of ['Nodes', 'Sources']) {
+    const s = src('pages/' + name + '.vue')
+    const code = block(s, 'const tableData', 'function handleFilter')
+    const list = seqStub([pageRes([], 0), pageRes([], 0)])
+    const advanced = seqStub([pageRes([], 0)])
+    const warnings = [], notices = []
+    let current = true
+    const state = setup(code, 'filters,advancedMode,exprValue,fetch' + name, {
+      useListRequest: () => ({ ...stubListRequest(), isCurrent: () => current }),
+      ['get' + name]: async params => {
+        if (list.calls.length >= 2) throw new Error('request failed')
+        return list(params)
+      }, ['search' + name]: advanced,
+      console: { warn: (...args) => warnings.push(args) },
+      notify: msg => notices.push(msg), errMsg: String,
+    })
+    const field = name === 'Nodes' ? 'region' : 'identifier'
+    state.filters[field] = 'demo'
+    state.advancedMode.value = true
+    state.exprValue.value = ' true '
+    const fetch = state['fetch' + name]
+    await fetch()
+    assert.equal(advanced.calls[0].expr, 'true')
+    assert.equal(field in advanced.calls[0], false)
+    state.exprValue.value = ''
+    await fetch()
+    assert.equal(list.calls[0][field], 'demo')
+    state.exprValue.value = 'true'
+    state.advancedMode.value = false
+    await fetch()
+    assert.equal(list.calls[1][field], 'demo')
+    // The stub runs out of responses. A rejected refresh must be consumed.
+    current = false
+    await fetch()
+    assert.equal(notices.length, 0)
+    current = true
+    await fetch()
+    assert.equal(notices.length, 1)
+    assert.equal(warnings.length, 1)
+    assert.ok(warnings[0][1] instanceof Error)
+  }
 })

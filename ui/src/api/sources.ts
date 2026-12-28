@@ -9,7 +9,7 @@ import type {
 } from '../types/api'
 
 export function getSources(params?: Record<string, unknown>): Promise<AxiosResponse<SourceListResponse>> {
-  return request.get<SourceListResponse>('/api/v1/sources', { params })
+  return request.get<SourceListResponse>('/api/v1/sources', { params, suppressGlobalError: true })
 }
 
 export function getSource(id: string): Promise<AxiosResponse<SourceDetail>> {
@@ -30,7 +30,7 @@ export function deleteSource(id: string): Promise<AxiosResponse<void>> {
 }
 
 export function searchSources(data: { expr: string; page?: number; limit?: number }): Promise<AxiosResponse<SourceListResponse>> {
-  return request.post<SourceListResponse>('/api/v1/sources/search', data)
+  return request.post<SourceListResponse>('/api/v1/sources/search', data, { suppressGlobalError: true })
 }
 
 export function ignoreDeadSource(id: string, ignore_dead: boolean): Promise<AxiosResponse<void>> {
