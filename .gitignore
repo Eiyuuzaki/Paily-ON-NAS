@@ -11,6 +11,13 @@ paily-core-*
 /etc/core.yaml
 /etc/check.yaml
 /.env
+# 根目录 .env 备份（.env.bak 等）同样含真实密钥；.env.example 必须提交，单独放行
+/.env.*
+!/.env.example
+# 用户复制启用的 override 含 NET_ADMIN + /dev/net/tun，误提交会让全体部署
+# 默认带 tun 设备（无 tun 宿主整栈起不来），且 CI 会自动叠加它掩盖主 compose
+# 单独是否合法；只忽略复制件，.example 模板照常提交
+/docker-compose.override.yml
 /data/
 /tokens/
 /ui/.env*

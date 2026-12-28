@@ -13,8 +13,9 @@
 server:
   # HTTP 监听端口（容器内固定 21380，不要在容器里改）
   port: 21380
-  # 面板订阅链接的宿主侧端口：compose 把 .env 的 CORE_PORT 经
-  # PAILY_SERVER_LAN_PORT 注入，改 CORE_PORT 时链接端口自动跟随，这里不用填。
+  # 面板订阅链接的宿主侧端口：compose 把 .env 的 CORE_PORT（须纯数字）经
+  # PAILY_SERVER_LAN_PORT 注入并覆盖这里，改 CORE_PORT 时链接端口自动跟随，
+  # 这里不用填、填了也会被 env 覆盖。
   lan_port: 0
   # 浏览器跨域白名单；界面走同源反代时用不到，留作本地调试
   cors_origins:
@@ -29,7 +30,9 @@ server:
   trusted_proxies: []
 
 database:
-  # 只支持 postgres（sqlite 驱动需要 cgo，本部署为静态编译，未启用）
+  # compose 部署固定 postgres（DSN 由 .env 注入）；sqlite 为纯 Go 驱动
+  # （glebarez/modernc，CGO_ENABLED=0 也可用），仅脱离 compose 本地/
+  # 单机试用时改 type: sqlite 并把 dsn 换成数据库文件路径。
   type: postgres
   # 会被 PAILY_DATABASE_DSN 覆盖；此处仅为脱离 compose 手动运行时的占位
   dsn: "host=postgres port=5432 user=paily password=CHANGE_ME dbname=paily sslmode=disable TimeZone=Asia/Shanghai"
