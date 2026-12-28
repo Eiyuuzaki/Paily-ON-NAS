@@ -10,6 +10,7 @@ import (
 	"time"
 
 	nodePkg "github.com/Eiyuuzaki/paily-on-nas/internal/node"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 )
 
 // IPv4-less endpoints are useless to almost every client on this line: the
@@ -420,12 +421,18 @@ func prefetchFamilyWithLimits(ctx context.Context, servers []string, timeout tim
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
-		go func() {
+		// safe.Go, not a bare goroutine (reaudit4 backend M2):
+		// lookupFamily deliberately re-panics after cleaning its
+		// singleflight slot, and an unrecovered panic in a prefetch
+		// worker would terminate the whole process. The deferred
+		// wg.Done still runs while the panic unwinds to safe.Go's
+		// recover, so the bounded wait below cannot hang on it.
+		safe.Go("family-prefetch", func() {
 			defer wg.Done()
 			for host := range jobs {
 				_, _ = lookupFamily(batchCtx, host)
 			}
-		}()
+		})
 	}
 feed:
 	for _, host := range attempt {
