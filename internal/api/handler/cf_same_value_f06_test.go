@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -30,11 +32,15 @@ func TestSetTokenSameValueKeepsUsageCacheF06(t *testing.T) {
 	}
 	putCFUsageCache(t, db, id, `{"account_tag":"visible-tag","total_today":100,"quota_daily":100}`)
 	h := NewCFHandler(db)
-	call := func(token string) int {
+	call := func(value string) int {
+		payload, err := json.Marshal(map[string]string{"token": value})
+		if err != nil {
+			t.Fatal(err)
+		}
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
 		c.Params = gin.Params{{Key: "id", Value: id.String()}}
-		c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/cf/accounts/"+id.String()+"/token", strings.NewReader(`{"token":"`+token+`"}`))
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/cf/accounts/"+id.String()+"/token", bytes.NewReader(payload))
 		c.Request.Header.Set("Content-Type", "application/json")
 		h.SetToken(c)
 		return w.Code

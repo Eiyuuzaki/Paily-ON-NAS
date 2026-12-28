@@ -48,7 +48,7 @@ func TestSetTokenRollbackFailureReportsUnconfirmed(t *testing.T) {
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Params = gin.Params{{Key: "id", Value: id.String()}}
-	c.Request = httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(`{"token":"new-token"}`))
+	c.Request = httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(`{"token":"CHANGE_ME"}`))
 	c.Request.Header.Set("Content-Type", "application/json")
 	h.SetToken(c)
 	if w.Code != http.StatusInternalServerError {
@@ -78,7 +78,7 @@ func TestSetTokenUnreadableExistingStopsWrite(t *testing.T) {
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Params = gin.Params{{Key: "id", Value: id.String()}}
-	c.Request = httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(`{"token":"new-token"}`))
+	c.Request = httptest.NewRequest(http.MethodPost, "/token", strings.NewReader(`{"token":"CHANGE_ME"}`))
 	c.Request.Header.Set("Content-Type", "application/json")
 	h.SetToken(c)
 	if w.Code != http.StatusInternalServerError {

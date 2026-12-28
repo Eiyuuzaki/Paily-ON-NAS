@@ -1,6 +1,8 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
@@ -12,6 +14,9 @@ import (
 // in the loaded config (AutomaticEnv only answers for keys viper knows).
 func TestLoadEnvironmentOnly(t *testing.T) {
 	t.Chdir(t.TempDir())
+	admin, service, subscription, checker := rand.Text(), rand.Text(), rand.Text(), rand.Text()
+	signing := rand.Text() + rand.Text()
+
 	t.Setenv("PAILY_SERVER_PORT", "23456")
 	t.Setenv("PAILY_SERVER_LAN_PORT", "23457")
 	t.Setenv("PAILY_SERVER_CORS_ORIGINS", "https://panel.example,https://status.example")
@@ -22,12 +27,16 @@ func TestLoadEnvironmentOnly(t *testing.T) {
 	t.Setenv("PAILY_DATABASE_MAX_OPEN_CONNS", "12")
 	t.Setenv("PAILY_DATABASE_MAX_IDLE_CONNS", "3")
 	t.Setenv("PAILY_DATABASE_CONN_MAX_LIFETIME_MINUTES", "7")
-	t.Setenv("PAILY_AUTH_ADMIN_PASSWORD", "example-admin-value")
-	t.Setenv("PAILY_AUTH_SERVICE_SECRET", "example-service-value")
-	t.Setenv("PAILY_AUTH_JWT_SECRET", "example-jwt-key-0123456789abcdef0123456789")
-	t.Setenv("PAILY_AUTH_SUBSCRIBE_TOKEN", "example-subscribe-value")
+	t.Setenv("PAILY_AUTH_ADMIN_PASSWORD", admin)
+	t.Setenv("PAILY_AUTH_SERVICE_SECRET", service)
+	t.Setenv("PAILY_AUTH_JWT_SECRET", signing)
+	t.Setenv("PAILY_AUTH_SUBSCRIBE_TOKEN", subscription)
 	t.Setenv("PAILY_AUTH_SUBSCRIBE_REQUIRE_TOKEN", "true")
-	t.Setenv("PAILY_CHECKERS", `[{"tag":"example","secret":"example-checker-value","default_preset":"all"}]`)
+	checkers, err := json.Marshal([]CheckerEntry{{Tag: "example", Secret: checker, DefaultPreset: "all"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PAILY_CHECKERS", string(checkers))
 	t.Setenv("PAILY_DEFAULT_PRESET", "all")
 	cfg, err := Load("")
 	if err != nil {
@@ -49,27 +58,29 @@ func TestLoadEnvironmentOnly(t *testing.T) {
 			ConnMaxLifetimeMinutes: 7,
 		},
 		Auth: AuthConfig{
-			AdminPassword:         "example-admin-value",
-			ServiceSecret:         "example-service-value",
-			JWTSecret:             "example-jwt-key-0123456789abcdef0123456789",
-			SubscribeToken:        "example-subscribe-value",
+			AdminPassword:         admin,
+			ServiceSecret:         service,
+			JWTSecret:             signing,
+			SubscribeToken:        subscription,
 			SubscribeRequireToken: true,
 		},
 		Checkers: []CheckerEntry{{
 			Tag:           "example",
-			Secret:        "example-checker-value",
+			Secret:        checker,
 			DefaultPreset: "all",
 		}},
 		DefaultPreset: "all",
 	}
 	if !reflect.DeepEqual(cfg, want) {
-		t.Fatalf("Load() = %#v, want %#v", cfg, want)
+		t.Fatal("environment configuration differs from expected values")
 	}
 }
 
 // Audits 9-8/9-9: whitespace-padded secrets and malformed bcrypt hashes are
 // refused at startup with the field named.
 func TestValidateSecrets(t *testing.T) {
+	admin, service, checker := rand.Text(), rand.Text(), rand.Text()
+	signing := rand.Text() + rand.Text()
 	base := Config{
 		Server: ServerConfig{
 			Port: 21380,
@@ -79,11 +90,11 @@ func TestValidateSecrets(t *testing.T) {
 			DSN:  "host=db.example dbname=example",
 		},
 		Auth: AuthConfig{
-			AdminPassword: "example-admin-value",
-			ServiceSecret: "example-service-value",
-			JWTSecret:     "example-jwt-key-0123456789abcdef0123456789",
+			AdminPassword: admin,
+			ServiceSecret: service,
+			JWTSecret:     signing,
 		},
-		Checkers: []CheckerEntry{{Tag: "example", Secret: "example-checker-value"}},
+		Checkers: []CheckerEntry{{Tag: "example", Secret: checker}},
 	}
 	for _, tc := range []struct {
 		name    string
@@ -91,10 +102,10 @@ func TestValidateSecrets(t *testing.T) {
 		checker string
 		field   string
 	}{
-		{"service leading", " example-service-value", "example-checker-value", "auth.service_secret"},
-		{"service trailing", "example-service-value\t", "example-checker-value", "auth.service_secret"},
-		{"checker leading", "example-service-value", "\texample-checker-value", "checkers[0].secret"},
-		{"checker trailing", "example-service-value", "example-checker-value ", "checkers[0].secret"},
+		{"service leading", " " + service, checker, "auth.service_secret"},
+		{"service trailing", service + "\t", checker, "auth.service_secret"},
+		{"checker leading", service, "\t" + checker, "checkers[0].secret"},
+		{"checker trailing", service, checker + " ", "checkers[0].secret"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := base
@@ -108,7 +119,8 @@ func TestValidateSecrets(t *testing.T) {
 	for _, prefix := range []string{"$2a$", "$2b$", "$2y$"} {
 		t.Run("malformed "+prefix, func(t *testing.T) {
 			cfg := base
-			cfg.Auth.AdminPassword = prefix + "broken"
+			candidate := prefix + "broken"
+			cfg.Auth.AdminPassword = candidate
 			if err := cfg.validate(); err == nil || !strings.Contains(err.Error(), "auth.admin_password is a malformed bcrypt hash") {
 				t.Fatalf("validate() = %v", err)
 			}
@@ -120,7 +132,8 @@ func TestValidateSecrets(t *testing.T) {
 	}
 	for _, prefix := range []string{"$2a$", "$2b$", "$2y$"} {
 		cfg := base
-		cfg.Auth.AdminPassword = prefix + string(hash)[4:]
+		candidate := prefix + string(hash)[4:]
+		cfg.Auth.AdminPassword = candidate
 		if err := cfg.validate(); err != nil {
 			t.Fatalf("valid %s hash rejected: %v", prefix, err)
 		}

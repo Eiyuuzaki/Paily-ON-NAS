@@ -73,11 +73,11 @@ func TestValidateTrustedProxiesAcceptsIPAndCIDR(t *testing.T) {
 // startup, and empties from a trailing comma are dropped, not trusted.
 func TestNormalizeTrustedProxiesTrimsAndDropsEmpty(t *testing.T) {
 	cfg := &Config{}
-	cfg.Server.TrustedProxies = []string{" 172.20.0.250 ", " fd00:beef:10::250", ""}
+	cfg.Server.TrustedProxies = []string{" 192.0.2.250 ", " 2001:db8::250", ""}
 	if err := cfg.normalizeTrustedProxies(); err != nil {
 		t.Fatalf("spaced trusted proxies returned error: %v", err)
 	}
-	want := []string{"172.20.0.250", "fd00:beef:10::250"}
+	want := []string{"192.0.2.250", "2001:db8::250"}
 	if len(cfg.Server.TrustedProxies) != len(want) {
 		t.Fatalf("trusted_proxies = %v, want %v", cfg.Server.TrustedProxies, want)
 	}

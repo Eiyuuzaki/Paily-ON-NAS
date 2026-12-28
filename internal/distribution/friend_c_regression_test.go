@@ -28,8 +28,8 @@ func friendCEnableWARP(t *testing.T, h *Handler, region string) {
 	cfg := warpConfig{
 		Server:     "162.159.198.1",
 		Port:       443,
-		PrivateKey: "dummy",
-		PublicKey:  "dummy",
+		PrivateKey: "REPLACE_WITH_YOUR_KEY",
+		PublicKey:  "REPLACE_WITH_YOUR_KEY",
 		IP:         "100.64.0.2/32",
 		Network:    "h3",
 		MTU:        1280,

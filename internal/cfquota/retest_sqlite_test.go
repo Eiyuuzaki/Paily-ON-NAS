@@ -76,16 +76,6 @@ func readConfig(t *testing.T, db *gorm.DB, key string) string {
 	return value
 }
 
-func mustRetestUUID(t *testing.T, value string) uuid.UUID {
-	t.Helper()
-
-	id, err := uuid.Parse(value)
-	if err != nil {
-		t.Fatalf("parse UUID %q: %v", value, err)
-	}
-	return id
-}
-
 func insertRetestConfig(t *testing.T, db *gorm.DB, key, value string) {
 	t.Helper()
 
@@ -276,9 +266,9 @@ func TestRetestV2CleansInactiveAndKeepsLaterAppendSQLite(t *testing.T) {
 func TestStoreRetestWritesDeduplicatedUnionSQLite(t *testing.T) {
 	db := newRetestSQLite(t)
 
-	a := mustRetestUUID(t, "00000000-0000-0000-0000-000000000001")
-	b := mustRetestUUID(t, "00000000-0000-0000-0000-000000000002")
-	c := mustRetestUUID(t, "00000000-0000-0000-0000-000000000003")
+	a := uuid.UUID{15: 1}
+	b := uuid.UUID{15: 2}
+	c := uuid.UUID{15: 3}
 
 	insertRetestConfig(t, db, RetestKey, formatIDs(map[uuid.UUID]struct{}{a: {}, b: {}}))
 
@@ -305,15 +295,15 @@ func TestStoreRetestWritesDeduplicatedUnionSQLite(t *testing.T) {
 func TestClaimAndConsumeRetestWriteComputedValuesSQLite(t *testing.T) {
 	db := newRetestSQLite(t)
 
-	tested := mustRetestUUID(t, "00000000-0000-0000-0000-000000000011")
-	untested := mustRetestUUID(t, "00000000-0000-0000-0000-000000000012")
-	nodeLess := mustRetestUUID(t, "00000000-0000-0000-0000-000000000013")
-	deleted := mustRetestUUID(t, "00000000-0000-0000-0000-000000000014")
-	later := mustRetestUUID(t, "00000000-0000-0000-0000-000000000015")
+	tested := uuid.UUID{15: 4}
+	untested := uuid.UUID{15: 5}
+	nodeLess := uuid.UUID{15: 6}
+	deleted := uuid.UUID{15: 7}
+	later := uuid.UUID{15: 8}
 
-	testedNodeID := mustRetestUUID(t, "00000000-0000-0000-0000-000000000021")
-	untestedNodeID := mustRetestUUID(t, "00000000-0000-0000-0000-000000000022")
-	nodeLessNodeID := mustRetestUUID(t, "00000000-0000-0000-0000-000000000023")
+	testedNodeID := uuid.UUID{15: 9}
+	untestedNodeID := uuid.UUID{15: 10}
+	nodeLessNodeID := uuid.UUID{15: 11}
 
 	insertRetestAccount(t, db, tested)
 	insertRetestAccount(t, db, untested)
@@ -333,7 +323,7 @@ func TestClaimAndConsumeRetestWriteComputedValuesSQLite(t *testing.T) {
 		t.Fatalf("insert nodes: %v", err)
 	}
 
-	run := mustRetestUUID(t, "00000000-0000-0000-0000-0000000000aa")
+	run := uuid.UUID{15: 15}
 	targets := map[uuid.UUID][]uuid.UUID{
 		tested:   {testedNodeID},
 		untested: {untestedNodeID},
@@ -372,9 +362,9 @@ func TestClaimAndConsumeRetestWriteComputedValuesSQLite(t *testing.T) {
 func TestPublishExhaustedWritesReleasedToRetestQueueSQLite(t *testing.T) {
 	db := newRetestSQLite(t)
 
-	x := mustRetestUUID(t, "00000000-0000-0000-0000-000000000031")
-	y := mustRetestUUID(t, "00000000-0000-0000-0000-000000000032")
-	z := mustRetestUUID(t, "00000000-0000-0000-0000-000000000033")
+	x := uuid.UUID{15: 12}
+	y := uuid.UUID{15: 13}
+	z := uuid.UUID{15: 14}
 
 	insertRetestAccount(t, db, x)
 	insertRetestAccount(t, db, y)

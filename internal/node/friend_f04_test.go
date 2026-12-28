@@ -14,8 +14,8 @@ import (
 // unrelated new node spend the old node's protocol slot while the old
 // mapping is prune-protected, in either feed order.
 func TestGateRotationReservationKeepsProtocolQuota(t *testing.T) {
-	y := json.RawMessage(`{"name":"y","type":"ss","server":"1.1.1.1","port":443,"cipher":"aes-128-gcm","password":"new-1"}`)
-	rotated := json.RawMessage(`{"name":"x","type":"ss","server":"8.8.8.8","port":443,"cipher":"aes-128-gcm","password":"rotated-1"}`)
+	y := json.RawMessage(`{"name":"y","type":"ss","server":"1.1.1.1","port":443,"cipher":"aes-128-gcm","password":"CHANGE_ME"}`)
+	rotated := json.RawMessage(`{"name":"x","type":"ss","server":"8.8.8.8","port":443,"cipher":"aes-128-gcm","password":"CHANGE_ME_ADMIN_PASSWORD"}`)
 	for _, tc := range []struct {
 		name string
 		feed []json.RawMessage
@@ -53,7 +53,7 @@ func TestGateRotationReservationKeepsProtocolQuota(t *testing.T) {
 				t.Fatal("old node mapping kept after successful rotation")
 			}
 			var rotatedCount int64
-			if err := db.Model(&model.Node{}).Where("server = ? AND password = ?", "8.8.8.8", "rotated-1").Count(&rotatedCount).Error; err != nil {
+			if err := db.Model(&model.Node{}).Where(&model.Node{Server: "8.8.8.8", Password: "CHANGE_ME_ADMIN_PASSWORD"}).Count(&rotatedCount).Error; err != nil {
 				t.Fatal(err)
 			}
 			if rotatedCount != 1 {
@@ -72,7 +72,7 @@ func TestGateRemovedEndpointFreesProtocolQuota(t *testing.T) {
 	old := r14SSNode(t, db, src, "8.8.8.8", "old-1")
 
 	feed := []json.RawMessage{
-		json.RawMessage(`{"name":"y","type":"ss","server":"1.1.1.1","port":443,"cipher":"aes-128-gcm","password":"new-1"}`),
+		json.RawMessage(`{"name":"y","type":"ss","server":"1.1.1.1","port":443,"cipher":"aes-128-gcm","password":"CHANGE_ME"}`),
 	}
 	if err := NewUpsertService(db).UpsertFromFetchResult(context.Background(), src, uuid.Nil, true, feed); err != nil {
 		t.Fatal(err)
@@ -107,8 +107,8 @@ func TestGateRotationReservationInboxRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	feed := []json.RawMessage{
-		json.RawMessage(`{"name":"y","type":"ss","server":"1.1.1.1","port":443,"cipher":"aes-128-gcm","password":"new-1"}`),
-		json.RawMessage(`{"name":"x","type":"ss","server":"8.8.8.8","port":443,"cipher":"aes-128-gcm","password":"rotated-1"}`),
+		json.RawMessage(`{"name":"y","type":"ss","server":"1.1.1.1","port":443,"cipher":"aes-128-gcm","password":"CHANGE_ME"}`),
+		json.RawMessage(`{"name":"x","type":"ss","server":"8.8.8.8","port":443,"cipher":"aes-128-gcm","password":"CHANGE_ME_ADMIN_PASSWORD"}`),
 	}
 	svc := NewUpsertService(db)
 	for attempt := 0; attempt < 2; attempt++ {
@@ -137,7 +137,7 @@ func TestGateSkippedEndpointReservationKeepsQuota(t *testing.T) {
 	old := r14SSNode(t, db, src, "8.8.8.8", "old-1")
 
 	feed := []json.RawMessage{
-		json.RawMessage(`{"name":"y","type":"ss","server":"1.1.1.1","port":443,"cipher":"aes-128-gcm","password":"new-1"}`),
+		json.RawMessage(`{"name":"y","type":"ss","server":"1.1.1.1","port":443,"cipher":"aes-128-gcm","password":"CHANGE_ME"}`),
 		json.RawMessage(`{"name":"x","type":"unknownproto","server":"8.8.8.8","port":443}`),
 	}
 	if err := NewUpsertService(db).UpsertFromFetchResult(context.Background(), src, uuid.Nil, true, feed); err != nil {

@@ -38,7 +38,7 @@ func TestApplyChainAssignedEntryReplacesSourceDialerProxy(t *testing.T) {
 func TestProxyWithChainStripsStoredDialerProxy(t *testing.T) {
 	orig, err := node.New(map[string]any{
 		"name": "n", "type": "vless", "server": "exit.example", "port": 443,
-		"uuid": "11111111-1111-4111-8111-111111111111", "dialer-proxy": "source-relay",
+		"uuid": "00000000-0000-0000-0000-000000000001", "dialer-proxy": "source-relay",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -53,7 +53,7 @@ func TestProxyWithChainStripsStoredDialerProxy(t *testing.T) {
 	// No field to strip and no entry: the shared original is reused.
 	clean, err := node.New(map[string]any{
 		"name": "n", "type": "vless", "server": "exit.example", "port": 443,
-		"uuid": "11111111-1111-4111-8111-111111111111",
+		"uuid": "00000000-0000-0000-0000-000000000001",
 	})
 	if err != nil {
 		t.Fatal(err)

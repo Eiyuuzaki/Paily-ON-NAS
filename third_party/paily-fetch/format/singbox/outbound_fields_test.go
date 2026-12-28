@@ -1,6 +1,7 @@
 package singbox
 
 import (
+	"encoding/base64"
 	"reflect"
 	"testing"
 )
@@ -101,7 +102,7 @@ func TestOutboundFields(t *testing.T) {
 		{"ss-chacha20-ietf", "ss", map[string]any{"cipher": "chacha20-ietf"}, nil, 1},
 		{"ss-rc4-md5", "ss", map[string]any{"cipher": "rc4-md5"}, nil, 1},
 		{"ss-chacha20-ietf-poly1305", "ss", map[string]any{"cipher": "chacha20-ietf-poly1305"}, checkOutboundFields(map[string]any{"method": "chacha20-ietf-poly1305"}), 1},
-		{"ss-2022-blake3-aes-128-gcm", "ss", map[string]any{"cipher": "2022-blake3-aes-128-gcm", "password": "AAAAAAAAAAAAAAAAAAAAAA=="}, checkOutboundFields(map[string]any{"method": "2022-blake3-aes-128-gcm"}), 1},
+		{"ss-2022-blake3-aes-128-gcm", "ss", map[string]any{"cipher": "2022-blake3-aes-128-gcm", "password": base64.StdEncoding.EncodeToString(make([]byte, 16))}, checkOutboundFields(map[string]any{"method": "2022-blake3-aes-128-gcm"}), 1},
 		{"vless-encryption-reject", "vless", map[string]any{"encryption": "mlkem"}, nil, 0},
 		{"vless-encryption-none", "vless", map[string]any{"encryption": "none"}, func(t *testing.T, ob map[string]any) {
 			if _, ok := ob["encryption"]; ok {
@@ -158,8 +159,8 @@ func TestOutboundFields(t *testing.T) {
 		{"vless-vision-no-tls", "vless", map[string]any{"flow": "xtls-rprx-vision"}, nil, 0},
 		{"vless-vision-tls", "vless", map[string]any{"flow": "xtls-rprx-vision", "tls": true}, checkOutboundFields(map[string]any{"flow": "xtls-rprx-vision"}), 1},
 		{"hy2-network-invalid", "hysteria2", map[string]any{"network": "ws"}, checkOutboundFields(nil, "network"), 1},
-		{"hy2-gecko", "hysteria2", map[string]any{"obfs": "gecko", "obfs-password": "fixture", "obfs-min-packet-size": 100, "obfs-max-packet-size": 200}, func(t *testing.T, ob map[string]any) {
-			if clashMap(ob, "obfs")["min_packet_size"] != 100 || clashMap(ob, "obfs")["max_packet_size"] != 200 || clashMap(ob, "obfs")["password"] != "fixture" {
+		{"hy2-gecko", "hysteria2", map[string]any{"obfs": "gecko", "obfs-password": "CHANGE_ME", "obfs-min-packet-size": 100, "obfs-max-packet-size": 200}, func(t *testing.T, ob map[string]any) {
+			if clashMap(ob, "obfs")["min_packet_size"] != 100 || clashMap(ob, "obfs")["max_packet_size"] != 200 || clashMap(ob, "obfs")["password"] != "CHANGE_ME" {
 				t.Fatal(ob)
 			}
 		}, 1},

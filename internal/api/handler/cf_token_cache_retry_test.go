@@ -39,7 +39,7 @@ func TestSetTokenCacheCleanupFailureRetry(t *testing.T) {
 				w := httptest.NewRecorder()
 				c, _ := gin.CreateTestContext(w)
 				c.Params = gin.Params{{Key: "id", Value: id.String()}}
-				c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/cf/accounts/"+id.String()+"/token", strings.NewReader(`{"token":"new-token"}`))
+				c.Request = httptest.NewRequest(http.MethodPost, "/api/v1/cf/accounts/"+id.String()+"/token", strings.NewReader(`{"token":"CHANGE_ME"}`))
 				c.Request.Header.Set("Content-Type", "application/json")
 				h.SetToken(c)
 				return w.Code
@@ -75,7 +75,7 @@ func TestSetTokenCacheCleanupFailureRetry(t *testing.T) {
 				t.Fatalf("cache count after retry = %d, want 0", got)
 			}
 			token, err = os.ReadFile(cfTokenPath(id))
-			if err != nil || strings.TrimSpace(string(token)) != "new-token" {
+			if err != nil || strings.TrimSpace(string(token)) != "CHANGE_ME" {
 				t.Fatalf("retried token = %q, err=%v", token, err)
 			}
 		})

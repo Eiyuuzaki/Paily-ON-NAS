@@ -11,13 +11,13 @@ import (
 // the field, also matching sing-box.
 func TestEmitLinkCertificatePinPolicy(t *testing.T) {
 	const pin = "AA:BB:CC"
-	uuid := "11111111-1111-4111-8111-111111111111"
+	uuid := "00000000-0000-0000-0000-000000000001"
 	rejected := []map[string]any{
 		{"type": "vless", "server": "exit.example", "port": 443, "uuid": uuid, "tls": true, "fingerprint": pin},
 		{"type": "vmess", "server": "exit.example", "port": 443, "uuid": uuid, "tls": true, "fingerprint": pin},
-		{"type": "trojan", "server": "exit.example", "port": 443, "password": "pw", "fingerprint": pin},
-		{"type": "tuic", "server": "exit.example", "port": 443, "uuid": uuid, "password": "pw", "fingerprint": pin},
-		{"type": "anytls", "server": "exit.example", "port": 443, "password": "pw", "fingerprint": pin},
+		{"type": "trojan", "server": "exit.example", "port": 443, "password": "CHANGE_ME", "fingerprint": pin},
+		{"type": "tuic", "server": "exit.example", "port": 443, "uuid": uuid, "password": "CHANGE_ME", "fingerprint": pin},
+		{"type": "anytls", "server": "exit.example", "port": 443, "password": "CHANGE_ME", "fingerprint": pin},
 		{"type": "hysteria", "server": "exit.example", "port": 443, "auth-str": "pw", "fingerprint": pin},
 		{"type": "http", "server": "exit.example", "port": 443, "tls": true, "fingerprint": pin},
 	}
@@ -27,13 +27,13 @@ func TestEmitLinkCertificatePinPolicy(t *testing.T) {
 		}
 	}
 
-	hy2 := map[string]any{"type": "hysteria2", "server": "exit.example", "port": 443, "password": "pw", "fingerprint": pin}
+	hy2 := map[string]any{"type": "hysteria2", "server": "exit.example", "port": 443, "password": "CHANGE_ME", "fingerprint": pin}
 	link, ok := emitLink(hy2, "n", prefV2rayN)
 	if !ok || !strings.Contains(link, "pinSHA256=") {
 		t.Fatalf("hysteria2 pin must be carried as pinSHA256, got %q ok=%v", link, ok)
 	}
 
-	ss := map[string]any{"type": "ss", "server": "exit.example", "port": 443, "cipher": "aes-128-gcm", "password": "pw", "fingerprint": pin}
+	ss := map[string]any{"type": "ss", "server": "exit.example", "port": 443, "cipher": "aes-128-gcm", "password": "CHANGE_ME", "fingerprint": pin}
 	if _, ok := emitLink(ss, "n", prefV2rayN); !ok {
 		t.Fatal("non-TLS protocol must ignore a stray fingerprint, as sing-box does")
 	}
@@ -49,7 +49,7 @@ func TestEmitLinkCertificatePinPolicy(t *testing.T) {
 // while Reality (TLS-family) keeps the rejection.
 func TestEmitLinkPinGateOnlyWithTLS(t *testing.T) {
 	const pin = "AA:BB:CC"
-	uuid := "11111111-1111-4111-8111-111111111111"
+	uuid := "00000000-0000-0000-0000-000000000001"
 	plain := []map[string]any{
 		{"type": "vless", "server": "exit.example", "port": 443, "uuid": uuid, "fingerprint": pin},
 		{"type": "vless", "server": "exit.example", "port": 443, "uuid": uuid, "tls": false, "fingerprint": pin},

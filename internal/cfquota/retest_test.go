@@ -41,8 +41,8 @@ func retestV2JSON(t *testing.T, runID uuid.UUID, targets map[uuid.UUID][]uuid.UU
 
 func TestRetestSetDifferencePreservesLaterAccountsAndDeduplicates(t *testing.T) {
 	first := uuid.MustParse("00000000-0000-0000-0000-000000000001")
-	later := uuid.MustParse("00000000-0000-0000-0000-000000000002")
-	other := uuid.MustParse("00000000-0000-0000-0000-000000000003")
+	later := uuid.MustParse("11111111-1111-1111-1111-111111111111")
+	other := uuid.MustParse("22222222-2222-2222-2222-222222222222")
 
 	current := first.String() + "," + later.String() + "," +
 		later.String() + "," + other.String()
@@ -289,8 +289,8 @@ func TestConsumeRetestSuccessiveTagsUseCurrentQueue(t *testing.T) {
 // already-queued account does not grow the value.
 func TestStoreRetestDeduplicatesUnion(t *testing.T) {
 	a := uuid.MustParse("00000000-0000-0000-0000-000000000001")
-	b := uuid.MustParse("00000000-0000-0000-0000-000000000002")
-	c := uuid.MustParse("00000000-0000-0000-0000-000000000003")
+	b := uuid.MustParse("11111111-1111-1111-1111-111111111111")
+	c := uuid.MustParse("22222222-2222-2222-2222-222222222222")
 
 	existing := a.String() + "," + b.String()
 	merged := a.String() + "," + b.String() + "," + c.String()

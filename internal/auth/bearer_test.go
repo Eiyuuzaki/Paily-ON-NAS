@@ -50,8 +50,8 @@ func TestSubscribeTokenRequiresConfiguredTokenWhenOptedIn(t *testing.T) {
 
 func TestAdminJWTMiddlewareUsesCurrentPasswordEpoch(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	const secret = "middleware-jwt-secret"
-	const password = "admin-password"
+	const secret = "CHANGE_ME_JWT_SECRET"
+	const password = "CHANGE_ME_ADMIN_PASSWORD"
 	token, err := IssueAccessToken(secret, password)
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +73,7 @@ func TestAdminJWTMiddlewareUsesCurrentPasswordEpoch(t *testing.T) {
 	}
 
 	if got := request(newRouter(password)); got != http.StatusNoContent {
-		t.Fatalf("token issued with current password: got %d, want 204", got)
+		t.Fatalf("expected current credentials to work, got %d, want 204", got)
 	}
 	if got := request(newRouter("changed-password")); got != http.StatusUnauthorized {
 		t.Fatalf("token issued before password change: got %d, want 401", got)

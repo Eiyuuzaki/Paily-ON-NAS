@@ -24,7 +24,7 @@ func TestStripIdentityAliases(t *testing.T) {
 		"server": "public.example", "Server": "127.0.0.1",
 		"type": "vless", "Type": "trojan",
 		"port": float64(443), "Port": float64(80),
-		"password": "x", "Password": "y",
+		"password": "CHANGE_ME", "Password": "CHANGE_ME_ADMIN_PASSWORD",
 		"alterId": float64(0), "AlterId": float64(64),
 	}
 	stripIdentityAliases(fields)

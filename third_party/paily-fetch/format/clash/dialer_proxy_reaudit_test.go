@@ -11,7 +11,7 @@ func dialerTestProxy(t *testing.T, name string, extra map[string]any) *node.Prox
 	t.Helper()
 	raw := map[string]any{
 		"name": name, "type": "vless", "server": "exit.example", "port": 443,
-		"uuid": "11111111-1111-4111-8111-111111111111",
+		"uuid": "00000000-0000-0000-0000-000000000001",
 	}
 	for k, v := range extra {
 		raw[k] = v

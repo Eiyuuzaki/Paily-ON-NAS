@@ -110,7 +110,7 @@ func TestProcessOneStaleEmptySnapshotSkipped(t *testing.T) {
 func TestProcessOneStaleNonEmptyAndFailureSkipped(t *testing.T) {
 	db, h, srcID, _ := f01Setup(t)
 	nodes := []map[string]interface{}{
-		{"type": "http", "server": "1.1.1.1", "port": float64(443), "username": "a", "password": "p-a"},
+		{"type": "http", "server": "1.1.1.1", "port": float64(443), "username": "a", "password": "CHANGE_ME"},
 	}
 	one := 1
 	stale := api.FetchResult{

@@ -21,7 +21,7 @@ import (
 // P2-2: the canonical hash is order-insensitive but content-sensitive.
 func TestResultsHashCanonicalizesSubmittedContent(t *testing.T) {
 	const id1 = "00000000-0000-0000-0000-000000000001"
-	const id2 = "00000000-0000-0000-0000-000000000002"
+	const id2 = "11111111-1111-1111-1111-111111111111"
 	decode := func(body string) []api.CheckResult {
 		t.Helper()
 		req, err := decodeResults([]byte(body))
@@ -52,7 +52,7 @@ func TestResultsHashCanonicalizesSubmittedContent(t *testing.T) {
 	}
 
 	changedNode := decode(`{"results":[
-		{"node_id":"00000000-0000-0000-0000-000000000003","initial":{"latency_ms":10}},
+		{"node_id":"22222222-2222-2222-2222-222222222222","initial":{"latency_ms":10}},
 		{"node_id":"` + id2 + `","initial":{"latency_ms":20}}
 	]}`)
 	if resultsHash(first) == resultsHash(changedNode) {
@@ -82,9 +82,9 @@ func TestResultsHashCanonicalizesSubmittedContent(t *testing.T) {
 // content (changed measurement, growth) conflicts; legacy rows without a
 // hash keep the shrinkage-only rule.
 func TestPostResultsRunIDContentConflicts(t *testing.T) {
-	const runID = "00000000-0000-0000-0000-000000000099"
+	const runID = "33333333-3333-3333-3333-333333333333"
 	const id1 = "00000000-0000-0000-0000-000000000001"
-	const id2 = "00000000-0000-0000-0000-000000000002"
+	const id2 = "11111111-1111-1111-1111-111111111111"
 	bodyA := `{"results":[{"node_id":"` + id1 + `","initial":{"latency_ms":10}}]}`
 	bodyChanged := `{"results":[{"node_id":"` + id1 + `","initial":{"latency_ms":11}}]}`
 	bodyGrowth := `{"results":[{"node_id":"` + id1 + `","initial":{"latency_ms":10}},{"node_id":"` + id2 + `","initial":{"latency_ms":20}}]}`
@@ -196,8 +196,8 @@ func TestFailedSubmissionCanRetryIdenticalBody(t *testing.T) {
 
 func TestPersistNodeIDsAndFilterPersistChecks(t *testing.T) {
 	id1 := uuid.MustParse("00000000-0000-0000-0000-000000000001")
-	id2 := uuid.MustParse("00000000-0000-0000-0000-000000000002")
-	id3 := uuid.MustParse("00000000-0000-0000-0000-000000000003")
+	id2 := uuid.MustParse("11111111-1111-1111-1111-111111111111")
+	id3 := uuid.MustParse("22222222-2222-2222-2222-222222222222")
 
 	initial := []model.NodeInitialCheck{
 		{NodeID: id3},

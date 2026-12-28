@@ -197,10 +197,10 @@ func TestBackfillNodeIdentityHashes(t *testing.T) {
 		t.Fatal("fixture must form one case-insensitive identity group")
 	}
 
-	insertBackfillNode(t, db, "11111111-1111-1111-1111-111111111111", "legacy-single", rawSingle, now, nil)
-	insertBackfillNode(t, db, "22222222-2222-2222-2222-222222222222", "legacy-old", rawCollisionA, now, nil)
-	insertBackfillNode(t, db, "33333333-3333-3333-3333-333333333333", "legacy-new", rawCollisionB, now.Add(time.Minute), nil)
-	insertBackfillNode(t, db, "44444444-4444-4444-4444-444444444444", "legacy-broken", rawBroken, now, nil)
+	insertBackfillNode(t, db, "00000000-0000-0000-0000-000000000001", "legacy-single", rawSingle, now, nil)
+	insertBackfillNode(t, db, "44444444-4444-4444-4444-444444444444", "legacy-old", rawCollisionA, now, nil)
+	insertBackfillNode(t, db, "55555555-5555-5555-5555-555555555555", "legacy-new", rawCollisionB, now.Add(time.Minute), nil)
+	insertBackfillNode(t, db, "66666666-6666-6666-6666-666666666666", "legacy-broken", rawBroken, now, nil)
 
 	if err := backfillNodeIdentityHashes(db); err != nil {
 		t.Fatal(err)
@@ -219,19 +219,19 @@ func TestBackfillNodeIdentityHashes(t *testing.T) {
 		return got
 	}
 
-	single := read("11111111-1111-1111-1111-111111111111")
+	single := read("00000000-0000-0000-0000-000000000001")
 	if single.Hash != singleHash || single.ArchivedAt != nil {
 		t.Fatalf("single row = %+v, want hash %q and not archived", single, singleHash)
 	}
-	loser := read("22222222-2222-2222-2222-222222222222")
+	loser := read("44444444-4444-4444-4444-444444444444")
 	if loser.ArchivedAt == nil || !strings.Contains(loser.Hash, "#m") {
 		t.Fatalf("collision loser = %+v, want archived tombstone", loser)
 	}
-	winner := read("33333333-3333-3333-3333-333333333333")
+	winner := read("55555555-5555-5555-5555-555555555555")
 	if winner.Hash != collisionHash || winner.ArchivedAt != nil {
 		t.Fatalf("collision winner = %+v, want hash %q and not archived", winner, collisionHash)
 	}
-	broken := read("44444444-4444-4444-4444-444444444444")
+	broken := read("66666666-6666-6666-6666-666666666666")
 	if broken.Hash != "legacy-broken" || broken.ArchivedAt != nil {
 		t.Fatalf("invalid raw row changed: %+v", broken)
 	}
@@ -240,7 +240,7 @@ func TestBackfillNodeIdentityHashes(t *testing.T) {
 	if err := backfillNodeIdentityHashes(db); err != nil {
 		t.Fatal(err)
 	}
-	loser, winner = read("22222222-2222-2222-2222-222222222222"), read("33333333-3333-3333-3333-333333333333")
+	loser, winner = read("44444444-4444-4444-4444-444444444444"), read("55555555-5555-5555-5555-555555555555")
 	if loser.Hash != beforeLoser.Hash || loser.ArchivedAt == nil || !loser.ArchivedAt.Equal(*beforeLoser.ArchivedAt) {
 		t.Fatalf("second run changed loser: before=%+v after=%+v", beforeLoser, loser)
 	}
@@ -336,9 +336,9 @@ func TestBackfillTombstoneFullIDCollision(t *testing.T) {
 		"type":   "vless",
 	})
 
-	loser1 := "12121212-0000-4000-8000-000000000001"
-	loser2 := "12121212-0000-4000-8000-000000000002"
-	winner := "12121212-0000-4000-8000-000000000003"
+	loser1 := "11111111-1111-1111-1111-111111111111"
+	loser2 := "22222222-2222-2222-2222-222222222222"
+	winner := "33333333-3333-3333-3333-333333333333"
 	insertBackfillNode(t, db, loser1, "legacy-a", raw, time.Unix(1, 0), nil)
 	insertBackfillNode(t, db, loser2, "legacy-b", raw, time.Unix(2, 0), nil)
 	insertBackfillNode(t, db, winner, "legacy-c", raw, time.Unix(3, 0), nil)

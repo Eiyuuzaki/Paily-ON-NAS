@@ -28,7 +28,7 @@ func TestUpsertVersionedStaleSkipped(t *testing.T) {
 		t.Fatalf("stale empty err = %v, want ErrStaleContentVersion", err)
 	}
 	feed := []json.RawMessage{
-		json.RawMessage(`{"name":"a","type":"http","server":"1.1.1.1","port":443,"username":"a-user","password":"p-a-user"}`),
+		json.RawMessage(`{"name":"a","type":"http","server":"1.1.1.1","port":443,"username":"a-user","password":"CHANGE_ME"}`),
 	}
 	if err := svc.UpsertFromFetchResultVersioned(ctx, src, uuid.Nil, true, feed, "hash-a"); !errors.Is(err, model.ErrStaleContentVersion) {
 		t.Fatalf("stale non-empty err = %v, want ErrStaleContentVersion", err)
