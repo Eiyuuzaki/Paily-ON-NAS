@@ -168,6 +168,23 @@ func TestUrgentProtocolA3HTTP(t *testing.T) {
 		"X-Check-Urgent": "1",
 	}
 
+	// Another valid node is in the database but not part of this lease.
+	// Reject the whole transaction, including durable work, then retry the
+	// original run with its own observation.
+	other := model.Node{ID: uuid.New(), Hash: uuid.NewString(), Raw: "{}", Server: "example.invalid", Protocol: "http"}
+	if err := db.Create(&other).Error; err != nil {
+		t.Fatal(err)
+	}
+	mixed := strings.TrimSuffix(resultsBody, `]}`) + fmt.Sprintf(`,{"node_id":"%s","initial":{"latency_ms":17}}]}`, other.ID)
+	request(http.MethodPost, "/results", mixed, resultsHeaders, http.StatusConflict)
+	for _, table := range []string{"checker_runs", "check_works", "node_initial_checks", "node_deep_checks"} {
+		var count int64
+		if err := db.Table(table).Count(&count).Error; err != nil || count != 0 {
+			t.Fatalf("mixed round persisted %s: count=%d err=%v", table, count, err)
+		}
+	}
+	headers, body = request(http.MethodGet, "/nodes?mode=urgent", "", claimHeaders, http.StatusOK)
+	assertClaim(headers, body)
 	request(http.MethodPost, "/results", resultsBody, resultsHeaders, http.StatusNoContent)
 	assertOneDeepObservation()
 

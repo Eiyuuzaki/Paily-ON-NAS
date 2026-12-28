@@ -1,6 +1,7 @@
 package checkqueue
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -63,5 +64,84 @@ func TestSQLiteEnqueueClaimAcknowledgeWithQuotaSkip(t *testing.T) {
 	}
 	if len(nodes) != 0 {
 		t.Fatalf("Claim returned quota-exhausted node(s): %v", nodes)
+	}
+}
+
+func TestMixedUrgentLeases(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open("file:"+uuid.NewString()+"?mode=memory&cache=shared"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pool.Close() })
+	if err := db.AutoMigrate(&model.UrgentCheck{}); err != nil {
+		t.Fatal(err)
+	}
+	run, other := uuid.New(), uuid.New()
+	future, past := time.Now().UTC().Add(time.Hour), time.Now().UTC().Add(-time.Hour)
+	rows := []model.UrgentCheck{
+		{NodeID: id(1), RunID: &run, CheckerTag: "one", LeaseUntil: &future},
+		{NodeID: id(2), RunID: &other, CheckerTag: "one", LeaseUntil: &future},
+		{NodeID: id(3), RunID: &run, CheckerTag: "one", LeaseUntil: &past},
+		{NodeID: id(4), RunID: &run, CheckerTag: "one", LeaseUntil: &future, Version: 1},
+		{NodeID: id(5), RunID: &run, CheckerTag: "two", LeaseUntil: &future},
+	}
+	if err := db.Create(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []byte{2, 3, 5, 6} {
+		err := db.Transaction(func(tx *gorm.DB) error { return Acknowledge(tx, "one", run, []uuid.UUID{id(1), id(bad)}) })
+		if !errors.Is(err, ErrLease) {
+			t.Fatalf("mixed batch %d accepted: %v", bad, err)
+		}
+	}
+	// The failed transactions must leave a corrected retry possible. Node 4
+	// still belongs to the run but a new request for it must survive.
+	if err := db.Transaction(func(tx *gorm.DB) error { return Acknowledge(tx, "one", run, []uuid.UUID{id(1), id(4)}) }); err != nil {
+		t.Fatal(err)
+	}
+	var left []model.UrgentCheck
+	if err := db.Order("node_id").Find(&left).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 4 || left[0].NodeID != id(2) || left[2].NodeID != id(4) || left[2].RunID != nil || left[2].LeaseUntil != nil {
+		t.Fatal("retry lost newer or unrelated work")
+	}
+}
+
+func TestMixedEmptyAckPreservesExpired(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open("file:"+uuid.NewString()+"?mode=memory&cache=shared"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { pool.Close() })
+	if err := db.AutoMigrate(&model.UrgentCheck{}); err != nil {
+		t.Fatal(err)
+	}
+	run := uuid.New()
+	future, past := time.Now().UTC().Add(time.Hour), time.Now().UTC().Add(-time.Hour)
+	rows := []model.UrgentCheck{
+		{NodeID: id(1), RunID: &run, CheckerTag: "one", LeaseUntil: &future},
+		{NodeID: id(2), RunID: &run, CheckerTag: "one", LeaseUntil: &past},
+	}
+	if err := db.Create(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Transaction(func(tx *gorm.DB) error { return AcknowledgeRun(tx, "one", run) }); err != nil {
+		t.Fatal(err)
+	}
+	var row model.UrgentCheck
+	if err := db.First(&row, "node_id = ?", id(2)).Error; err != nil {
+		t.Fatal(err)
+	}
+	if row.LeaseUntil == nil || !row.LeaseUntil.Equal(past) {
+		t.Fatal("empty acknowledgement delayed an expired task")
 	}
 }

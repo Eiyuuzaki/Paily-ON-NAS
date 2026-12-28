@@ -20,6 +20,7 @@ var ErrLease = errors.New("invalid or superseded urgent lease")
 
 // Serialize capacity checks, claims and acknowledgements, including the
 // initially empty queue. Never hold this lock across HTTP or measurement.
+// Sample lease times only after this call returns. Waiting for the lock can outlast a lease.
 func lock(tx *gorm.DB) error {
 	if tx.Dialector.Name() != "postgres" {
 		return nil
@@ -37,11 +38,7 @@ func ImportPending(db *gorm.DB) error {
 		if res.Error != nil || res.RowsAffected == 0 {
 			return res.Error
 		}
-		var rows []model.UrgentCheck
-		// Dedupe before the cap below: duplicates would otherwise eat
-		// capacity slots and push unique ids past MaxQueue out of the
-		// import, where OnConflict DoNothing cannot rescue them (R11).
-		seen := make(map[uuid.UUID]struct{})
+		var incoming []uuid.UUID
 		for _, part := range strings.Split(old.Value, ",") {
 			if strings.TrimSpace(part) == "" {
 				continue
@@ -50,21 +47,20 @@ func ImportPending(db *gorm.DB) error {
 			if err != nil {
 				return errors.New("invalid identifier in legacy urgent queue")
 			}
-			if _, dup := seen[id]; dup {
-				continue
+			incoming = append(incoming, id)
+		}
+		// During a rolling upgrade the new queue may already hold leases.
+		// Preserve them and fill only free slots in legacy enqueue order.
+		var existing []uuid.UUID
+		if err := tx.Model(&model.UrgentCheck{}).Pluck("node_id", &existing).Error; err != nil {
+			return err
+		}
+		merged, added := merge(existing, incoming, MaxQueue)
+		if added > 0 {
+			rows := make([]model.UrgentCheck, added)
+			for i, id := range merged[len(merged)-added:] {
+				rows[i] = model.UrgentCheck{NodeID: id, CreatedAt: old.UpdatedAt}
 			}
-			seen[id] = struct{}{}
-			rows = append(rows, model.UrgentCheck{NodeID: id, CreatedAt: old.UpdatedAt})
-		}
-		if len(rows) > MaxQueue {
-			// The legacy queue predates the cap; keep the oldest entries
-			// only (MaxQueue is the queue's capacity everywhere else)
-			// (P1-E). String order is enqueue order: the legacy writer
-			// appended new ids preserving order, and every row shares
-			// old.UpdatedAt, so position is the only age signal (RA-15).
-			rows = rows[:MaxQueue]
-		}
-		if len(rows) > 0 {
 			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(rows, 500).Error; err != nil {
 				return err
 			}
@@ -182,10 +178,10 @@ func Claim(db *gorm.DB, tag string, run uuid.UUID, duration time.Duration) ([]mo
 	}
 	var nodes []model.Node
 	err := db.Transaction(func(tx *gorm.DB) error {
-		now := time.Now().UTC()
 		if err := lock(tx); err != nil {
 			return err
 		}
+		now := time.Now().UTC()
 		var held []uuid.UUID
 		if err := tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ? AND lease_until > ? AND version = claimed_version", run, tag, now).Pluck("node_id", &held).Error; err != nil {
 			return err
@@ -261,14 +257,14 @@ func Claim(db *gorm.DB, tag string, run uuid.UUID, duration time.Duration) ([]mo
 //
 // A row re-requested during the lease carries a version above the one this run
 // leased: the acknowledgement spares it so the newer request is measured by the
-// next claim (round 3 finding M1). The lease is still valid as long as SOME of
-// the ids remain ours — a full miss means the lease expired or moved on and the
-// results are refused as before.
+// next claim (round 3 finding M1). The caller persists the entire batch in
+// this transaction. Every distinct submitted ID must have a live lease for
+// this run and tag, even when only some dispatched nodes were measured.
 func Acknowledge(tx *gorm.DB, tag string, run uuid.UUID, ids []uuid.UUID) error {
-	now := time.Now().UTC()
 	if err := lock(tx); err != nil {
 		return err
 	}
+	now := time.Now().UTC()
 	res := tx.Where(`run_id = ? AND checker_tag = ? AND lease_until > ?
 	  AND node_id IN ? AND version = claimed_version`, run, tag, now, ids).Delete(&model.UrgentCheck{})
 	if res.Error != nil {
@@ -280,7 +276,10 @@ func Acknowledge(tx *gorm.DB, tag string, run uuid.UUID, ids []uuid.UUID) error 
 		Count(&ours).Error; err != nil {
 		return err
 	}
-	if res.RowsAffected == 0 && ours == 0 {
+	// The delete covers unchanged requests. The remaining matching rows
+	// were requeued and must survive. A mismatch rolls back both the delete
+	// and all observations in the caller's transaction.
+	if len(ids) == 0 || res.RowsAffected+ours != int64(len(ids)) {
 		return ErrLease
 	}
 	// Only still-leased rows get the one-minute delay; an expired,
@@ -290,7 +289,7 @@ func Acknowledge(tx *gorm.DB, tag string, run uuid.UUID, ids []uuid.UUID) error 
 	}).Error; err != nil {
 		return err
 	}
-	return tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ? AND version > claimed_version", run, tag).Updates(map[string]any{
+	return tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ? AND version > claimed_version AND lease_until > ?", run, tag, now).Updates(map[string]any{
 		"run_id": nil, "checker_tag": "", "lease_until": nil,
 	}).Error
 }
@@ -300,10 +299,10 @@ func Acknowledge(tx *gorm.DB, tag string, run uuid.UUID, ids []uuid.UUID) error 
 // unknown) must still free its lease instead of holding it until expiry
 // (R13/A-6). A run holding no live lease is refused like Acknowledge.
 func AcknowledgeRun(tx *gorm.DB, tag string, run uuid.UUID) error {
-	now := time.Now().UTC()
 	if err := lock(tx); err != nil {
 		return err
 	}
+	now := time.Now().UTC()
 	var ours int64
 	if err := tx.Model(&model.UrgentCheck{}).
 		Where("run_id = ? AND checker_tag = ? AND lease_until > ?", run, tag, now).
@@ -313,12 +312,12 @@ func AcknowledgeRun(tx *gorm.DB, tag string, run uuid.UUID) error {
 	if ours == 0 {
 		return ErrLease
 	}
-	if err := tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ? AND version = claimed_version", run, tag).Updates(map[string]any{
+	if err := tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ? AND version = claimed_version AND lease_until > ?", run, tag, now).Updates(map[string]any{
 		"run_id": nil, "checker_tag": "", "lease_until": now.Add(time.Minute),
 	}).Error; err != nil {
 		return err
 	}
-	return tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ? AND version > claimed_version", run, tag).Updates(map[string]any{
+	return tx.Model(&model.UrgentCheck{}).Where("run_id = ? AND checker_tag = ? AND version > claimed_version AND lease_until > ?", run, tag, now).Updates(map[string]any{
 		"run_id": nil, "checker_tag": "", "lease_until": nil,
 	}).Error
 }
