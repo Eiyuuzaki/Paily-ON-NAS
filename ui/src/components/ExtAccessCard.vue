@@ -66,8 +66,18 @@ const publicMissing = computed(() =>
   mode.value === 'public' && !!info.value && !loadError.value && !(info.value.public_host || '').trim(),
 )
 
+// Empty token has two opposite meanings and require_token is the only
+// thing that tells them apart: disabled (401 dead links — do not hand
+// them out) vs deliberately open (links work, but unauthenticated).
+const subscriptionDisabled = computed(() =>
+  !!info.value && !loadError.value && !info.value.token && info.value.require_token,
+)
+const subscriptionOpen = computed(() =>
+  !!info.value && !loadError.value && !info.value.token && !info.value.require_token,
+)
+
 const linkRows = computed(() => {
-  if (!info.value || loadError.value || publicMissing.value) return []
+  if (!info.value || loadError.value || publicMissing.value || subscriptionDisabled.value) return []
   const tok = info.value?.token ?? ''
   const q = tok ? `?token=${encodeURIComponent(tok)}` : ''
   // || not ??: an emptied public_host is '', which ?? passes through and turns
@@ -323,7 +333,9 @@ onMounted(load)
         </v-btn-toggle>
       </div>
       <div class="text-caption text-disabled mb-1">订阅链接</div>
-      <v-alert v-if="publicMissing" type="warning" density="compact" variant="tonal" class="mb-2">未配置公网域名，公网订阅链接不可用；请先填写并保存公网域名，或切换到局域网。</v-alert>
+      <v-alert v-if="subscriptionDisabled" type="error" density="compact" variant="tonal" class="mb-2">未设置订阅 Token 且已开启强制鉴权（auth.subscribe_require_token）：订阅已禁用，链接会返回 401。请先在上方保存或生成令牌。</v-alert>
+      <v-alert v-else-if="subscriptionOpen" type="warning" density="compact" variant="tonal" class="mb-2">未设置订阅 Token 且未开启强制鉴权：下面的订阅链接无鉴权，任何拿到链接的人都能下载节点凭据。建议保存或生成令牌。</v-alert>
+      <v-alert v-if="publicMissing && !subscriptionDisabled" type="warning" density="compact" variant="tonal" class="mb-2">未配置公网域名，公网订阅链接不可用；请先填写并保存公网域名，或切换到局域网。</v-alert>
       <div
         v-for="row in linkRows"
         :key="row.key"

@@ -5,9 +5,13 @@ info:
   description: >
     Proxy node aggregation, filtering and distribution service.
     Admin endpoints require a Bearer <redacted> (obtained via /api/v1/auth/login).
-    Fetcher and Checker use the service credential (Bearer <redacted>) for the
-    /api/v1/fetch/* and /api/v1/check/* endpoints; POST /api/v1/sources and
-    POST /api/v1/check/urgent accept either credential. Subscription
+    Fetcher uses the service credential (Bearer <redacted>) for
+    /api/v1/fetch/*. Checker endpoints (/api/v1/check/nodes,
+    /api/v1/check/results) primarily take the per-checker secret
+    (checkers[].secret, CheckerBearer), which tags results with that
+    checker; the service credential is only a fallback there and its
+    results are tagged "default". POST /api/v1/sources and
+    POST /api/v1/check/urgent accept either admin or service credential. Subscription
     downloads (GET /{format}) use the SubscribeToken scheme. This spec covers
     only the generated routes: 27 hand-written routes (CF module, extaccess,
     urgent check, config docs, health, traffic stats, observability) are
@@ -30,6 +34,19 @@ components:
     ServiceBearer:
       type: http
       scheme: bearer
+      description: >-
+        Shared service secret (auth.service_secret) for fetcher and
+        machine-to-machine calls. On /api/v1/check/* it is only a
+        fallback: submissions are tagged "default", not a named checker.
+    CheckerBearer:
+      type: http
+      scheme: bearer
+      description: >-
+        Per-checker secret (checkers[].secret in core config). This is
+        the primary credential for /api/v1/check/nodes and
+        /api/v1/check/results; the runtime tags the round with the
+        matching checker's tag. A secret shared by two checkers, or
+        equal to the service secret, is rejected as ambiguous.
     SubscribeToken:
       type: apiKey
       in: query
@@ -771,7 +788,7 @@ paths:
         Returns rotating representatives of alive nodes,
         new nodes during probation and dead nodes on a time-based rotation.
         Urgent requests require both headers. Reuse the same run ID on retry.
-      security: [{ ServiceBearer: [] }]
+      security: [{ CheckerBearer: [] }, { ServiceBearer: [] }]
       parameters:
         - { name: mode, in: query, schema: { type: string, enum: [urgent] } }
         - { name: X-Check-Run-Id, in: header, schema: { type: string, format: uuid } }
@@ -798,7 +815,7 @@ paths:
         Use a unique X-Check-Run-Id UUID for each round, reusing it on retries.
         Initial and deep measurements are committed before acknowledging;
         scoring and cache refresh are asynchronous. A node may occur only once.
-      security: [{ ServiceBearer: [] }]
+      security: [{ CheckerBearer: [] }, { ServiceBearer: [] }]
       parameters:
         - { name: X-Check-Run-Id, in: header, schema: { type: string, format: uuid } }
         - { name: X-Check-Urgent, in: header, description: Required for leased results, schema: { type: string, enum: ["1"] } }

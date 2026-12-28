@@ -82,6 +82,21 @@ paily-on-nas/
 > **升级迁移**：core 不再挂载整个 `./data`（含 PGDATA），只挂 `./data/core`；
 > 旧的 `./data/cfst-candidates.txt` 移到 `./data/core/cfst-candidates.txt`。
 > `.env` 必须新增 `PAILY_AUTH_SUBSCRIBE_TOKEN`，见 README 快速开始。
+>
+> **日志轮转与存量日志**：compose 的 `x-logging`（json-file，10m × 3）只对
+> 重建后的容器生效。`docker compose up -d` 因配置变化重建容器时，旧的无界
+> 日志随旧容器一并删除；但存量部署若日志已涨满磁盘，重建本身可能先因磁盘
+> 满失败（postgres 写失败、整栈停摆）。升级前先截断旧日志再 `up -d`——用
+> `truncate` 原地清零，不要 `rm`（docker 仍持有该文件，删了空间不释放、
+> 后续日志也无处写）：
+>
+> ```bash
+> for c in paily-postgres paily-core paily-fetch paily-check paily-ui; do
+>   p=$(docker inspect -f '{{.LogPath}}' "$c" 2>/dev/null) || continue
+>   [ -n "$p" ] && sudo truncate -s 0 "$p"
+> done
+> df -h   # 确认空间已释放，再 docker compose up -d
+> ```
 
 ## 各架构的启动方式
 
@@ -119,7 +134,7 @@ docker compose --profile ui up -d
 | 监听端口 | `21380`（代码内置默认） | `21380` |
 | 数据库 | `postgres`（代码内置默认） | `postgres` |
 | 测活周期 | `CHECK_CRON=0 0 */2 * * *`（每 2 小时） | `0 0 */6 * * *`（每 6 小时，由 NAS `.env` 覆盖） |
-| 单轮测活超时 | `CHECK_CYCLE_TIMEOUT_MINUTES=120`（compose 默认） | `300`（由 NAS `.env` 覆盖） |
+| 单轮测活超时 | `CHECK_CYCLE_TIMEOUT_MINUTES=300`（compose 与 `.env.example` 默认） | `300`（由 NAS `.env` 覆盖） |
 
 `fetch` / `check` 的周期与超时属于伴生服务配置；仓库 compose 只提供默认值，
 生产 NAS 通过 `.env` 显式覆盖。后续核对线上状态时，以 NAS `.env` 和容器实际环境为准。
@@ -180,5 +195,5 @@ nginx 配置做了同源反代（`/api/` → core，`/clash`、`/singbox`、`/ba
 界面里的订阅链接按当前访问地址推导出完整 URL（`http://<主机>:21380/clash` 等），
 复制在 http 内网也可用（Clipboard API 不可用时退回 execCommand）。
 
-前端构建产物放 `ui/dist/`（`cd ui && npm install && npm run build` 生成，不入库），
+前端构建产物放 `ui/dist/`（`cd ui && npm ci && npm run build` 生成，不入库），
 用 `docker compose --profile ui up -d` 启动。

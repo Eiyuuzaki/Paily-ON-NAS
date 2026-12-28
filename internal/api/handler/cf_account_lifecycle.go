@@ -90,11 +90,17 @@ func stageTokenForDelete(id uuid.UUID) (bool, error) {
 		}
 		return false, err
 	}
+	if err := syncTokenDir(); err != nil {
+		return false, err
+	}
 	return true, nil
 }
 
 func restoreStagedToken(id uuid.UUID) error {
-	return os.Rename(cfTokenStagingPath(id), cfTokenPath(id))
+	if err := os.Rename(cfTokenStagingPath(id), cfTokenPath(id)); err != nil {
+		return err
+	}
+	return syncTokenDir()
 }
 
 func discardStagedToken(id uuid.UUID) error {
@@ -102,7 +108,10 @@ func discardStagedToken(id uuid.UUID) error {
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return syncTokenDir()
 }
 
 // CleanupTokenStaging reconciles interrupted deletions against committed rows
@@ -153,5 +162,6 @@ func CleanupTokenStaging(ctx context.Context, db *gorm.DB) error {
 			return fmt.Errorf("discard staged token for account %s: %w", id, err)
 		}
 	}
-	return nil
+	// One directory fsync covers every rename/remove above.
+	return syncTokenDir()
 }

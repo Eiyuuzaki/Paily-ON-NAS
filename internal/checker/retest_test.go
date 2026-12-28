@@ -19,13 +19,16 @@ import (
 // snapshot with no queued-at stamp yet: lock queue and stamps, write
 // the first-sighting stamp, commit. The claim write follows separately.
 func pruneSteps(snapshot string) []dbtest.Step {
-	return []dbtest.Step{
+	steps := []dbtest.Step{
 		{SQL: "BEGIN", Write: true},
 		{SQL: "FOR UPDATE", Columns: "value", Args: dbtest.Row{cfquota.RetestKey}, Rows: []dbtest.Row{{snapshot}}},
 		{SQL: "FOR UPDATE", Columns: "value", Args: dbtest.Row{cfquota.RetestQueuedAtKey}},
-		{SQL: "INSERT INTO configs", Write: true},
-		{SQL: "COMMIT", Write: true},
 	}
+	if snapshot != "" {
+		// First sighting stamps the unstamped entry.
+		steps = append(steps, dbtest.Step{SQL: "INSERT INTO configs", Write: true})
+	}
+	return append(steps, dbtest.Step{SQL: "COMMIT", Write: true})
 }
 
 func TestGetNodesBindsAndClaimsRetestSnapshot(t *testing.T) {
@@ -51,9 +54,8 @@ func TestGetNodesBindsAndClaimsRetestSnapshot(t *testing.T) {
 					},
 				},
 			}
-			if snapshot != "" {
-				steps = append(steps, pruneSteps(snapshot)...)
-			}
+			// The prune runs on every delivery, empty snapshot included.
+			steps = append(steps, pruneSteps(snapshot)...)
 			// Args dropped: putConfig now also binds a Go timestamp (F1-4).
 			steps = append(steps, dbtest.Step{SQL: "INSERT INTO configs", Write: true})
 			w := serveCheck(t, "/nodes?run_id=1", "", steps...)
@@ -65,11 +67,13 @@ func TestGetNodesBindsAndClaimsRetestSnapshot(t *testing.T) {
 }
 
 func TestGetNodesClaimFailureDoesNotFailDelivery(t *testing.T) {
-	w := serveCheck(t, "/nodes?run_id=1", "",
-		dbtest.Step{SQL: "configs", Columns: "key value"},
-		dbtest.Step{SQL: "WITH eg AS", Columns: "id"},
-		dbtest.Step{SQL: "INSERT INTO configs", Write: true, Err: dbtest.ErrRead},
-	)
+	steps := []dbtest.Step{
+		{SQL: "configs", Columns: "key value"},
+		{SQL: "WITH eg AS", Columns: "id"},
+	}
+	steps = append(steps, pruneSteps("")...)
+	steps = append(steps, dbtest.Step{SQL: "INSERT INTO configs", Write: true, Err: dbtest.ErrRead})
+	w := serveCheck(t, "/nodes?run_id=1", "", steps...)
 	if w.Code != http.StatusOK {
 		t.Fatalf("claim failure blocked delivery: %d %s", w.Code, w.Body.String())
 	}
@@ -122,6 +126,10 @@ func TestOrdinaryRoundConsumesClaimWithoutDroppingLaterAppend(t *testing.T) {
 		dbtest.Step{
 			SQL: "FOR UPDATE", Columns: "value",
 			Args: dbtest.Row{cfquota.RetestGenerationsKey},
+		},
+		dbtest.Step{
+			SQL: "FOR UPDATE", Columns: "value",
+			Args: dbtest.Row{cfquota.RetestQueuedAtKey},
 		},
 		// Args dropped: ConsumeRetest updates now bind a Go timestamp (F1-4).
 		dbtest.Step{SQL: "UPDATE configs", Write: true},

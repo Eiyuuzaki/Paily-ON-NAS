@@ -58,7 +58,8 @@ func TestPublishUsageQuotaRebuildsOnEffectiveSetChanges(t *testing.T) {
 			counter := &quotaAuditRebuildCounter{}
 			db := dbtest.Open(t,
 				dbtest.Step{SQL: "BEGIN", Write: true},
-				dbtest.Step{SQL: "pg_advisory_xact_lock", Write: true},
+				dbtest.Step{SQL: "pg_advisory_xact_lock(733922", Write: true},
+				dbtest.Step{SQL: "hashtext('cfquota.publish')", Write: true},
 				dbtest.Step{
 					SQL: "FROM cf_accounts a", Columns: "id account_tag value", Rows: usage,
 				},
@@ -97,7 +98,8 @@ func TestPublishUsageQuotaRestoreFailureRollsBackWithoutRebuild(t *testing.T) {
 	counter := &quotaAuditRebuildCounter{}
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
-		dbtest.Step{SQL: "pg_advisory_xact_lock", Write: true},
+		dbtest.Step{SQL: "pg_advisory_xact_lock(733922", Write: true},
+		dbtest.Step{SQL: "hashtext('cfquota.publish')", Write: true},
 		dbtest.Step{SQL: "FROM cf_accounts a", Columns: "id account_tag value"},
 		dbtest.Step{
 			SQL: "SELECT value FROM configs", Columns: "value",
@@ -148,7 +150,8 @@ func TestPublishUsageQuotaRecoveryNotifiesAfterCommit(t *testing.T) {
 	counter := &quotaAuditRebuildCounter{}
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
-		dbtest.Step{SQL: "pg_advisory_xact_lock", Write: true},
+		dbtest.Step{SQL: "pg_advisory_xact_lock(733922", Write: true},
+		dbtest.Step{SQL: "hashtext('cfquota.publish')", Write: true},
 		dbtest.Step{SQL: "FROM cf_accounts a", Columns: "id account_tag value"},
 		dbtest.Step{
 			SQL: "SELECT value FROM configs", Columns: "value",

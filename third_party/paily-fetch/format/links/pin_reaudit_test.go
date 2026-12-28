@@ -43,3 +43,30 @@ func TestEmitLinkCertificatePinPolicy(t *testing.T) {
 		t.Fatal("vless without pin must still emit")
 	}
 }
+
+// The pin gate applies only when TLS is actually in play: a plaintext
+// vmess/vless/http node carrying a stray fingerprint still emits,
+// while Reality (TLS-family) keeps the rejection.
+func TestEmitLinkPinGateOnlyWithTLS(t *testing.T) {
+	const pin = "AA:BB:CC"
+	uuid := "11111111-1111-4111-8111-111111111111"
+	plain := []map[string]any{
+		{"type": "vless", "server": "exit.example", "port": 443, "uuid": uuid, "fingerprint": pin},
+		{"type": "vless", "server": "exit.example", "port": 443, "uuid": uuid, "tls": false, "fingerprint": pin},
+		{"type": "vmess", "server": "exit.example", "port": 443, "uuid": uuid, "fingerprint": pin},
+		{"type": "http", "server": "exit.example", "port": 8080, "fingerprint": pin},
+	}
+	for _, clash := range plain {
+		if _, ok := emitLink(clash, "n", prefV2rayN); !ok {
+			t.Fatalf("plaintext %s with stray pin dropped, want emit", clash["type"])
+		}
+	}
+	reality := map[string]any{
+		"type": "vless", "server": "exit.example", "port": 443, "uuid": uuid,
+		"fingerprint":  pin,
+		"reality-opts": map[string]any{"public-key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+	}
+	if link, ok := emitLink(reality, "n", prefV2rayN); ok {
+		t.Fatalf("reality vless with pin emitted %q, want rejection", link)
+	}
+}

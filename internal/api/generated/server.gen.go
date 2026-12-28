@@ -15,6 +15,7 @@ import (
 
 const (
 	AdminJWTScopes       = "AdminJWT.Scopes"
+	CheckerBearerScopes  = "CheckerBearer.Scopes"
 	ServiceBearerScopes  = "ServiceBearer.Scopes"
 	SubscribeTokenScopes = "SubscribeToken.Scopes"
 )
@@ -1249,6 +1250,8 @@ func (siw *ServerInterfaceWrapper) CheckGetNodes(c *gin.Context) {
 
 	var err error
 
+	c.Set(CheckerBearerScopes, []string{})
+
 	c.Set(ServiceBearerScopes, []string{})
 
 	// Parameter object where we will unmarshal all parameters from the context
@@ -1316,6 +1319,8 @@ func (siw *ServerInterfaceWrapper) CheckGetNodes(c *gin.Context) {
 func (siw *ServerInterfaceWrapper) CheckPostResults(c *gin.Context) {
 
 	var err error
+
+	c.Set(CheckerBearerScopes, []string{})
 
 	c.Set(ServiceBearerScopes, []string{})
 

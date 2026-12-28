@@ -206,9 +206,30 @@ type PublishResult struct {
 	Added    []uuid.UUID
 }
 
+// ConfigWriteLock takes the advisory lock that serializes whole-config
+// writers: the admin config PUT (which then locks every configs row in
+// key order) and PublishExhausted (which writes its cf_* keys in publish
+// order). Global order is ConfigWriteLock -> cfquota.publish -> row
+// locks. Publish used to take only its own advisory lock and write
+// ids -> day -> state against the PUT's day -> ids -> state row order,
+// so an interleaving deadlocked and PostgreSQL rolled one side back
+// (reaudit3 storage low-3). Taking the config lock first serializes the
+// two writers; neither then waits on the other's rows.
+func ConfigWriteLock(tx *gorm.DB) error {
+	if tx.Dialector.Name() != "postgres" {
+		return nil
+	}
+	return tx.Exec("SELECT pg_advisory_xact_lock(733922, 2)").Error
+}
+
 // PublishExhausted publishes and queues recoveries inside the caller's transaction.
 // Astra-03: the caller must restore nodes in that same transaction before commit.
 func PublishExhausted(tx *gorm.DB) (PublishResult, error) {
+	// Config-write lock first (see ConfigWriteLock): it must precede the
+	// publish lock and every configs row lock this transaction takes.
+	if err := ConfigWriteLock(tx); err != nil {
+		return PublishResult{}, err
+	}
 	// Astra-03: serialize publishers before reading either baseline. Upsert
 	// locks alone arrive too late to protect a concurrent release diff.
 	if tx.Dialector.Name() == "postgres" {
@@ -416,13 +437,23 @@ func storeRetest(db *gorm.DB, ids []uuid.UUID) error {
 	merged := parseIDs(current)
 	now := time.Now().Unix()
 	for _, id := range ids {
+		_, alreadyQueued := merged[id]
 		merged[id] = struct{}{}
 		// Generations are never deleted or reset: a delayed claim from
 		// another tag may still carry an older generation (audit F05).
 		generations[id]++
-		// A re-enqueue is a new recovery: its TTL restarts, matching
-		// the generation bump above.
-		queuedAt[id] = now
+		// The TTL runs from first enqueue, not from the latest recovery:
+		// an account that exhausts daily and recovers at UTC midnight is
+		// re-enqueued every ~24h, so refreshing the stamp on re-enqueue
+		// kept its age permanently under the TTL and a legacy checker
+		// that never consumes forced a full retest forever (reaudit3
+		// M1). Only a genuinely new queue entry is stamped; an orphan
+		// stamp left by a consumed entry does not count, and a missing
+		// or future stamp on a queued entry is (re)stamped to now so
+		// corrupt/clock-skewed state cannot extend the TTL either.
+		if stamp, ok := queuedAt[id]; !alreadyQueued || !ok || stamp <= 0 || stamp > now {
+			queuedAt[id] = now
+		}
 	}
 	generationJSON, err := json.Marshal(generations)
 	if err != nil {

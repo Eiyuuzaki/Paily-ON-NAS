@@ -14,7 +14,7 @@ func TestSubscriptionReadFailureRefusesUntilRecovery(t *testing.T) {
 	db := dbtest.Open(t, dbtest.Step{SQL: "SELECT value", Err: dbtest.ErrRead}, dbtest.Step{SQL: "SELECT value", Columns: "value", Rows: []dbtest.Row{{""}}})
 	mgr := NewSubscribeTokenManager(db, "")
 	router := gin.New()
-	router.GET("/subscription", auth.SubscribeTokenMiddleware(mgr.Get, false), func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	router.GET("/subscription", auth.SubscribeTokenMiddleware(mgr.GetContext, false), func(c *gin.Context) { c.Status(http.StatusNoContent) })
 	for _, want := range []int{http.StatusServiceUnavailable, http.StatusNoContent} {
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/subscription", nil))

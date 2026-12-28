@@ -54,15 +54,47 @@ func TestSubscribeTokenReadsFromEnv(t *testing.T) {
 }
 
 func TestValidateTrustedProxiesRejectsInvalidCIDR(t *testing.T) {
-	err := validateTrustedProxies([]string{"172.16.0.0/12", "192.0.2.0/33"})
-	if err == nil {
+	cfg := &Config{}
+	cfg.Server.TrustedProxies = []string{"172.16.0.0/12", "192.0.2.0/33"}
+	if err := cfg.normalizeTrustedProxies(); err == nil {
 		t.Fatal("expected invalid trusted proxy CIDR to fail validation")
 	}
 }
 
 func TestValidateTrustedProxiesAcceptsIPAndCIDR(t *testing.T) {
-	if err := validateTrustedProxies([]string{"172.16.0.0/12", "192.0.2.10", "2001:db8::1"}); err != nil {
+	cfg := &Config{}
+	cfg.Server.TrustedProxies = []string{"172.16.0.0/12", "192.0.2.10", "2001:db8::1"}
+	if err := cfg.normalizeTrustedProxies(); err != nil {
 		t.Fatalf("valid trusted proxies returned error: %v", err)
+	}
+}
+
+// Env lists are written "a, b": the space after the comma must not fail
+// startup, and empties from a trailing comma are dropped, not trusted.
+func TestNormalizeTrustedProxiesTrimsAndDropsEmpty(t *testing.T) {
+	cfg := &Config{}
+	cfg.Server.TrustedProxies = []string{" 172.20.0.250 ", " fd00:beef:10::250", ""}
+	if err := cfg.normalizeTrustedProxies(); err != nil {
+		t.Fatalf("spaced trusted proxies returned error: %v", err)
+	}
+	want := []string{"172.20.0.250", "fd00:beef:10::250"}
+	if len(cfg.Server.TrustedProxies) != len(want) {
+		t.Fatalf("trusted_proxies = %v, want %v", cfg.Server.TrustedProxies, want)
+	}
+	for i := range want {
+		if cfg.Server.TrustedProxies[i] != want[i] {
+			t.Fatalf("trusted_proxies = %v, want %v", cfg.Server.TrustedProxies, want)
+		}
+	}
+}
+
+// A /0 entry is allowed (deliberate trust-all) but must not be silent;
+// the warning goes to stderr, so this only pins that it validates.
+func TestNormalizeTrustedProxiesAllowsSlashZero(t *testing.T) {
+	cfg := &Config{}
+	cfg.Server.TrustedProxies = []string{"0.0.0.0/0", "::/0"}
+	if err := cfg.normalizeTrustedProxies(); err != nil {
+		t.Fatalf("/0 trusted proxies returned error: %v", err)
 	}
 }
 

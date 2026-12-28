@@ -27,7 +27,8 @@ func publishForAuditTest(db *gorm.DB) (PublishResult, error) {
 func recoveryPublishSteps(account, previous string) []dbtest.Step {
 	return []dbtest.Step{
 		{SQL: "BEGIN", Write: true},
-		{SQL: "pg_advisory_xact_lock", Write: true},
+		{SQL: "pg_advisory_xact_lock(733922", Write: true},
+		{SQL: "hashtext('cfquota.publish')", Write: true},
 		{SQL: "FROM cf_accounts a", Columns: "id account_tag value"},
 		{
 			SQL:     "SELECT value FROM configs",
@@ -151,7 +152,8 @@ func TestOnlyDeletedPreviousAccountsDoNotQueueRetest(t *testing.T) {
 	deleted := uuid.NewString()
 	db := dbtest.Open(t,
 		dbtest.Step{SQL: "BEGIN", Write: true},
-		dbtest.Step{SQL: "pg_advisory_xact_lock", Write: true},
+		dbtest.Step{SQL: "pg_advisory_xact_lock(733922", Write: true},
+		dbtest.Step{SQL: "hashtext('cfquota.publish')", Write: true},
 		dbtest.Step{SQL: "FROM cf_accounts a", Columns: "id account_tag value"},
 		dbtest.Step{
 			SQL: "SELECT value FROM configs", Columns: "value",

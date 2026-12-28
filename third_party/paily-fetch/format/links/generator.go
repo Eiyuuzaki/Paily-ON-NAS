@@ -175,16 +175,33 @@ func (g *Generator) EmittedNames() []string {
 // authentication to ordinary CA verification (or none, with
 // skip-cert-verify). Hysteria2 is absent because hy2 links carry the pin
 // as pinSHA256; non-TLS protocols ignore the field, as in sing-box.
+//
+// The gate only applies when TLS is actually in play: trojan, hysteria,
+// tuic and anytls are always TLS, but a vmess/vless/http node with TLS
+// off (and no Reality) never presents a certificate, so a stray
+// fingerprint is dead weight — dropping the whole node for it lost a
+// usable plaintext entry.
 var pinUnrepresentableTypes = map[string]bool{
 	"vmess": true, "vless": true, "trojan": true, "hysteria": true,
 	"tuic": true, "anytls": true, "http": true,
+}
+
+var pinAlwaysTLSTypes = map[string]bool{
+	"trojan": true, "hysteria": true, "tuic": true, "anytls": true,
+}
+
+func pinGateApplies(clash map[string]any, ptype string) bool {
+	if !pinUnrepresentableTypes[ptype] || lStr(clash, "fingerprint") == "" {
+		return false
+	}
+	return pinAlwaysTLSTypes[ptype] || lBool(clash, "tls") || realityOptsPresent(clash)
 }
 
 // emitLink dispatches to the per-protocol emit function.
 // Returns (link, true) on success or ("", false) when the protocol has no link format.
 func emitLink(clash map[string]any, name, pref string) (string, bool) {
 	ptype, _ := clash["type"].(string)
-	if pinUnrepresentableTypes[ptype] && lStr(clash, "fingerprint") != "" {
+	if pinGateApplies(clash, ptype) {
 		return "", false
 	}
 	switch ptype {

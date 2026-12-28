@@ -15,6 +15,8 @@ jobs:
   # ── 1. 校验：能否编译、是否通过 vet ─────────────────────────────────────────
   verify:
     runs-on: ubuntu-latest
+    # 无上限时挂死的步骤（拉镜像/模块代理/companions fetch）能占满默认 360 分钟。
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -79,13 +81,50 @@ jobs:
           docker compose --profile ui config -q
           docker run --rm -v "$PWD/ui/nginx.conf:/etc/nginx/conf.d/default.conf:ro" nginx:alpine nginx -t
 
+      # 上一步用步骤 env 占位，绕过了 .env.example：示例漏掉某个必填键时
+      # CI 仍绿、用户 cp .env.example .env 后 compose 才拒绝。本步不带任何
+      # 占位 env（shell env 优先级高于 --env-file，带了会掩盖示例缺键），
+      # 直接以 .env.example 为 env-file 校验；override 示例作为第二个 -f
+      # 一并校验，用户复制启用前先在 CI 暴露语法/schema 错误。
+      # 无默认值的插值变量只产生 warning 且 config -q 退出码仍为 0，
+      # 故额外把 "variable is not set" 警告判为失败。
+      - name: docker compose config (.env.example + override example)
+        run: |
+          set -euo pipefail
+          check() {
+            err=$(mktemp)
+            if ! docker compose "$@" config -q 2>"$err"; then
+              cat "$err"
+              exit 1
+            fi
+            cat "$err"
+            if grep -q 'variable is not set' "$err"; then
+              echo "compose 插值变量未设置（.env.example 缺键或 compose 新增无默认值变量）"
+              exit 1
+            fi
+            rm -f "$err"
+          }
+          check --env-file .env.example --profile ui
+          check --env-file .env.example -f docker-compose.yml -f docker-compose.override.yml.example --profile ui
+
       # spec-first 是明文规矩但此前无漂移门禁：改 spec 忘生成、或手改
       # 生成文件，CI 都能绿。用 README 钉版的生成命令重跑后比对。
       - name: OpenAPI codegen drift
         run: |
+          # 先钉住 output 路径：改到 internal/api/generated/ 之外时，
+          # 下面的 porcelain 判定会对生成文件整体失明。
+          grep -qx 'output: internal/api/generated/server.gen.go' oapi-codegen.yaml
           go install github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.6.0
           "$(go env GOPATH)/bin/oapi-codegen" -config oapi-codegen.yaml api/openapi/spec.yaml
-          git diff --exit-code internal/api/generated/
+          # git diff 不看未跟踪文件：删掉已提交的生成文件、codegen 重建后
+          # 是 untracked，diff 干净会误放行。porcelain 覆盖修改/删除/未跟踪。
+          drift=$(git status --porcelain -- internal/api/generated/)
+          if [ -n "$drift" ]; then
+            echo "OpenAPI 生成代码与 spec 不一致，请重跑 codegen 后提交："
+            echo "$drift"
+            git diff -- internal/api/generated/ || true
+            exit 1
+          fi
 
       # companions.lock 的 URL/ref 失效要到发版才暴露：verify 阶段先探活。
       # 不能用 ls-remote 比对钉住的 SHA：ls-remote 只列 ref tip，fork 的 main
@@ -128,6 +167,7 @@ jobs:
   # ── 1b. PostgreSQL 隔离集群测试（opt-in 套件显式开启）──────────────────────
   test-postgres:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
@@ -148,6 +188,7 @@ jobs:
   build:
     needs: verify
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -202,6 +243,7 @@ jobs:
     needs: verify
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -281,6 +323,7 @@ jobs:
     needs: [build, build-companions, test-postgres, verify]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
@@ -416,7 +459,7 @@ jobs:
             # 访问 http://<NAS-IP>:21381
 
             # 4. 灌入节点来源（可选，也可以用管理界面加）
-            #    订阅地址：http://<NAS-IP>:21380/clash
+            #    订阅地址：http://<NAS-IP>:21380/clash?token=<PAILY_AUTH_SUBSCRIBE_TOKEN>
             ```
 
             > **两处测活密钥必须一致**：生成一个值，手动写入 `etc/core.yaml` 的

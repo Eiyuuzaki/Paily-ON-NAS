@@ -54,3 +54,29 @@ func TestGenerateStripsDanglingDialerProxy(t *testing.T) {
 		t.Fatalf("want exactly the 2 resolvable references:\n%s", out)
 	}
 }
+
+// A dialer-proxy cycle (A through B, B through A) resolves by name but
+// cannot be dialled; exactly the cycle-closing edge is stripped and
+// the rest of the chain survives.
+func TestGenerateStripsDialerProxyCycle(t *testing.T) {
+	g := &Generator{}
+	g.Push(dialerTestProxy(t, "a-node", map[string]any{"dialer-proxy": "b-node"}), "a-node")
+	g.Push(dialerTestProxy(t, "b-node", map[string]any{"dialer-proxy": "a-node"}), "b-node")
+	g.Push(dialerTestProxy(t, "c-node", map[string]any{"dialer-proxy": "a-node"}), "c-node")
+	g.Push(dialerTestProxy(t, "d-node", map[string]any{"dialer-proxy": "e-node"}), "d-node")
+	g.Push(dialerTestProxy(t, "e-node", map[string]any{"dialer-proxy": "f-node"}), "e-node")
+	g.Push(dialerTestProxy(t, "f-node", map[string]any{"dialer-proxy": "d-node"}), "f-node")
+
+	data, err := g.Generate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(data)
+	// a->b kept, b->a stripped, c->a kept; d->e, e->f kept, f->d stripped.
+	if got := strings.Count(out, "dialer-proxy"); got != 4 {
+		t.Fatalf("want 4 surviving dialer-proxy edges, got %d:\n%s", got, out)
+	}
+	if !strings.Contains(out, "dialer-proxy: b-node") || !strings.Contains(out, "dialer-proxy: a-node") {
+		t.Fatalf("non-closing cycle edges dropped:\n%s", out)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -53,6 +54,12 @@ var (
 	// without it a cold-cache subscription (or several at once) resolved
 	// every candidate serially and duplicated same-host lookups.
 	familyInflight = map[string]*familyCall{}
+	// familyPrefetchCursor rotates the attempt window when distinct
+	// uncached hosts exceed the per-batch cap: always attempting the
+	// same head left the tail permanently in the exhausted set
+	// (fail-open, never checked) once the pool outgrew the cap.
+	// Guarded by familyMu.
+	familyPrefetchCursor int
 )
 
 // familyCall is one in-flight lookup shared by every waiter on its host.
@@ -139,7 +146,25 @@ func lookupFamily(parent context.Context, host string) (familyEntry, error) {
 		familyInflight[host] = call
 		familyMu.Unlock()
 
-		ent, err := lookupFamilyOnce(parent, host)
+		// Defer the inflight cleanup: a panicking resolver must not
+		// leave the call registered forever, which would wedge every
+		// later lookup of this host on a done channel nobody closes.
+		// Waiters are released with an error; the panic itself still
+		// propagates to the leader's caller.
+		ent, err := func() (ent familyEntry, err error) {
+			defer func() {
+				if r := recover(); r != nil {
+					err = errFamilyLookupFailed
+					familyMu.Lock()
+					delete(familyInflight, host)
+					call.err = err
+					close(call.done)
+					familyMu.Unlock()
+					panic(r)
+				}
+			}()
+			return lookupFamilyOnce(parent, host)
+		}()
 
 		familyMu.Lock()
 		delete(familyInflight, host)
@@ -328,8 +353,8 @@ const (
 // the candidate loops re-resolving them serially and recreating the
 // unbounded wait the deadline just removed. Callers must pass the
 // returned context to those loops. Unresolved hosts are also seeded
-// into the negative cache when that fits without evicting live
-// verdicts, so the next subscription inside the negative TTL skips
+// into the negative cache (as many as fit without evicting live
+// verdicts), so the next subscription inside the negative TTL skips
 // straight to fail-open instead of paying the deadline again; a
 // cancelled parent (client gone) seeds nothing.
 func prefetchFamily(ctx context.Context, servers []string) context.Context {
@@ -372,7 +397,16 @@ func prefetchFamilyWithLimits(ctx context.Context, servers []string, timeout tim
 	}
 	attempt := hosts
 	if len(attempt) > maxHosts {
-		attempt = hosts[:maxHosts]
+		// Rotate the window across batches so the tail is attempted
+		// on a later round instead of failing open forever.
+		familyMu.Lock()
+		start := familyPrefetchCursor % len(hosts)
+		familyPrefetchCursor = start + maxHosts
+		familyMu.Unlock()
+		attempt = make([]string, 0, maxHosts)
+		attempt = append(attempt, hosts[start:]...)
+		attempt = append(attempt, hosts[:start]...)
+		attempt = attempt[:maxHosts]
 	}
 
 	started := time.Now()
@@ -402,7 +436,25 @@ feed:
 		}
 	}
 	close(jobs)
-	wg.Wait()
+	// Bound the wait as well as the batch: a resolver that ignores ctx
+	// (cgo getaddrinfo) would otherwise hold wg.Wait past the deadline
+	// indefinitely. Workers still stuck after a short drain grace are
+	// left to finish in the background; their late verdicts publish
+	// through storeFamilyEntry's ordering, which keeps a real verdict
+	// over the negative placeholder seeded below.
+	waitDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-batchCtx.Done():
+		select {
+		case <-waitDone:
+		case <-time.After(familyPrefetchWaitGrace):
+		}
+	}
 
 	// Whatever still lacks a fresh verdict is budget-exhausted for this
 	// request: queued, in flight at the deadline, beyond the cap, or
@@ -415,22 +467,85 @@ feed:
 			exhausted[host] = struct{}{}
 		}
 	}
-	room := familyMaxEntries - len(familyCache)
 	familyMu.Unlock()
 	if len(exhausted) == 0 {
 		return ctx
 	}
-	if ctx.Err() == nil && len(exhausted) <= room {
-		// Seed the negative cache (fail-open, 30s) so the next request
-		// does not pay the batch deadline again for the same hosts.
-		// started predates any concurrent lookup, so storeFamilyEntry's
-		// ordering keeps a fresher real verdict over this placeholder,
-		// and the room check keeps seeding from evicting live verdicts.
-		for host := range exhausted {
-			storeFamilyEntry(host, familyEntry{failed: true}, started)
-		}
+	if ctx.Err() == nil {
+		seedFamilyNegativeCache(exhausted, started)
 	}
 	return context.WithValue(ctx, familyBudgetKey{}, exhausted)
+}
+
+// familyPrefetchWaitGrace is how long prefetch waits for workers to
+// drain after the batch deadline before returning anyway.
+const familyPrefetchWaitGrace = 250 * time.Millisecond
+
+// seedFamilyNegativeCache seeds exhausted hosts into the negative cache
+// (fail-open, 30s) so the next request does not pay the batch deadline
+// again for the same hosts. The whole seed runs under familyMu: the
+// previous room check and the per-host stores were separate critical
+// sections, so two concurrent prefetches could each seed up to the same
+// room and together overflow the cache, evicting live verdicts.
+//
+// Seeding is a subset operation, not all-or-nothing, and room counts
+// what actually blocks insertion: expired entries are swept first and
+// an exhausted host replacing its own expired entry needs no room.
+// The old all-or-nothing check against 4096-len(cache) never seeded
+// once the cache held 4096 mostly-expired entries, so every round
+// paid the full deadline and advanced only a few dozen hosts. A fresh
+// real verdict is never displaced (started predates any concurrent
+// lookup), and no fresh entry is ever evicted to make room.
+func seedFamilyNegativeCache(exhausted map[string]struct{}, started time.Time) {
+	hosts := make([]string, 0, len(exhausted))
+	for host := range exhausted {
+		hosts = append(hosts, host)
+	}
+	sort.Strings(hosts)
+
+	familyMu.Lock()
+	defer familyMu.Unlock()
+	now := time.Now()
+	// Sweep expired entries outside the exhausted set: they are dead
+	// weight the room calculation must not count. Exhausted hosts keep
+	// their slot for in-place replacement below.
+	for host, ent := range familyCache {
+		if _, keep := exhausted[host]; !keep && !familyEntryFresh(ent, now) {
+			delete(familyCache, host)
+		}
+	}
+	// Drop swept hosts from the eviction order too, or it grows by a
+	// stale entry per swept host per round.
+	order := familyOrder[:0]
+	for _, host := range familyOrder {
+		if _, ok := familyCache[host]; ok {
+			order = append(order, host)
+		}
+	}
+	familyOrder = order
+	for _, host := range hosts {
+		if existing, ok := familyCache[host]; ok {
+			if familyEntryFresh(existing, now) &&
+				(!existing.failed || existing.started.After(started)) {
+				continue
+			}
+		} else if len(familyCache) >= familyMaxEntries {
+			// Full of fresh verdicts: seed the subset that fit and
+			// stop; the rest fail open through the exhausted set.
+			continue
+		}
+		if _, exists := familyCache[host]; !exists {
+			familyOrder = append(familyOrder, host)
+		} else {
+			for i, h := range familyOrder {
+				if h == host {
+					familyOrder = append(append(familyOrder[:i], familyOrder[i+1:]...), host)
+					break
+				}
+			}
+		}
+		familyCache[host] = familyEntry{failed: true, started: started, checked: now}
+	}
 }
 
 // reachableByFamily reports whether the node's endpoint can be dialled over IPv4.

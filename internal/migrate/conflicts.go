@@ -64,6 +64,15 @@ func sourceIdentity(s model.Source) string {
 	return s.Type + "\x00" + model.ContentHashFor(s.Content)
 }
 
+// Cross-ID equivalent rows are skipped like compareSources does: only
+// same-ID matching used to be checked, so re-migrating into a target
+// that already held the same sponsor/account under a fresh ID inserted
+// a duplicate (reaudit3 storage low-8). Equivalence is the full
+// portable content — no name-based identity is invented, so two
+// genuinely distinct rows that merely share a name still migrate. A
+// same-ID row with different content stays a conflict even when an
+// equivalent cross-ID row exists: skipping would silently keep the
+// differing same-ID configuration.
 func compareSponsors(src, dst []model.Sponsor) (conflicts, skipped []string) {
 	existing := make(map[uuid.UUID]model.Sponsor, len(dst))
 	for _, s := range dst {
@@ -75,6 +84,13 @@ func compareSponsors(src, dst []model.Sponsor) (conflicts, skipped []string) {
 				conflicts = append(conflicts, s.ID.String())
 			} else {
 				skipped = append(skipped, s.ID.String())
+			}
+			continue
+		}
+		for _, target := range dst {
+			if sameSponsorContent(s, target) {
+				skipped = append(skipped, s.ID.String())
+				break
 			}
 		}
 	}
@@ -94,6 +110,15 @@ func compareCFAccounts(src, dst []model.CFAccount) (conflicts, skipped []string)
 				conflicts = append(conflicts, a.ID.String())
 			} else {
 				skipped = append(skipped, a.ID.String())
+			}
+			continue
+		}
+		// Cross-ID equivalent: skip instead of duplicating (see
+		// compareSponsors).
+		for _, target := range dst {
+			if sameCFAccountContent(a, target) {
+				skipped = append(skipped, a.ID.String())
+				break
 			}
 		}
 	}

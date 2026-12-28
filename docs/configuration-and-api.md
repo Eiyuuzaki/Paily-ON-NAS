@@ -22,7 +22,7 @@ Paily 主服务的配置分为两层：
 | YAML 键 | 环境变量 | 说明 |
 | --- | --- | --- |
 | `server.port` | `PAILY_SERVER_PORT` | HTTP 监听端口（1–65535），内置默认值 `21380`。 |
-| `server.lan_port` | `PAILY_SERVER_LAN_PORT` | 面板订阅链接携带的宿主侧端口；0（默认）= 与 `server.port` 相同。compose 把 `.env` 的 `CORE_PORT` 注入此项，改 `CORE_PORT` 时面板复制的链接端口自动跟随。 |
+| `server.lan_port` | `PAILY_SERVER_LAN_PORT` | 面板订阅链接携带的宿主侧端口；0（默认）= 与 `server.port` 相同。compose 把 `.env` 的 `CORE_PORT` 注入此项，改 `CORE_PORT` 时面板复制的链接端口自动跟随。`CORE_PORT` 只填纯数字端口（1–65535）：写 `127.0.0.1:31380` 会原样注入本项使 core 配置解析失败、整栈起不来；写 `0`（随机宿主端口）时面板链接回落 `21380` 与实际映射不符。compose 下在 `.env` 另设 `PAILY_SERVER_LAN_PORT` 或在 `etc/core.yaml` 填 `lan_port` 都会被注入值静默覆盖，经反代改外部端口目前没有覆盖入口。 |
 | `server.cors_origins` | `PAILY_SERVER_CORS_ORIGINS` | 精确允许的浏览器 Origin；`*` 会被忽略。 |
 | `server.trusted_proxies` | `PAILY_SERVER_TRUSTED_PROXIES` | 可信反向代理 IP/CIDR 列表；二进制默认空 = 不信任任何代理，ClientIP 取连接地址，登录节流不会被伪造 `X-Forwarded-For` 绕过；非法 IP/CIDR 启动失败。compose 部署注入 ui(nginx) 的固定 IP（`172.20.0.250,fd00:beef:10::250`），经 UI 的登录按真实客户端 IP 节流；不要放宽成整个网段。 |
 | `server.verbose` | `PAILY_SERVER_VERBOSE` | 是否记录全部请求。 |
@@ -225,7 +225,7 @@ curl -X PUT http://127.0.0.1:21380/api/v1/config \
 
 ### 可观测接口
 
-下列只读接口需要管理员 JWT。支持 `hours` 的接口使用查询时间窗。`/health` 只证明进程存活。
+下列只读接口需要管理员 JWT。支持 `hours` 的接口使用查询时间窗。`/health` 公开无鉴权，进程存活且数据库 ping（2 秒超时）成功才返回 200，数据库不可达返回 503。
 
 `GET /api/v1/observability/pipeline` 返回 `as_of`、`activity`（最近成功抓取、轮次提交、派生处理完成时间、积压和最早等待时间）及 `cache`（本进程快照版本、成功/失败时间、连续失败次数、过期标志、全局缓存条目数和各格式上次成功生成的条目数）。没有生成样本不表示零条目。条目数反映生成结果，不保证网络可达。未成功构建、连续失败或距上次成功超过 12 小时标记为过期；失败保留旧快照，单次触发最多尝试 4 次。
 

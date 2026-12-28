@@ -1421,8 +1421,15 @@ func isCGNAT(ip net.IP) bool {
 	return v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
 }
 
-// isReservedV6 reports IPv6 documentation (2001:db8::/32) and discard-only
-// (100::/64) ranges.
+// isReservedV6 reports IPv6 documentation (2001:db8::/32), discard-only
+// (100::/64) and the IPv4-embedding transition ranges: NAT64 well-known
+// 64:ff9b::/96 and local-use 64:ff9b:1::/48, 6to4 2002::/16 and Teredo
+// 2001:0000::/32. The embedded IPv4 is the real destination a translator
+// or relay would dial, so 64:ff9b::a9fe:a9fe reaches the link-local
+// metadata address while looking like a public IPv6 literal; the whole
+// prefixes are refused rather than only private embeddings, since none
+// of them is a dialable node endpoint in its own right (reaudit3
+// storage low-8).
 func isReservedV6(ip net.IP) bool {
 	if ip.To4() != nil {
 		return false
@@ -1432,6 +1439,19 @@ func isReservedV6(ip net.IP) bool {
 		return false
 	}
 	if v6[0] == 0x20 && v6[1] == 0x01 && v6[2] == 0x0d && v6[3] == 0xb8 {
+		return true
+	}
+	// NAT64: the whole 64:ff9b::/32 head (well-known /96, local-use
+	// 64:ff9b:1::/48, and the unassigned remainder) is refused.
+	if v6[0] == 0x00 && v6[1] == 0x64 && v6[2] == 0xff && v6[3] == 0x9b {
+		return true
+	}
+	// 6to4 2002::/16.
+	if v6[0] == 0x20 && v6[1] == 0x02 {
+		return true
+	}
+	// Teredo 2001:0000::/32 (not all of 2001::/16).
+	if v6[0] == 0x20 && v6[1] == 0x01 && v6[2] == 0 && v6[3] == 0 {
 		return true
 	}
 	return v6[0] == 0x01 && v6[1] == 0x00 &&

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"net/http"
@@ -79,13 +80,13 @@ func AdminOrServiceMiddleware(jwtSecret, adminPassword, serviceSecret string) gi
 // compose). Only an explicit subscribe_require_token=false keeps them
 // open, for an operator who deliberately runs credential-free on a
 // private network; that exposure is announced once at startup (main.go).
-func SubscribeTokenMiddleware(expected func() (string, error), requireToken bool) gin.HandlerFunc {
+func SubscribeTokenMiddleware(expected func(context.Context) (string, error), requireToken bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// The subscription URL carries the token in its query string; a browser
 		// that opens it (or any copy of it) must not leak the token via Referer
 		// on navigation the page might trigger.
 		c.Header("Referrer-Policy", "no-referrer")
-		exp, err := expected()
+		exp, err := expected(c.Request.Context())
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "subscription settings unavailable"})
 			return

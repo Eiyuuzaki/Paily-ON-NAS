@@ -18,7 +18,7 @@ func TestExtAccessRootReportsInjectedLanPort(t *testing.T) {
 		dbtest.Step{SQL: "SELECT value", Columns: "value", Rows: []dbtest.Row{{"example-subscribe-token"}}},
 		dbtest.Step{SQL: "SELECT value", Columns: "value", Rows: []dbtest.Row{{""}}},
 	)
-	h := NewExtAccessHandler(db, NewSubscribeTokenManager(db, ""), 31380)
+	h := NewExtAccessHandler(db, NewSubscribeTokenManager(db, ""), 31380, true)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/extaccess", nil)
@@ -27,12 +27,16 @@ func TestExtAccessRootReportsInjectedLanPort(t *testing.T) {
 		t.Fatalf("status %d: %s", w.Code, w.Body.String())
 	}
 	var body struct {
-		LanPort int `json:"lan_port"`
+		LanPort      int  `json:"lan_port"`
+		RequireToken bool `json:"require_token"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
 	if body.LanPort != 31380 {
 		t.Fatalf("lan_port = %d, want injected 31380", body.LanPort)
+	}
+	if !body.RequireToken {
+		t.Fatal("require_token = false, want the injected subscribe_require_token reported")
 	}
 }

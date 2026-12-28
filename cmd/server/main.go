@@ -462,9 +462,15 @@ func main() {
 	adminMW := auth.AdminJWTMiddleware(cfg.Auth.JWTSecret, cfg.Auth.AdminPassword)
 	sourceCreateMW := auth.AdminOrServiceMiddleware(cfg.Auth.JWTSecret, cfg.Auth.AdminPassword, cfg.Auth.ServiceSecret)
 	tokenMgr := handler.NewSubscribeTokenManager(database, cfg.Auth.SubscribeToken)
-	subMW := auth.SubscribeTokenMiddleware(tokenMgr.Get, cfg.Auth.SubscribeRequireToken)
+	subMW := auth.SubscribeTokenMiddleware(tokenMgr.GetContext, cfg.Auth.SubscribeRequireToken)
 	if tok, err := tokenMgr.Get(); err != nil {
 		log.Error().Err(err).Msg("subscription settings unavailable; refusing subscriptions until recovery")
+	} else if tok == "" && cfg.Auth.SubscribeRequireToken {
+		// Fail-closed is only discoverable if it is announced: an upgraded
+		// non-compose deployment with no token otherwise goes silently
+		// from serving subscriptions to 401ing every one of them, with
+		// /health still green (reaudit3 storage low-1).
+		fmt.Fprintln(os.Stderr, "warning: auth.subscribe_token is empty and auth.subscribe_require_token is on — /clash, /singbox and /base64 refuse every request (401) until a token is set in the panel (or auth.subscribe_require_token is explicitly set to false to serve them unauthenticated)")
 	} else if tok == "" && !cfg.Auth.SubscribeRequireToken {
 		fmt.Fprintln(os.Stderr, "warning: auth.subscribe_token is empty — /clash, /singbox and /base64 are unauthenticated and expose working node credentials; set it to require a token, and set auth.subscribe_require_token to true to refuse requests while it is unset")
 	}
@@ -539,7 +545,7 @@ func main() {
 
 	// External access: subscription token + public subscription URLs for the
 	// panel external-access card (behind adminJWT via the default case).
-	eaHandler := handler.NewExtAccessHandler(database, tokenMgr, cfg.Server.EffectiveLanPort())
+	eaHandler := handler.NewExtAccessHandler(database, tokenMgr, cfg.Server.EffectiveLanPort(), cfg.Auth.SubscribeRequireToken)
 	ea := engine.Group("/api/v1/extaccess")
 	{
 		ea.GET("", eaHandler.Root)
@@ -560,8 +566,19 @@ func main() {
 		ErrorHandler: handler.BindingError,
 	})
 
-	// Health probe — always returns 200, no auth required.
+	// Health probe — no auth required. It pings the database: a process
+	// whose DB is gone cannot serve subscriptions, and a constant 200
+	// kept compose healthchecks (and dependents waiting on healthy)
+	// green through exactly that outage (reaudit3 storage low-8). The
+	// ping is bounded so a hung DB cannot hang the probe.
 	engine.GET("/health", func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		defer cancel()
+		if err := sqlDB.PingContext(ctx); err != nil {
+			log.Warn().Err(err).Msg("health: database ping failed")
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "database unavailable"})
+			return
+		}
 		c.Status(http.StatusOK)
 	})
 

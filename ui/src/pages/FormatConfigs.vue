@@ -19,10 +19,13 @@ const BASE = computed(() => linkBase(lanPort.value))
 
 const formats: FormatName[] = ['clash', 'singbox', 'base64']
 const extToken = ref('')
+const extRequireToken = ref(false)
 const extAccessReady = ref(false)
 
 const subUrls = computed<Record<FormatName, string>>(() => {
-  if (!extAccessReady.value) return { clash: '', singbox: '', base64: '' }
+  // Empty token + require_token: links would be 401 dead links; the
+  // ExtAccessCard below explains and owns the fix.
+  if (!extAccessReady.value || (!extToken.value && extRequireToken.value)) return { clash: '', singbox: '', base64: '' }
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''
   return {
     clash: `${BASE.value}/clash${q}`,
@@ -40,6 +43,7 @@ async function loadExtToken() {
     const info = (await getExtAccess({ suppressGlobalError: true })).data
     if (seq !== extAccessSeq) return
     extToken.value = info.token ?? ''
+    extRequireToken.value = info.require_token ?? false
     lanPort.value = info.lan_port ?? lanPort.value
     extAccessReady.value = true
   } catch (e) {
@@ -51,10 +55,11 @@ async function loadExtToken() {
 
 // The card below owns token rotation; keep this page's links on the
 // confirmed config it emits instead of the mount-time snapshot (A25).
-function updateExtAccess(info: { token?: string; lan_port?: number } | null) {
+function updateExtAccess(info: { token?: string; lan_port?: number; require_token?: boolean } | null) {
   ++extAccessSeq
   extAccessReady.value = !!info
   extToken.value = info?.token ?? ''
+  extRequireToken.value = info?.require_token ?? false
   if (info?.lan_port) lanPort.value = info.lan_port
 }
 const formatLabels: Record<FormatName, string> = {

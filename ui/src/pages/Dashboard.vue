@@ -68,6 +68,7 @@ const obsError = ref('')
 const copiedKey = ref<string | null>(null)
 
 const extToken = ref('')
+const extRequireToken = ref(false)
 const extAccessReady = ref(false)
 const linkMode = ref<'lan' | 'public'>('lan')
 // 公网域名来自 extaccess 配置（界面「公网域名」输入框），不再写死：
@@ -80,7 +81,11 @@ const publicMissing = computed(() => linkMode.value === 'public' && extAccessRea
 const lanPort = ref(21380)
 
 // 订阅链接带访问 token：无 token 的链接在开启鉴权后是 401 死链
+const subscriptionDisabled = computed(() =>
+  extAccessReady.value && !extToken.value && extRequireToken.value,
+)
 const subscriptions = computed(() => {
+  if (subscriptionDisabled.value) return []
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''
   // 公网模式用后端配置的域名；没配就退回局域网地址，避免拼出死链
   const configured = publicHost.value.trim()
@@ -106,6 +111,7 @@ async function loadExtToken() {
     const info = (await getExtAccess({ suppressGlobalError: true })).data
     if (seq !== extAccessSeq) return
     extToken.value = info?.token ?? ''
+    extRequireToken.value = info?.require_token ?? false
     // 同一份响应里已经带了 public_host，之前只取了 token，公网链接便一直
     // 用硬编码域名——界面上改了「公网域名」这里也不会变。
     publicHost.value = info?.public_host ?? ''
@@ -388,6 +394,10 @@ onUnmounted(() => window.removeEventListener('paily-entity-changed', onSourceEnt
       @update:range="(v: TrafficRange) => { trafficRange = v; onRangeChange() }"
       @update:traffic-help-open="(v: boolean) => { trafficHelpOpen = v }"
     />
+
+    <v-alert v-if="subscriptionDisabled" type="error" density="compact" variant="tonal" class="mb-4">
+      未设置订阅 Token 且已开启强制鉴权：订阅已禁用（链接返回 401）。请到「格式配置」页的外网访问卡片保存或生成令牌。
+    </v-alert>
 
     <DashboardSubscriptions
       :subscriptions="subscriptions"

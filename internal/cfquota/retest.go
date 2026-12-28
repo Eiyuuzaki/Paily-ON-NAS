@@ -32,19 +32,60 @@ const RetestQueuedAtKey = "cf_retest_queued_at"
 // of clogging the queue. Expiry is logged at Error level.
 const retestQueueTTL = 24 * time.Hour
 
-// parseQueuedAt reads the queued-at map; corrupt machine state degrades
-// to "no stamps" (entries are restamped, gaining one more TTL) rather
+// parseQueuedAt reads the queued-at map. Corruption is salvaged per
+// entry: one bad key/value must not discard every other account's stamp
+// (which would restamp the whole queue and grant it a fresh TTL). Only
+// a top level that is not a JSON object degrades to "no stamps";
+// affected entries are restamped, gaining at most one more TTL, rather
 // than wedging the queue.
 func parseQueuedAt(raw string) map[uuid.UUID]int64 {
 	out := make(map[uuid.UUID]int64)
 	if raw == "" {
 		return out
 	}
-	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
+	var entries map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil || entries == nil {
 		log.Warn().Err(err).Msg("cfquota: retest queued-at state unreadable; restamping queue entries")
-		return make(map[uuid.UUID]int64)
+		return out
+	}
+	for key, value := range entries {
+		id, err := uuid.Parse(key)
+		if err != nil {
+			continue
+		}
+		var stamp int64
+		if err := json.Unmarshal(value, &stamp); err != nil {
+			continue
+		}
+		out[id] = stamp
 	}
 	return out
+}
+
+// FilterExpiredRetest drops TTL-expired accounts from a queue snapshot
+// before delivery selection, so an expired entry is not delivered one
+// last round just because the persisting prune runs at claim time
+// (after the snapshot was chosen). Unstamped, invalid and future
+// stamps are kept: pruneExpiredRetest stamps/clamps them, and dropping
+// on unprovable age would lose work the TTL never judged.
+func FilterExpiredRetest(snapshot, queuedAtSnapshot string, now time.Time) string {
+	queue := parseIDs(snapshot)
+	if len(queue) == 0 {
+		return snapshot
+	}
+	queuedAt := parseQueuedAt(queuedAtSnapshot)
+	changed := false
+	for id := range queue {
+		if stamp, ok := queuedAt[id]; ok && stamp > 0 &&
+			now.Sub(time.Unix(stamp, 0)) > retestQueueTTL {
+			delete(queue, id)
+			changed = true
+		}
+	}
+	if !changed {
+		return snapshot
+	}
+	return formatIDs(queue)
 }
 
 // pruneExpiredRetest drops queue entries older than retestQueueTTL and
@@ -56,7 +97,16 @@ func parseQueuedAt(raw string) map[uuid.UUID]int64 {
 // own transaction before any claim write so it never inverts
 // ConsumeRetest's claim -> queue order.
 func pruneExpiredRetest(db *gorm.DB, now time.Time) error {
-	return db.Transaction(func(tx *gorm.DB) error {
+	_, err := pruneExpiredRetestIDs(db, now)
+	return err
+}
+
+// pruneExpiredRetestIDs is pruneExpiredRetest plus the expired account
+// set, so ClaimRetest can keep expired entries out of the claim it is
+// about to record.
+func pruneExpiredRetestIDs(db *gorm.DB, now time.Time) (map[uuid.UUID]struct{}, error) {
+	var expiredSet map[uuid.UUID]struct{}
+	err := db.Transaction(func(tx *gorm.DB) error {
 		current, _, err := lockedConfig(tx, RetestKey)
 		if err != nil {
 			return err
@@ -71,7 +121,11 @@ func pruneExpiredRetest(db *gorm.DB, now time.Time) error {
 		var expired []uuid.UUID
 		for id := range queue {
 			stamp, ok := queuedAt[id]
-			if !ok {
+			if !ok || stamp <= 0 || stamp > now.Unix() {
+				// No stamp (pre-TTL entry), a corrupt stamp, or a future
+				// stamp from a clock step backwards: (re)stamp to now.
+				// A future stamp left alone would keep the entry
+				// unexpirable until the wall clock caught up with it.
 				queuedAt[id] = now.Unix()
 				changed = true
 				continue
@@ -110,8 +164,15 @@ func pruneExpiredRetest(db *gorm.DB, now time.Time) error {
 				return err
 			}
 		}
+		if len(expired) > 0 {
+			expiredSet = make(map[uuid.UUID]struct{}, len(expired))
+			for _, id := range expired {
+				expiredSet[id] = struct{}{}
+			}
+		}
 		return nil
 	})
+	return expiredSet, err
 }
 
 // RetestClaimKey isolates the latest ordinary delivery for each checker tag.
@@ -178,14 +239,15 @@ func RetestGenerations(snapshot string) map[uuid.UUID]uint64 {
 // B-L10: claiming never removes queue entries before results have landed.
 func ClaimRetest(db *gorm.DB, tag string, runID uuid.UUID, targets map[uuid.UUID][]uuid.UUID, generations map[uuid.UUID]uint64) error {
 	// Every ordinary delivery is a chance to expire queue entries no
-	// round has consumed (legacy unbound checkers above all). Empty
-	// targets mean the snapshot queue was empty, so there is nothing
-	// to prune. Best effort: a prune failure must not block recording
-	// a bound claim, whose consumption is the primary drain path.
-	if len(targets) > 0 {
-		if err := pruneExpiredRetest(db, time.Now()); err != nil {
-			log.Warn().Err(err).Str("tag", tag).Msg("cfquota: retest queue prune failed; expired entries may linger another round")
-		}
+	// round has consumed (legacy unbound checkers above all) — also
+	// when this round's targets are empty: the snapshot may have been
+	// filtered, or the queue may hold entries this delivery did not
+	// select, and gating the prune on non-empty targets let those
+	// linger until some later non-empty round. Best effort: a prune
+	// failure must not block recording a bound claim, whose
+	// consumption is the primary drain path.
+	if err := pruneExpiredRetest(db, time.Now()); err != nil {
+		log.Warn().Err(err).Str("tag", tag).Msg("cfquota: retest queue prune failed; expired entries may linger another round")
 	}
 	if runID == uuid.Nil {
 		// An unbound claim cannot be matched to the POST that is supposed
@@ -351,11 +413,37 @@ func ConsumeRetest(db *gorm.DB, tag string, runID uuid.UUID, nodeIDs []uuid.UUID
 					delete(consumed, id)
 				}
 			}
+			// Lock order claim -> queue -> generations -> queued_at,
+			// matching storeRetest's queue -> generations -> queued_at.
+			queuedRaw, _, err := lockedConfig(tx, RetestQueuedAtKey)
+			if err != nil {
+				return err
+			}
 			// The current value, not the claim, is the subtraction baseline.
 			if err := tx.Exec(
 				"UPDATE configs SET value = ?, updated_at = ? WHERE key = ?",
 				withoutRetestIDs(current, consumed), now, RetestKey).Error; err != nil {
 				return err
+			}
+			// Drop consumed accounts' stamps in the same transaction
+			// instead of leaving orphans for the next prune; a stale
+			// stamp must never be inherited by a later re-enqueue.
+			queuedAt := parseQueuedAt(queuedRaw)
+			stampsChanged := false
+			for id := range consumed {
+				if _, ok := queuedAt[id]; ok {
+					delete(queuedAt, id)
+					stampsChanged = true
+				}
+			}
+			if stampsChanged {
+				raw, err := json.Marshal(queuedAt)
+				if err != nil {
+					return err
+				}
+				if err := putConfig(tx, RetestQueuedAtKey, string(raw)); err != nil {
+					return err
+				}
 			}
 		}
 		return clearClaim()

@@ -789,7 +789,11 @@ func (h *Handler) Distribute(
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "no nodes could be rendered in the requested format"})
 			return
 		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "generate failed: " + err.Error()})
+		// The caller holds only a subscribe token; generator errors can
+		// embed node credentials and internal paths. Log the cause,
+		// return the category (reaudit3 storage low-8).
+		log.Error().Err(err).Str("format", string(formatName)).Msg("distribution: generate failed")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "generate failed"})
 		return
 	}
 	if emitter, ok := gen.(interface{ EmittedNames() []string }); ok {

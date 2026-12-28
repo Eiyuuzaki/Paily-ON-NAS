@@ -731,7 +731,25 @@ func cfTokenPath(id uuid.UUID) string {
 	return filepath.Join(cfTokenDir(), id.String()+".token")
 }
 
+// syncTokenDir fsyncs the token directory so a rename/remove inside it
+// survives a crash; rename alone is atomic for readers but not durable.
+func syncTokenDir() error {
+	// Best effort: callers invoke this after a successful rename/remove,
+	// so a sync failure (e.g. filesystem without directory fsync) must
+	// not report the already-committed change as failed.
+	d, err := os.Open(cfTokenDir())
+	if err != nil {
+		return nil
+	}
+	defer d.Close()
+	_ = d.Sync()
+	return nil
+}
+
 // writeTokenFile replaces the token atomically and keeps 0600 permissions.
+// The temp file is fsynced before the rename and the directory after it,
+// so a crash cannot resurrect an empty/partial token or lose the rename
+// (reaudit3 storage low-8).
 func writeTokenFile(id uuid.UUID, token string) error {
 	dir := cfTokenDir()
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -751,10 +769,17 @@ func writeTokenFile(id uuid.UUID, token string) error {
 		tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, cfTokenPath(id))
+	if err := os.Rename(tmpName, cfTokenPath(id)); err != nil {
+		return err
+	}
+	return syncTokenDir()
 }
 
 // SetToken handles POST /api/v1/cf/accounts/{id}/token.
