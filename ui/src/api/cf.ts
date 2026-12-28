@@ -49,7 +49,7 @@ export function deleteCFAccount(id: string): Promise<void> {
   return request.delete(`/api/v1/cf/accounts/${id}`)
 }
 
-export function checkCFAccount(id: string): Promise<{ data: { health: string; checked_at: string } }> {
+export function checkCFAccount(id: string): Promise<{ data: { discarded: true } | { discarded?: false; health: string; checked_at: string } }> {
   return request.post(`/api/v1/cf/accounts/${id}/check`)
 }
 export interface CFAccSummary {

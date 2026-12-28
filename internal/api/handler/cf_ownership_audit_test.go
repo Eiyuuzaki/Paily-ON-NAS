@@ -68,7 +68,7 @@ func TestUpdateAccountOwnershipTransactionAuditD21(t *testing.T) {
 			}
 			broad, target, node := uuid.New(), uuid.New(), uuid.New()
 			accounts := []model.CFAccount{
-				{ID: broad, Name: "broad", NodeHosts: "example.com", Enabled: true},
+				{ID: broad, Name: "broad", Health: "ok", NodeHosts: "example.com", Enabled: true},
 				{ID: target, Name: "target", NodeHosts: oldHosts, Enabled: true, WorkerName: "keep", Health: "degraded"},
 			}
 			if err := db.Create(&accounts).Error; err != nil {
@@ -123,8 +123,19 @@ func TestUpdateAccountOwnershipTransactionAuditD21(t *testing.T) {
 			if err := db.First(&stored, "id = ?", target).Error; err != nil {
 				t.Fatal(err)
 			}
+			wantHealth := "degraded"
+			if tc.wantHosts == newHosts {
+				wantHealth = "unknown"
+				var previous model.CFAccount
+				if err := db.First(&previous, "id = ?", broad).Error; err != nil {
+					t.Fatal(err)
+				}
+				if previous.Health != "unknown" || previous.LastCheckAt != nil || stored.LastCheckAt != nil {
+					t.Fatal("both affected accounts must await a new check")
+				}
+			}
 			if stored.NodeHosts != tc.wantHosts || stored.Enabled != tc.enabled ||
-				stored.Health != "degraded" || stored.WorkerName != "keep" {
+				stored.Health != wantHealth || stored.WorkerName != "keep" {
 				t.Fatalf("unexpected persisted account: %+v", stored)
 			}
 			if !tc.dropNodes {
@@ -143,5 +154,20 @@ func TestUpdateAccountOwnershipTransactionAuditD21(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestManualLegacyHealth(t *testing.T) {
+	db := openOwnershipAuditDB(t, filepath.Join(t.TempDir(), "legacy.sqlite"))
+	if err := db.AutoMigrate(&model.CFAccount{}, &model.Node{}); err != nil {
+		t.Fatal(err)
+	}
+	id := uuid.New()
+	if err := db.Exec("INSERT INTO cf_accounts (id,name,enabled,health) VALUES (?,?,true,'ok')", id, "fixture").Error; err != nil {
+		t.Fatal(err)
+	}
+	w := serveOwnershipAudit(t, http.MethodPost, id, "", NewCFHandler(db).CheckAccount)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"health":"unknown"`) {
+		t.Fatalf("legacy check did not publish, status=%d", w.Code)
 	}
 }

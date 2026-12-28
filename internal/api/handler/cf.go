@@ -548,14 +548,12 @@ func (h *CFHandler) CheckAccount(c *gin.Context) {
 	// Version guard (audit 6-2): if the account configuration changed
 	// while health was being computed, this verdict describes the old
 	// configuration — discard it instead of overwriting newer state.
-	result := db.Model(&row).
-		Where("id = ? AND updated_at = ?", id, row.UpdatedAt).
-		Updates(map[string]interface{}{"health": health, "last_check_at": now})
-	if result.Error != nil {
+	stored, err := cfhealth.StoreHealth(db, row, health, now)
+	if err != nil {
 		response.InternalError(c, "failed to record health")
 		return
 	}
-	if result.RowsAffected == 0 {
+	if !stored {
 		log.Debug().Str("account", id.String()).Msg("cf: discarded health result; account changed during check")
 		response.OK(c, gin.H{"id": id, "discarded": true})
 		return

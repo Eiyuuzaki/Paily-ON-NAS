@@ -4,6 +4,9 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 
 	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
@@ -23,7 +26,7 @@ func assignmentAuditDB(t *testing.T) *gorm.DB {
 	}
 	t.Cleanup(func() { _ = pool.Close() })
 	for _, ddl := range []string{
-		`CREATE TABLE cf_accounts (id TEXT PRIMARY KEY, node_hosts TEXT, enabled BOOLEAN, updated_at DATETIME)`,
+		`CREATE TABLE cf_accounts (id TEXT PRIMARY KEY, node_hosts TEXT, enabled BOOLEAN, health TEXT, last_check_at DATETIME, updated_at DATETIME)`,
 		`CREATE TABLE nodes (id TEXT PRIMARY KEY, raw TEXT, server TEXT, cf_account_id TEXT, archived_at DATETIME, updated_at DATETIME)`,
 	} {
 		if err := db.Exec(ddl).Error; err != nil {
@@ -125,14 +128,15 @@ func TestAssignAccountsConvergesAuditD21(t *testing.T) {
 func TestAssignAccountsRollbackAuditD21(t *testing.T) {
 	db := assignmentAuditDB(t)
 	account := uuid.New()
-	first := uuid.MustParse("00000000-0000-0000-0000-000000000001")
-	second := uuid.MustParse("00000000-0000-0000-0000-000000000002")
+	first, second := uuid.New(), uuid.New()
 	assignmentAuditExec(t, db, `INSERT INTO cf_accounts (id, node_hosts, enabled) VALUES (?, 'example.com', true)`, account)
 	for _, id := range []uuid.UUID{first, second} {
 		assignmentAuditExec(t, db, `INSERT INTO nodes (id, raw, server) VALUES (?, '{}', 'relay.example.com')`, id)
 	}
 	// Fail after the first ordered write to detect partial commits (audit D-21).
-	assignmentAuditExec(t, db, `CREATE TRIGGER reject_second BEFORE UPDATE OF cf_account_id ON nodes WHEN NEW.id = '00000000-0000-0000-0000-000000000002' BEGIN SELECT RAISE(ABORT, 'assignment rejected'); END`)
+	assignmentAuditExec(t, db, `CREATE TRIGGER reject_second BEFORE UPDATE OF cf_account_id ON nodes
+		WHEN EXISTS (SELECT 1 FROM nodes WHERE cf_account_id IS NOT NULL)
+		BEGIN SELECT RAISE(ABORT, 'assignment rejected'); END`)
 	if n, err := AssignAccounts(context.Background(), db); err == nil || n != 0 {
 		t.Fatalf("failed convergence: changed=%d err=%v", n, err)
 	}
@@ -140,5 +144,60 @@ func TestAssignAccountsRollbackAuditD21(t *testing.T) {
 		if owner := assignmentAuditOwner(t, db, id); owner != nil {
 			t.Fatalf("rolled-back node %s has owner %s", id, *owner)
 		}
+	}
+}
+
+func TestRefreshAllDiscardsChangedAccount(t *testing.T) {
+	db := assignmentAuditDB(t)
+	assignmentAuditExec(t, db, "ALTER TABLE nodes ADD COLUMN alive BOOLEAN")
+	id := uuid.New()
+	assignmentAuditExec(t, db, `INSERT INTO cf_accounts (id, health, updated_at) VALUES (?, 'ok', ?)`, id, time.Now().UTC())
+	// Simulate an ownership edit landing after the initial account read.
+	changed := false
+	if err := db.Callback().Update().Before("gorm:update").Register("test:invalidate_owner", func(tx *gorm.DB) {
+		if changed {
+			return
+		}
+		changed = true
+		tx.AddError(tx.Session(&gorm.Session{NewDB: true}).Exec(
+			"UPDATE cf_accounts SET health='unknown', updated_at=?, last_check_at=NULL WHERE id=?", time.Now().Add(time.Minute).UTC(), id).Error)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := RefreshAll(context.Background(), db)
+	if err != nil || n != 0 || !changed {
+		t.Fatalf("stale refresh count %d, changed %v, err %v", n, changed, err)
+	}
+	var a model.CFAccount
+	if err := db.First(&a, "id = ?", id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if a.Health != Unknown || a.LastCheckAt != nil {
+		t.Fatal("stale verdict was published")
+	}
+	if n, err = RefreshAll(context.Background(), db); err != nil || n != 1 {
+		t.Fatalf("fresh refresh count %d, err %v", n, err)
+	}
+}
+
+func TestLegacyHealthRefresh(t *testing.T) {
+	db := assignmentAuditDB(t)
+	assignmentAuditExec(t, db, "ALTER TABLE nodes ADD COLUMN alive BOOLEAN")
+	id := uuid.New()
+	assignmentAuditExec(t, db, "INSERT INTO cf_accounts (id,health) VALUES (?, 'ok')", id)
+	n, err := RefreshAll(t.Context(), db)
+	if err != nil || n != 1 {
+		t.Fatalf("legacy row skipped: n=%d err=%v", n, err)
+	}
+	var a model.CFAccount
+	if err := db.First(&a, "id = ?", id).Error; err != nil {
+		t.Fatal(err)
+	}
+	if a.Health != Unknown || a.LastCheckAt == nil || a.UpdatedAt.IsZero() {
+		t.Fatal("legacy version not initialized")
+	}
+	// A delayed result using the original NULL snapshot must now lose.
+	if stored, err := StoreHealth(db, model.CFAccount{ID: id}, "ok", time.Now()); err != nil || stored {
+		t.Fatalf("stale NULL snapshot accepted=%v err=%v", stored, err)
 	}
 }

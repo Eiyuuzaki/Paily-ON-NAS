@@ -65,6 +65,7 @@ func ConvergeAssignmentsTx(tx *gorm.DB) (int, error) {
 		Scan(&rows).Error; err != nil {
 		return 0, err
 	}
+	affected := make(map[uuid.UUID]bool)
 	changed := 0
 	for _, r := range rows {
 		var want *uuid.UUID
@@ -94,7 +95,27 @@ func ConvergeAssignmentsTx(tx *gorm.DB) (int, error) {
 		if res.Error != nil {
 			return 0, res.Error
 		}
-		changed += int(res.RowsAffected)
+		if res.RowsAffected > 0 {
+			if r.CFAccountID != nil {
+				affected[*r.CFAccountID] = true
+			}
+			if want != nil {
+				affected[*want] = true
+			}
+			changed += int(res.RowsAffected)
+		}
+	}
+	// Invalidate both owners in the same transaction. GORM also advances
+	// updated_at, so checks already in flight cannot restore stale health.
+	if len(affected) > 0 {
+		ids := make([]uuid.UUID, 0, len(affected))
+		for id := range affected {
+			ids = append(ids, id)
+		}
+		if err := tx.Model(&model.CFAccount{}).Where("id IN ?", ids).
+			Updates(map[string]any{"health": Unknown, "last_check_at": nil}).Error; err != nil {
+			return 0, err
+		}
 	}
 	return changed, nil
 }

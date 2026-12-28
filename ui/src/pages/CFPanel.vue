@@ -233,6 +233,7 @@ async function check(a: CFAccount, refreshSummary = true) {
   // The verdict describes the worker_url it probed; if the account was
   // edited mid-flight the result must not land on the new URL (R11).
   const probedUrl = a.worker_url
+  const probedHosts = a.node_hosts
   const sequence = (checkSequences.get(a.id) ?? 0) + 1
   checkSequences.set(a.id, sequence)
   checking.value = new Set(checking.value).add(a.id)
@@ -244,7 +245,7 @@ async function check(a: CFAccount, refreshSummary = true) {
     // 所以必须按 id 找回 accounts 里的原对象再改。"全部探活"看起来有效只是因为它在
     // 循环结束后调了 loadSummary()，让 summary 换了新值、computed 重算了一遍。
     const t = accounts.value.find((x) => x.id === a.id)
-    if (!t || t.worker_url !== probedUrl) {
+    if (res.data.discarded || !t || t.worker_url !== probedUrl || t.node_hosts !== probedHosts) {
       notify(`${a.name}: 账号已变更或删除，探活结果已丢弃`, "warning")
       return
     }
@@ -400,7 +401,7 @@ function safeHref(value: string): string {
 }
 
 const subUrl = computed(() => {
-  // Empty token + require_token: the QR would encode a 401 dead link.
+  // A required but missing token would make the QR link return 401.
   if (!extAccessReady.value || (!extToken.value && extRequireToken.value)) return ''
   const base = linkBase(lanPort.value)
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''

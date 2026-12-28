@@ -224,11 +224,25 @@ func minAlive(db *gorm.DB) (int, error) {
 	return n, nil
 }
 
+// StoreHealth publishes only if the account still has its observed version.
+// A legacy NULL timestamp scans into time.Time's zero value. Accept NULL only
+// for that snapshot, then let GORM assign the first version on success.
+func StoreHealth(db *gorm.DB, account model.CFAccount, health string, checkedAt time.Time) (bool, error) {
+	q := db.Model(&model.CFAccount{}).Where("id = ?", account.ID)
+	if account.UpdatedAt.IsZero() {
+		q = q.Where("(updated_at IS NULL OR updated_at = ?)", account.UpdatedAt)
+	} else {
+		q = q.Where("updated_at = ?", account.UpdatedAt)
+	}
+	result := q.Updates(map[string]any{"health": health, "last_check_at": checkedAt})
+	return result.RowsAffected == 1, result.Error
+}
+
 // RefreshAll recomputes health for every account in one pass.
 //
 // Called once per checker cycle, after the alive flags for that run have been
 // written, so the panel stops depending on an operator pressing the check
-// button. It issues no network request: the cost is two COUNTs over the node
+// button. It issues no network request: the cost is one aggregate over the node
 // table per account, which is why it can ride along on every round.
 func RefreshAll(ctx context.Context, db *gorm.DB) (int, error) {
 	var accounts []model.CFAccount
@@ -248,12 +262,13 @@ func RefreshAll(ctx context.Context, db *gorm.DB) (int, error) {
 			log.Warn().Err(err).Str("account", a.Name).Msg("cfhealth: skip account")
 			continue
 		}
-		if err := db.WithContext(ctx).Model(&model.CFAccount{}).
-			Where("id = ?", a.ID).
-			Updates(map[string]any{"health": health, "last_check_at": now}).Error; err != nil {
+		stored, err := StoreHealth(db.WithContext(ctx), a, health, now)
+		if err != nil {
 			return updated, err
 		}
-		updated++
+		if stored {
+			updated++
+		}
 	}
 	return updated, nil
 }
