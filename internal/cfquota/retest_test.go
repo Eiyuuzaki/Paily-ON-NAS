@@ -102,6 +102,7 @@ func TestConsumeRetestPreservesPostSnapshotAppend(t *testing.T) {
 			Rows: []dbtest.Row{{first.String()}},
 		},
 		lockedRetestStep(t, RetestGenerationsKey, nil),
+		lockedRetestStep(t, RetestQueuedAtKey, nil),
 		dbtest.Step{
 			SQL: "UPDATE configs", Write: true,
 		},
@@ -144,6 +145,7 @@ func TestConsumeRetestKeepsUntestedAndDropsUnprobeableAccounts(t *testing.T) {
 			Rows: []dbtest.Row{{tested.String()}, {untested.String()}},
 		},
 		lockedRetestStep(t, RetestGenerationsKey, nil),
+		lockedRetestStep(t, RetestQueuedAtKey, nil),
 		dbtest.Step{
 			SQL: "UPDATE configs", Write: true,
 		},
@@ -208,6 +210,7 @@ func TestConsumeRetestFailureRollsBackClaimAndQueueTogether(t *testing.T) {
 		lockedRetestStep(t, RetestKey, []dbtest.Row{{account}}),
 		dbtest.Step{SQL: "SELECT a.id FROM cf_accounts", Columns: "id"},
 		lockedRetestStep(t, RetestGenerationsKey, nil),
+		lockedRetestStep(t, RetestQueuedAtKey, nil),
 		dbtest.Step{
 			SQL: "UPDATE configs", Write: true,
 		},
@@ -227,16 +230,15 @@ func TestClaimRetestOverwritesEmptySnapshotAndDefaultsTag(t *testing.T) {
 		{uuid.New(): {uuid.New()}},
 		{},
 	} {
-		steps := []dbtest.Step{{SQL: "INSERT INTO configs", Write: true}}
-		if len(targets) > 0 {
-			// Non-empty deliveries first prune expired queue entries in
-			// their own transaction (queue -> queued_at), then claim.
-			steps = append([]dbtest.Step{
-				{SQL: "BEGIN", Write: true},
-				lockedRetestStep(t, RetestKey, nil),
-				lockedRetestStep(t, RetestQueuedAtKey, nil),
-				{SQL: "COMMIT", Write: true},
-			}, steps...)
+		// Every delivery first prunes expired queue entries in its own
+		// transaction (queue -> queued_at), even with empty targets,
+		// then claims.
+		steps := []dbtest.Step{
+			{SQL: "BEGIN", Write: true},
+			lockedRetestStep(t, RetestKey, nil),
+			lockedRetestStep(t, RetestQueuedAtKey, nil),
+			{SQL: "COMMIT", Write: true},
+			{SQL: "INSERT INTO configs", Write: true},
 		}
 		db := dbtest.Open(t, steps...)
 		if err := ClaimRetest(db, "", uuid.New(), targets, nil); err != nil {
@@ -265,6 +267,7 @@ func TestConsumeRetestSuccessiveTagsUseCurrentQueue(t *testing.T) {
 			lockedRetestStep(t, RetestKey, []dbtest.Row{{current}}),
 			dbtest.Step{SQL: "SELECT a.id FROM cf_accounts", Columns: "id"},
 			lockedRetestStep(t, RetestGenerationsKey, nil),
+			lockedRetestStep(t, RetestQueuedAtKey, nil),
 			dbtest.Step{
 				SQL: "UPDATE configs", Write: true,
 			},

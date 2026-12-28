@@ -152,6 +152,66 @@ func (g *Generator) stripDanglingDialerProxies(targets map[string]bool) {
 			}
 		}
 	}
+	g.stripDialerProxyCycles()
+}
+
+// stripDialerProxyCycles breaks reference cycles among leaves
+// (A dials through B, B dials through A): every reference resolves, so
+// the dangling check keeps them, but mihomo cannot dial a cycle and
+// rejects/loops the config. Each leaf has at most one dialer-proxy
+// edge, so walking the functional graph from each leaf (in name order,
+// for determinism) and stripping the edge that closes a cycle leaves
+// the rest of the chain intact, degrading one node to direct dialling.
+// Edges to groups/builtins are terminal here: they are not leaves.
+func (g *Generator) stripDialerProxyCycles() {
+	byName := make(map[string]map[string]any, len(g.items))
+	names := make([]string, 0, len(g.items))
+	for _, entry := range g.items {
+		if name, ok := entry["name"].(string); ok && name != "" {
+			if _, dup := byName[name]; !dup {
+				names = append(names, name)
+			}
+			byName[name] = entry
+		}
+	}
+	sort.Strings(names)
+	const done = 2
+	state := make(map[string]int, len(names))
+	for _, start := range names {
+		if state[start] == done {
+			continue
+		}
+		var path []string
+		inPath := make(map[string]bool)
+		for cur := start; ; {
+			if state[cur] == done {
+				break
+			}
+			if inPath[cur] {
+				// The last node on the path holds the edge that
+				// closes the cycle; strip only that one.
+				delete(byName[path[len(path)-1]], "dialer-proxy")
+				break
+			}
+			entry, ok := byName[cur]
+			if !ok {
+				break
+			}
+			inPath[cur] = true
+			path = append(path, cur)
+			target, _ := entry["dialer-proxy"].(string)
+			if target == "" {
+				break
+			}
+			if _, isLeaf := byName[target]; !isLeaf {
+				break
+			}
+			cur = target
+		}
+		for _, name := range path {
+			state[name] = done
+		}
+	}
 }
 
 func (g *Generator) recordEmittedName(name string) {

@@ -405,7 +405,7 @@ func (h *Handler) GetNodes(c *gin.Context) {
 	ctx := c.Request.Context()
 	cfg, err := settings.Load(ctx, h.db,
 		"check_dead_proof_rounds", "check_dead_probation_hours", "check_rep_per_server", "check_rep_min_group",
-		"check_explore_slots", "check_unverified_min_score_pct", "check_speed_refresh_hours", "check_speed_group_top", "grade_s_min", cfquota.RetestKey, cfquota.RetestGenerationsKey)
+		"check_explore_slots", "check_unverified_min_score_pct", "check_speed_refresh_hours", "check_speed_group_top", "grade_s_min", cfquota.RetestKey, cfquota.RetestGenerationsKey, cfquota.RetestQueuedAtKey)
 	if err != nil {
 		checkDBError(c, "failed to read check settings", err)
 		return
@@ -490,7 +490,10 @@ func (h *Handler) GetNodes(c *gin.Context) {
 	// sat at 0.734, and forcing the whole 0.35+ band would add 229 nodes to
 	// every round. 0 disables the rule and restores pure sampling.
 	unverifiedMinScorePct := cfg.Int("check_unverified_min_score_pct", 70)
-	retestSnapshot := cfg[cfquota.RetestKey]
+	// Drop TTL-expired queue entries from the snapshot before selection:
+	// the persisting prune runs at claim time, after delivery, so
+	// without this an expired entry was still delivered one last round.
+	retestSnapshot := cfquota.FilterExpiredRetest(cfg[cfquota.RetestKey], cfg[cfquota.RetestQueuedAtKey], time.Now())
 	// F05: use generations from the same settings snapshot.
 	retestGenerationsSnapshot := cfg[cfquota.RetestGenerationsKey]
 	probationCutoff := time.Now().UTC().Add(-time.Duration(proofHours) * time.Hour)

@@ -658,6 +658,7 @@ WHERE n.archived_at IS NULL AND n.alive`
 		firstErr error
 	)
 	sem := make(chan struct{}, refreshWorkers)
+dispatch:
 	for _, row := range rows {
 		if ctx.Err() != nil {
 			break
@@ -666,7 +667,14 @@ WHERE n.archived_at IS NULL AND n.alive`
 			break
 		}
 		row := row
-		sem <- struct{}{}
+		// Listen for cancellation while blocked on a full semaphore:
+		// a plain send only rechecked ctx after a worker finished, so
+		// a cancelled refresh waited out one more worker round.
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			break dispatch
+		}
 		wg.Add(1)
 		safe.Go("scoring-refresh-worker", func() {
 			defer wg.Done()

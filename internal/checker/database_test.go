@@ -109,12 +109,15 @@ func TestEmptyAndPopulatedQueues(t *testing.T) {
 func TestSuccessfulEmptyRankingPreservesFirstRound(t *testing.T) {
 	// Bound delivery (run_id) so the retest claim INSERT below is expected;
 	// unbound deliveries record no claim (F05).
-	w := serveCheck(t, "/nodes?run_id=1", "",
-		dbtest.Step{SQL: "configs", Columns: "key value"},
-		dbtest.Step{SQL: "WITH eg AS", Columns: "id", Rows: []dbtest.Row{{sampleID}}},
-		dbtest.Step{SQL: "node_deep_checks", Columns: "node_id"},
-		dbtest.Step{SQL: "ranked AS", Columns: "id"},
-		dbtest.Step{SQL: "INSERT INTO configs", Write: true})
+	steps := []dbtest.Step{
+		{SQL: "configs", Columns: "key value"},
+		{SQL: "WITH eg AS", Columns: "id", Rows: []dbtest.Row{{sampleID}}},
+		{SQL: "node_deep_checks", Columns: "node_id"},
+		{SQL: "ranked AS", Columns: "id"},
+	}
+	steps = append(steps, pruneSteps("")...)
+	steps = append(steps, dbtest.Step{SQL: "INSERT INTO configs", Write: true})
+	w := serveCheck(t, "/nodes?run_id=1", "", steps...)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"needs_speed":true`) {
 		t.Fatalf("first round: %d %s", w.Code, w.Body.String())
 	}

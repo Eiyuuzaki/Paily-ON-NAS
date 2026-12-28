@@ -57,8 +57,8 @@ func TestRetestQueueTTLExpiresUnconsumedSQLite(t *testing.T) {
 	}
 }
 
-// Enqueue stamps the entry, and a re-enqueue (new recovery) restarts
-// its TTL alongside the generation bump.
+// Enqueue stamps a new entry; an orphan stamp left by a previously
+// consumed entry is not inherited (the account is not queued here).
 func TestStoreRetestStampsQueuedAtSQLite(t *testing.T) {
 	db := newRetestSQLite(t)
 	account := uuid.New()
@@ -76,7 +76,7 @@ func TestStoreRetestStampsQueuedAtSQLite(t *testing.T) {
 	}
 	stamp := parseQueuedAt(readConfig(t, db, RetestQueuedAtKey))[account]
 	if time.Since(time.Unix(stamp, 0)) > time.Minute {
-		t.Fatalf("re-enqueue kept old stamp %d, want TTL restarted", stamp)
+		t.Fatalf("enqueue inherited orphan stamp %d, want fresh stamp", stamp)
 	}
 	// And the freshly stamped entry survives the next prune.
 	if err := pruneExpiredRetest(db, time.Now()); err != nil {
