@@ -570,12 +570,12 @@ func main() {
 	// whose DB is gone cannot serve subscriptions, and a constant 200
 	// kept compose healthchecks (and dependents waiting on healthy)
 	// green through exactly that outage (reaudit3 storage low-8). The
-	// ping is bounded so a hung DB cannot hang the probe.
+	// ping is bounded so a hung DB cannot hang the probe, and
+	// singleflight-cached so unauthenticated probe traffic cannot
+	// queue real queries behind health checks (reaudit4 storage M2).
+	health := newHealthChecker(sqlDB.PingContext)
 	engine.GET("/health", func(c *gin.Context) {
-		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
-		defer cancel()
-		if err := sqlDB.PingContext(ctx); err != nil {
-			log.Warn().Err(err).Msg("health: database ping failed")
+		if err := health.check(c.Request.Context()); err != nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "database unavailable"})
 			return
 		}

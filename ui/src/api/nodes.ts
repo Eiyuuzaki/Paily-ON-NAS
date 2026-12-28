@@ -11,7 +11,10 @@ export function getNode(id: string): Promise<AxiosResponse<NodeDetail>> {
 }
 
 export function searchNodes(data: { expr: string; page?: number; limit?: number }): Promise<AxiosResponse<NodeListResponse>> {
-  return request.post<NodeListResponse>('/api/v1/nodes/search', data, { suppressGlobalError: true })
+  // Expression search scans the whole pool server-side (a22d17e); the
+  // global 10s timeout aborts it on large pools while nginx allows 120s
+  // (reaudit4 frontend M2). 110s leaves margin under the proxy timeout.
+  return request.post<NodeListResponse>('/api/v1/nodes/search', data, { suppressGlobalError: true, timeout: 110000 })
 }
 
 export function deleteNode(id: string): Promise<AxiosResponse<void>> {

@@ -10,3 +10,11 @@ services:
       - NET_ADMIN
     devices:
       - /dev/net/tun:/dev/net/tun
+
+# 收紧 core 端口绑定也可走 .env 的 CORE_BIND（推荐，见 .env.example）。
+# 若更想在 override 里写死，注意 compose 的 ports 默认是追加合并，
+# 必须用 !override 才能收回主 compose 已发布的全网卡端口：
+# services:
+#   core:
+#     ports: !override
+#       - "127.0.0.1:21380:21380"

@@ -50,7 +50,9 @@ export function deleteCFAccount(id: string): Promise<void> {
 }
 
 export function checkCFAccount(id: string): Promise<{ data: { discarded: true } | { discarded?: false; health: string; checked_at: string } }> {
-  return request.post(`/api/v1/cf/accounts/${id}/check`)
+  // Health check aggregates over the account's whole node pool;
+  // widen past the global 10s timeout (reaudit4 frontend M2).
+  return request.post(`/api/v1/cf/accounts/${id}/check`, null, { timeout: 60000 })
 }
 export interface CFAccSummary {
   id: string

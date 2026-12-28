@@ -10,6 +10,7 @@ import (
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -29,7 +30,9 @@ func lock(tx *gorm.DB) error {
 }
 
 func ImportPending(db *gorm.DB) error {
-	return db.Transaction(func(tx *gorm.DB) error {
+	dropped := 0
+	err := db.Transaction(func(tx *gorm.DB) error {
+		dropped = 0
 		if err := lock(tx); err != nil {
 			return err
 		}
@@ -49,6 +52,15 @@ func ImportPending(db *gorm.DB) error {
 			}
 			incoming = append(incoming, id)
 		}
+		// Dead rows (archived/deleted nodes) can never be claimed; do not
+		// let them consume the capacity the legacy queue migrates into
+		// (reaudit4 storage L2). Only unleased rows are pruned, matching
+		// Claim: a leased dead row still belongs to its run's ack
+		// accounting until the lease lapses.
+		if err := tx.Exec(`DELETE FROM urgent_checks WHERE `+available+` AND NOT EXISTS
+   (SELECT 1 FROM nodes n WHERE n.id=urgent_checks.node_id AND n.archived_at IS NULL)`, time.Now().UTC()).Error; err != nil {
+			return err
+		}
 		// During a rolling upgrade the new queue may already hold leases.
 		// Preserve them and fill only free slots in legacy enqueue order.
 		var existing []uuid.UUID
@@ -56,6 +68,24 @@ func ImportPending(db *gorm.DB) error {
 			return err
 		}
 		merged, added := merge(existing, incoming, MaxQueue)
+		// Unique legacy ids that neither already existed nor fit are
+		// dropped when the legacy row is deleted below; count them so
+		// the loss is at least visible (reaudit4 backend M3), matching
+		// Enqueue's capped_at_max_queue signal.
+		kept := make(map[uuid.UUID]struct{}, len(merged))
+		for _, id := range merged {
+			kept[id] = struct{}{}
+		}
+		seenIncoming := make(map[uuid.UUID]struct{}, len(incoming))
+		for _, id := range incoming {
+			if _, dup := seenIncoming[id]; dup || id == uuid.Nil {
+				continue
+			}
+			seenIncoming[id] = struct{}{}
+			if _, ok := kept[id]; !ok {
+				dropped++
+			}
+		}
 		if added > 0 {
 			rows := make([]model.UrgentCheck, added)
 			for i, id := range merged[len(merged)-added:] {
@@ -67,6 +97,11 @@ func ImportPending(db *gorm.DB) error {
 		}
 		return tx.Delete(&old).Error
 	})
+	if err == nil && dropped > 0 {
+		log.Error().Int("dropped", dropped).Int("max_queue", MaxQueue).
+			Msg("checkqueue: legacy urgent queue overflow dropped on import; re-request those nodes if still needed")
+	}
+	return err
 }
 
 func Enqueue(db *gorm.DB, ids []uuid.UUID) (int, int, error) {

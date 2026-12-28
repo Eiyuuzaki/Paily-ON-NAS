@@ -61,6 +61,8 @@ func TestMigrationLeavesLegacyWorkOnFailure(t *testing.T) {
 	for _, stage := range []string{"read", "insert"} {
 		t.Run(stage, func(t *testing.T) {
 			steps := append(startQueue(), dbtest.Step{SQL: "configs", Columns: "key value", Rows: []dbtest.Row{{Key, id(3).String()}}})
+			// Import prunes unleased dead rows before merging (reaudit4).
+			steps = append(steps, dbtest.Step{SQL: "DELETE FROM urgent_checks", Write: true})
 			steps = append(steps, dbtest.Step{SQL: "urgent_checks", Columns: "node_id"})
 			if stage == "insert" {
 				steps = append(steps, dbtest.Step{SQL: "INSERT INTO", Write: true})

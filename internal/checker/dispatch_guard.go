@@ -4,9 +4,12 @@ import (
 	"context"
 	"net"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	nodePkg "github.com/Eiyuuzaki/paily-on-nas/internal/node"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/rs/zerolog/log"
 )
 
@@ -52,6 +55,19 @@ func dispatchableNodes(
 	if len(hosts) > 0 {
 		classes = guard(ctx, hosts)
 	}
+	// Pin every guard-approved hostname once, concurrently and with
+	// bounded time (reaudit4 backend M1). The old per-node serial lookup
+	// re-resolved shared hostnames for every node and had no timeout, so
+	// a slow-but-answering resolver could eat the urgent lease before
+	// dispatch even returned. Hosts not pinned within the batch budget
+	// fail closed below, mirroring the guard.
+	approved := make([]string, 0, len(hosts))
+	for _, host := range hosts {
+		if classes[host] == "" {
+			approved = append(approved, host)
+		}
+	}
+	pins := pinDispatchHosts(ctx, approved)
 
 	out := make([]model.Node, 0, len(nodes))
 	reservedLiteral, reservedHost, failedHost := 0, 0, 0
@@ -78,7 +94,8 @@ func dispatchableNodes(
 		case "failed":
 			failedHost++
 		default:
-			ip, reserved, failed := pinDispatchHost(ctx, server)
+			pin := pins[server]
+			ip, reserved, failed := pin.ip, pin.reserved, pin.failed
 			if reserved {
 				reservedHost++
 				continue
@@ -106,6 +123,82 @@ func dispatchableNodes(
 // dispatchHostLookup is swappable so dispatch pinning tests need no real DNS.
 var dispatchHostLookup = func(ctx context.Context, host string) ([]string, error) {
 	return net.DefaultResolver.LookupHost(ctx, host)
+}
+
+// Pin resolution mirrors the guard's bounds (internal/node reservedHosts):
+// a short per-lookup timeout, bounded workers, and an overall batch
+// deadline after which unfinished hosts fail closed. Vars so tests can
+// shrink them.
+var (
+	pinLookupTimeout = 1500 * time.Millisecond
+	pinBatchTimeout  = 30 * time.Second
+)
+
+type dispatchPin struct {
+	ip       string
+	reserved bool
+	failed   bool
+}
+
+func pinDispatchHosts(ctx context.Context, hosts []string) map[string]dispatchPin {
+	out := make(map[string]dispatchPin, len(hosts))
+	for _, host := range hosts {
+		out[host] = dispatchPin{failed: true}
+	}
+	if len(hosts) == 0 {
+		return out
+	}
+	batchCtx, cancel := context.WithTimeout(ctx, pinBatchTimeout)
+	defer cancel()
+	type result struct {
+		host string
+		pin  dispatchPin
+	}
+	jobs := make(chan string)
+	results := make(chan result, len(hosts))
+	workers := min(32, len(hosts))
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		safe.Go("checker-dispatch-pin", func() {
+			defer wg.Done()
+			for host := range jobs {
+				rctx, rcancel := context.WithTimeout(batchCtx, pinLookupTimeout)
+				ip, reserved, failed := pinDispatchHost(rctx, host)
+				rcancel()
+				results <- result{host, dispatchPin{ip, reserved, failed}}
+			}
+		})
+	}
+	safe.Go("checker-dispatch-pin-feed", func() {
+	feed:
+		for _, host := range hosts {
+			select {
+			case jobs <- host:
+			case <-batchCtx.Done():
+				break feed
+			}
+		}
+		close(jobs)
+		wg.Wait()
+		close(results)
+	})
+	for {
+		select {
+		case r, ok := <-results:
+			if !ok {
+				return out
+			}
+			out[r.host] = r.pin
+		case <-batchCtx.Done():
+			// Do not wait on workers (mirrors the guard): a resolver
+			// that ignores ctx (cgo getaddrinfo) must not hold dispatch
+			// past the batch deadline. Unfinished hosts keep their
+			// fail-closed default; results is fully buffered so late
+			// workers never block on send.
+			return out
+		}
+	}
 }
 
 // pinDispatchHost resolves a guard-approved hostname and returns one routable

@@ -2,6 +2,7 @@ package cfhealth
 
 import (
 	"context"
+	"sort"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/google/uuid"
@@ -43,9 +44,17 @@ func ConvergeAssignmentsTx(tx *gorm.DB) (int, error) {
 	if err := LockAssignmentsTx(tx); err != nil {
 		return 0, err
 	}
+	// FOR UPDATE, not SHARE (reaudit4 storage M1): the invalidation
+	// UPDATE at the end of this transaction writes these same rows.
+	// Holding only SHARE while a concurrent StoreHealth UPDATE queues
+	// behind it makes the later upgrade queue behind StoreHealth —
+	// a lock-upgrade deadlock cycle PG resolves by aborting one side.
+	// Taking the write lock up front (accounts are few; the advisory
+	// lock already serializes convergers) makes StoreHealth simply
+	// wait, after which its version guard discards the stale verdict.
 	lock := tx
 	if tx.Dialector.Name() == "postgres" {
-		lock = lock.Clauses(clause.Locking{Strength: "SHARE"})
+		lock = lock.Clauses(clause.Locking{Strength: "UPDATE"})
 	}
 	var accounts []model.CFAccount
 	if err := lock.Model(&model.CFAccount{}).
@@ -112,6 +121,10 @@ func ConvergeAssignmentsTx(tx *gorm.DB) (int, error) {
 		for id := range affected {
 			ids = append(ids, id)
 		}
+		// Deterministic lock order for the multi-row UPDATE; map
+		// iteration order would make row-lock acquisition order (and
+		// any residual deadlock surface) vary per run.
+		sort.Slice(ids, func(i, j int) bool { return ids[i].String() < ids[j].String() })
 		if err := tx.Model(&model.CFAccount{}).Where("id IN ?", ids).
 			Updates(map[string]any{"health": Unknown, "last_check_at": nil}).Error; err != nil {
 			return 0, err

@@ -114,7 +114,7 @@ func TestSQLiteImportCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool.Close()
-	if err := db.AutoMigrate(&model.Config{}, &model.UrgentCheck{}); err != nil {
+	if err := db.AutoMigrate(&model.Node{}, &model.Config{}, &model.UrgentCheck{}); err != nil {
 		t.Fatal(err)
 	}
 	checkImportCapacity(t, db)
@@ -130,10 +130,19 @@ func checkImportCapacity(t *testing.T, db *gorm.DB) {
 	for i := range ids {
 		ids[i] = uuid.New()
 	}
+	// ImportPending prunes unleased rows whose node is gone (reaudit4),
+	// so the capacity fixture needs real node rows behind its ids.
+	first, second := uuid.New(), uuid.New()
+	nodes := make([]model.Node, 0, len(ids)+2)
+	for _, id := range append(append([]uuid.UUID{}, ids...), first, second) {
+		nodes = append(nodes, model.Node{ID: id, Hash: id.String(), Server: "192.0.2.1", Protocol: "vless"})
+	}
+	if err := db.CreateInBatches(nodes, 500).Error; err != nil {
+		t.Fatal(err)
+	}
 	if _, _, err := checkqueue.Enqueue(db, ids); err != nil {
 		t.Fatal(err)
 	}
-	first, second := uuid.New(), uuid.New()
 	value := strings.Join([]string{ids[0].String(), uuid.Nil.String(), first.String(), first.String(), second.String()}, ",")
 	if err := db.Create(&model.Config{Key: checkqueue.Key, Value: value}).Error; err != nil {
 		t.Fatal(err)
