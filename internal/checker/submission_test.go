@@ -8,6 +8,7 @@ import (
 	"time"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/cfquota"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtest"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/gin-gonic/gin"
@@ -101,8 +102,13 @@ func TestPostResultsRunIDContentConflicts(t *testing.T) {
 		nodeCount      int64
 		resultsHash    string
 		wantStatus     int
+		// consume: an exact-content duplicate finishes the best-effort
+		// retest consumption the first POST may have missed; the legacy
+		// no-hash duplicate cannot prove its ids were persisted and
+		// must not consume.
+		consume bool
 	}{
-		{name: "same content", body: bodyA, submittedCount: 1, nodeCount: 1, resultsHash: storedHash, wantStatus: http.StatusOK},
+		{name: "same content", body: bodyA, submittedCount: 1, nodeCount: 1, resultsHash: storedHash, wantStatus: http.StatusOK, consume: true},
 		{name: "changed latency", body: bodyChanged, submittedCount: 1, nodeCount: 1, resultsHash: storedHash, wantStatus: http.StatusConflict},
 		{name: "growth", body: bodyGrowth, submittedCount: 1, nodeCount: 1, resultsHash: storedHash, wantStatus: http.StatusConflict},
 		{name: "legacy shrinkage", body: bodyA, submittedCount: 0, nodeCount: 2, resultsHash: "", wantStatus: http.StatusConflict},
@@ -111,13 +117,21 @@ func TestPostResultsRunIDContentConflicts(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			db := dbtest.Open(t, dbtest.Step{
+			steps := []dbtest.Step{{
 				SQL:     "checker_runs",
 				Columns: "id checker_tag node_count submitted_count results_hash completed_at",
 				Rows: []dbtest.Row{{
 					runID, "default", tt.nodeCount, tt.submittedCount, tt.resultsHash, time.Now(),
 				}},
-			})
+			}}
+			if tt.consume {
+				steps = append(steps,
+					dbtest.Step{SQL: "BEGIN", Write: true},
+					dbtest.Step{SQL: "FOR UPDATE", Columns: "value", Args: dbtest.Row{cfquota.RetestClaimKey("default")}},
+					dbtest.Step{SQL: "COMMIT", Write: true},
+				)
+			}
+			db := dbtest.Open(t, steps...)
 			h := NewHandler(db, nil, nil, nil, nil, nil)
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)

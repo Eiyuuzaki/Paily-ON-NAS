@@ -37,7 +37,7 @@ components:
       description: >-
         Subscription token for GET /{format}; may also be supplied as a
         Bearer <redacted> When no token is configured, subscriptions are
-        open unless auth.subscribe_require_token is enabled. The runtime middleware enforces this scheme on GET /{format} (query token or Bearer); the generated wrapper only records the scope.
+        refused with 401 by default (auth.subscribe_require_token defaults true); only an explicit false leaves them open. The runtime middleware enforces this scheme on GET /{format} (query token or Bearer); the generated wrapper only records the scope.
 
   schemas:
     # ── Pagination ──────────────────────────────────────────────────────────

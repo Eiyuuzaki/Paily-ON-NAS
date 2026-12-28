@@ -126,6 +126,11 @@ func TestPublishUsageQuotaRestoreFailureRollsBackWithoutRebuild(t *testing.T) {
 			SQL: "SELECT value FROM configs", Columns: "value",
 			Args: dbtest.Row{cfquota.RetestGenerationsKey},
 		},
+		dbtest.Step{
+			SQL: "SELECT value FROM configs", Columns: "value",
+			Args: dbtest.Row{cfquota.RetestQueuedAtKey},
+		},
+		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "UPDATE nodes", Write: true, Err: dbtest.ErrRead},
@@ -172,6 +177,11 @@ func TestPublishUsageQuotaRecoveryNotifiesAfterCommit(t *testing.T) {
 			SQL: "SELECT value FROM configs", Columns: "value",
 			Args: dbtest.Row{cfquota.RetestGenerationsKey},
 		},
+		dbtest.Step{
+			SQL: "SELECT value FROM configs", Columns: "value",
+			Args: dbtest.Row{cfquota.RetestQueuedAtKey},
+		},
+		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{
@@ -205,6 +215,7 @@ func TestRetestClaimsAreMachineConfig(t *testing.T) {
 		"cf_retest_claim_default",
 		"cf_retest_claim_edge",
 		cfquota.RetestGenerationsKey,
+		cfquota.RetestQueuedAtKey,
 		cfquota.StateKey,
 	} {
 		if !isMachineConfigKey(key) {

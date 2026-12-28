@@ -506,10 +506,11 @@ type FilterPreviewRequestTarget string
 
 // FilterPreviewResponse defines model for FilterPreviewResponse.
 type FilterPreviewResponse struct {
-	Nodes *[]NodeSummary `json:"nodes,omitempty"`
-	// Sources Truncated True when more matches exist than the preview cap returned
-	Sources   *[]SourceSummary `json:"sources,omitempty"`
-	Truncated *bool            `json:"truncated,omitempty"`
+	Nodes   *[]NodeSummary   `json:"nodes,omitempty"`
+	Sources *[]SourceSummary `json:"sources,omitempty"`
+
+	// Truncated True when more matches exist than the preview cap returned
+	Truncated *bool `json:"truncated,omitempty"`
 }
 
 // FormatConfigEntry defines model for FormatConfigEntry.
@@ -1176,7 +1177,7 @@ type ServerInterface interface {
 	// Get source detail
 	// (GET /api/v1/sources/{id})
 	SourceGet(c *gin.Context, id openapi_types.UUID)
-	// Update source identifier/info
+	// Update source identifier/info/content/priority
 	// (PUT /api/v1/sources/{id})
 	SourceUpdate(c *gin.Context, id openapi_types.UUID)
 	// Toggle ignore_dead flag for a source

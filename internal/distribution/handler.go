@@ -309,6 +309,10 @@ func (h *Handler) Distribute(
 	// node: serial resolution made cold-cache subscriptions pay one
 	// resolver round trip — or, on resolver failure, one 3s timeout —
 	// per candidate. Only entries some loop can reach are prefetched.
+	// The returned context carries the hosts the prefetch batch budget
+	// (deadline/host cap) did not cover; the loops below must use it so
+	// those hosts fail open at once instead of re-resolving serially.
+	familyCtx := c.Request.Context()
 	{
 		servers := make([]string, 0, len(all))
 		for _, e := range all {
@@ -317,7 +321,7 @@ func (h *Handler) Distribute(
 			}
 			servers = append(servers, e.Server)
 		}
-		prefetchFamily(c.Request.Context(), servers)
+		familyCtx = prefetchFamily(familyCtx, servers)
 	}
 	var candidates []*cache.NodeCacheEntry
 	for _, e := range all {
@@ -375,14 +379,14 @@ func (h *Handler) Distribute(
 		// answered public at ingest can rebind into reserved space before
 		// a client dials it. Resolver errors fail open (see
 		// resolvesToReserved) so a DNS hiccup cannot empty subscriptions.
-		if resolvesToReserved(c.Request.Context(), e.Server) {
+		if resolvesToReserved(familyCtx, e.Server) {
 			continue
 		}
 		// Optional: drop endpoints that publish no A record. Off by default because
 		// the line's IPv6 does reach them (measured 70-77ms from the NAS on the
 		// v6-only Singapore trojan), so removing them wastes good capacity for any
 		// client whose IPv6 works. Turn it on for v4-only audiences.
-		if requireIPv4 && !reachableByFamily(c.Request.Context(), e.Server) {
+		if requireIPv4 && !reachableByFamily(familyCtx, e.Server) {
 			continue
 		}
 		// Unencrypted / self-signed policy is applied inside SelectRegionQuota so
@@ -524,10 +528,10 @@ func (h *Handler) Distribute(
 		}
 		// B1-2: chain entries are dialed by clients too; same reserved
 		// revalidation as the exit candidate loop above.
-		if resolvesToReserved(c.Request.Context(), e.Server) {
+		if resolvesToReserved(familyCtx, e.Server) {
 			continue
 		}
-		if requireIPv4 && !reachableByFamily(c.Request.Context(), e.Server) {
+		if requireIPv4 && !reachableByFamily(familyCtx, e.Server) {
 			continue
 		}
 		cnEntries = append(cnEntries, e)

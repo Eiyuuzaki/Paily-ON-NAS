@@ -62,6 +62,12 @@ func recoveryPublishSteps(account, previous string) []dbtest.Step {
 			Columns: "value",
 			Args:    dbtest.Row{RetestGenerationsKey},
 		},
+		{
+			SQL:     "SELECT value FROM configs",
+			Columns: "value",
+			Args:    dbtest.Row{RetestQueuedAtKey},
+		},
+		{SQL: "INSERT INTO configs", Write: true},
 		{SQL: "INSERT INTO configs", Write: true},
 		{SQL: "INSERT INTO configs", Write: true},
 		{SQL: "COMMIT", Write: true},
@@ -84,8 +90,10 @@ func TestQuotaRecoveryRequiresSuccessfulReadAndPublish(t *testing.T) {
 		{"state publication", 9},
 		{"retest queue read", 10},
 		{"retest generations read", 11},
-		{"retest enqueue", 12},
-		{"retest generations enqueue", 13},
+		{"retest queued-at read", 12},
+		{"retest enqueue", 13},
+		{"retest generations enqueue", 14},
+		{"retest queued-at enqueue", 15},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			all := recoveryPublishSteps(account, account)
@@ -107,8 +115,8 @@ func TestQuotaRecoveryRequiresSuccessfulReadAndPublish(t *testing.T) {
 func TestRetestEnqueueFailureRegeneratesReleaseOnRetry(t *testing.T) {
 	account := uuid.NewString()
 	first := recoveryPublishSteps(account, account)
-	first = first[:14]
-	first[13].Err = dbtest.ErrRead
+	first = first[:15]
+	first[14].Err = dbtest.ErrRead
 	first = append(first, dbtest.Step{SQL: "ROLLBACK", Write: true})
 	steps := append(first, recoveryPublishSteps(account, account)...)
 	db := dbtest.Open(t, steps...)

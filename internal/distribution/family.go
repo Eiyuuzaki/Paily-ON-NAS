@@ -89,6 +89,20 @@ func familyEntryFresh(ent familyEntry, now time.Time) bool {
 	return now.Sub(ent.checked) < ttl
 }
 
+// familyBudgetKey carries the request-scoped set of hosts prefetchFamily
+// could not resolve within its batch budget (deadline or host cap). The
+// candidate loops consult it through lookupFamily so an unresolved host
+// fails open immediately instead of re-resolving serially per node —
+// without it the batch deadline would only move the unbounded serial
+// wait from prefetch into the loops that follow.
+type familyBudgetKey struct{}
+
+func familyBudgetExhausted(ctx context.Context, host string) bool {
+	set, _ := ctx.Value(familyBudgetKey{}).(map[string]struct{})
+	_, ok := set[host]
+	return ok
+}
+
 // lookupFamily returns the cached DNS facts for a hostname (A-record
 // presence and reserved-space membership). Lookup errors are cached
 // briefly without asserting DNS facts (F1-15), and a result obtained
@@ -104,6 +118,10 @@ func lookupFamily(parent context.Context, host string) (familyEntry, error) {
 				return familyEntry{}, errFamilyLookupFailed
 			}
 			return ent, nil
+		}
+		if familyBudgetExhausted(parent, host) {
+			familyMu.Unlock()
+			return familyEntry{}, errFamilyLookupFailed
 		}
 		if call, ok := familyInflight[host]; ok {
 			familyMu.Unlock()
@@ -280,13 +298,45 @@ func resolvesToReserved(ctx context.Context, server string) bool {
 // a few rounds, small enough not to stampede the resolver.
 const familyPrefetchWorkers = 16
 
-// prefetchFamily resolves every distinct hostname in servers with bounded
+const (
+	// familyPrefetchTimeout bounds the whole prefetch batch. Without it a
+	// cold cache plus a failing resolver held the subscription request
+	// for ceil(N/16)*familyTimeout with zero bytes sent (N=500 ≈ 96s).
+	// Ingest's equivalent batch budget is 30s (node.dnsBatchTimeout),
+	// but that runs in the background; a subscription is foreground, so
+	// the batch gets 10s and the remainder fails open (below).
+	familyPrefetchTimeout = 10 * time.Second
+	// familyPrefetchMaxHosts caps distinct uncached hostnames resolved
+	// per batch, aligned with ingest's dnsMaxHosts and with the cache
+	// capacity: resolving more than the cache holds only evicts verdicts
+	// the candidate loops are about to read.
+	familyPrefetchMaxHosts = 4096
+)
+
+// prefetchFamily resolves distinct hostnames in servers with bounded
 // concurrency, warming the cache so the candidate loops that follow read
-// verdicts instead of resolving serially. It changes no semantics: the
-// loops still apply resolvesToReserved/reachableByFamily per node, in
-// their original order, and fail-open handling is untouched. IP literals
-// and blanks need no lookup; duplicates resolve once.
-func prefetchFamily(ctx context.Context, servers []string) {
+// verdicts instead of resolving serially. IP literals and blanks need no
+// lookup; duplicates and hosts with a fresh cache entry resolve zero
+// times and do not count against the host cap.
+//
+// The batch is bounded by familyPrefetchTimeout and
+// familyPrefetchMaxHosts. Hosts the budget did not cover — still queued
+// at the deadline, in flight when it fired, beyond the cap, or evicted
+// from the cache by later insertions — are returned in a request-scoped
+// exhausted set on the returned context: lookupFamily then fails open
+// for them at once (the same verdict a DNS error produces) instead of
+// the candidate loops re-resolving them serially and recreating the
+// unbounded wait the deadline just removed. Callers must pass the
+// returned context to those loops. Unresolved hosts are also seeded
+// into the negative cache when that fits without evicting live
+// verdicts, so the next subscription inside the negative TTL skips
+// straight to fail-open instead of paying the deadline again; a
+// cancelled parent (client gone) seeds nothing.
+func prefetchFamily(ctx context.Context, servers []string) context.Context {
+	return prefetchFamilyWithLimits(ctx, servers, familyPrefetchTimeout, familyPrefetchMaxHosts)
+}
+
+func prefetchFamilyWithLimits(ctx context.Context, servers []string, timeout time.Duration, maxHosts int) context.Context {
 	seen := make(map[string]struct{}, len(servers))
 	hosts := make([]string, 0, len(servers))
 	for _, server := range servers {
@@ -301,11 +351,36 @@ func prefetchFamily(ctx context.Context, servers []string) {
 		hosts = append(hosts, host)
 	}
 	if len(hosts) == 0 {
-		return
+		return ctx
 	}
+	// Only hosts without a fresh verdict need the resolver; cached hosts
+	// must not eat the cap (a warm 5000-host pool would otherwise starve
+	// its uncached tail every round and never converge).
+	now := time.Now()
+	pending := hosts[:0]
+	familyMu.Lock()
+	for _, host := range hosts {
+		if ent, ok := familyCache[host]; ok && familyEntryFresh(ent, now) {
+			continue
+		}
+		pending = append(pending, host)
+	}
+	familyMu.Unlock()
+	hosts = pending
+	if len(hosts) == 0 {
+		return ctx
+	}
+	attempt := hosts
+	if len(attempt) > maxHosts {
+		attempt = hosts[:maxHosts]
+	}
+
+	started := time.Now()
+	batchCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	workers := familyPrefetchWorkers
-	if len(hosts) < workers {
-		workers = len(hosts)
+	if len(attempt) < workers {
+		workers = len(attempt)
 	}
 	jobs := make(chan string)
 	var wg sync.WaitGroup
@@ -314,21 +389,48 @@ func prefetchFamily(ctx context.Context, servers []string) {
 		go func() {
 			defer wg.Done()
 			for host := range jobs {
-				_, _ = lookupFamily(ctx, host)
+				_, _ = lookupFamily(batchCtx, host)
 			}
 		}()
 	}
-	for _, host := range hosts {
+feed:
+	for _, host := range attempt {
 		select {
 		case jobs <- host:
-		case <-ctx.Done():
-			close(jobs)
-			wg.Wait()
-			return
+		case <-batchCtx.Done():
+			break feed
 		}
 	}
 	close(jobs)
 	wg.Wait()
+
+	// Whatever still lacks a fresh verdict is budget-exhausted for this
+	// request: queued, in flight at the deadline, beyond the cap, or
+	// evicted by a later insertion in this same batch.
+	now = time.Now()
+	exhausted := make(map[string]struct{})
+	familyMu.Lock()
+	for _, host := range hosts {
+		if ent, ok := familyCache[host]; !ok || !familyEntryFresh(ent, now) {
+			exhausted[host] = struct{}{}
+		}
+	}
+	room := familyMaxEntries - len(familyCache)
+	familyMu.Unlock()
+	if len(exhausted) == 0 {
+		return ctx
+	}
+	if ctx.Err() == nil && len(exhausted) <= room {
+		// Seed the negative cache (fail-open, 30s) so the next request
+		// does not pay the batch deadline again for the same hosts.
+		// started predates any concurrent lookup, so storeFamilyEntry's
+		// ordering keeps a fresher real verdict over this placeholder,
+		// and the room check keeps seeding from evicting live verdicts.
+		for host := range exhausted {
+			storeFamilyEntry(host, familyEntry{failed: true}, started)
+		}
+	}
+	return context.WithValue(ctx, familyBudgetKey{}, exhausted)
 }
 
 // reachableByFamily reports whether the node's endpoint can be dialled over IPv4.

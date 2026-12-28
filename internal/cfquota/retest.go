@@ -18,6 +18,102 @@ const retestClaimPrefix = "cf_retest_claim_"
 // RetestGenerationsKey stores per-account recovery generations (audit F05).
 const RetestGenerationsKey = "cf_retest_generations"
 
+// RetestQueuedAtKey stores per-account queue-entry timestamps (unix
+// seconds) for the retest queue TTL.
+const RetestQueuedAtKey = "cf_retest_queued_at"
+
+// retestQueueTTL bounds how long a recovery may sit in the retest queue
+// unconsumed. A checker that never binds deliveries to a run id (legacy
+// paily-check) records no claim and consumes nothing (F05), so without a
+// TTL its queue entries forced a full retest every round forever, with
+// only a Warn log as the signal. 24h is ~12 ordinary check rounds: a
+// live checker has retested the account many times over by then, and a
+// dead one's accounts fall back to the normal rotation schedule instead
+// of clogging the queue. Expiry is logged at Error level.
+const retestQueueTTL = 24 * time.Hour
+
+// parseQueuedAt reads the queued-at map; corrupt machine state degrades
+// to "no stamps" (entries are restamped, gaining one more TTL) rather
+// than wedging the queue.
+func parseQueuedAt(raw string) map[uuid.UUID]int64 {
+	out := make(map[uuid.UUID]int64)
+	if raw == "" {
+		return out
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
+		log.Warn().Err(err).Msg("cfquota: retest queued-at state unreadable; restamping queue entries")
+		return make(map[uuid.UUID]int64)
+	}
+	return out
+}
+
+// pruneExpiredRetest drops queue entries older than retestQueueTTL and
+// stamps entries that have no timestamp yet (queued before the TTL
+// existed, or by a binary that did not stamp): those get a full TTL
+// from first sighting instead of expiring unseen. Orphan stamps for
+// accounts no longer queued are cleaned up in the same pass. Lock
+// order is queue -> queued_at, matching storeRetest; it runs in its
+// own transaction before any claim write so it never inverts
+// ConsumeRetest's claim -> queue order.
+func pruneExpiredRetest(db *gorm.DB, now time.Time) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		current, _, err := lockedConfig(tx, RetestKey)
+		if err != nil {
+			return err
+		}
+		queuedRaw, _, err := lockedConfig(tx, RetestQueuedAtKey)
+		if err != nil {
+			return err
+		}
+		queue := parseIDs(current)
+		queuedAt := parseQueuedAt(queuedRaw)
+		changed := false
+		var expired []uuid.UUID
+		for id := range queue {
+			stamp, ok := queuedAt[id]
+			if !ok {
+				queuedAt[id] = now.Unix()
+				changed = true
+				continue
+			}
+			if now.Sub(time.Unix(stamp, 0)) > retestQueueTTL {
+				expired = append(expired, id)
+				delete(queue, id)
+				delete(queuedAt, id)
+				changed = true
+			}
+		}
+		for id := range queuedAt {
+			if _, ok := queue[id]; !ok {
+				delete(queuedAt, id)
+				changed = true
+			}
+		}
+		if len(expired) > 0 {
+			sort.Slice(expired, func(i, j int) bool { return expired[i].String() < expired[j].String() })
+			ids := make([]string, len(expired))
+			for i, id := range expired {
+				ids[i] = id.String()
+			}
+			log.Error().Strs("accounts", ids).Dur("ttl", retestQueueTTL).
+				Msg("cfquota: retest queue entries expired unconsumed and were dropped (checker not binding deliveries? upgrade paily-check)")
+			if err := putConfig(tx, RetestKey, formatIDs(queue)); err != nil {
+				return err
+			}
+		}
+		if changed {
+			raw, err := json.Marshal(queuedAt)
+			if err != nil {
+				return err
+			}
+			if err := putConfig(tx, RetestQueuedAtKey, string(raw)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // RetestClaimKey isolates the latest ordinary delivery for each checker tag.
 func RetestClaimKey(tag string) string {
 	if tag == "" {
@@ -81,6 +177,16 @@ func RetestGenerations(snapshot string) map[uuid.UUID]uint64 {
 // are preserved verbatim so a consumed account is not redelivered.
 // B-L10: claiming never removes queue entries before results have landed.
 func ClaimRetest(db *gorm.DB, tag string, runID uuid.UUID, targets map[uuid.UUID][]uuid.UUID, generations map[uuid.UUID]uint64) error {
+	// Every ordinary delivery is a chance to expire queue entries no
+	// round has consumed (legacy unbound checkers above all). Empty
+	// targets mean the snapshot queue was empty, so there is nothing
+	// to prune. Best effort: a prune failure must not block recording
+	// a bound claim, whose consumption is the primary drain path.
+	if len(targets) > 0 {
+		if err := pruneExpiredRetest(db, time.Now()); err != nil {
+			log.Warn().Err(err).Str("tag", tag).Msg("cfquota: retest queue prune failed; expired entries may linger another round")
+		}
+	}
 	if runID == uuid.Nil {
 		// An unbound claim cannot be matched to the POST that is supposed
 		// to consume it (F05): recording one would let a later run's

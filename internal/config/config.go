@@ -29,10 +29,24 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Port           int      `mapstructure:"port"`
+	Port int `mapstructure:"port"`
+	// LanPort is the host-side port subscription links should carry when
+	// it differs from the listen port — compose maps CORE_PORT onto the
+	// fixed container port and injects it here (PAILY_SERVER_LAN_PORT).
+	// Zero means "same as Port" (direct binary runs).
+	LanPort        int      `mapstructure:"lan_port"`
 	CORSOrigins    []string `mapstructure:"cors_origins"`
 	TrustedProxies []string `mapstructure:"trusted_proxies"` // 默认空：不信任任何代理，ClientIP 使用 RemoteAddr；经反代部署时填写反代网段 CIDR 或具体 IP。
 	Verbose        bool     `mapstructure:"verbose"`         // log all requests when true; default false (errors/warnings only)
+}
+
+// EffectiveLanPort is the port panel subscription links should carry:
+// the injected host-side port when set, else the listen port.
+func (c ServerConfig) EffectiveLanPort() int {
+	if c.LanPort != 0 {
+		return c.LanPort
+	}
+	return c.Port
 }
 
 type DatabaseConfig struct {
@@ -61,10 +75,12 @@ type AuthConfig struct {
 	SubscribeToken string `mapstructure:"subscribe_token"`
 
 	// SubscribeRequireToken decides what happens when SubscribeToken is empty.
-	// False (default) keeps the endpoints open and logs a repeating warning;
-	// true answers 401 instead. Open is the default because this is a personal
-	// service and an operator may deliberately keep it credential-free on a
-	// private network — but the exposure is announced either way.
+	// True (default) answers 401: fail-closed in the binary itself, not
+	// only in compose's env guard, so a direct run, a hand-written minimal
+	// config or a misspelled key cannot silently open the subscription
+	// (which carries working node credentials). False keeps the endpoints
+	// open and must be written explicitly by an operator who deliberately
+	// runs credential-free on a private network; startup still warns.
 	SubscribeRequireToken bool `mapstructure:"subscribe_require_token"`
 }
 
@@ -128,8 +144,13 @@ func Load(cfgFile string) (*Config, error) {
 	// shipped examples, so without a default PAILY_AUTH_SUBSCRIBE_TOKEN was
 	// silently ignored and the subscription fell back to unauthenticated.
 	v.SetDefault("auth.subscribe_token", "")
-	// Same reason: keep the key known so PAILY_AUTH_SUBSCRIBE_REQUIRE_TOKEN works.
-	v.SetDefault("auth.subscribe_require_token", false)
+	// Same reason: keep the key known so PAILY_AUTH_SUBSCRIBE_REQUIRE_TOKEN
+	// works. The default is fail-closed (see AuthConfig): opening the
+	// subscription must be an explicit false, never an omission.
+	v.SetDefault("auth.subscribe_require_token", true)
+	// Keep lan_port known so compose can inject CORE_PORT via
+	// PAILY_SERVER_LAN_PORT; zero falls back to server.port.
+	v.SetDefault("server.lan_port", 0)
 
 	if configFile != "" {
 		if err := v.ReadInConfig(); err != nil {
@@ -257,6 +278,9 @@ func (c *Config) validate() error {
 	}
 	if c.Server.Port < 1 || c.Server.Port > 65535 {
 		return fmt.Errorf("server.port must be between 1 and 65535")
+	}
+	if c.Server.LanPort < 0 || c.Server.LanPort > 65535 {
+		return fmt.Errorf("server.lan_port must be between 0 and 65535 (0 means same as server.port)")
 	}
 	if strings.TrimSpace(c.Database.DSN) == "" {
 		return fmt.Errorf("database.dsn is required: an empty DSN falls back to driver defaults and may connect to the wrong database")

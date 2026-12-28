@@ -539,7 +539,7 @@ func main() {
 
 	// External access: subscription token + public subscription URLs for the
 	// panel external-access card (behind adminJWT via the default case).
-	eaHandler := handler.NewExtAccessHandler(database, tokenMgr)
+	eaHandler := handler.NewExtAccessHandler(database, tokenMgr, cfg.Server.EffectiveLanPort())
 	ea := engine.Group("/api/v1/extaccess")
 	{
 		ea.GET("", eaHandler.Root)

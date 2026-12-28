@@ -27,11 +27,20 @@
 # =====================================================================
 name: paily-on-nas
 
+# 五服务统一日志轮转：NAS 长跑时默认 json-file 无界增长会吃满部署卷
+# （卷满后 postgres 写失败、整栈停摆）。每服务上限 10m x 3。
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   # ─────────────────────────────────────────────────────────────── 数据库
   postgres:
     image: postgres:16-alpine
     container_name: paily-postgres
+    logging: *default-logging
     restart: unless-stopped
     environment:
       POSTGRES_USER: paily
@@ -59,6 +68,7 @@ services:
   core:
     image: alpine:3.21
     container_name: paily-core
+    logging: *default-logging
     restart: unless-stopped
     # 停机时 core 会先排空在途请求（≤25s）再等后台提交（≤20s），docker 默认只给 10s
     # 就 SIGKILL，宽限太短会让优雅停机的代码形同虚设。
@@ -91,6 +101,9 @@ services:
       # 容器、以及经网关进来的直连请求都能伪造 XFF 绕过节流。
       # 改了下方 networks 网段时，同步改 ui 的固定 IP 与这里。
       PAILY_SERVER_TRUSTED_PROXIES: ${PAILY_SERVER_TRUSTED_PROXIES:-172.20.0.250,fd00:beef:10::250}
+      # 面板订阅链接携带的宿主侧端口：跟随 CORE_PORT 映射，改 .env 的
+      # CORE_PORT 时面板复制的链接端口自动跟随，不再写死 21380。
+      PAILY_SERVER_LAN_PORT: ${CORE_PORT:-21380}
       # -ipscan 的外部候选地址文件（cfst 之类的扫描器产出）。文件不存在时该路自动跳过。
       IPSCAN_EXTRA_FILE: ${IPSCAN_EXTRA_FILE:-/app/data/cfst-candidates.txt}
       # 一次性全量重算开关，默认关；改完评分参数临时启用一次即可。
@@ -136,6 +149,7 @@ services:
   fetch:
     image: alpine:3.21
     container_name: paily-fetch
+    logging: *default-logging
     restart: unless-stopped
     depends_on:
       core:
@@ -173,6 +187,7 @@ services:
   check:
     image: alpine:3.21
     container_name: paily-check
+    logging: *default-logging
     # 关闭时给 checker 收尾的时间：先取消在途周期、最多等 60s 再退出。
     # 默认 10s 会让它被 SIGKILL，丢掉一轮已测完但未上报的结果。
     stop_grace_period: 75s
@@ -246,6 +261,7 @@ services:
     profiles: ["ui"]
     image: nginx:alpine
     container_name: paily-ui
+    logging: *default-logging
     restart: unless-stopped
     depends_on:
       core:
@@ -279,7 +295,12 @@ networks:
   paily:
     driver: bridge
     # IPv6 网络是 v6 入口那套（entryip 的 v6 colo、v6 节点分发）的前提。
-    # 固定网段让地址稳定、便于排查；若与宿主既有网段冲突，改成别的私网段即可。
+    # 固定网段让地址稳定、便于排查。若与宿主既有网段冲突要换网段，必须
+    # 三处同步改，缺一处 ui 起不来或登录节流失效：
+    #   1. 这里的两个 subnet；
+    #   2. ui 服务的静态 ipv4_address / ipv6_address（须落在新网段内）；
+    #   3. core 的 PAILY_SERVER_TRUSTED_PROXIES 默认值（或 .env 覆盖值），
+    #      须与 ui 的新静态 IP 一致。
     enable_ipv6: true
     ipam:
       config:
