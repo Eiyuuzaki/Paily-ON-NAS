@@ -54,3 +54,28 @@ func TestDispatchPinLookupTimeoutFailsClosed(t *testing.T) {
 		t.Fatalf("dispatch took %v, pin timeout not enforced", elapsed)
 	}
 }
+
+// A resolver that ignores ctx must not hold dispatch past the batch
+// deadline; the host fails closed and the late worker is left to finish
+// into the buffered results channel.
+func TestDispatchPinStuckResolverBoundedByBatchDeadline(t *testing.T) {
+	oldLookup, oldBatch := dispatchHostLookup, pinBatchTimeout
+	defer func() { dispatchHostLookup, pinBatchTimeout = oldLookup, oldBatch }()
+	pinBatchTimeout = 100 * time.Millisecond
+	release := make(chan struct{})
+	defer close(release)
+	dispatchHostLookup = func(_ context.Context, _ string) ([]string, error) {
+		<-release // ignores ctx entirely, like cgo getaddrinfo
+		return []string{"93.184.216.34"}, nil
+	}
+	start := time.Now()
+	kept := dispatchableNodes(context.Background(),
+		[]model.Node{{Server: "stuck.example"}},
+		func(_ context.Context, _ []string) map[string]string { return nil })
+	if len(kept) != 0 {
+		t.Fatalf("stuck pin kept %d nodes, want fail-closed drop", len(kept))
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("dispatch took %v, batch deadline not enforced", elapsed)
+	}
+}

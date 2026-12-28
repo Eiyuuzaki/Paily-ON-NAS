@@ -32,6 +32,7 @@ func lock(tx *gorm.DB) error {
 func ImportPending(db *gorm.DB) error {
 	dropped := 0
 	err := db.Transaction(func(tx *gorm.DB) error {
+		dropped = 0
 		if err := lock(tx); err != nil {
 			return err
 		}

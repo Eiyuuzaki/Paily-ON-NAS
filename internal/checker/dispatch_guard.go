@@ -170,7 +170,7 @@ func pinDispatchHosts(ctx context.Context, hosts []string) map[string]dispatchPi
 			}
 		})
 	}
-	go func() {
+	safe.Go("checker-dispatch-pin-feed", func() {
 	feed:
 		for _, host := range hosts {
 			select {
@@ -182,11 +182,23 @@ func pinDispatchHosts(ctx context.Context, hosts []string) map[string]dispatchPi
 		close(jobs)
 		wg.Wait()
 		close(results)
-	}()
-	for r := range results {
-		out[r.host] = r.pin
+	})
+	for {
+		select {
+		case r, ok := <-results:
+			if !ok {
+				return out
+			}
+			out[r.host] = r.pin
+		case <-batchCtx.Done():
+			// Do not wait on workers (mirrors the guard): a resolver
+			// that ignores ctx (cgo getaddrinfo) must not hold dispatch
+			// past the batch deadline. Unfinished hosts keep their
+			// fail-closed default; results is fully buffered so late
+			// workers never block on send.
+			return out
+		}
 	}
-	return out
 }
 
 // pinDispatchHost resolves a guard-approved hostname and returns one routable
