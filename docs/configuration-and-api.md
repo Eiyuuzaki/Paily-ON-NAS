@@ -24,7 +24,7 @@ Paily 主服务的配置分为两层：
 | `server.port` | `PAILY_SERVER_PORT` | HTTP 监听端口（1–65535），内置默认值 `21380`。 |
 | `server.lan_port` | `PAILY_SERVER_LAN_PORT` | 面板订阅链接携带的宿主侧端口；0（默认）= 与 `server.port` 相同。compose 把 `.env` 的 `CORE_PORT` 注入此项，改 `CORE_PORT` 时面板复制的链接端口自动跟随。`CORE_PORT` 只填纯数字端口（1–65535）：写 `127.0.0.1:31380` 会原样注入本项使 core 配置解析失败、整栈起不来；写 `0`（随机宿主端口）时面板链接回落 `21380` 与实际映射不符。compose 下在 `.env` 另设 `PAILY_SERVER_LAN_PORT` 或在 `etc/core.yaml` 填 `lan_port` 都会被注入值静默覆盖，经反代改外部端口目前没有覆盖入口。 |
 | `server.cors_origins` | `PAILY_SERVER_CORS_ORIGINS` | 精确允许的浏览器 Origin；`*` 会被忽略。 |
-| `server.trusted_proxies` | `PAILY_SERVER_TRUSTED_PROXIES` | 可信反向代理 IP/CIDR 列表；二进制默认空 = 不信任任何代理，ClientIP 取连接地址，登录节流不会被伪造 `X-Forwarded-For` 绕过；非法 IP/CIDR 启动失败。compose 部署注入 ui(nginx) 的固定 IP（`172.20.0.250,fd00:beef:10::250`），经 UI 的登录按真实客户端 IP 节流；不要放宽成整个网段。 |
+| `server.trusted_proxies` | `PAILY_SERVER_TRUSTED_PROXIES` | 可信反向代理 IP/CIDR 列表；二进制默认空 = 不信任任何代理，ClientIP 取连接地址，登录节流不会被伪造 `X-Forwarded-For` 绕过；非法 IP/CIDR 启动失败。Compose 部署使用 docker-compose.yml 中 ui（nginx）服务的固定地址，须与该文件中配置的可信代理地址一致，经 UI 的登录按真实客户端 IP 节流；不要放宽成整个网段。 |
 | `server.verbose` | `PAILY_SERVER_VERBOSE` | 是否记录全部请求。 |
 | `database.type` | `PAILY_DATABASE_TYPE` | `postgres`（默认）或 `sqlite`；sqlite 驱动为纯 Go 实现，`CGO_ENABLED=0` 的发布二进制也可用，生产仍推荐 `postgres`。 |
 | `database.dsn` | `PAILY_DATABASE_DSN` | 数据库 DSN；内置默认为空，必须通过配置文件或环境变量显式提供，为空时启动失败。 |
@@ -215,7 +215,9 @@ curl -X PUT http://127.0.0.1:21380/api/v1/config \
 
 订阅鉴权配置暂时无法读取时，服务返回 503，不等同于已明确设置空令牌。格式配置读取失败不会用默认模板替换管理页内容。
 
-`GET /api/v1/check/pending` 返回当前可领取数，不含未到期的租约和暂缓任务。`GET /api/v1/check/nodes?mode=urgent` 必须携带 `X-Check-Run-Id` 和 `X-Check-Lease-Minutes`（1–1440，另留 1 分钟余量）。重试领取复用同一 ID。上报须携带原 ID、同一测点身份及 `X-Check-Urgent: 1`。仅确认已入库节点；未交回的任务在租约到期后重新可领，部分提交时遗漏的节点暂缓一分钟。过期或被替换的租约返回 409。队列读取或领取失败返回 500，常规拉取不消费急测任务。
+急测队列最多容纳 2000 个节点。升级导入旧队列时保留新表已有任务及租约，按旧队列原顺序填补剩余空位，跳过重复项和全零 UUID，超出容量的旧任务不导入。
+
+`GET /api/v1/check/pending` 返回当前可领取数，不含未到期的租约和暂缓任务。`GET /api/v1/check/nodes?mode=urgent` 必须携带 `X-Check-Run-Id` 和 `X-Check-Lease-Minutes`（1–1440，另留 1 分钟余量）。重试领取复用同一 ID。上报须携带原 ID、同一测点身份及 `X-Check-Urgent: 1`。仅确认已入库节点；未交回的任务在租约到期后重新可领，部分提交时遗漏的节点暂缓一分钟。已知节点的结果必须全部属于本轮、本测点的有效租约。混入未领取、过期或被替换的节点会整批回滚并返回 409，可纠正后用原轮次 ID 重试。队列读取或领取失败返回 500，常规拉取不消费急测任务。
 
 升级时暂停旧 Checker，备份数据库，先升级 Core 再启动配套 Checker。旧 `check_urgent_ids` 会迁入任务表，不能混跑新旧版本。若回退版本，先排空未完成工作，并保留数据库备份；仅回退二进制不会逆转队列迁移。已提交但未完成的轮次启动时及每分钟重试；重试不重复推进熔断计数。处理完成表示已请求刷新缓存，不等于已发布新快照。
 
