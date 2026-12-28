@@ -63,6 +63,30 @@ jobs:
         run: go test ./...
         continue-on-error: false
 
+      # compose / nginx 此前零自动验证：插值写错、静态 IP 与子网不一致、
+      # nginx 语法错误都要等用户在 NAS 上 up 时才暴露。ubuntu runner 自带
+      # docker + compose v2；必填密钥用占位值填齐即可，config 只做
+      # 插值与 schema 校验、不起容器。nginx -t 不解析 proxy_pass 变量里
+      # 的 core 主机名（运行时 resolver），只验语法与指令合法性。
+      - name: docker compose config + nginx -t
+        env:
+          POSTGRES_PASSWORD: ci-placeholder-postgres
+          PAILY_ADMIN_PASSWORD: ci-placeholder-admin
+          PAILY_SERVICE_SECRET: ci-placeholder-service-secret
+          PAILY_JWT_SECRET: ci-placeholder-jwt-secret-0123456789
+          PAILY_AUTH_SUBSCRIBE_TOKEN: ci-placeholder-subscribe-token
+        run: |
+          docker compose --profile ui config -q
+          docker run --rm -v "$PWD/ui/nginx.conf:/etc/nginx/conf.d/default.conf:ro" nginx:alpine nginx -t
+
+      # spec-first 是明文规矩但此前无漂移门禁：改 spec 忘生成、或手改
+      # 生成文件，CI 都能绿。用 README 钉版的生成命令重跑后比对。
+      - name: OpenAPI codegen drift
+        run: |
+          go install github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.6.0
+          "$(go env GOPATH)/bin/oapi-codegen" -config oapi-codegen.yaml api/openapi/spec.yaml
+          git diff --exit-code internal/api/generated/
+
       # companions.lock 的 URL/ref 失效要到发版才暴露：verify 阶段先探活。
       # 不能用 ls-remote 比对钉住的 SHA：ls-remote 只列 ref tip，fork 的 main
       # 一前进，钉住的旧 SHA 就不在输出里，探活必误红堵 PR/发版。改与

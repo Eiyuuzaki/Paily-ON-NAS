@@ -351,6 +351,7 @@ oapi-codegen -config oapi-codegen.yaml api/openapi/spec.yaml
 - 变更生成接口先改 `spec.yaml`，再生成，最后补齐 handler；手写路由变更同步上面清单
 
 **CI**（`.github/workflows/build.yml`）：每次 push/PR 跑 `gofmt`、`go build`、`go vet`、`go test ./...`、
+`docker compose config` + `nginx -t`、OpenAPI 生成漂移检查（重跑 codegen 后 `git diff --exit-code`）、
 PostgreSQL 隔离套件（`test-postgres`），以及 `ui/` 下的 UI 回归测试（`npm ci && npm test`，Node 22）；
 再构建 5 个平台；打 `v*` 标签自动发 Release，Release 以 verify 与 test-postgres 全绿为门禁。
 
