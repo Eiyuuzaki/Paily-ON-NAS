@@ -1614,6 +1614,10 @@ paths:
       responses:
         "200":
           description: Subscription file content
+          headers:
+            Profile-Update-Interval:
+              description: Suggested subscription refresh interval in hours
+              schema: { type: integer }
           content:
             text/plain:
               schema: { type: string }
@@ -1622,7 +1626,7 @@ paths:
             application/json:
               schema: { type: object }
         "400":
-          description: Unknown format or invalid parameter
+          description: Invalid distribution parameter
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
@@ -1632,7 +1636,21 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
         "404":
-          description: No alive nodes
+          description: Unknown subscription format
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "500":
+          description: Subscription generation failed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        "503":
+          description: Waiting for the first snapshot or configuration is temporarily unavailable
+          headers:
+            Retry-After:
+              description: Seconds to wait when the first snapshot is still being built
+              schema: { type: integer }
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }

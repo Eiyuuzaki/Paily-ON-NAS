@@ -16,6 +16,8 @@
 
 ## 订阅地址
 
+启动后，首次缓存重建成功前，订阅请求返回 HTTP 503 和 `Retry-After: 3`。客户端应保留上一份订阅并稍后重试。重建成功后，即使某次刷新失败也会继续使用最近一次完整快照。`/health` 反映数据库可用性，首次分发是否就绪以订阅接口为准。
+
 ```text
 https://your-domain.example/clash
 https://your-domain.example/singbox

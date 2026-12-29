@@ -79,6 +79,7 @@ const configFailBackoff = 5 * time.Second
 // distributionCache is the cache surface Distribute needs: entry reads for
 // selection and served-set publication after generation.
 type distributionCache interface {
+	Ready() bool
 	ForTag(tag string) []*cache.NodeCacheEntry
 	RecordDistributionSelection(ids map[uuid.UUID]struct{})
 	RecordGeneration(format string, entries int)
@@ -225,6 +226,14 @@ func (h *Handler) Distribute(
 	factory, ok := format.Get(string(formatName))
 	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "unknown format: " + string(formatName)})
+		return
+	}
+
+	// A cold cache is not evidence of an empty pool. Do not let a refresh
+	// replace a client's last working subscription before the first rebuild.
+	if !h.cache.Ready() {
+		c.Header("Retry-After", "3")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "subscription snapshot not ready"})
 		return
 	}
 
@@ -822,9 +831,9 @@ func (h *Handler) Distribute(
 	}
 	if ui := h.subscriptionUserinfo(c.Request.Context()); ui != "" {
 		c.Header("Subscription-Userinfo", ui)
-		c.Header("Profile-Update-Interval",
-			strconv.Itoa(cfgInt(values, "dist_profile_update_interval", 24)))
 	}
+	c.Header("Profile-Update-Interval",
+		strconv.Itoa(cfgInt(values, "dist_profile_update_interval", 24)))
 	c.Header("Content-Type", contentType)
 	c.Status(http.StatusOK)
 	n, writeErr := c.Writer.Write(output)

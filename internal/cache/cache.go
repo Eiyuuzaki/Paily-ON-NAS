@@ -161,6 +161,14 @@ func (c *AliveCache) TriggerRebuild(_ context.Context) {
 // rebuild requested after it. A healthy rebuild takes about a minute.
 const rebuildTimeout = 10 * time.Minute
 
+// Ready means a complete snapshot has been published, even if it was empty.
+// A later rebuild failure keeps the last successful snapshot available.
+func (c *AliveCache) Ready() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.status.LastSuccess != nil
+}
+
 // swap atomically replaces the entire tag cache map.
 func (c *AliveCache) swap(tags map[string]*tagSubCache) {
 	c.mu.Lock()

@@ -28,6 +28,8 @@ type fakeDistributionCache struct {
 	generations int
 }
 
+func (f *fakeDistributionCache) Ready() bool { return true }
+
 func (f *fakeDistributionCache) ForTag(_ string) []*cache.NodeCacheEntry {
 	return f.entries
 }
@@ -83,6 +85,33 @@ func distributeE2ERequest(h *Handler, formatName string) *httptest.ResponseRecor
 	c.Request = httptest.NewRequest(http.MethodGet, "/"+formatName, nil)
 	h.Distribute(c, api.DistributeParamsFormat(formatName), api.DistributeParams{})
 	return w
+}
+
+func TestSubscriptionRequiresFirstSnapshot(t *testing.T) {
+	h, _ := newDistributionE2EHandler(t, nil)
+	cacheBeforeSwap := &cache.AliveCache{}
+	h.cache = cacheBeforeSwap
+	for _, name := range []string{"clash", "singbox", "base64", "links"} {
+		w := distributeE2ERequest(h, name)
+		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
+			t.Errorf("%s before first snapshot: status=%d", name, w.Code)
+		}
+	}
+	if len(cacheBeforeSwap.Status().Subscriptions) != 0 {
+		t.Fatal("a failed refresh published a generation")
+	}
+}
+
+func TestUpdateIntervalWithoutMeteredSources(t *testing.T) {
+	h, _ := newDistributionE2EHandler(t, []*cache.NodeCacheEntry{bucketEntry(t, "test", "8.8.4.4", false, 0.96)})
+	h.cfgValues["dist_profile_update_interval"] = "6"
+	for _, name := range []string{"clash", "singbox", "base64"} {
+		w := distributeE2ERequest(h, name)
+		if w.Code != http.StatusOK || w.Header().Get("Profile-Update-Interval") != "6" ||
+			w.Header().Get("Subscription-Userinfo") != "" {
+			t.Errorf("%s: status=%d, update interval should be independent of usage", name, w.Code)
+		}
+	}
 }
 
 func TestDistributePublishesEmittedSelection(t *testing.T) {
