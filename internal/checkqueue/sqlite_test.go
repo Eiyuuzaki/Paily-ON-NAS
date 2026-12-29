@@ -43,6 +43,9 @@ func TestSQLiteEnqueueClaimAcknowledgeWithQuotaSkip(t *testing.T) {
 	} else if added != 2 || total != 2 {
 		t.Fatalf("Enqueue = %d/%d, want 2/2", added, total)
 	}
+	if n, err := Count(db); err != nil || n != 1 {
+		t.Fatalf("before first claim pending=%d, want 1, err=%v", n, err)
+	}
 
 	run := uuid.New()
 	nodes, err := Claim(db, "sqlite-test", run, time.Minute)

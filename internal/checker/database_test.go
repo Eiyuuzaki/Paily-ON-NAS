@@ -68,9 +68,10 @@ func TestFailedCheckReadsNeverReportSuccessOrConsumeWork(t *testing.T) {
 		steps            []dbtest.Step
 	}{
 		{"pending", "/pending", "", []dbtest.Step{fail("urgent_checks")}},
-		{"empty enqueue", "/urgent", `{}`, []dbtest.Step{fail("urgent_checks")}},
+		{"empty enqueue", "/urgent", `{}`, []dbtest.Step{begin, lock, dropDead, fail("urgent_checks"), rollback}},
 		{"quota lookup", "/urgent", enqueue, []dbtest.Step{fail("SELECT n.id FROM nodes")}},
-		{"queue merge", "/urgent", enqueue, []dbtest.Step{count, begin, lock, fail("urgent_checks"), rollback}},
+		{"queue prune", "/urgent", enqueue, []dbtest.Step{count, begin, lock, {SQL: "DELETE FROM urgent_checks", Write: true, Err: dbtest.ErrRead}, rollback}},
+		{"queue merge", "/urgent", enqueue, []dbtest.Step{count, begin, lock, dropDead, {SQL: "nodes", Columns: "id"}, fail("urgent_checks"), rollback}},
 		{"urgent queue", "/nodes?mode=urgent", "", []dbtest.Step{begin, lock, fail("urgent_checks"), rollback}},
 		{"urgent nodes", "/nodes?mode=urgent", "", []dbtest.Step{begin, lock, held, dropDead, fail("nodes"), rollback}},
 		{"settings", "/nodes", "", []dbtest.Step{fail("configs")}},

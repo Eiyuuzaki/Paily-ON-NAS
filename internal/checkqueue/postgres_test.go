@@ -143,7 +143,12 @@ func checkImportCapacity(t *testing.T, db *gorm.DB) {
 	if _, _, err := checkqueue.Enqueue(db, ids); err != nil {
 		t.Fatal(err)
 	}
-	value := strings.Join([]string{ids[0].String(), uuid.Nil.String(), first.String(), first.String(), second.String()}, ",")
+	now := time.Now().UTC()
+	retired := model.Node{ID: uuid.New(), Hash: uuid.NewString(), Protocol: "http", Server: "retired.example", ArchivedAt: &now}
+	if err := db.Create(&retired).Error; err != nil {
+		t.Fatal(err)
+	}
+	value := strings.Join([]string{ids[0].String(), uuid.Nil.String(), retired.ID.String(), uuid.NewString(), first.String(), first.String(), second.String()}, ",")
 	if err := db.Create(&model.Config{Key: checkqueue.Key, Value: value}).Error; err != nil {
 		t.Fatal(err)
 	}
@@ -170,5 +175,39 @@ func checkImportCapacity(t *testing.T, db *gorm.DB) {
 				t.Fatal("existing task lost")
 			}
 		}
+	}
+	// The same validation applies after migration. Retired unleased nodes
+	// must not prevent an active request from entering a full queue.
+	if err := db.Model(&model.Node{}).Where("id <> ?", second).Update("archived_at", now).Error; err != nil {
+		t.Fatal(err)
+	}
+	got, err := checkqueue.EnqueueWithStats(db, []uuid.UUID{first, first, uuid.New(), second, second})
+	want := checkqueue.EnqueueStats{Added: 1, Total: 1, Pending: 1, Inactive: 2}
+	if err != nil || got != want {
+		t.Fatalf("enqueue after retirement: got %+v, want %+v, err %v", got, want, err)
+	}
+	// Quota may change between enqueue and the first claim. The row
+	// continues to occupy a slot, but is not currently dispatchable.
+	acct := uuid.New()
+	if err := db.Model(&model.Node{}).Where("id = ?", second).Update("cf_account_id", acct).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []model.Config{
+		{Key: "cf_exhausted_day", Value: now.Format("2006-01-02")},
+		{Key: "cf_exhausted_ids", Value: acct.String()},
+	} {
+		if err := db.Save(&c).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err = checkqueue.EnqueueWithStats(db, nil)
+	if err != nil || got.Pending != 0 || got.Total != 1 {
+		t.Fatalf("after quota change pending=%d total=%d, want 0/1 err=%v", got.Pending, got.Total, err)
+	}
+	if err := db.Model(&model.Config{}).Where("key = ?", "cf_exhausted_day").Update("value", now.Add(-24*time.Hour).Format("2006-01-02")).Error; err != nil {
+		t.Fatal(err)
+	}
+	if n, err := checkqueue.Count(db); err != nil || n != 1 {
+		t.Fatalf("new day pending=%d, want 1, err=%v", n, err)
 	}
 }

@@ -2,6 +2,7 @@ package checker
 
 import (
 	"context"
+	"net"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -52,6 +53,18 @@ func TestDispatchPinLookupTimeoutFailsClosed(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("dispatch took %v, pin timeout not enforced", elapsed)
+	}
+}
+
+func TestDispatchPinDiscardsResultAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ip, _, failed := pinDispatchHostWithLookup(ctx, "late.example", func(context.Context, string) ([]string, error) {
+		cancel()
+		return []string{net.IPv4(8, 8, 4, 4).String()}, nil
+	})
+	if !failed || ip != "" {
+		t.Fatal("result received after cancellation")
 	}
 }
 

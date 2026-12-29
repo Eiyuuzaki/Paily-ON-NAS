@@ -53,7 +53,9 @@ func TestPipelineHealthSQLiteNonEmpty(t *testing.T) {
 		`CREATE TABLE source_fetch_histories (fetched_at datetime, success boolean)`,
 		`CREATE TABLE checker_runs (completed_at datetime)`,
 		`CREATE TABLE check_works (finished_at datetime, created_at datetime)`,
-		`CREATE TABLE urgent_checks (lease_until datetime, run_id text, created_at datetime)`,
+		`CREATE TABLE urgent_checks (lease_until datetime, run_id text, created_at datetime, node_id text)`,
+		`CREATE TABLE nodes (id text primary key, archived_at datetime, cf_account_id text)`,
+		`CREATE TABLE configs (key text primary key, value text)`,
 	} {
 		execR12(t, db, ddl)
 	}
@@ -69,8 +71,11 @@ func TestPipelineHealthSQLiteNonEmpty(t *testing.T) {
 	execR12(t, db, `INSERT INTO checker_runs VALUES (?)`, completed.Format(time.RFC3339Nano))
 	execR12(t, db, `INSERT INTO check_works VALUES (?, ?)`, finished, finished.Add(-time.Minute))
 	execR12(t, db, `INSERT INTO check_works VALUES (NULL, ?)`, oldestWork)
-	execR12(t, db, `INSERT INTO urgent_checks VALUES (?, ?, ?)`,
+	execR12(t, db, `INSERT INTO urgent_checks VALUES (?, ?, ?, 'leased')`,
 		now.Add(time.Hour), uuid.New().String(), oldestUrgent.Format("2006-01-02 15:04:05"))
+	execR12(t, db, `INSERT INTO nodes VALUES ('leased',NULL,NULL),('retired',?,NULL),('limited',NULL,'account')`, now)
+	execR12(t, db, `INSERT INTO configs VALUES ('cf_exhausted_ids','account'),('cf_exhausted_day',?)`, now.Format("2006-01-02"))
+	execR12(t, db, `INSERT INTO urgent_checks VALUES (NULL,NULL,?,'retired'),(NULL,NULL,?,'missing'),(NULL,NULL,?,'limited')`, now, now, now)
 
 	s := &Server{stats: &StatsHandler{db: db}, aliveCache: &cache.AliveCache{}}
 	w := httptest.NewRecorder()

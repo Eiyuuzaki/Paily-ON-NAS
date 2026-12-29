@@ -17,11 +17,15 @@ func startQueue() []dbtest.Step {
 func TestEnqueueKeepsOutstandingClaims(t *testing.T) {
 	first, second := id(1), id(2)
 	db := dbtest.Open(t, append(startQueue(),
+		dbtest.Step{SQL: "DELETE FROM urgent_checks", Write: true},
+		dbtest.Step{SQL: "nodes", Columns: "id", Rows: []dbtest.Row{{first.String()}, {second.String()}}},
 		dbtest.Step{SQL: "urgent_checks", Columns: "node_id", Rows: []dbtest.Row{{first.String()}}},
 		// first is already queued (an outstanding claim): the re-request bumps
 		// its version instead of being dropped (round 3 finding M1).
 		dbtest.Step{SQL: "UPDATE \"urgent_checks\"", Write: true},
-		dbtest.Step{SQL: "INSERT INTO", Write: true}, dbtest.Step{SQL: "COMMIT", Write: true})...)
+		dbtest.Step{SQL: "INSERT INTO", Write: true},
+		dbtest.Step{SQL: "count(*)", Columns: "count", Rows: []dbtest.Row{{int64(1)}}},
+		dbtest.Step{SQL: "COMMIT", Write: true})...)
 	added, total, err := Enqueue(db, []uuid.UUID{first, second})
 	if err != nil || added != 1 || total != 2 {
 		t.Fatalf("merged queue: %v %v %v", added, total, err)
@@ -58,12 +62,15 @@ func TestExpiredOrReplacedLeaseCannotAcknowledge(t *testing.T) {
 }
 
 func TestMigrationLeavesLegacyWorkOnFailure(t *testing.T) {
-	for _, stage := range []string{"read", "insert"} {
+	for _, stage := range []string{"read", "active", "insert"} {
 		t.Run(stage, func(t *testing.T) {
 			steps := append(startQueue(), dbtest.Step{SQL: "configs", Columns: "key value", Rows: []dbtest.Row{{Key, id(3).String()}}})
 			// Import prunes unleased dead rows before merging (reaudit4).
 			steps = append(steps, dbtest.Step{SQL: "DELETE FROM urgent_checks", Write: true})
 			steps = append(steps, dbtest.Step{SQL: "urgent_checks", Columns: "node_id"})
+			if stage != "read" {
+				steps = append(steps, dbtest.Step{SQL: "nodes", Columns: "id", Rows: []dbtest.Row{{id(3).String()}}})
+			}
 			if stage == "insert" {
 				steps = append(steps, dbtest.Step{SQL: "INSERT INTO", Write: true})
 			}

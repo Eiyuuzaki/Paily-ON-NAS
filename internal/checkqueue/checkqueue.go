@@ -3,8 +3,10 @@
 package checkqueue
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,8 +31,50 @@ func lock(tx *gorm.DB) error {
 	return tx.Exec("SELECT pg_advisory_xact_lock(733921, 1)").Error
 }
 
+// Called under the queue lock. Do not release a live lease: its run may
+// still need it for acknowledgement even if the node has since retired.
+func pruneRetired(tx *gorm.DB, now time.Time) error {
+	return tx.Exec(`DELETE FROM urgent_checks WHERE `+available+` AND NOT EXISTS
+ (SELECT 1 FROM nodes n WHERE n.id=urgent_checks.node_id AND n.archived_at IS NULL)`, now).Error
+}
+
+// Filter before applying MaxQueue, retaining the first occurrence in the
+// operator's order. Sort the lookup keys only, for consistent row lock order.
+func activeRequests(tx *gorm.DB, ids []uuid.UUID) ([]uuid.UUID, int, error) {
+	unique := make([]uuid.UUID, 0, len(ids))
+	live := make(map[uuid.UUID]bool, len(ids))
+	for _, id := range ids {
+		if _, seen := live[id]; !seen {
+			live[id] = false
+			unique = append(unique, id)
+		}
+	}
+	keys := slices.Clone(unique)
+	slices.SortFunc(keys, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
+	for batch := range slices.Chunk(keys, 500) {
+		var active []uuid.UUID
+		q := tx.Model(&model.Node{}).Where("id IN ? AND archived_at IS NULL", batch).Order("id")
+		if tx.Dialector.Name() == "postgres" {
+			q = q.Clauses(clause.Locking{Strength: "SHARE"})
+		}
+		if err := q.Pluck("id", &active).Error; err != nil {
+			return nil, 0, err
+		}
+		for _, id := range active {
+			live[id] = id != uuid.Nil
+		}
+	}
+	valid := unique[:0]
+	for _, id := range unique {
+		if live[id] {
+			valid = append(valid, id)
+		}
+	}
+	return valid, len(unique) - len(valid), nil
+}
+
 func ImportPending(db *gorm.DB) error {
-	dropped := 0
+	dropped, inactive := 0, 0
 	err := db.Transaction(func(tx *gorm.DB) error {
 		dropped = 0
 		if err := lock(tx); err != nil {
@@ -57,8 +101,7 @@ func ImportPending(db *gorm.DB) error {
 		// (reaudit4 storage L2). Only unleased rows are pruned, matching
 		// Claim: a leased dead row still belongs to its run's ack
 		// accounting until the lease lapses.
-		if err := tx.Exec(`DELETE FROM urgent_checks WHERE `+available+` AND NOT EXISTS
-   (SELECT 1 FROM nodes n WHERE n.id=urgent_checks.node_id AND n.archived_at IS NULL)`, time.Now().UTC()).Error; err != nil {
+		if err := pruneRetired(tx, time.Now().UTC()); err != nil {
 			return err
 		}
 		// During a rolling upgrade the new queue may already hold leases.
@@ -67,7 +110,12 @@ func ImportPending(db *gorm.DB) error {
 		if err := tx.Model(&model.UrgentCheck{}).Pluck("node_id", &existing).Error; err != nil {
 			return err
 		}
-		merged, added := merge(existing, incoming, MaxQueue)
+		active, skipped, err := activeRequests(tx, incoming)
+		if err != nil {
+			return err
+		}
+		inactive = skipped
+		merged, added := merge(existing, active, MaxQueue)
 		// Unique legacy ids that neither already existed nor fit are
 		// dropped when the legacy row is deleted below; count them so
 		// the loss is at least visible (reaudit4 backend M3), matching
@@ -76,12 +124,7 @@ func ImportPending(db *gorm.DB) error {
 		for _, id := range merged {
 			kept[id] = struct{}{}
 		}
-		seenIncoming := make(map[uuid.UUID]struct{}, len(incoming))
-		for _, id := range incoming {
-			if _, dup := seenIncoming[id]; dup || id == uuid.Nil {
-				continue
-			}
-			seenIncoming[id] = struct{}{}
+		for _, id := range active {
 			if _, ok := kept[id]; !ok {
 				dropped++
 			}
@@ -97,6 +140,9 @@ func ImportPending(db *gorm.DB) error {
 		}
 		return tx.Delete(&old).Error
 	})
+	if err == nil && inactive > 0 {
+		log.Info().Int("inactive", inactive).Msg("checkqueue: skipped inactive legacy requests")
+	}
 	if err == nil && dropped > 0 {
 		log.Error().Int("dropped", dropped).Int("max_queue", MaxQueue).
 			Msg("checkqueue: legacy urgent queue overflow dropped on import; re-request those nodes if still needed")
@@ -105,11 +151,30 @@ func ImportPending(db *gorm.DB) error {
 }
 
 func Enqueue(db *gorm.DB, ids []uuid.UUID) (int, int, error) {
-	var added, total int
+	r, err := EnqueueWithStats(db, ids)
+	return r.Added, r.Total, err
+}
+
+// EnqueueStats distinguishes capacity (including leased rows) from the
+// immediately claimable backlog observed by the pending endpoint.
+type EnqueueStats struct {
+	Added, Total, Pending, Inactive int
+}
+
+func EnqueueWithStats(db *gorm.DB, requested []uuid.UUID) (EnqueueStats, error) {
+	var stats EnqueueStats
 	err := db.Transaction(func(tx *gorm.DB) error {
 		if err := lock(tx); err != nil {
 			return err
 		}
+		if err := pruneRetired(tx, time.Now().UTC()); err != nil {
+			return err
+		}
+		ids, skipped, err := activeRequests(tx, requested)
+		if err != nil {
+			return err
+		}
+		stats.Inactive = skipped
 		var existing []uuid.UUID
 		if err := tx.Model(&model.UrgentCheck{}).Pluck("node_id", &existing).Error; err != nil {
 			return err
@@ -142,20 +207,23 @@ func Enqueue(db *gorm.DB, ids []uuid.UUID) (int, int, error) {
 			}
 		}
 		merged, n := merge(existing, fresh, MaxQueue)
-		total, added = len(merged), n
-		if n == 0 {
-			return nil
+		stats.Total, stats.Added = len(merged), n
+		if n > 0 {
+			rows := make([]model.UrgentCheck, n)
+			for i, id := range merged[len(merged)-n:] {
+				rows[i].NodeID = id
+			}
+			if err := tx.CreateInBatches(rows, 500).Error; err != nil {
+				return err
+			}
 		}
-		rows := make([]model.UrgentCheck, n)
-		for i, id := range merged[total-n:] {
-			rows[i].NodeID = id
-		}
-		return tx.CreateInBatches(rows, 500).Error
+		stats.Pending, err = Count(tx)
+		return err
 	})
 	if err != nil {
-		return 0, 0, err
+		return EnqueueStats{}, err
 	}
-	return added, total, nil
+	return stats, nil
 }
 
 func merge(existing, incoming []uuid.UUID, max int) ([]uuid.UUID, int) {
@@ -192,14 +260,22 @@ func containsIDExpr(dialect string) string {
 	return "strpos(',' || q.value || ',', ',' || n.cf_account_id::text || ',') > 0"
 }
 
+// ReadyCountQuery is shared by enqueue, polling and pipeline health. Quota
+// can change after enqueue and before Claim has stamped a delay on the row.
+// Join the two singleton config keys so the count agrees with Claim even
+// during that interval and immediately ignores a previous day's quota.
+func ReadyCountQuery(db *gorm.DB, now time.Time) *gorm.DB {
+	return db.Model(&model.UrgentCheck{}).Select("count(*)").
+		Joins("JOIN nodes n ON n.id = urgent_checks.node_id AND n.archived_at IS NULL").
+		Joins("LEFT JOIN configs q ON q.key = 'cf_exhausted_ids'").
+		Joins("LEFT JOIN configs d ON d.key = 'cf_exhausted_day' AND d.value = ?", now.UTC().Format("2006-01-02")).
+		Where(available, now.UTC()).
+		Where("(n.cf_account_id IS NULL OR d.key IS NULL OR q.key IS NULL OR NOT (" + containsIDExpr(db.Dialector.Name()) + "))")
+}
+
 func Count(db *gorm.DB) (int, error) {
 	var n int64
-	// Archived nodes can never be claimed; counting their rows inflates
-	// the queue depth. Delayed (exhausted) rows carry a future
-	// lease_until and are already excluded by `available`.
-	err := db.Model(&model.UrgentCheck{}).
-		Joins("JOIN nodes ON nodes.id = urgent_checks.node_id AND nodes.archived_at IS NULL").
-		Where(available, time.Now().UTC()).Count(&n).Error
+	err := ReadyCountQuery(db, time.Now()).Count(&n).Error
 	return int(n), err
 }
 
@@ -253,8 +329,7 @@ func Claim(db *gorm.DB, tag string, run uuid.UUID, duration time.Duration) ([]mo
 		}
 		// Retired/deleted IDs are terminal. Quota-limited nodes wait for reset
 		// without consuming a measurement or making the pending poll spin.
-		if err := tx.Exec(`DELETE FROM urgent_checks WHERE `+available+` AND NOT EXISTS
-   (SELECT 1 FROM nodes n WHERE n.id=urgent_checks.node_id AND n.archived_at IS NULL)`, now).Error; err != nil {
+		if err := pruneRetired(tx, now); err != nil {
 			return err
 		}
 		if err := tx.Exec(`UPDATE urgent_checks SET lease_until=?, run_id=NULL, checker_tag=''

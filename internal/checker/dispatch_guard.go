@@ -148,6 +148,9 @@ func pinDispatchHosts(ctx context.Context, hosts []string) map[string]dispatchPi
 	if len(hosts) == 0 {
 		return out
 	}
+	// A resolver can outlive this call. Snapshot its dependencies before
+	// starting workers so late jobs never read a subsequent batch's settings.
+	lookup, timeout := dispatchHostLookup, pinLookupTimeout
 	batchCtx, cancel := context.WithTimeout(ctx, pinBatchTimeout)
 	defer cancel()
 	type result struct {
@@ -163,8 +166,11 @@ func pinDispatchHosts(ctx context.Context, hosts []string) map[string]dispatchPi
 		safe.Go("checker-dispatch-pin", func() {
 			defer wg.Done()
 			for host := range jobs {
-				rctx, rcancel := context.WithTimeout(batchCtx, pinLookupTimeout)
-				ip, reserved, failed := pinDispatchHost(rctx, host)
+				if batchCtx.Err() != nil {
+					return
+				}
+				rctx, rcancel := context.WithTimeout(batchCtx, timeout)
+				ip, reserved, failed := pinDispatchHostWithLookup(rctx, host, lookup)
 				rcancel()
 				results <- result{host, dispatchPin{ip, reserved, failed}}
 			}
@@ -186,7 +192,7 @@ func pinDispatchHosts(ctx context.Context, hosts []string) map[string]dispatchPi
 	for {
 		select {
 		case r, ok := <-results:
-			if !ok {
+			if !ok || batchCtx.Err() != nil {
 				return out
 			}
 			out[r.host] = r.pin
@@ -206,8 +212,15 @@ func pinDispatchHosts(ctx context.Context, hosts []string) map[string]dispatchPi
 // re-filtered, so the pinned address itself is always validated even if DNS
 // answers changed between the guard classification and this lookup.
 func pinDispatchHost(ctx context.Context, host string) (ip string, reserved, failed bool) {
-	addrs, err := dispatchHostLookup(ctx, host)
-	if err != nil || len(addrs) == 0 {
+	return pinDispatchHostWithLookup(ctx, host, dispatchHostLookup)
+}
+
+func pinDispatchHostWithLookup(ctx context.Context, host string, lookup func(context.Context, string) ([]string, error)) (ip string, reserved, failed bool) {
+	addrs, err := lookup(ctx, host)
+	if err != nil || len(addrs) == 0 || ctx.Err() != nil {
+		return "", false, true
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
 		return "", false, true
 	}
 	sawIP := false

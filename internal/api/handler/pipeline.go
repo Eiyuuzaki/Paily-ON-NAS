@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/checkqueue"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog/log"
 )
@@ -66,15 +67,16 @@ func (s *Server) PipelineHealth(c *gin.Context) {
 	// F1-4: bind "now" from Go (now() is PostgreSQL-only); FILTER is
 	// supported by SQLite >= 3.30.
 	now := time.Now().UTC()
-	err := s.stats.db.WithContext(c.Request.Context()).Raw(`SELECT
+	db := s.stats.db.WithContext(c.Request.Context())
+	err := db.Raw(`SELECT
   (SELECT max(fetched_at) FROM source_fetch_histories WHERE success) AS last_fetch,
   (SELECT max(completed_at) FROM checker_runs) AS last_check,
   (SELECT max(finished_at) FROM check_works) AS last_processed,
   (SELECT count(*) FROM check_works WHERE finished_at IS NULL) AS unfinished,
   (SELECT min(created_at) FROM check_works WHERE finished_at IS NULL) AS oldest_work,
-  count(*) FILTER (WHERE lease_until IS NULL OR lease_until <= ?) AS urgent_ready,
+  (?) AS urgent_ready,
   count(*) FILTER (WHERE run_id IS NOT NULL AND lease_until > ?) AS urgent_leased,
-  min(created_at) AS oldest_urgent FROM urgent_checks`, now, now).Scan(&raw).Error
+  min(created_at) AS oldest_urgent FROM urgent_checks`, checkqueue.ReadyCountQuery(db, now), now).Scan(&raw).Error
 	if err != nil {
 		log.Error().Err(err).Msg("pipeline health: failed to read pipeline state")
 		response.InternalError(c, "failed to read pipeline state")

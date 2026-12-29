@@ -162,15 +162,6 @@ func (h *Handler) UrgentEnqueue(c *gin.Context) {
 	}
 
 	db := h.db.WithContext(c.Request.Context())
-	if len(ids) == 0 {
-		pending, err := checkqueue.Count(db)
-		if err != nil {
-			checkDBError(c, "failed to read urgent queue", err)
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"queued": 0, "pending": pending, "invalid": invalid})
-		return
-	}
 
 	// Tell the operator up front what will be skipped, instead of queueing work
 	// that the round is going to discard: a node whose CF account has spent its
@@ -180,7 +171,7 @@ func (h *Handler) UrgentEnqueue(c *gin.Context) {
 	for _, batch := range chunkUUIDs(ids, maxUrgentNodeIDs) {
 		query := `
 		SELECT n.id FROM nodes n
-		WHERE n.id IN ?
+			WHERE n.id IN ? AND n.archived_at IS NULL
 		  AND n.cf_account_id IS NOT NULL
 		  AND EXISTS (
 		      SELECT 1 FROM configs q
@@ -211,34 +202,21 @@ func (h *Handler) UrgentEnqueue(c *gin.Context) {
 		filtered = append(filtered, id)
 	}
 	exhausted := len(ids) - len(filtered)
-	ids = filtered
-	if len(ids) == 0 {
-		pending, err := checkqueue.Count(db)
-		if err != nil {
-			checkDBError(c, "failed to read urgent queue", err)
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{
-			"queued": 0, "pending": pending, "from_sources": expanded,
-			"skipped_exhausted": exhausted, "invalid": invalid,
-			"capped_at_max_queue": pending >= checkqueue.MaxQueue,
-		})
-		return
-	}
-
-	added, total, err := checkqueue.Enqueue(db, ids)
+	stats, err := checkqueue.EnqueueWithStats(db, filtered)
 	if err != nil {
 		checkDBError(c, "failed to update urgent queue", err)
 		return
 	}
 	// The queue is bounded: say so instead of silently dropping the tail.
 	c.JSON(http.StatusOK, gin.H{
-		"queued":              added,
-		"pending":             total,
+		"queued":              stats.Added,
+		"pending":             stats.Pending,
+		"total":               stats.Total,
+		"skipped_inactive":    stats.Inactive,
 		"from_sources":        expanded,
 		"skipped_exhausted":   exhausted,
 		"invalid":             invalid,
-		"capped_at_max_queue": total >= checkqueue.MaxQueue,
+		"capped_at_max_queue": stats.Total >= checkqueue.MaxQueue,
 	})
 }
 
