@@ -1,13 +1,19 @@
 package handler
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/cache"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cfhealth"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/checkqueue"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/pgtest"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/source"
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
 
@@ -82,8 +88,63 @@ func TestPostgresSearchAndCounts(t *testing.T) {
 	if len(result) != 1 || result[0].ID != a {
 		t.Fatal("source preview")
 	}
+	result, err = previewSources(ctx, db, "Content == 'https://example.invalid/a' && Priority == 2 && Origin == 'free-list'", 101)
+	must(err)
+	if len(result) != 1 || result[0].ID != a {
+		t.Fatal("source content, priority and origin must agree")
+	}
 	checkSourceWriteCounts(t, db)
 	checkPageLimits(t, db)
+}
+
+func TestPostgresPipelineReady(t *testing.T) {
+	db := pgtest.Open(t)
+	now := time.Now().UTC()
+	account := uuid.New()
+	held := now.Add(time.Hour)
+	run := uuid.New()
+	items := make([]model.Node, 4)
+	queue := make([]model.UrgentCheck, len(items))
+	for i := range items {
+		items[i] = model.Node{ID: uuid.New(), Hash: uuid.NewString(), Protocol: "http", Server: "qa.example", Raw: "{}"}
+		queue[i] = model.UrgentCheck{NodeID: items[i].ID}
+	}
+	items[1].ArchivedAt = &now
+	items[2].CFAccountID = &account
+	queue[3].RunID = &run
+	queue[3].LeaseUntil = &held
+	if err := db.Create(&items).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&queue).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, setting := range []model.Config{
+		{Key: "cf_exhausted_day", Value: now.Format("2006-01-02")},
+		{Key: "cf_exhausted_ids", Value: account.String()},
+	} {
+		if err := db.Save(&setting).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &Server{stats: &StatsHandler{db: db}, aliveCache: &cache.AliveCache{}}
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/v1/pipeline/health", nil)
+	s.PipelineHealth(c)
+	var got struct {
+		Activity struct {
+			Ready  int `json:"urgent_ready"`
+			Leased int `json:"urgent_leased"`
+		} `json:"activity"`
+	}
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Activity.Ready != 1 || got.Activity.Leased != 1 {
+		t.Fatalf("pipeline status=%d ready=%d leased=%d", w.Code, got.Activity.Ready, got.Activity.Leased)
+	}
+	actual, err := checkqueue.Claim(db, "fixture", uuid.New(), time.Minute)
+	if err != nil || len(actual) != got.Activity.Ready || actual[0].ID != items[0].ID {
+		t.Fatalf("claim disagrees with pipeline, err=%v", err)
+	}
 }
 
 func TestPostgresHealthVersion(t *testing.T) {

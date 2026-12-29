@@ -47,6 +47,7 @@ const sourceFields = [
   { name: 'Info', type: 'string', desc: '描述信息' },
   { name: 'Status', type: 'string', desc: '状态（active / dead）' },
   { name: 'Type', type: 'string', desc: '来源类型（subscribe / node）' },
+  { name: 'Origin', type: 'string', desc: '来源分类（如 self-built、free-list）' },
   { name: 'Content', type: 'string', desc: '来源内容原文' },
   { name: 'Priority', type: 'int', desc: '来源优先级（0 公益 / 1 机场 / 2 最高）' },
 ]

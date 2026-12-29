@@ -19,6 +19,8 @@ func TestLoadEnvironmentOnly(t *testing.T) {
 
 	t.Setenv("PAILY_SERVER_PORT", "23456")
 	t.Setenv("PAILY_SERVER_LAN_PORT", "23457")
+	t.Setenv("PAILY_SERVER_LAN_BIND", "")
+	t.Setenv("PAILY_SERVER_LAN_VIA_UI", "")
 	t.Setenv("PAILY_SERVER_CORS_ORIGINS", "https://panel.example,https://status.example")
 	t.Setenv("PAILY_SERVER_TRUSTED_PROXIES", "127.0.0.1,192.0.2.0/24")
 	t.Setenv("PAILY_SERVER_VERBOSE", "true")
@@ -73,6 +75,23 @@ func TestLoadEnvironmentOnly(t *testing.T) {
 	}
 	if !reflect.DeepEqual(cfg, want) {
 		t.Fatal("environment configuration differs from expected values")
+	}
+	for _, tc := range []struct {
+		bind, override string
+		viaUI          bool
+	}{
+		{"127.0.0.1", "", true},
+		{"[::1]", "", true},
+		{"192.0.2.20", "", false},
+		{"[::1]", "false", false},
+		{"", "true", true},
+	} {
+		t.Setenv("PAILY_SERVER_LAN_BIND", tc.bind)
+		t.Setenv("PAILY_SERVER_LAN_VIA_UI", tc.override)
+		got, err := Load("")
+		if err != nil || got.Server.LanViaUI != tc.viaUI || got.Server.EffectiveLanPort() != 23457 {
+			t.Fatalf("LAN link mode for %q override %q, want proxy=%v, err=%v", tc.bind, tc.override, tc.viaUI, err)
+		}
 	}
 }
 

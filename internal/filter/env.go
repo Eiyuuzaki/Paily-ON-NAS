@@ -50,6 +50,8 @@ type SourceFilterEnv struct {
 	ID         string
 	Identifier string
 	Info       string
+	Content    string
+	Priority   int
 	Status     string // "active" | "dead"
 	Type       string // "subscribe" | "node"
 	Origin     string // self-built | paid-airport | public-airport | free-list | aggregator | wild

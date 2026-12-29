@@ -967,6 +967,56 @@ test('R12 ExtAccessCard reload preserves the other field draft and a failed draf
   assert.equal(card.info.value.token, 'old-token-123456')
 })
 
+test('subscription links honor UI proxy, direct mapping, and explicit API precedence', () => {
+  const code = src('utils/apiBase.ts').replaceAll('import.meta.env', 'env').replace(/^export /gm, '')
+  const address = (origin, base = '') => setup(code, 'linkBase', {
+    env: { VITE_API_BASE: base }, window: { location: new URL(origin) },
+  }).linkBase
+  const ui = address('https://panel.example:8443/format')
+  assert.equal(ui(31380, true), 'https://panel.example:8443')
+  assert.equal(ui(31380, false), 'http://panel.example:31380')
+  assert.equal(address('http://panel.example:21381')(21380), 'http://panel.example:21381')
+  assert.equal(address('http://[::1]:21381')(31380, false), 'http://[::1]:31380')
+  const external = address('https://panel.example', 'https://api.example/v2/')
+  for (const proxy of [true, false]) assert.equal(external(31380, proxy), 'https://api.example/v2')
+})
+
+for (const kind of ['node', 'source']) {
+  test(kind + ' preview invalidates on edit, ignores late replies and preserves only current matches', async () => {
+    const requests = [], alerts = []
+    const form = setup(block(src('pages/Filter.vue'), 'const activeTab', 'const nodeHeaders'),
+      'nodeExpr,sourceExpr,nodeResults,sourceResults,nodeLoading,sourceLoading,previewNodes,previewSources', {
+        previewFilter: () => new Promise((resolve, reject) => requests.push({ resolve, reject })),
+        notify: msg => alerts.push(msg), errMsg: String,
+      })
+    const expr = form[kind + 'Expr'], rows = form[kind + 'Results'], loading = form[kind + 'Loading']
+    const preview = kind === 'node' ? form.previewNodes : form.previewSources
+    const reply = id => ({ data: { [kind + 's']: [{ id }] } })
+    expr.value = 'true'
+    const first = preview()
+    assert.equal(loading.value, true)
+    expr.value = 'false'
+    assert.equal(loading.value, false)
+    expr.value = 'true'
+    const second = preview()
+    requests[0].resolve(reply('old'))
+    await first
+    assert.equal(rows.value.length, 0)
+    assert.equal(alerts.length, 0)
+    assert.equal(loading.value, true)
+    requests[1].resolve(reply('new'))
+    await second
+    assert.equal(rows.value[0].id, 'new')
+    const retry = preview()
+    requests[2].reject(new Error('offline'))
+    await retry
+    assert.equal(rows.value[0].id, 'new')
+    expr.value = ''
+    assert.equal(rows.value.length, 0)
+    assert.equal(loading.value, false)
+  })
+}
+
 test('R12 LAN subscription links are plain http and observability errors hide empty states', () => {
   for (const file of ['pages/Dashboard.vue', 'pages/FormatConfigs.vue', 'pages/CFPanel.vue'])
     assert.doesNotMatch(src(file), /window\.location\.protocol/, file)

@@ -79,6 +79,7 @@ const publicHost = ref('')
 const publicMissing = computed(() => linkMode.value === 'public' && extAccessReady.value && !publicHost.value.trim())
 // The core reports the LAN port it listens on; it was a literal here.
 const lanPort = ref(21380)
+const lanViaUI = ref<boolean>()
 
 // 订阅链接带访问 token：无 token 的链接在开启鉴权后是 401 死链
 const subscriptionDisabled = computed(() =>
@@ -89,9 +90,7 @@ const subscriptions = computed(() => {
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''
   // 公网模式用后端配置的域名；没配就退回局域网地址，避免拼出死链
   const configured = publicHost.value.trim()
-  // The LAN listener is plain http; inheriting the page protocol made
-  // https://host:lan_port dead links behind an HTTPS reverse proxy (R12).
-  const lanBase = linkBase(lanPort.value)
+  const lanBase = linkBase(lanPort.value, lanViaUI.value)
   const base = linkMode.value === 'public' && configured
     ? `https://${formatPublicHostForUrl(configured)}`
     : lanBase
@@ -116,6 +115,7 @@ async function loadExtToken() {
     // 用硬编码域名——界面上改了「公网域名」这里也不会变。
     publicHost.value = info?.public_host ?? ''
     lanPort.value = info?.lan_port ?? lanPort.value
+    lanViaUI.value = info?.lan_via_ui
     extAccessReady.value = true
   } catch (e) {
     if (seq !== extAccessSeq) return

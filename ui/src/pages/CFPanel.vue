@@ -391,6 +391,7 @@ let qrSession = 0
 // The core reports the port it listens on. A literal here was wrong as soon
 // as a deployment moved the port.
 const lanPort = ref(21380)
+const lanViaUI = ref<boolean>()
 function safeHref(value: string): string {
   try {
     const url = new URL(value)
@@ -403,7 +404,7 @@ function safeHref(value: string): string {
 const subUrl = computed(() => {
   // A required but missing token would make the QR link return 401.
   if (!extAccessReady.value || (!extToken.value && extRequireToken.value)) return ''
-  const base = linkBase(lanPort.value)
+  const base = linkBase(lanPort.value, lanViaUI.value)
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''
   return `${base}/clash${q}`
 })
@@ -423,6 +424,7 @@ async function loadExtToken(isCurrent: () => boolean = () => true, sink?: string
     extToken.value = info.token ?? ''
     extRequireToken.value = info.require_token ?? false
     lanPort.value = info.lan_port ?? lanPort.value
+    lanViaUI.value = info.lan_via_ui
     extAccessReady.value = true
     return true
   } catch (e) {

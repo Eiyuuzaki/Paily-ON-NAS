@@ -239,6 +239,7 @@ export interface FilterPreviewRequest {
 export interface FilterPreviewResponse {
     nodes?: NodeSummary[]
     sources?: SourceSummary[]
+    truncated?: boolean
 }
 
 // ── FormatConfig ──────────────────────────────────────────────────────────

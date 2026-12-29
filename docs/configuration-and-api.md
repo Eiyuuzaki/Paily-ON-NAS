@@ -22,7 +22,8 @@ Paily 主服务的配置分为两层：
 | YAML 键 | 环境变量 | 说明 |
 | --- | --- | --- |
 | `server.port` | `PAILY_SERVER_PORT` | HTTP 监听端口（1–65535），内置默认值 `21380`。 |
-| `server.lan_port` | `PAILY_SERVER_LAN_PORT` | 面板订阅链接携带的宿主侧端口；0（默认）= 与 `server.port` 相同。compose 把 `.env` 的 `CORE_PORT` 注入此项，改 `CORE_PORT` 时面板复制的链接端口自动跟随。`CORE_PORT` 只填纯数字端口（1–65535）：写 `127.0.0.1:31380` 会原样注入本项使 core 配置解析失败、整栈起不来；写 `0`（随机宿主端口）时面板链接回落 `21380` 与实际映射不符。compose 下在 `.env` 另设 `PAILY_SERVER_LAN_PORT` 或在 `etc/core.yaml` 填 `lan_port` 都会被注入值静默覆盖，经反代改外部端口目前没有覆盖入口。 |
+| `server.lan_port` | `PAILY_SERVER_LAN_PORT` | 直连订阅使用的宿主侧端口。默认 0 表示跟随 `server.port`。Compose 会注入 `CORE_PORT`，必须是 1–65535 的纯数字端口。 |
+| `server.lan_via_ui` | `PAILY_SERVER_LAN_VIA_UI` | 为 true 时，局域网订阅使用 UI 同源反代。默认根据 Compose 从 `CORE_BIND` 传入的 `PAILY_SERVER_LAN_BIND` 判断，回环地址走反代，其余地址直连。前端配置的 `VITE_API_BASE` 优先。 |
 | `server.cors_origins` | `PAILY_SERVER_CORS_ORIGINS` | 精确允许的浏览器 Origin；`*` 会被忽略。 |
 | `server.trusted_proxies` | `PAILY_SERVER_TRUSTED_PROXIES` | 可信反向代理 IP/CIDR 列表；二进制默认空 = 不信任任何代理，ClientIP 取连接地址，登录节流不会被伪造 `X-Forwarded-For` 绕过；非法 IP/CIDR 启动失败。Compose 部署使用 docker-compose.yml 中 ui（nginx）服务的固定地址，须与该文件中配置的可信代理地址一致，经 UI 的登录按真实客户端 IP 节流；不要放宽成整个网段。 |
 | `server.verbose` | `PAILY_SERVER_VERBOSE` | 是否记录全部请求。 |
@@ -89,7 +90,7 @@ Paily 主服务的配置分为两层：
 | 历史 | `fetch_history_window_days` | `7` | 抓取历史基础保留天数；`0` 停止定期清理。 |
 | 历史 | `check_run_history_days` | `7` | 测活历史基础保留天数；`0` 停止定期清理。 |
 | 历史 | `cleanup_interval_minutes` | `30` | 清理间隔，单位分钟。 |
-| 历史 | `dist_profile_update_interval` | `24` | 节点画像重建间隔，单位小时。 |
+| 分发 | `dist_profile_update_interval` | `24` | 建议客户端更新订阅的间隔，单位小时。无流量额度时也会返回此响应头。 |
 | 池子 | `ingress_max_per_endpoint` | `3` | 同一 `server:port` 最多准入的新节点数。 |
 | 池子 | `ingress_zero_yield_quota` | `20` | 零产出协议（ss/ssr/hysteria2/socks5/tuic/anytls/wireguard）各自的池内上限。 |
 | 分发 | `dist_cf_port_variants` | `8443` | 自建 Worker 额外渲染的 TLS 端口（逗号分隔，空=关闭）。端口是平台属性，零探测成本。 |
@@ -129,7 +130,7 @@ SourceIDs, Sources, RawConfig, Streaming
 来源表达式中可读取以下字段：
 
 ```text
-ID, Identifier, Info, Status, Type
+ID, Identifier, Info, Status, Type, Origin, Content, Priority
 ```
 
 ## 节点命名与出口标识
@@ -174,7 +175,7 @@ SourcePriority, SourceIDs, Sources, RawConfig, Streaming
 | 排除非机场节点（分发过滤，只保留机场） | `SourcePriority < 1` |
 | 组合 | `Region == "CN" \|\| Region == "UN" \|\| Latency > 800` |
 
-**来源可用字段**：`ID, Identifier, Info, Status, Type`
+来源搜索和预览支持 `ID, Identifier, Info, Status, Type, Origin, Content, Priority`。例如 `Origin == "free-list" && Priority == 0` 会选出优先级为 0 的公益列表来源。
 
 > 注意：`node_distribute_filter` 的语义是「**返回 `true` 的节点被排除**」，
 > 所以上表写的是"排除"而不是"保留"。
@@ -215,7 +216,9 @@ curl -X PUT http://127.0.0.1:21380/api/v1/config \
 
 订阅鉴权配置暂时无法读取时，服务返回 503，不等同于已明确设置空令牌。格式配置读取失败不会用默认模板替换管理页内容。
 
-急测队列最多容纳 2000 个节点。升级导入旧队列时保留新表已有任务及租约，按旧队列原顺序填补剩余空位，跳过重复项和全零 UUID，超出容量的旧任务不导入。
+急测队列最多容纳 2000 个节点。导入和入队先回收租约已结束或没有租约的失效任务，保留租约中的任务。导入按旧队列原顺序填补剩余空位，跳过重复、全零、已归档和不存在的节点，超出容量的旧任务不导入。
+
+`POST /api/v1/check/urgent` 返回新增数 `queued`、当前可领取数 `pending`、占用位置数 `total` 以及跳过的失效节点数 `skipped_inactive`。占用位置包含仍有租约和暂缓的任务。`capped_at_max_queue` 按占用位置判断，重复请求同一活跃节点只更新任务版本。运行状态的 `urgent_ready` 与待领数同口径，入队后才耗尽当日配额的节点也会从待领数中扣除。
 
 `GET /api/v1/check/pending` 返回当前可领取数，不含未到期的租约和暂缓任务。`GET /api/v1/check/nodes?mode=urgent` 必须携带 `X-Check-Run-Id` 和 `X-Check-Lease-Minutes`（1–1440，另留 1 分钟余量）。重试领取复用同一 ID。上报须携带原 ID、同一测点身份及 `X-Check-Urgent: 1`。仅确认已入库节点；未交回的任务在租约到期后重新可领，部分提交时遗漏的节点暂缓一分钟。已知节点的结果必须全部属于本轮、本测点的有效租约。混入未领取、过期或被替换的节点会整批回滚并返回 409，可纠正后用原轮次 ID 重试。队列读取或领取失败返回 500，常规拉取不消费急测任务。
 
@@ -226,6 +229,8 @@ curl -X PUT http://127.0.0.1:21380/api/v1/config \
 账号健康检查仅在确实没有对应账号时返回 404；读取账号、配额或健康门槛失败时返回 500，不覆盖上次健康状态。配额刷新读取失败不会被认作额度恢复。
 
 ### 可观测接口
+
+节点列表、详情、检查历史和筛选按实际检查时间选择最新记录。时间相同的记录取较大 ID。分组统计仍按各自的标签、来源和路径条件筛选候选。SQLite 保留原始历史时间及偏移，在比较时换算到 UTC，七天健康统计按 UTC 小时分桶。
 
 下列只读接口需要管理员 JWT。支持 `hours` 的接口使用查询时间窗。`/health` 公开无鉴权，进程存活且数据库 ping（2 秒超时）成功才返回 200，数据库不可达返回 503。
 

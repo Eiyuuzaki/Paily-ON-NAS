@@ -117,9 +117,10 @@ services:
       # CORE_PORT 只能是纯数字端口：带绑定地址（127.0.0.1:31380）会原样
       # 注入此处使 core 解析失败——绑定地址改用下方 ports 的 CORE_BIND；
       # 0 时面板链接回落 21380 与实际映射不符。
-      # 此注入静默覆盖 .env 的 PAILY_SERVER_LAN_PORT 与 etc/core.yaml 的
-      # lan_port，经反代改外部端口无覆盖入口（见 .env.example）。
+      # 本机回环绑定默认走 UI 同源反代。显式设置可覆盖自动选择。
       PAILY_SERVER_LAN_PORT: ${CORE_PORT:-21380}
+      PAILY_SERVER_LAN_BIND: "${CORE_BIND:-}"
+      PAILY_SERVER_LAN_VIA_UI: "${PAILY_SERVER_LAN_VIA_UI:-}"
       # -ipscan 的外部候选地址文件（cfst 之类的扫描器产出）。文件不存在时该路自动跳过。
       IPSCAN_EXTRA_FILE: ${IPSCAN_EXTRA_FILE:-/app/data/cfst-candidates.txt}
       # 一次性全量重算开关，默认关；改完评分参数临时启用一次即可。

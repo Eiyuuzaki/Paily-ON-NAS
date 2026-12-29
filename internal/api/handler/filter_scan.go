@@ -71,7 +71,14 @@ func scanNodes(ctx context.Context, db *gorm.DB, expr string, visit func(model.N
 }
 
 func scanSources(ctx context.Context, db *gorm.DB, expr string, visit func(model.Source) bool) error {
-	q := db.WithContext(ctx).Select("id, identifier, info, status, type, origin")
+	columns := "id, identifier, info, status, type, origin"
+	if usesField(expr, "Priority") {
+		columns += ", priority"
+	}
+	if usesField(expr, "Content") {
+		columns += ", content"
+	}
+	q := db.WithContext(ctx).Select(columns)
 	return scanBatches(q, func(rows []model.Source) error {
 		for _, s := range rows {
 			if err := ctx.Err(); err != nil {
@@ -79,6 +86,7 @@ func scanSources(ctx context.Context, db *gorm.DB, expr string, visit func(model
 			}
 			keep, err := filter.EvalBool(expr, filter.SourceFilterEnv{
 				ID: s.ID.String(), Identifier: s.Identifier, Info: s.Info,
+				Content: s.Content, Priority: s.Priority,
 				Status: s.Status, Type: s.Type, Origin: s.Origin,
 			})
 			if err != nil {

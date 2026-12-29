@@ -91,7 +91,9 @@ npm run build
 
 发布包必须包含完整的 `dist/`，包括 `release-manifest.json` 和所有懒加载页面、CSS、字体与公共资源。不要单独挑选入口文件打包。
 
-`VITE_API_BASE` 是 Paily 主服务基础地址，不包含 `/api/v1` 路径。
+`VITE_API_BASE` 是 Paily 主服务基础地址，不包含 `/api/v1` 路径。填写后，局域网订阅链接也优先使用它。
+
+未填写时，面板根据主服务的 `lan_via_ui` 选择同源反代或 HTTP 直连。Compose 将 Core 绑定到本机回环地址时默认走反代，可通过 `PAILY_SERVER_LAN_VIA_UI=true` 或 `false` 覆盖。旧版 Core 未提供该字段时默认走同源反代。反代需同时转发 `/clash`、`/singbox` 和 `/base64`。
 
 界面使用 SPA 页面，部署平台必须将未匹配静态文件的请求重写到 `/index.html`，否则直接访问或刷新 `/nodes`、`/sources` 等路由会返回 404。
 

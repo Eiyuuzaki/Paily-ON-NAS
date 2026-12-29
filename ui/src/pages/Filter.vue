@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import ExprEditor from '../components/ExprEditor.vue'
 import StatusTag from '../components/StatusTag.vue'
 import { previewFilter } from '../api/filter'
@@ -24,6 +24,19 @@ const sourceResults = ref<SourceSummary[]>([])
 const sourceLoading = ref(false)
 let previewSourcesSeq = 0
 
+// An edit invalidates both the displayed matches and any reply in flight,
+// even when the user edits back to the original text before it arrives.
+watch(nodeExpr, () => {
+  previewNodesSeq++
+  nodeResults.value = []
+  nodeLoading.value = false
+}, { flush: 'sync' })
+watch(sourceExpr, () => {
+  previewSourcesSeq++
+  sourceResults.value = []
+  sourceLoading.value = false
+}, { flush: 'sync' })
+
 async function previewNodes() {
   if (!nodeExpr.value.trim()) {
     previewNodesSeq++
@@ -36,7 +49,7 @@ async function previewNodes() {
     const res = await previewFilter({ expr: nodeExpr.value.trim(), target: 'node' })
     if (seq !== previewNodesSeq) return
     nodeResults.value = res.data.nodes ?? []
-    const truncated = (res.data as { truncated?: boolean }).truncated ?? nodeResults.value.length >= 100
+    const truncated = res.data.truncated ?? nodeResults.value.length >= 100
     notify(truncated
       ? `仅显示前 ${nodeResults.value.length} 个节点，还有更多匹配结果`
       : `匹配 ${nodeResults.value.length} 个节点`)
@@ -63,7 +76,7 @@ async function previewSources() {
     const res = await previewFilter({ expr: sourceExpr.value.trim(), target: 'source' })
     if (seq !== previewSourcesSeq) return
     sourceResults.value = res.data.sources ?? []
-    const truncated = (res.data as { truncated?: boolean }).truncated ?? sourceResults.value.length >= 100
+    const truncated = res.data.truncated ?? sourceResults.value.length >= 100
     notify(truncated
       ? `仅显示前 ${sourceResults.value.length} 个来源，还有更多匹配结果`
       : `匹配 ${sourceResults.value.length} 个来源`)

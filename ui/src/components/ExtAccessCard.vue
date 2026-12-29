@@ -58,7 +58,7 @@ const testError = ref('')
 // public source tree is an internal detail that does not belong in it. In a
 // browser window.location.hostname is always set, so the fallback only covers
 // non-browser contexts.
-const lanBase = computed(() => linkBase(info.value?.lan_port ?? 21380))
+const lanBase = computed(() => linkBase(info.value?.lan_port ?? 21380, info.value?.lan_via_ui))
 
 // R15 E-2: public mode without a public host must not silently fall
 // back to LAN links under a 公网 label.

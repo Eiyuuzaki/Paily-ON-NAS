@@ -42,8 +42,8 @@ func TestSearchBatches(t *testing.T) {
 		`CREATE TABLE node_sources(node_id text, source_id text)`,
 		`CREATE TABLE node_initial_checks(id integer primary key, node_id text, checked_at datetime, latency_ms integer)`,
 		`CREATE TABLE node_deep_checks(id integer primary key, node_id text, checked_at datetime, streaming_result text)`,
-		`CREATE TABLE sources(id text primary key, identifier text, info text, status text, type text, origin text, content text, priority integer)`,
-		`CREATE TABLE source_fetch_histories(id integer primary key, source_id text, success boolean, node_count integer)`,
+		`CREATE TABLE sources(id text primary key, identifier text, info text, status text, type text, origin text, content text, priority integer, content_changed_at datetime)`,
+		`CREATE TABLE source_fetch_histories(id integer primary key, source_id text, success boolean, node_count integer, fetched_at datetime)`,
 	} {
 		execR12(t, db, ddl)
 	}
@@ -81,14 +81,30 @@ func TestSearchBatches(t *testing.T) {
 		}
 	}
 	src := uuid.New()
-	execR12(t, db, `INSERT INTO sources VALUES (?, 'demo','','active','subscribe','manual','',2)`, src)
+	execR12(t, db, `INSERT INTO sources VALUES (?, 'demo','','active','subscribe','free-list','example feed',2,NULL)`, src)
 	execR12(t, db, `INSERT INTO node_sources SELECT id, ? FROM nodes`, src)
-	execR12(t, db, `INSERT INTO source_fetch_histories VALUES (1,?,true,9)`, src)
+	execR12(t, db, `INSERT INTO source_fetch_histories VALUES (1,?,true,9,CURRENT_TIMESTAMP)`, src)
 	execR12(t, db, `UPDATE nodes SET archived_at=CURRENT_TIMESTAMP WHERE id=?`, ordinary.Data[19].Id)
 	var result api.SourceListResponse
 	post(`{"expr":"Identifier == 'demo'"}`, h.SourceSearch, 200, &result)
 	if len(result.Data) != 1 {
 		t.Fatal("missing source")
+	}
+	for _, tc := range []struct {
+		expr string
+		want int
+	}{
+		{"Content == 'example feed' && Priority == 2 && Origin == 'free-list'", 1},
+		{"Content == '' || Priority == 0", 0},
+		{"$env['Con' + 'tent'] == 'example feed' && $env['Prior' + 'ity'] == 2", 1},
+	} {
+		var found api.SourceListResponse
+		var sample api.FilterPreviewResponse
+		post(`{"expr":"`+tc.expr+`"}`, h.SourceSearch, 200, &found)
+		post(`{"target":"source","expr":"`+tc.expr+`"}`, (&FilterHandler{db: db}).Preview, 200, &sample)
+		if len(found.Data) != tc.want || sample.Sources == nil || len(*sample.Sources) != tc.want {
+			t.Fatalf("search or preview mismatch for %s, want %d", tc.expr, tc.want)
+		}
 	}
 	row := result.Data[0]
 	if row.AliveNodeCount == nil || *row.AliveNodeCount != 129 || row.CurrentNodeCount == nil || *row.CurrentNodeCount != 259 || row.LatestFetchNodeCount == nil || *row.LatestFetchNodeCount != 9 {

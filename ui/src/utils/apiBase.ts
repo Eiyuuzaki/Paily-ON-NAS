@@ -8,7 +8,9 @@
  */
 export const apiBase: string = ((import.meta.env.VITE_API_BASE as string) || '').replace(/\/+$/, '')
 
-/** Link base: API origin when cross-origin, else the LAN listener. */
-export function linkBase(lanPort: number): string {
-  return apiBase || `http://${window.location.hostname || 'localhost'}:${lanPort}`
+/** A configured API wins. Older cores omit the flag, so use the bundled UI proxy. */
+export function linkBase(lanPort: number, viaUI = true): string {
+  if (apiBase) return apiBase
+  if (viaUI && /^https?:$/.test(window.location.protocol)) return window.location.origin
+  return `http://${window.location.hostname || 'localhost'}:${lanPort}`
 }

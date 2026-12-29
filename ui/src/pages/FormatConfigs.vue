@@ -15,7 +15,8 @@ const oneShot = useOneShot()
 // 未注入 VITE_API_BASE 时按当前访问地址推导，显示完整链接而不是相对路径
 // The port comes from the core, which reports the one it actually listens on.
 const lanPort = ref(21380)
-const BASE = computed(() => linkBase(lanPort.value))
+const lanViaUI = ref<boolean>()
+const BASE = computed(() => linkBase(lanPort.value, lanViaUI.value))
 
 const formats: FormatName[] = ['clash', 'singbox', 'base64']
 const extToken = ref('')
@@ -45,6 +46,7 @@ async function loadExtToken() {
     extToken.value = info.token ?? ''
     extRequireToken.value = info.require_token ?? false
     lanPort.value = info.lan_port ?? lanPort.value
+    lanViaUI.value = info.lan_via_ui
     extAccessReady.value = true
   } catch (e) {
     if (seq !== extAccessSeq) return
@@ -55,12 +57,13 @@ async function loadExtToken() {
 
 // The card below owns token rotation; keep this page's links on the
 // confirmed config it emits instead of the mount-time snapshot (A25).
-function updateExtAccess(info: { token?: string; lan_port?: number; require_token?: boolean } | null) {
+function updateExtAccess(info: { token?: string; lan_port?: number; lan_via_ui?: boolean; require_token?: boolean } | null) {
   ++extAccessSeq
   extAccessReady.value = !!info
   extToken.value = info?.token ?? ''
   extRequireToken.value = info?.require_token ?? false
   if (info?.lan_port) lanPort.value = info.lan_port
+  lanViaUI.value = info?.lan_via_ui
 }
 const formatLabels: Record<FormatName, string> = {
   clash: 'Clash',

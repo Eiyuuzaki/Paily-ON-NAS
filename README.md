@@ -165,6 +165,10 @@ http://<NAS-IP>:21380/singbox?token=<token>    Sing-box
 http://<NAS-IP>:21380/base64?token=<token>     通用 Base64
 ```
 
+以上地址适用于直连 Core。若 `CORE_BIND` 是回环地址，面板默认通过 UI 反代生成链接。可用 `PAILY_SERVER_LAN_VIA_UI` 选择链接方式，详见[配置说明](docs/configuration-and-api.md)。
+
+首次快照完成前订阅接口返回 HTTP 503，请保留当前订阅，按 `Retry-After` 提示稍后重试。后续刷新失败时继续提供上一次成功生成的快照。
+
 可选参数：`?tag=local`（测活视角）。地区策略已由「分区分源配额」取代，`?preset=` 参数保留但不再改变选点。
 
 > ⚠️ **订阅必须带订阅 token**（`?token=` 或 `Authorization: Bearer`），token 存 `configs.subscribe_token`，

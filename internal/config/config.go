@@ -35,6 +35,7 @@ type ServerConfig struct {
 	// fixed container port and injects it here (PAILY_SERVER_LAN_PORT).
 	// Zero means "same as Port" (direct binary runs).
 	LanPort        int      `mapstructure:"lan_port"`
+	LanViaUI       bool     `mapstructure:"lan_via_ui"`
 	CORSOrigins    []string `mapstructure:"cors_origins"`
 	TrustedProxies []string `mapstructure:"trusted_proxies"` // 默认空：不信任任何代理，ClientIP 使用 RemoteAddr；经反代部署时填写反代网段 CIDR 或具体 IP。
 	Verbose        bool     `mapstructure:"verbose"`         // log all requests when true; default false (errors/warnings only)
@@ -151,6 +152,10 @@ func Load(cfgFile string) (*Config, error) {
 	// Keep lan_port known so compose can inject CORE_PORT via
 	// PAILY_SERVER_LAN_PORT; zero falls back to server.port.
 	v.SetDefault("server.lan_port", 0)
+	// Compose exposes the host binding only to the core. When the listener
+	// is loopback-only the UI's subscription proxy is the reachable origin.
+	bind := strings.Trim(strings.TrimSpace(os.Getenv("PAILY_SERVER_LAN_BIND")), "[]")
+	v.SetDefault("server.lan_via_ui", net.ParseIP(bind).IsLoopback())
 
 	if configFile != "" {
 		if err := v.ReadInConfig(); err != nil {
