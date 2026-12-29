@@ -471,14 +471,14 @@ func checkConflicts(dst *gorm.DB, sources []model.Source, configs []model.Config
 // internal/api/handler/config_keys.go (importing handler here would
 // invert the layering).
 var machineConfigKeys = map[string]bool{
-	"check_urgent_ids":       true,
-	"cf_exhausted_ids":       true,
-	"cf_exhausted_day":       true,
-	"cf_retest_ids":          true,
-	"cf_retest_generations":  true,
-	"cf_retest_queued_at":    true,
-	"cf_exhausted_state":     true,
-	"cf_module":              true,
+	"check_urgent_ids":      true,
+	"cf_exhausted_ids":      true,
+	"cf_exhausted_day":      true,
+	"cf_retest_ids":         true,
+	"cf_retest_generations": true,
+	"cf_retest_queued_at":   true,
+	"cf_exhausted_state":    true,
+	"cf_module":             true,
 }
 
 var machineConfigPrefixes = []string{"cf_usage_", "cf_retest_claim_"}

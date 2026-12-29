@@ -61,7 +61,13 @@ func scoringRecoverySteps(runID, nodeID uuid.UUID, created time.Time, payload []
 		{SQL: `FROM "node_deep_checks"`, Columns: "node_id", Rows: []dbtest.Row{{nodeID.String()}}},
 		{SQL: `last_probe_at`, Write: true},
 		{SQL: `last_direct_check_at`, Write: true},
+		// RecomputeConfidence keyset-pages the alive pool and pre-locks
+		// each page id-ordered inside a transaction (reaudit5 L4/M5).
+		{SQL: `SELECT id FROM "nodes" WHERE archived_at IS NULL ORDER BY id LIMIT`, Columns: "id", Rows: []dbtest.Row{{nodeID.String()}}},
+		{SQL: `BEGIN`, Write: true},
+		{SQL: `FOR NO KEY UPDATE`, Columns: "id", Rows: []dbtest.Row{{nodeID.String()}}},
 		{SQL: `WITH rounds`, Write: true},
+		{SQL: `COMMIT`, Write: true},
 		{SQL: `FROM "configs"`, Columns: "key value"},
 		{SQL: `BEGIN`, Write: true},
 		{SQL: `FOR UPDATE`, Columns: "id", Rows: []dbtest.Row{{nodeID.String()}}},
