@@ -94,12 +94,19 @@ jobs:
         run: |
           set -euo pipefail
           docker compose --profile ui config -q
-          # 分别校验只绑定 core，以及 core 和 ui 使用不同绑定地址的配置。
-          core_only=$(CORE_BIND=127.0.0.1 docker compose --profile ui config)
-          grep -q 'host_ip: 127.0.0.1' <<< "$core_only"
-          rendered=$(CORE_BIND=127.0.0.1 UI_BIND=192.0.2.10 docker compose --profile ui config)
-          grep -q 'host_ip: 127.0.0.1' <<< "$rendered"
-          grep -q 'host_ip: 192.0.2.10' <<< "$rendered"
+          # 按服务核对绑定地址、宿主端口和容器端口，防止两个地址互换也通过。
+          check_ports() {
+            docker compose --profile ui config --format json |
+              jq -e --arg core "$1" --arg ui "$2" '
+                def port: .ports[0] | [(.host_ip // ""), (.published | tostring), .target];
+                (.services.core | port) == [$core, "21380", 21380] and
+                (.services.ui | port) == [$ui, "21381", 80]' >/dev/null
+          }
+          check_ports "" ""
+          CORE_BIND= UI_BIND= check_ports "" ""
+          CORE_BIND=127.0.0.1 check_ports 127.0.0.1 ""
+          UI_BIND='[::1]' check_ports "" ::1
+          CORE_BIND=127.0.0.1 UI_BIND=192.0.2.10 check_ports 127.0.0.1 192.0.2.10
           docker compose --profile ui pull --quiet
           # 可拉取的 digest 也可能只支持另一种架构。按 Compose 的实际镜像逐个验。
           images=$(docker compose --profile ui config --images | sort -u)

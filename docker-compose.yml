@@ -171,7 +171,8 @@ services:
       # （IPv4+IPv6，旧行为）；设 127.0.0.1 只本机、设 NAS 的 LAN IP
       # 只内网，IPv6 地址需带方括号（如 [::1]）。CORE_PORT 本身仍须
       # 纯数字（注入 lan_port），绑定地址走这个独立变量。
-      - "${CORE_BIND:+${CORE_BIND}:}${CORE_PORT:-21380}:21380"
+      # 地址和冒号分别展开，避免 Compose 在未设置地址时提前读取内层变量。
+      - "${CORE_BIND:-}${CORE_BIND:+:}${CORE_PORT:-21380}:21380"
     # /health 在 HTTP 起来时即已完成 DB 初始化；配套服务等 healthy 而非
     # started，避免 core 慢启动/崩溃重启窗口里先起先报错（R13/E-13）。
     healthcheck:
@@ -368,7 +369,7 @@ services:
       # CORE_BIND 而不收紧 UI_BIND，管理/订阅面仍经 ui 全网卡可达。
       # 不设 = 全网卡（旧行为）；127.0.0.1 只本机、LAN IP 只内网，
       # IPv6 地址需带方括号。UI_PORT 仍须纯数字。
-      - "${UI_BIND:+${UI_BIND}:}${UI_PORT:-21381}:80"
+      - "${UI_BIND:-}${UI_BIND:+:}${UI_PORT:-21381}:80"
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
       interval: 30s
