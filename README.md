@@ -363,15 +363,20 @@ oapi-codegen -config oapi-codegen.yaml api/openapi/spec.yaml
 - 业务实现在 `internal/api/handler/`，实现 `ServerInterface`
 - 变更生成接口先改 `spec.yaml`，再生成，最后补齐 handler；手写路由变更同步上面清单
 
-**CI**（`.github/workflows/build.yml`）：每次 push/PR 跑 `gofmt`、`go build`、`go vet`、`go test ./...`、
-`docker compose config`（含 `.env.example`/override 示例校验、CORE_BIND/UI_BIND
-渲染、compose 与 `.env.example` 键集对称）+ 镜像 digest 真拉与多架构
-（amd64/arm64/armv7）manifest 校验 + `nginx -t`、OpenAPI 生成漂移检查
-（重跑 codegen 后 `git status --porcelain` 判漂移，含未跟踪文件）、
-PostgreSQL 16 隔离套件（`test-postgres`，钉 ubuntu-24.04 + postgresql-16），
-以及 `ui/` 下的 UI 回归测试与构建（`npm ci && npm test && npm run build`，
-Node 22.15.0）；Release 的 `ui/dist` 直接用 verify 测过的那份，不重建；
-再构建 5 个平台；打 `v*` 标签自动发 Release，Release 以 verify 与 test-postgres 全绿为门禁。
+### 持续集成
+
+NAS 是主要部署场景，交叉编译无法确认程序能否在目标机器及其容器中运行。
+`.github/workflows/build.yml` 在主分支推送、面向主分支的 PR、手动运行和 `v*` 标签上执行以下检查。
+
+| 运行环境 | 检查范围 |
+| --- | --- |
+| Linux x64 和 ARM64 | 在各自原生运行器上编译、执行 `go vet`、全包测试和 PostgreSQL 16 隔离测试。拉取 Compose 镜像，核对实际架构并执行 `nginx -t`。 |
+| Linux ARM64 | `verify-arm64` 和 `test-postgres-arm64` 使用发布参数 `CGO_ENABLED=0`。上传前确认 ELF 为 AArch64，在 Compose 指定的 Alpine 镜像里运行本次构建的 core，检查帮助中有 `-config`。 |
+| Linux x64 | 另跑 `gofmt`、ARMv7 编译、OpenAPI 生成漂移检查、配套服务版本检查、环境变量键集比对和三种 Linux 架构的镜像清单校验。用 Node 22.15.0 测试并构建前端，只上传一份 `ui-dist`。 |
+
+两个架构都会检查 `CORE_BIND`、`UI_BIND`、`.env.example` 与 Compose 覆盖示例。
+五种 core 产物保留原文件名。打 `v*` 标签时还会构建配套服务，Linux ARM64 版本同样原生编译。
+所有验证和构建通过后，Release 直接使用验证阶段生成的前端包。
 
 ---
 

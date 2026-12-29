@@ -100,7 +100,8 @@ paily-on-nas/
 
 ## 各架构的启动方式
 
-二进制是**交叉编译**的，直接用 Release 里对应架构的版本即可，不需要自己重新编译。
+请选择与 NAS 系统架构对应的 Release 包。64 位 ARM 系统（`uname -m` 显示 `aarch64`）选 `paily-on-nas-arm64-bundle.tar.gz`，
+因为 Compose 会把包里的 `bin/` 挂进容器，拉取匹配的基础镜像不会改变这三个程序的指令集。
 
 ```bash
 # 四个基础服务（core / fetch / check / postgres）
@@ -110,7 +111,7 @@ docker compose up -d
 docker compose --profile ui up -d
 ```
 
-> 不存在 `--profile arm64`：镜像本身已经是 arm64 二进制，架构不是 compose profile 的维度。
+> `--profile ui` 只控制是否启用管理界面。ARM64 和 x64 共用上面的启动命令，无需指定架构 profile。
 
 ---
 

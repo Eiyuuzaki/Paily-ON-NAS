@@ -105,7 +105,7 @@ Release 分发、逐渐与 compose 脱节。因此在 2026-12-12 直接删除（
 
 `.github/workflows/build.yml`：
 
-- **每次 push / PR**：`go build ./...` + `go vet ./...`，坏了立刻知道
+- **主分支推送与 PR** 在 Linux x64、ARM64 原生运行 Go 与 PostgreSQL 测试，避免只做交叉编译时漏掉 NAS 运行时问题。详见 [CI 检查](../README.md#持续集成)。
 - **构建 5 个平台**：`linux-arm64`、`linux-amd64`、`linux-armv7`、`darwin-arm64`、`darwin-amd64`
 - **打 `v*` 标签**：自动创建 Release，附带全部二进制、`config.example.yaml`、
   源码快照和 `SHA256SUMS.txt`
