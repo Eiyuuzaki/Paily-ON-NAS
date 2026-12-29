@@ -59,3 +59,19 @@ func TestLockNodeSerialisesSameNode(t *testing.T) {
 		t.Fatal("waiting goroutine never acquired the lock after release")
 	}
 }
+
+// Reaudit5 concurrency L8: lock entries are reclaimed once the last holder
+// releases, so the map does not grow by one entry per node ever scored.
+func TestLockNodeReclaimsEntry(t *testing.T) {
+	s := &Service{}
+	id := uuid.New()
+	unlock := s.lockNode(id)
+	unlock()
+	unlock() // idempotent: a double release must not corrupt the count
+	s.nodeMu.Lock()
+	n := len(s.nodeLocks)
+	s.nodeMu.Unlock()
+	if n != 0 {
+		t.Fatalf("nodeLocks holds %d entries after release, want 0", n)
+	}
+}

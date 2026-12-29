@@ -298,13 +298,14 @@ func Claim(db *gorm.DB, tag string, run uuid.UUID, duration time.Duration) ([]mo
 			return err
 		}
 		if len(held) > 0 {
-			// A held row whose node was archived or deleted after the claim
-			// can never be measured; drop it now instead of leaving a dead
-			// lease that every retry trips over until expiry (audit 1-11).
-			if err := tx.Exec(`DELETE FROM urgent_checks WHERE run_id = ? AND checker_tag = ? AND node_id IN ?
-   AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.id = urgent_checks.node_id AND n.archived_at IS NULL)`, run, tag, held).Error; err != nil {
-				return err
-			}
+			// Held rows whose node was archived or deleted after the claim
+			// are NOT dropped here (reaudit5 concurrency L3, reversing
+			// audit 1-11): the row is the lease tombstone, and deleting
+			// it made the subsequent empty submission fail with a
+			// permanent ErrLease. Returning only the surviving nodes
+			// lets the checker submit what it has; AcknowledgeRun then
+			// releases the whole lease, tombstones included. A checker
+			// that never submits is bounded by lease expiry.
 			return tx.Where("id IN ? AND archived_at IS NULL", held).Order("id").Find(&nodes).Error
 		}
 		// Retry fence (R11): rows still bearing this run id mean an

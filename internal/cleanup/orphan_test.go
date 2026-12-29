@@ -60,12 +60,12 @@ func TestPruneOrphanTagScoresRecomputesRemainingTag(t *testing.T) {
 	now := time.Now()
 	deepRow := dbtest.Row{1, nodeID.String(), "a", 40, 1, 200, "{}", "{}", "direct", now}
 	db := dbtest.Open(t, dbtest.Step{
-		SQL: "BEGIN", Write: true,
-	}, dbtest.Step{
 		SQL:     "LEFT JOIN node_deep_checks",
 		Columns: "node_id",
 		Rows:    []dbtest.Row{{nodeID.String()}},
 		Check:   checkOrphanAntiJoin(t),
+	}, dbtest.Step{
+		SQL: "BEGIN", Write: true,
 	}, dbtest.Step{
 		SQL:     "FOR UPDATE",
 		Columns: "id",
@@ -109,12 +109,12 @@ func TestPruneOrphanTagScoresRecomputesRemainingTag(t *testing.T) {
 func TestPruneOrphanTagScoresRecomputesEmptyAggregate(t *testing.T) {
 	nodeID := uuid.New()
 	db := dbtest.Open(t, dbtest.Step{
-		SQL: "BEGIN", Write: true,
-	}, dbtest.Step{
 		SQL:     "LEFT JOIN node_deep_checks",
 		Columns: "node_id",
 		Rows:    []dbtest.Row{{nodeID.String()}},
 		Check:   checkOrphanAntiJoin(t),
+	}, dbtest.Step{
+		SQL: "BEGIN", Write: true,
 	}, dbtest.Step{
 		SQL:     "FOR UPDATE",
 		Columns: "id",
@@ -162,7 +162,6 @@ func TestPruneOrphanTagScoresChunksNodeIDs(t *testing.T) {
 
 	deleteCount := 0
 	steps := []dbtest.Step{
-		{SQL: "BEGIN", Write: true},
 		{
 			SQL:     "LEFT JOIN node_deep_checks",
 			Columns: "node_id",
@@ -170,12 +169,16 @@ func TestPruneOrphanTagScoresChunksNodeIDs(t *testing.T) {
 			Check:   checkOrphanAntiJoin(t),
 		},
 	}
-	for batchIdx, nodeIDBatch := range [][]uuid.UUID{nodeIDs[:deleteBatchSize], nodeIDs[deleteBatchSize:]} {
+	// Each batch is its own transaction now (reaudit5 L5), so BEGIN/COMMIT
+	// bracket every batch and locks release between them.
+	batches := chunkUUIDs(nodeIDs, orphanPruneBatchSize)
+	for batchIdx, nodeIDBatch := range batches {
 		lockedRows := make([]dbtest.Row, 0, len(nodeIDBatch))
 		for _, nodeID := range nodeIDBatch {
 			lockedRows = append(lockedRows, dbtest.Row{nodeID.String()})
 		}
 		steps = append(steps,
+			dbtest.Step{SQL: "BEGIN", Write: true},
 			dbtest.Step{
 				SQL:     "FOR UPDATE",
 				Columns: "id",
@@ -203,19 +206,19 @@ func TestPruneOrphanTagScoresChunksNodeIDs(t *testing.T) {
 			dbtest.Step{SQL: `FROM "node_tag_scores"`, Columns: "coalesce", Rows: []dbtest.Row{{0.9}}},
 			dbtest.Step{SQL: "node_deep_checks", Columns: orphanDeepColumns},
 			dbtest.Step{SQL: `UPDATE "nodes"`, Write: true},
+			dbtest.Step{SQL: "COMMIT", Write: true},
 		)
 	}
-	steps = append(steps, dbtest.Step{SQL: "COMMIT", Write: true})
 
 	db := dbtest.Open(t, steps...)
 	pruned, err := pruneOrphanTagScores(context.Background(), db, scoring.NewService(db))
 	if err != nil {
 		t.Fatalf("pruneOrphanTagScores returned an error: %v", err)
 	}
-	if deleteCount != 2 {
-		t.Fatalf("expected 2 batch deletes, got %d", deleteCount)
+	if deleteCount != len(batches) {
+		t.Fatalf("expected %d batch deletes, got %d", len(batches), deleteCount)
 	}
-	if pruned != 2 {
-		t.Fatalf("expected pruned=2 (one row per batch), got %d", pruned)
+	if pruned != int64(len(batches)) {
+		t.Fatalf("expected pruned=%d (one row per batch), got %d", len(batches), pruned)
 	}
 }

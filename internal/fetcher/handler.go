@@ -63,6 +63,16 @@ func (h *Handler) runDetached(name string, fn func()) {
 	safe.Go(name, fn)
 }
 
+// runDetachedLoop is runDetached for resident workers: a panic restarts the
+// loop with backoff instead of leaving it silently dead (reaudit5 M2).
+func (h *Handler) runDetachedLoop(ctx context.Context, name string, fn func()) {
+	if h.tasks != nil {
+		h.tasks.GoLoop(ctx, name, fn)
+		return
+	}
+	safe.GoLoop(ctx, name, fn)
+}
+
 // GetSources handles GET /api/v1/fetch/sources.
 // Returns all active sources for the fetcher to poll.
 func (h *Handler) GetSources(c *gin.Context) {

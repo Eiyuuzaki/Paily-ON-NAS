@@ -11,6 +11,7 @@ import (
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
@@ -67,7 +68,7 @@ func (h *Handler) StartInbox(ctx context.Context) {
 	if h.db == nil {
 		return
 	}
-	h.runDetached("fetcher-inbox", func() {
+	h.runDetachedLoop(ctx, "fetcher-inbox", func() {
 		tick := time.NewTicker(10 * time.Second)
 		defer tick.Stop()
 		for ctx.Err() == nil {
@@ -182,24 +183,31 @@ func (h *Handler) runWithInboxHeartbeat(ctx context.Context, id uuid.UUID, owner
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		ticker := time.NewTicker(inboxRenewInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-workCtx.Done():
-				return
-			case <-ticker.C:
-				renewCtx, cancelRenew := context.WithTimeout(context.WithoutCancel(workCtx), inboxRenewTimeout)
-				renewed, renewErr := h.renewInboxClaim(renewCtx, id, owner)
-				cancelRenew()
-				if renewErr != nil || !renewed {
-					lostLease = true
-					cancel()
+		// A panicking heartbeat must fail closed like a lost lease, not
+		// crash the process or leave fn running unleased (reaudit5 M1).
+		if safe.Call("fetcher-inbox-heartbeat", func() {
+			ticker := time.NewTicker(inboxRenewInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
 					return
+				case <-workCtx.Done():
+					return
+				case <-ticker.C:
+					renewCtx, cancelRenew := context.WithTimeout(context.WithoutCancel(workCtx), inboxRenewTimeout)
+					renewed, renewErr := h.renewInboxClaim(renewCtx, id, owner)
+					cancelRenew()
+					if renewErr != nil || !renewed {
+						lostLease = true
+						cancel()
+						return
+					}
 				}
 			}
+		}) {
+			lostLease = true
+			cancel()
 		}
 	}()
 

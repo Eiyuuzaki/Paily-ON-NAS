@@ -140,7 +140,7 @@ func New(ctx context.Context, db *gorm.DB, cfg *config.Config) *AliveCache {
 		tags:      make(map[string]*tagSubCache),
 		rebuildCh: make(chan struct{}, 1),
 	}
-	safe.Go("cache-rebuild-loop", func() {
+	safe.GoLoop(ctx, "cache-rebuild-loop", func() {
 		c.rebuildLoop(ctx, rebuildDebounce, func(ctx context.Context) error { return Rebuild(ctx, db, cfg, c) })
 	})
 	return c

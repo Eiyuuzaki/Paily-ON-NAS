@@ -27,8 +27,8 @@ func TestNodeDeleteLocksParentBeforeChildren(t *testing.T) {
 		dbtest.Step{SQL: "node_initial_checks", Write: true},
 		dbtest.Step{SQL: "node_deep_checks", Write: true},
 		dbtest.Step{SQL: "node_tag_scores", Write: true},
-		dbtest.Step{SQL: "urgent_checks", Write: true},
 		dbtest.Step{SQL: "node_time_health", Write: true},
+		dbtest.Step{SQL: "urgent_checks", Write: true},
 		dbtest.Step{SQL: `DELETE FROM "nodes"`, Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},
 	)

@@ -65,3 +65,27 @@ func TestPatrolIndexesIncludeSourceUniqueIndex(t *testing.T) {
 		t.Fatal("patrolIndexes does not contain idx_sources_type_content_hash")
 	}
 }
+
+// Reaudit5 concurrency L6: sqlite clamps the pool to one connection even
+// with the PostgreSQL example values, and a plain-path DSN gains WAL +
+// busy_timeout pragmas.
+func TestSQLitePoolClampAndDSNPragmas(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Database.Type = "sqlite"
+	cfg.Database.MaxOpenConns = 6
+	cfg.Database.MaxIdleConns = 2
+	open, idle, _ := connectionPoolSettings(cfg)
+	if open != 1 || idle != 1 {
+		t.Fatalf("sqlite pool = %d/%d, want 1/1", open, idle)
+	}
+	if got := sqliteDSN("paily.db"); got != "paily.db?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)" {
+		t.Fatalf("sqliteDSN plain = %q", got)
+	}
+	if got := sqliteDSN("file:paily.db?cache=shared"); !strings.Contains(got, "cache=shared&_pragma=busy_timeout(10000)") {
+		t.Fatalf("sqliteDSN with params = %q", got)
+	}
+	custom := "file:paily.db?_pragma=busy_timeout(500)&_pragma=journal_mode(DELETE)"
+	if got := sqliteDSN(custom); got != custom {
+		t.Fatalf("sqliteDSN rewrote operator pragmas: %q", got)
+	}
+}

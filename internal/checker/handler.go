@@ -84,6 +84,16 @@ func (h *Handler) runDetached(name string, fn func()) {
 	safe.Go(name, fn)
 }
 
+// runDetachedLoop is runDetached for resident workers: a panic restarts the
+// loop with backoff instead of leaving it silently dead (reaudit5 M2).
+func (h *Handler) runDetachedLoop(ctx context.Context, name string, fn func()) {
+	if h.tasks != nil {
+		h.tasks.GoLoop(ctx, name, fn)
+		return
+	}
+	safe.GoLoop(ctx, name, fn)
+}
+
 const (
 	// maxResultsPerPost bounds one submission. A full rotation is about 1.4k
 	// nodes; the cap exists to keep a runaway or hostile payload from turning

@@ -175,23 +175,50 @@ var (
 	coloMu  sync.RWMutex
 	coloMap = map[string]string{}
 	coloExp time.Time
+	// coloRefreshing is the singleflight claim: one goroutine refreshes
+	// while concurrent subscription requests keep serving the stale map
+	// (reaudit5 concurrency L7).
+	coloRefreshing bool
 )
 
 const coloTTL = 5 * time.Minute
 
-func refreshEntryColo(db *gorm.DB) {
-	coloMu.RLock()
-	fresh := time.Now().Before(coloExp) && db != nil
-	coloMu.RUnlock()
-	if fresh {
+// coloFailBackoff keeps a failing entry_ips read from being retried by
+// every subscription request.
+const coloFailBackoff = 30 * time.Second
+
+func refreshEntryColo(ctx context.Context, db *gorm.DB) {
+	if db == nil {
 		return
 	}
+	coloMu.Lock()
+	if time.Now().Before(coloExp) || coloRefreshing {
+		coloMu.Unlock()
+		return
+	}
+	coloRefreshing = true
+	coloMu.Unlock()
+	defer func() {
+		coloMu.Lock()
+		coloRefreshing = false
+		coloMu.Unlock()
+	}()
 	type row struct {
 		IP   string
 		Colo string
 	}
 	var rows []row
-	if err := db.Raw("SELECT ip, colo FROM entry_ips WHERE colo <> ''").Scan(&rows).Error; err != nil {
+	// Bounded and detached from the claiming request's cancellation:
+	// other requests are serving stale behind this refresh, so one
+	// client disconnecting must not abort it, and a hung query must
+	// not hold the claim (or a pool connection) indefinitely.
+	queryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := db.WithContext(queryCtx).Raw("SELECT ip, colo FROM entry_ips WHERE colo <> ''").Scan(&rows).Error; err != nil {
+		coloMu.Lock()
+		coloExp = time.Now().Add(coloFailBackoff)
+		coloMu.Unlock()
+		log.Warn().Err(err).Msg("naming: entry colo refresh failed; serving stale cache")
 		return
 	}
 	m := make(map[string]string, len(rows))
@@ -492,7 +519,7 @@ func LoadNameConfig(ctx context.Context, db *gorm.DB) *NameConfig {
 		GradeC:   0.35,
 		Template: defaultTemplate,
 	}
-	refreshEntryColo(db)
+	refreshEntryColo(ctx, db)
 	var rows []model.Config
 	if err := db.WithContext(ctx).
 		Where("key IN ?", []string{"grade_s_min", "grade_a_min", "grade_b_min", "grade_c_min", "node_name_template"}).

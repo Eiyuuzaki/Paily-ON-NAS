@@ -14,6 +14,7 @@ import (
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/sourcelock"
 	pailyfetchnode "github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
 	"github.com/google/uuid"
@@ -541,10 +542,17 @@ func pruneMappings(tx *gorm.DB, mappings []model.NodeSource) error {
 		if orphan.RowsAffected == 0 {
 			continue
 		}
-		for _, table := range []any{&model.NodeInitialCheck{}, &model.NodeDeepCheck{}, &model.NodeTagScore{}, &model.NodeTimeHealth{}, &model.UrgentCheck{}} {
+		for _, table := range []any{&model.NodeInitialCheck{}, &model.NodeDeepCheck{}, &model.NodeTagScore{}, &model.NodeTimeHealth{}} {
 			if err := tx.Delete(table, "node_id = ?", m.NodeID).Error; err != nil {
 				return fmt.Errorf("delete orphan history: %w", err)
 			}
+		}
+		// Same live-lease retention as node Delete (reaudit5 L3): the
+		// urgent row is the lease tombstone until ack or expiry.
+		if err := tx.Delete(&model.UrgentCheck{},
+			"node_id = ? AND (run_id IS NULL OR lease_until IS NULL OR lease_until <= ?)",
+			m.NodeID, time.Now().UTC()).Error; err != nil {
+			return fmt.Errorf("delete orphan history: %w", err)
 		}
 	}
 	return nil
@@ -1260,7 +1268,10 @@ func reservedHostsWithTimeout(ctx context.Context, hosts []string, batchTimeout 
 	workers := min(workerCount, len(unique))
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
-		go func() {
+		// safe.Go: a resolver panic must fail this host closed (seeded
+		// "failed"), not crash the process (reaudit5 M1). wg.Done is
+		// deferred inside, so it still runs while the panic unwinds.
+		safe.Go("node-reserved-hosts-dns", func() {
 			defer wg.Done()
 			for {
 				select {
@@ -1290,9 +1301,9 @@ func reservedHostsWithTimeout(ctx context.Context, hosts []string, batchTimeout 
 					}
 				}
 			}
-		}()
+		})
 	}
-	go func() {
+	safe.Go("node-reserved-hosts-feed", func() {
 		defer close(jobs)
 	loop:
 		for _, h := range unique {
@@ -1302,8 +1313,8 @@ func reservedHostsWithTimeout(ctx context.Context, hosts []string, batchTimeout 
 				break loop
 			}
 		}
-	}()
-	go func() { wg.Wait(); close(results) }()
+	})
+	safe.Go("node-reserved-hosts-close", func() { wg.Wait(); close(results) })
 
 	for {
 		select {

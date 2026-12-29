@@ -65,6 +65,11 @@ type Handler struct {
 	// retried the DB under the write lock (audit R11/A7).
 	cfgErr    error
 	cfgExpire time.Time
+	// cfgRefreshing is non-nil while one request refreshes the snapshot
+	// outside cfgMu; it is closed when that refresh publishes. Concurrent
+	// requests serve the previous snapshot instead of queueing behind a
+	// slow configs query (reaudit5 concurrency M3).
+	cfgRefreshing chan struct{}
 }
 
 // configCacheTTL bounds how stale a subscription may see a config edit. The
@@ -75,6 +80,11 @@ const configCacheTTL = 30 * time.Second
 // configFailBackoff is how long a failed refresh waits before retrying — a
 // DB outage would otherwise be retried on every request.
 const configFailBackoff = 5 * time.Second
+
+// configRefreshTimeout bounds the claimer's configs query. The table is
+// small; anything slower is a sick DB, and the previous snapshot (or the
+// stored first-load error) is the right answer meanwhile.
+const configRefreshTimeout = 10 * time.Second
 
 // distributionCache is the cache surface Distribute needs: entry reads for
 // selection and served-set publication after generation.
@@ -93,59 +103,101 @@ func NewHandler(c *cache.AliveCache, db *gorm.DB, cfg *config.Config) *Handler {
 // configSnapshot returns one configs-table generation and its matching selector
 // knobs. Publishing both under cfgMu keeps a request from pairing new limits
 // with floors and caps from the previous refresh (P1-A).
+//
+// The refresh itself runs OUTSIDE cfgMu under a singleflight claim
+// (reaudit5 concurrency M3): previously the claiming request held the write
+// lock across the configs query, so one slow refresh — DB jitter, a drained
+// connection pool — stalled every subscription request even though a usable
+// previous snapshot was already in memory. Now only the claimer waits on the
+// DB; concurrent requests serve the previous generation, and first-load
+// waiters (no generation yet) wait on the claim, not on the lock.
 func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, *selectionConfig, error) {
-	now := time.Now()
+	// Fast path under the read lock: the common case never contends with
+	// a refresh claim.
 	h.cfgMu.RLock()
-	if now.Before(h.cfgExpire) {
-		if h.cfgValues != nil {
-			values, sel := h.cfgValues, h.cfgSel
-			h.cfgMu.RUnlock()
-			return values, sel, nil
-		}
-		if h.cfgErr != nil {
-			// First load already failed: serve the stored error during
-			// the backoff window instead of hammering the DB (R11/A7).
-			err := h.cfgErr
-			h.cfgMu.RUnlock()
-			return nil, nil, err
-		}
+	if time.Now().Before(h.cfgExpire) && h.cfgValues != nil {
+		values, sel := h.cfgValues, h.cfgSel
+		h.cfgMu.RUnlock()
+		return values, sel, nil
 	}
 	h.cfgMu.RUnlock()
+	for {
+		now := time.Now()
+		h.cfgMu.Lock()
+		if now.Before(h.cfgExpire) {
+			if h.cfgValues != nil {
+				values, sel := h.cfgValues, h.cfgSel
+				h.cfgMu.Unlock()
+				return values, sel, nil
+			}
+			if h.cfgErr != nil {
+				// First load already failed: serve the stored error during
+				// the backoff window instead of hammering the DB (R11/A7).
+				err := h.cfgErr
+				h.cfgMu.Unlock()
+				return nil, nil, err
+			}
+		}
+		if h.cfgRefreshing != nil {
+			if h.cfgValues != nil {
+				// A refresh is in flight: serve the previous generation
+				// rather than queue behind its query.
+				values, sel := h.cfgValues, h.cfgSel
+				h.cfgMu.Unlock()
+				return values, sel, nil
+			}
+			// No generation to serve yet: wait for the claim to publish,
+			// then re-evaluate (fresh values, stored error, or claim anew).
+			done := h.cfgRefreshing
+			h.cfgMu.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		}
+		done := make(chan struct{})
+		h.cfgRefreshing = done
+		h.cfgMu.Unlock()
 
-	h.cfgMu.Lock()
-	defer h.cfgMu.Unlock()
-	// Re-read the clock after acquiring the write lock: a waiter may have
-	// queued behind a slow refresh, and judging expiry by the pre-lock
-	// instant would serve (or re-query) against a stale deadline (R12/B-1).
-	now = time.Now()
-	if now.Before(h.cfgExpire) {
-		if h.cfgValues != nil {
-			return h.cfgValues, h.cfgSel, nil
-		}
-		if h.cfgErr != nil {
-			return nil, nil, h.cfgErr
-		}
+		// Clear the claim even if the refresh panics (the panic itself
+		// propagates to the HTTP recovery middleware): a wedged claim
+		// would serve stale forever and hang first-load waiters.
+		defer func() {
+			h.cfgMu.Lock()
+			if h.cfgRefreshing == done {
+				h.cfgRefreshing = nil
+				close(done)
+			}
+			h.cfgMu.Unlock()
+		}()
+		return h.refreshConfigSnapshot(ctx)
 	}
+}
+
+// refreshConfigSnapshot is the singleflight claimer's DB read and publish.
+// cfgMu is taken only to publish, never across the query. The query runs on
+// a bounded context detached from the claimer's cancellation: other
+// requests are waiting on (or serving stale behind) this refresh, so one
+// client disconnecting must not abort it for everyone, and a hung query
+// must not hold the claim past the bound.
+func (h *Handler) refreshConfigSnapshot(ctx context.Context) (map[string]string, *selectionConfig, error) {
+	queryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), configRefreshTimeout)
+	defer cancel()
 	var rows []model.Config
-	if err := h.db.WithContext(ctx).Select("key", "value").Find(&rows).Error; err != nil {
+	if err := h.db.WithContext(queryCtx).Select("key", "value").Find(&rows).Error; err != nil {
+		h.cfgMu.Lock()
+		defer h.cfgMu.Unlock()
 		// Keep serving the previous snapshot: an empty map would silently fall
 		// back to every built-in default and change what gets distributed. A
 		// failed refresh also backs off before retrying instead of hammering
 		// the DB on every request (P1-A).
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			// Caller-scoped failure, not a DB outage: caching it would
-			// fail every later request for the whole backoff window
-			// (cross-review R11).
-			if h.cfgValues != nil {
-				return h.cfgValues, h.cfgSel, nil
-			}
-			return nil, nil, err
-		}
 		log.Warn().Err(err).Msg("distribution: config snapshot failed, keeping previous values")
 		// The backoff runs from when the failure landed, not from when the
 		// query started: a query slower than the backoff would otherwise
 		// write an already-expired deadline and every request would retry
-		// the DB under the write lock (R12/B-1).
+		// the DB (R12/B-1).
 		h.cfgExpire = time.Now().Add(configFailBackoff)
 		if h.cfgValues != nil {
 			return h.cfgValues, h.cfgSel, nil
@@ -162,6 +214,7 @@ func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, *selec
 		values[r.Key] = r.Value
 	}
 	sel := buildSelectionConfig(values)
+	h.cfgMu.Lock()
 	h.cfgValues = values
 	h.cfgSel = sel
 	h.cfgErr = nil // clear any first-load failure (audit R11/A7)
@@ -169,6 +222,7 @@ func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, *selec
 	// TTL likewise runs from query completion, so a slow refresh does not
 	// publish an already-stale snapshot (R12/B-1).
 	h.cfgExpire = time.Now().Add(configCacheTTL)
+	h.cfgMu.Unlock()
 	return values, sel, nil
 }
 
@@ -232,7 +286,10 @@ func (h *Handler) Distribute(
 	// A cold cache is not evidence of an empty pool. Do not let a refresh
 	// replace a client's last working subscription before the first rebuild.
 	if !h.cache.Ready() {
-		c.Header("Retry-After", "3")
+		// A healthy rebuild takes about a minute (debounce plus the
+		// rebuild itself); 3s sent clients spinning against a snapshot
+		// that could not exist yet (reaudit5 concurrency L2).
+		c.Header("Retry-After", "30")
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "subscription snapshot not ready"})
 		return
 	}

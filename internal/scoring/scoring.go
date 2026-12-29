@@ -297,7 +297,7 @@ type Service struct {
 	// nodes share nothing. The previous single mutex serialised the whole pool,
 	// so a config-triggered rescore blocked every checker submission behind it.
 	nodeMu         sync.Mutex
-	nodeLocks      map[uuid.UUID]*sync.Mutex
+	nodeLocks      map[uuid.UUID]*nodeLockEntry
 	params         scoreParams
 	paramsExpireAt time.Time
 	// paramsGeneration bumps on every params-cache publish/invalidation so a
@@ -759,29 +759,34 @@ func (s *Service) armRefreshRetryLocked() {
 	s.retrySeq++
 	seq := s.retrySeq
 	s.retryTimer = time.AfterFunc(delay, func() {
-		s.refreshMu.Lock()
-		if s.retrySeq != seq {
-			s.refreshMu.Unlock()
-			return
-		}
-		// Clear our slot before running so a failed retry can re-arm.
-		s.retryTimer = nil
-		s.refreshMu.Unlock()
-
-		ctx, cancel := context.WithTimeout(context.Background(), refreshRetryTimeout)
-		defer cancel()
-		// nil changed merges pendingChanged; a failure re-arms via the defer
-		// in RefreshAfterConfigChange, a success cancels and resets backoff.
-		if _, err := s.RefreshAfterConfigChange(ctx, nil); err != nil {
-			log.Warn().Err(err).Msg("scoring: config-change rescore retry failed; will retry with backoff")
-		} else {
-			s.refreshRetryHookMu.RLock()
-			hook := s.refreshRetrySuccessHook
-			s.refreshRetryHookMu.RUnlock()
-			if hook != nil {
-				hook(ctx)
+		// safe.Call: the timer goroutine is outside every worker recover;
+		// a panic in the retry body must not crash the process, and the
+		// refresh defer re-arms pendingChanged on the way out (reaudit5 M1).
+		safe.Call("scoring-refresh-retry", func() {
+			s.refreshMu.Lock()
+			if s.retrySeq != seq {
+				s.refreshMu.Unlock()
+				return
 			}
-		}
+			// Clear our slot before running so a failed retry can re-arm.
+			s.retryTimer = nil
+			s.refreshMu.Unlock()
+
+			ctx, cancel := context.WithTimeout(context.Background(), refreshRetryTimeout)
+			defer cancel()
+			// nil changed merges pendingChanged; a failure re-arms via the defer
+			// in RefreshAfterConfigChange, a success cancels and resets backoff.
+			if _, err := s.RefreshAfterConfigChange(ctx, nil); err != nil {
+				log.Warn().Err(err).Msg("scoring: config-change rescore retry failed; will retry with backoff")
+			} else {
+				s.refreshRetryHookMu.RLock()
+				hook := s.refreshRetrySuccessHook
+				s.refreshRetryHookMu.RUnlock()
+				if hook != nil {
+					hook(ctx)
+				}
+			}
+		})
 	})
 }
 
@@ -831,26 +836,50 @@ func clampAnchorMs(v float64) int {
 	return int(v)
 }
 
+// nodeLockEntry is one node's mutex plus the number of goroutines holding
+// or waiting on it. The entry is dropped when the count reaches zero, so
+// the map tracks nodes being scored now, not every node ever scored
+// (reaudit5 concurrency L8; same shape as sourcelock).
+type nodeLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // lockNode serialises scoring of one node; the returned func releases it.
 //
 // The only ordering that matters is between the tag rows of the same node: each
 // tag upsert is followed by an AVG over that node's tags, so interleaving them
 // could leave the AVG computed from a stale set. Nodes are independent, which is
-// what makes a parallel rescore safe. One mutex per node ever scored is a few
-// thousand pointers, released with the process.
+// what makes a parallel rescore safe.
 func (s *Service) lockNode(id uuid.UUID) func() {
 	s.nodeMu.Lock()
 	if s.nodeLocks == nil {
-		s.nodeLocks = make(map[uuid.UUID]*sync.Mutex)
+		s.nodeLocks = make(map[uuid.UUID]*nodeLockEntry)
 	}
-	mu := s.nodeLocks[id]
-	if mu == nil {
-		mu = &sync.Mutex{}
-		s.nodeLocks[id] = mu
+	e := s.nodeLocks[id]
+	if e == nil {
+		e = &nodeLockEntry{}
+		s.nodeLocks[id] = e
 	}
+	// Count waiters before blocking: an entry with refs > 0 is never
+	// reclaimed, so a waiter can never end up on a different mutex than
+	// the holder it queued behind.
+	e.refs++
 	s.nodeMu.Unlock()
-	mu.Lock()
-	return mu.Unlock
+
+	e.mu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			e.mu.Unlock()
+			s.nodeMu.Lock()
+			e.refs--
+			if e.refs == 0 {
+				delete(s.nodeLocks, id)
+			}
+			s.nodeMu.Unlock()
+		})
+	}
 }
 
 // ComputeAndUpdateTagScore computes the EWMA score for a specific checker tag,

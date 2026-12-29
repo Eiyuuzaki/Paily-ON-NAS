@@ -55,6 +55,17 @@ func (m *SubscribeTokenManager) Get() (string, error) {
 	return m.GetContext(context.Background())
 }
 
+// tokenStaleGrace bounds how long an expired snapshot may still answer
+// while a refresh is in flight or failing. It is deliberately short: this
+// is an auth credential, so a rotation must take effect promptly once the
+// DB is reachable again, but a slow query must not stall every
+// subscription request behind the refresh mutex (reaudit5 concurrency M3).
+const tokenStaleGrace = 2 * time.Minute
+
+// tokenRefreshTimeout bounds one refresh so the mutex (and a queued Set)
+// is never held for a hung query's full duration.
+const tokenRefreshTimeout = 10 * time.Second
+
 // GetContext is Get on the caller's context: the subscription middleware
 // passes the request context so a disconnected client cancels the cache-miss
 // database read instead of leaving it running under context.Background()
@@ -63,23 +74,45 @@ func (m *SubscribeTokenManager) GetContext(ctx context.Context) (string, error) 
 	if s := m.snap.Load(); s != nil && time.Now().Before(s.until) {
 		return s.value, nil
 	}
-	m.mu.Lock()
+	if !m.mu.TryLock() {
+		// Another request is refreshing (or rotating). Serve the expired
+		// snapshot within its grace window instead of queueing; only a
+		// cold start (no snapshot) or an exhausted grace waits.
+		if s := m.snap.Load(); s != nil && time.Now().Before(s.until.Add(tokenStaleGrace)) {
+			return s.value, nil
+		}
+		m.mu.Lock()
+	}
 	defer m.mu.Unlock()
 	if s := m.snap.Load(); s != nil && time.Now().Before(s.until) {
 		return s.value, nil
 	}
+	stale := func() (string, bool) {
+		if s := m.snap.Load(); s != nil && time.Now().Before(s.until.Add(tokenStaleGrace)) {
+			return s.value, true
+		}
+		return "", false
+	}
+	ctx, cancel := context.WithTimeout(ctx, tokenRefreshTimeout)
+	defer cancel()
 	var stored string
 	read := func() *gorm.DB {
 		return m.db.WithContext(ctx).Raw("SELECT value FROM configs WHERE key = ?", subscribeTokenKey).Scan(&stored)
 	}
 	res := read()
 	if res.Error != nil {
+		if v, ok := stale(); ok {
+			return v, nil
+		}
 		return "", res.Error
 	}
 	if res.RowsAffected == 0 && m.yamlVal != "" {
 		// Another process may have set the token since the initial read.
 		result := m.db.WithContext(ctx).Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING", subscribeTokenKey, m.yamlVal, time.Now())
 		if result.Error != nil {
+			if v, ok := stale(); ok {
+				return v, nil
+			}
 			return "", result.Error
 		}
 		if result.RowsAffected == 1 {
@@ -87,6 +120,9 @@ func (m *SubscribeTokenManager) GetContext(ctx context.Context) (string, error) 
 		} else {
 			res = read()
 			if res.Error != nil {
+				if v, ok := stale(); ok {
+					return v, nil
+				}
 				return "", res.Error
 			}
 			if res.RowsAffected == 0 {

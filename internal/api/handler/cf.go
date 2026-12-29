@@ -1435,6 +1435,18 @@ func releaseRecoveredNodes(ctx context.Context, db *gorm.DB, ids []uuid.UUID) er
 		if end > len(ids) {
 			end = len(ids)
 		}
+		// Pre-lock the account's nodes in id order (reaudit5 concurrency
+		// L4): the UPDATE below otherwise locks in scan order inside a
+		// transaction already holding advisory locks, which can invert
+		// against id-ordered writers and deadlock the publication.
+		if db.Dialector.Name() == "postgres" {
+			var locked []uuid.UUID
+			if err := db.WithContext(ctx).Raw(
+				"SELECT id FROM nodes WHERE cf_account_id IN ? AND archived_at IS NULL ORDER BY id FOR UPDATE",
+				ids[start:end]).Scan(&locked).Error; err != nil {
+				return err
+			}
+		}
 		if err := db.WithContext(ctx).Exec(
 			"UPDATE nodes SET alive = true, updated_at = ?"+
 				" WHERE cf_account_id IN ? AND archived_at IS NULL"+
@@ -1532,7 +1544,7 @@ func usageRefreshTick(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger) 
 }
 
 func StartUsageRefresher(ctx context.Context, db *gorm.DB, interval time.Duration, rebuild RebuildTrigger) {
-	safe.Go("cf-usage-refresher", func() {
+	safe.GoLoop(ctx, "cf-usage-refresher", func() {
 		usageRefreshTick(ctx, db, rebuild)
 		tick := time.NewTicker(interval)
 		defer tick.Stop()

@@ -34,7 +34,7 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 	case "postgres":
 		dialector = postgres.Open(cfg.Database.DSN)
 	case "sqlite":
-		dialector = sqlite.Open(cfg.Database.DSN)
+		dialector = sqlite.Open(sqliteDSN(cfg.Database.DSN))
 	default:
 		return nil, fmt.Errorf("unsupported database.type %q: use \"postgres\" or \"sqlite\"", cfg.Database.Type)
 	}
@@ -165,6 +165,28 @@ func ensureNodeSourceCreatedAt(db *gorm.DB) error {
 		time.Now(), time.Unix(0, 0).UTC()).Error
 }
 
+// sqliteDSN appends the pragmas a plain file-path DSN needs: WAL so
+// readers do not block the single writer, and a busy_timeout so a writer
+// in another process waits instead of failing with SQLITE_BUSY
+// (reaudit5 concurrency L6). Pragmas the operator already set are kept.
+func sqliteDSN(dsn string) string {
+	var params []string
+	if !strings.Contains(dsn, "busy_timeout") {
+		params = append(params, "_pragma=busy_timeout(10000)")
+	}
+	if !strings.Contains(dsn, "journal_mode") {
+		params = append(params, "_pragma=journal_mode(WAL)")
+	}
+	if len(params) == 0 {
+		return dsn
+	}
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	return dsn + sep + strings.Join(params, "&")
+}
+
 func connectionPoolSettings(cfg *config.Config) (maxOpenConns, maxIdleConns int, connMaxLifetime time.Duration) {
 	maxOpenConns = cfg.Database.MaxOpenConns
 	maxIdleConns = cfg.Database.MaxIdleConns
@@ -194,12 +216,15 @@ func connectionPoolSettings(cfg *config.Config) (maxOpenConns, maxIdleConns int,
 	default: // sqlite
 		// Reached only after Init validated the type; kept as a fallback so this
 		// helper stays total rather than panicking on an unexpected value.
-		if maxOpenConns <= 0 {
-			maxOpenConns = 1
-		}
-		if maxIdleConns <= 0 {
-			maxIdleConns = 1
-		}
+		// Clamp to one connection even when the config carries the
+		// PostgreSQL example values (6/2): following config.example.yaml
+		// to sqlite used to keep a 6-connection pool with no busy_timeout,
+		// so concurrent writers scattered SQLITE_BUSY across write paths
+		// (reaudit5 concurrency L6). One connection serializes writers in
+		// the pool instead; sqliteDSN's WAL + busy_timeout cover other
+		// processes.
+		maxOpenConns = 1
+		maxIdleConns = 1
 		connMaxLifetime = 0
 	}
 

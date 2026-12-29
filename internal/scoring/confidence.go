@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"gorm.io/gorm"
 )
 
@@ -48,13 +49,36 @@ func RecomputeConfidence(ctx context.Context, db *gorm.DB) error {
 	cutoff6 := now.Add(-confHighWindowH * time.Hour)
 	cutoff24 := now.Add(-confLowWindowH * time.Hour)
 	freshCutoff := now.Add(-confHighFreshH * time.Hour)
-	q := fmt.Sprintf(`
+	// Keyset pages with id-ordered pre-locking (reaudit5 concurrency L4):
+	// one whole-pool UPDATE took row locks in scan order, which can
+	// invert against id-ordered multi-statement writers and deadlock.
+	const pageSize = 5000
+	var lastID *uuid.UUID
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		page := db.WithContext(ctx).Table("nodes").Select("id").
+			Where("archived_at IS NULL").Order("id").Limit(pageSize)
+		if lastID != nil {
+			page = page.Where("id > ?", *lastID)
+		}
+		var ids []uuid.UUID
+		if err := page.Pluck("id", &ids).Error; err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		last := ids[len(ids)-1]
+		lastID = &last
+		q := fmt.Sprintf(`
 WITH rounds AS (
   SELECT node_id,
          count(DISTINCT check_run_id) FILTER (WHERE checked_at > ?) AS r6,
          count(DISTINCT check_run_id) FILTER (WHERE checked_at > ?) AS r24
   FROM node_deep_checks
-  WHERE source = 'direct' AND checked_at > ?
+  WHERE source = 'direct' AND checked_at > ? AND node_id IN ?
   GROUP BY node_id
 ), tiered AS (
   SELECT n.id,
@@ -66,16 +90,32 @@ WITH rounds AS (
       ELSE '%s'
     END AS tier
   FROM nodes n LEFT JOIN rounds r ON r.node_id = n.id
-  WHERE n.archived_at IS NULL
+  WHERE n.archived_at IS NULL AND n.id IN ?
 )
 UPDATE nodes AS n SET confidence = t.tier
 FROM tiered t
 WHERE n.id = t.id AND n.confidence IS DISTINCT FROM t.tier`,
-		ConfidenceUnknown,
-		confHighRounds, ConfidenceHigh,
-		ConfidenceMedium,
-		ConfidenceLow,
-		ConfidenceUnknown,
-	)
-	return db.WithContext(ctx).Exec(q, cutoff6, cutoff24, cutoff24, freshCutoff).Error
+			ConfidenceUnknown,
+			confHighRounds, ConfidenceHigh,
+			ConfidenceMedium,
+			ConfidenceLow,
+			ConfidenceUnknown,
+		)
+		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if tx.Dialector.Name() == "postgres" {
+				var locked []uuid.UUID
+				if err := tx.Raw("SELECT id FROM nodes WHERE id IN ? ORDER BY id FOR UPDATE", ids).
+					Scan(&locked).Error; err != nil {
+					return err
+				}
+			}
+			return tx.Exec(q, cutoff6, cutoff24, cutoff24, ids, freshCutoff, ids).Error
+		})
+		if err != nil {
+			return err
+		}
+		if len(ids) < pageSize {
+			return nil
+		}
+	}
 }
