@@ -139,7 +139,7 @@ openssl rand -hex 32   # PAILY_JWT_SECRET
 openssl rand -hex 24   # PAILY_AUTH_SUBSCRIBE_TOKEN（必填，未设 compose 拒绝启动）
 # 测活后端密钥单独生成，并把同一个值写入下面两份 YAML 的对应字段：
 #   etc/core.yaml  -> checkers[0].secret
-#   etc/check.yaml -> secret
+#   etc/check.yaml -> core.secret
 echo "CHECKER_SECRET_VALUE=$(openssl rand -hex 24)"
 
 # 3. 下载三个二进制到 bin/（按架构选，见 Releases 页面）
@@ -153,7 +153,7 @@ docker compose up -d
 
 > **两处测活密钥必须一致**
 > 同一个随机值必须同时写进 `etc/core.yaml` 的 `checkers[0].secret` 与
-> `etc/check.yaml` 的 `secret`。`.env` 里的 `CHECKER_SECRET` 不会传给这两个服务，
+> `etc/check.yaml` 的 `core.secret`。`.env` 里的 `CHECKER_SECRET` 不会传给这两个服务，
 > 不要把它当作配置来源。`checkers` 是列表，viper 无法用环境变量覆盖。
 > 两处不一致的表现是测活服务一直 401。
 
@@ -165,7 +165,7 @@ http://<NAS-IP>:21380/singbox?token=<token>    Sing-box
 http://<NAS-IP>:21380/base64?token=<token>     通用 Base64
 ```
 
-以上地址适用于直连 Core。若 `CORE_BIND` 是回环地址，面板默认通过 UI 反代生成链接。可用 `PAILY_SERVER_LAN_VIA_UI` 选择链接方式，详见[配置说明](docs/configuration-and-api.md)。
+以上地址适用于直连 Core（端口随 `.env` 的 `CORE_PORT`）。若 `CORE_BIND` 是回环地址或 `localhost`，面板默认通过 UI 反代生成链接；填具体 LAN IP 时直连链接携带该 IP。可用 `PAILY_SERVER_LAN_VIA_UI` 强制选择链接方式。收紧暴露面时 `CORE_BIND` 与 `UI_BIND` 一起设（ui 反代同一套管理/订阅面），详见[配置说明](docs/configuration-and-api.md)。
 
 首次快照完成前订阅接口返回 HTTP 503，请保留当前订阅，按 `Retry-After` 提示稍后重试。后续刷新失败时继续提供上一次成功生成的快照。
 
@@ -321,6 +321,15 @@ Base64 订阅被加了换行或多余字符。确认用 `/base64` 而不是 `/cl
 并且客户端支持对应格式。
 </details>
 
+<details>
+<summary><b>compose 建网络失败（网段冲突 / IPv6 受限）</b></summary>
+
+固定网段 `172.20.0.0/16` + `fd00:beef:10::/64` 与宿主既有网段冲突、
+或宿主 Docker IPv6 受限时整栈起不来。换网段要三处同步（subnet、ui
+静态 IP、`PAILY_SERVER_TRUSTED_PROXIES`）；关 IPv6 的 override 写法见
+[构建与部署 · 网络排查](docs/build-and-deploy.md)。
+</details>
+
 ---
 
 ## 开发
@@ -355,8 +364,13 @@ oapi-codegen -config oapi-codegen.yaml api/openapi/spec.yaml
 - 变更生成接口先改 `spec.yaml`，再生成，最后补齐 handler；手写路由变更同步上面清单
 
 **CI**（`.github/workflows/build.yml`）：每次 push/PR 跑 `gofmt`、`go build`、`go vet`、`go test ./...`、
-`docker compose config` + `nginx -t`、OpenAPI 生成漂移检查（重跑 codegen 后 `git diff --exit-code`）、
-PostgreSQL 隔离套件（`test-postgres`），以及 `ui/` 下的 UI 回归测试（`npm ci && npm test`，Node 22）；
+`docker compose config`（含 `.env.example`/override 示例校验、CORE_BIND/UI_BIND
+渲染、compose 与 `.env.example` 键集对称）+ 镜像 digest 真拉与多架构
+（amd64/arm64/armv7）manifest 校验 + `nginx -t`、OpenAPI 生成漂移检查
+（重跑 codegen 后 `git status --porcelain` 判漂移，含未跟踪文件）、
+PostgreSQL 16 隔离套件（`test-postgres`，钉 ubuntu-24.04 + postgresql-16），
+以及 `ui/` 下的 UI 回归测试与构建（`npm ci && npm test && npm run build`，
+Node 22.15.0）；Release 的 `ui/dist` 直接用 verify 测过的那份，不重建；
 再构建 5 个平台；打 `v*` 标签自动发 Release，Release 以 verify 与 test-postgres 全绿为门禁。
 
 ---

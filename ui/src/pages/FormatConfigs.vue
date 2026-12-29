@@ -16,7 +16,8 @@ const oneShot = useOneShot()
 // The port comes from the core, which reports the one it actually listens on.
 const lanPort = ref(21380)
 const lanViaUI = ref<boolean>()
-const BASE = computed(() => linkBase(lanPort.value, lanViaUI.value))
+const lanBind = ref('')
+const BASE = computed(() => linkBase(lanPort.value, lanViaUI.value, lanBind.value))
 
 const formats: FormatName[] = ['clash', 'singbox', 'base64']
 const extToken = ref('')
@@ -47,6 +48,7 @@ async function loadExtToken() {
     extRequireToken.value = info.require_token ?? false
     lanPort.value = info.lan_port ?? lanPort.value
     lanViaUI.value = info.lan_via_ui
+    lanBind.value = info.lan_bind ?? ''
     extAccessReady.value = true
   } catch (e) {
     if (seq !== extAccessSeq) return
@@ -57,13 +59,14 @@ async function loadExtToken() {
 
 // The card below owns token rotation; keep this page's links on the
 // confirmed config it emits instead of the mount-time snapshot (A25).
-function updateExtAccess(info: { token?: string; lan_port?: number; lan_via_ui?: boolean; require_token?: boolean } | null) {
+function updateExtAccess(info: { token?: string; lan_port?: number; lan_bind?: string; lan_via_ui?: boolean; require_token?: boolean } | null) {
   ++extAccessSeq
   extAccessReady.value = !!info
   extToken.value = info?.token ?? ''
   extRequireToken.value = info?.require_token ?? false
   if (info?.lan_port) lanPort.value = info.lan_port
   lanViaUI.value = info?.lan_via_ui
+  lanBind.value = info?.lan_bind ?? ''
 }
 const formatLabels: Record<FormatName, string> = {
   clash: 'Clash',
@@ -83,14 +86,17 @@ interface TabState {
   loaded: boolean
   loadError: string
   savedSnapshot: string
+  // ETag of the config generation this tab loaded/last saved; sent as
+  // If-Match so a concurrent save elsewhere surfaces as 409 (L7).
+  etag: string
 }
 
 const activeTab = ref<FormatName>('clash')
 const copied = ref<string | null>(null)
 const tabs = reactive<Record<FormatName, TabState>>({
-  clash: { config: {}, loading: false, saving: false, loaded: false, loadError: '', savedSnapshot: '' },
-  singbox: { config: {}, loading: false, saving: false, loaded: false, loadError: '', savedSnapshot: '' },
-  base64: { config: {}, loading: false, saving: false, loaded: false, loadError: '', savedSnapshot: '' },
+  clash: { config: {}, loading: false, saving: false, loaded: false, loadError: '', savedSnapshot: '', etag: '' },
+  singbox: { config: {}, loading: false, saving: false, loaded: false, loadError: '', savedSnapshot: '', etag: '' },
+  base64: { config: {}, loading: false, saving: false, loaded: false, loadError: '', savedSnapshot: '', etag: '' },
 })
 
 async function loadTab(fmt: FormatName) {
@@ -99,6 +105,7 @@ async function loadTab(fmt: FormatName) {
   t.loading = true
   try {
     const res = await getFormatConfig(fmt)
+    t.etag = String(res?.headers?.etag ?? '')
     for (const k of Object.keys(t.config)) delete (t.config as Record<string, unknown>)[k]
     Object.assign(t.config, res.data.config)
     if ((fmt === 'clash' || fmt === 'singbox') && !('template' in t.config)) t.config['template'] = ''
@@ -134,7 +141,8 @@ async function saveTab(fmt: FormatName) {
   // Config.vue's retained-edit warning).
   const snapshot = JSON.parse(JSON.stringify(t.config)) as Record<string, unknown>
   try {
-    await updateFormatConfig(fmt, { config: snapshot })
+    const res = await updateFormatConfig(fmt, { config: snapshot }, t.etag || undefined)
+    t.etag = String(res?.headers?.etag ?? t.etag)
     t.savedSnapshot = JSON.stringify(snapshot)
     if (JSON.stringify(t.config) !== JSON.stringify(snapshot)) {
       notify(`${formatLabels[fmt]} 配置已保存，但保存期间有新的未保存修改`, 'warning')
@@ -143,13 +151,19 @@ async function saveTab(fmt: FormatName) {
     }
   } catch (error) {
     console.warn('[FormatConfigs] save failed', error)
-    notify('格式配置保存失败：' + errMsg(error), 'error')
+    const status = (error as { response?: { status?: number } })?.response?.status
+    if (status === 409) {
+      notify('格式配置已被其他页面修改，请重新加载后再保存（本次修改未写入）', 'error')
+    } else {
+      notify('格式配置保存失败：' + errMsg(error), 'error')
+    }
   } finally {
     t.saving = false
   }
 }
 
 async function copyUrl(fmt: FormatName, url: string) {
+  if (!url) return
   const ok = await copyText(url)
   if (ok) {
     copied.value = fmt
@@ -255,7 +269,7 @@ onMounted(() => { loadTab('clash'); loadExtToken() })
                 size="small"
                 variant="tonal"
                 :prepend-icon="copied === fmt ? 'mdi-check' : 'mdi-content-copy'"
-                :disabled="!extAccessReady"
+                :disabled="!extAccessReady || !subUrls[fmt]"
                 @click="copyUrl(fmt, subUrls[fmt])"
               >
                 {{ copied === fmt ? '已复制' : '复制' }}

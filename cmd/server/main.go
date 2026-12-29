@@ -343,7 +343,7 @@ func main() {
 	mihomoSecret := os.Getenv("MIHOMO_API_SECRET")
 	if mihomoURL != "" {
 		trafficReporter := traffic.New(mihomoURL, mihomoSecret, database)
-		safe.Go("traffic-reporter", func() { trafficReporter.Run(ctx) })
+		safe.GoLoop(ctx, "traffic-reporter", func() { trafficReporter.Run(ctx) })
 	}
 
 	sponsorSvc := sponsor.NewService(database)
@@ -365,7 +365,7 @@ func main() {
 	// Refresh the per-entry-IP view from the deep checks that are already being
 	// produced. This costs one query and keeps entry labels/rankings current
 	// without any extra probing (2026-11-17).
-	safe.Go("entryip-passive", func() {
+	safe.GoLoop(ctx, "entryip-passive", func() {
 		tick := time.NewTicker(10 * time.Minute)
 		defer tick.Stop()
 		for {
@@ -387,7 +387,7 @@ func main() {
 	// inline version inside the checker's PostResults stretched one cycle to 41
 	// minutes (2026-11-26). A drift therefore surfaces one cycle late, which is
 	// the right trade — the label is a measurement, not a gate.
-	safe.Go("entryip-colo-probe", func() {
+	safe.GoLoop(ctx, "entryip-colo-probe", func() {
 		select {
 		case <-ctx.Done():
 			return

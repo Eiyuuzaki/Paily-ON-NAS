@@ -91,7 +91,7 @@ func checkLatestRows(t *testing.T, db *gorm.DB) {
 	dialect := db.Dialector.Name()
 	cutoff := dbtime.Value(db, now.Add(-24*time.Hour))
 	var verdict struct{ Passed int64 }
-	args := pathCoverageArgs(common, 0, 70, true, cutoff)
+	args := pathCoverageArgs(common, 0, 70, true, cutoff, dbtime.Value(db, now.Add(-7*24*time.Hour)))
 	if err := db.Raw(pathCoverageQuery(common, dialect), args...).Scan(&verdict).Error; err != nil || verdict.Passed != 1 {
 		t.Errorf("coverage disagrees with list: %v", err)
 	}

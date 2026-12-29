@@ -70,6 +70,14 @@ func (s *script) Begin() (driver.Tx, error) {
 	}
 	return s, nil
 }
+
+// BeginTx accepts any isolation level / read-only flag: scripted tests
+// for snapshot reads (cache rebuild, distribution) open repeatable-read
+// read-only transactions, and database/sql rejects non-default levels
+// before reaching Begin when the driver lacks ConnBeginTx.
+func (s *script) BeginTx(_ context.Context, _ driver.TxOptions) (driver.Tx, error) {
+	return s.Begin()
+}
 func (s *script) Commit() error                       { return s.next("COMMIT", true).Err }
 func (s *script) Rollback() error                     { return s.next("ROLLBACK", true).Err }
 func (s *script) Prepare(string) (driver.Stmt, error) { return nil, driver.ErrSkip }

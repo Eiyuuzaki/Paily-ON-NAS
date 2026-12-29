@@ -2,6 +2,7 @@ package distribution
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -65,7 +66,25 @@ type Handler struct {
 	// retried the DB under the write lock (audit R11/A7).
 	cfgErr    error
 	cfgExpire time.Time
+	// cfgRefreshing is non-nil while one request refreshes the snapshot
+	// outside cfgMu; it is closed when that refresh publishes. Concurrent
+	// requests serve the previous snapshot instead of queueing behind a
+	// slow configs query (reaudit5 concurrency M3).
+	cfgRefreshing chan struct{}
+	// cfgLoadedAt dates the last successful config refresh. A refresh that
+	// keeps failing serves the previous snapshot, but only up to
+	// configSnapshotMaxAge (reaudit5 subscription M3). It is published
+	// under cfgMu together with cfgValues/cfgSel and returned with them,
+	// so the age cap is judged on the generation actually served even
+	// when a singleflight refresh publishes mid-request.
+	cfgLoadedAt time.Time
 }
+
+// configSnapshotMaxAge caps config-snapshot staleness on refresh failure:
+// the TTL is 30s, so an hour of failures is a broken configs read, and
+// stopgap edits (lower caps, disable plaintext) silently not applying is
+// worse than a 503 that preserves clients' last subscription.
+const configSnapshotMaxAge = time.Hour
 
 // configCacheTTL bounds how stale a subscription may see a config edit. The
 // panel writes are human-paced, so 30s of staleness is invisible, while the
@@ -76,10 +95,17 @@ const configCacheTTL = 30 * time.Second
 // DB outage would otherwise be retried on every request.
 const configFailBackoff = 5 * time.Second
 
+// configRefreshTimeout bounds the claimer's configs query. The table is
+// small; anything slower is a sick DB, and the previous snapshot (or the
+// stored first-load error) is the right answer meanwhile.
+const configRefreshTimeout = 10 * time.Second
+
 // distributionCache is the cache surface Distribute needs: entry reads for
 // selection and served-set publication after generation.
 type distributionCache interface {
 	Ready() bool
+	Readiness() (cache.Readiness, time.Duration)
+	Size() int
 	ForTag(tag string) []*cache.NodeCacheEntry
 	RecordDistributionSelection(ids map[uuid.UUID]struct{})
 	RecordGeneration(format string, entries int)
@@ -90,86 +116,165 @@ func NewHandler(c *cache.AliveCache, db *gorm.DB, cfg *config.Config) *Handler {
 	return &Handler{cache: c, db: db, cfg: cfg}
 }
 
+// readSnapshotTimeout bounds the auxiliary-read snapshot transaction:
+// five small queries on a healthy DB finish in milliseconds; anything
+// near this bound is a sick DB and the request fails closed instead of
+// pinning a repeatable-read snapshot (reaudit5 cross-review M2).
+const readSnapshotTimeout = 30 * time.Second
+
+// beginReadSnapshot opens the per-request read-only transaction (M2).
+// PostgreSQL needs repeatable-read to pin one snapshot across queries;
+// SQLite read transactions pin a snapshot at the default level and its
+// driver rejects explicit levels it cannot honour.
+func beginReadSnapshot(ctx context.Context, db *gorm.DB) (*gorm.DB, error) {
+	opts := &sql.TxOptions{ReadOnly: true}
+	if db.Dialector.Name() == "postgres" {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	tx := db.WithContext(ctx).Begin(opts)
+	if tx.Error != nil {
+		return nil, tx.Error
+	}
+	return tx, nil
+}
+
 // configSnapshot returns one configs-table generation and its matching selector
 // knobs. Publishing both under cfgMu keeps a request from pairing new limits
 // with floors and caps from the previous refresh (P1-A).
+//
+// The refresh itself runs OUTSIDE cfgMu under a singleflight claim
+// (reaudit5 concurrency M3): previously the claiming request held the write
+// lock across the configs query, so one slow refresh — DB jitter, a drained
+// connection pool — stalled every subscription request even though a usable
+// previous snapshot was already in memory. Now only the claimer waits on the
+// DB; concurrent requests serve the previous generation, and first-load
+// waiters (no generation yet) wait on the claim, not on the lock.
 func (h *Handler) configSnapshot(ctx context.Context) (map[string]string, *selectionConfig, error) {
-	now := time.Now()
+	values, sel, _, err := h.configSnapshotWithLoadedAt(ctx)
+	return values, sel, err
+}
+
+// configSnapshotWithLoadedAt is configSnapshot plus the served generation's
+// load time, captured under the same cfgMu hold as the values: re-reading
+// cfgLoadedAt after the fact could pair an old generation with a refresh
+// that published in between and slip past configSnapshotMaxAge.
+func (h *Handler) configSnapshotWithLoadedAt(ctx context.Context) (map[string]string, *selectionConfig, time.Time, error) {
+	// Fast path under the read lock: the common case never contends with
+	// a refresh claim.
 	h.cfgMu.RLock()
-	if now.Before(h.cfgExpire) {
-		if h.cfgValues != nil {
-			values, sel := h.cfgValues, h.cfgSel
-			h.cfgMu.RUnlock()
-			return values, sel, nil
-		}
-		if h.cfgErr != nil {
-			// First load already failed: serve the stored error during
-			// the backoff window instead of hammering the DB (R11/A7).
-			err := h.cfgErr
-			h.cfgMu.RUnlock()
-			return nil, nil, err
-		}
+	if time.Now().Before(h.cfgExpire) && h.cfgValues != nil {
+		values, sel, loadedAt := h.cfgValues, h.cfgSel, h.cfgLoadedAt
+		h.cfgMu.RUnlock()
+		return values, sel, loadedAt, nil
 	}
 	h.cfgMu.RUnlock()
+	for {
+		now := time.Now()
+		h.cfgMu.Lock()
+		if now.Before(h.cfgExpire) {
+			if h.cfgValues != nil {
+				values, sel, loadedAt := h.cfgValues, h.cfgSel, h.cfgLoadedAt
+				h.cfgMu.Unlock()
+				return values, sel, loadedAt, nil
+			}
+			if h.cfgErr != nil {
+				// First load already failed: serve the stored error during
+				// the backoff window instead of hammering the DB (R11/A7).
+				err := h.cfgErr
+				h.cfgMu.Unlock()
+				return nil, nil, time.Time{}, err
+			}
+		}
+		if h.cfgRefreshing != nil {
+			if h.cfgValues != nil {
+				// A refresh is in flight: serve the previous generation
+				// rather than queue behind its query. Its loadedAt travels
+				// with it, so Distribute still 503s once that generation
+				// passes configSnapshotMaxAge.
+				values, sel, loadedAt := h.cfgValues, h.cfgSel, h.cfgLoadedAt
+				h.cfgMu.Unlock()
+				return values, sel, loadedAt, nil
+			}
+			// No generation to serve yet: wait for the claim to publish,
+			// then re-evaluate (fresh values, stored error, or claim anew).
+			done := h.cfgRefreshing
+			h.cfgMu.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-ctx.Done():
+				return nil, nil, time.Time{}, ctx.Err()
+			}
+		}
+		done := make(chan struct{})
+		h.cfgRefreshing = done
+		h.cfgMu.Unlock()
 
-	h.cfgMu.Lock()
-	defer h.cfgMu.Unlock()
-	// Re-read the clock after acquiring the write lock: a waiter may have
-	// queued behind a slow refresh, and judging expiry by the pre-lock
-	// instant would serve (or re-query) against a stale deadline (R12/B-1).
-	now = time.Now()
-	if now.Before(h.cfgExpire) {
-		if h.cfgValues != nil {
-			return h.cfgValues, h.cfgSel, nil
-		}
-		if h.cfgErr != nil {
-			return nil, nil, h.cfgErr
-		}
+		// Clear the claim even if the refresh panics (the panic itself
+		// propagates to the HTTP recovery middleware): a wedged claim
+		// would serve stale forever and hang first-load waiters.
+		defer func() {
+			h.cfgMu.Lock()
+			if h.cfgRefreshing == done {
+				h.cfgRefreshing = nil
+				close(done)
+			}
+			h.cfgMu.Unlock()
+		}()
+		return h.refreshConfigSnapshot(ctx)
 	}
+}
+
+// refreshConfigSnapshot is the singleflight claimer's DB read and publish.
+// cfgMu is taken only to publish, never across the query. The query runs on
+// a bounded context detached from the claimer's cancellation: other
+// requests are waiting on (or serving stale behind) this refresh, so one
+// client disconnecting must not abort it for everyone, and a hung query
+// must not hold the claim past the bound.
+func (h *Handler) refreshConfigSnapshot(ctx context.Context) (map[string]string, *selectionConfig, time.Time, error) {
+	queryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), configRefreshTimeout)
+	defer cancel()
 	var rows []model.Config
-	if err := h.db.WithContext(ctx).Select("key", "value").Find(&rows).Error; err != nil {
+	if err := h.db.WithContext(queryCtx).Select("key", "value").Find(&rows).Error; err != nil {
+		h.cfgMu.Lock()
+		defer h.cfgMu.Unlock()
 		// Keep serving the previous snapshot: an empty map would silently fall
 		// back to every built-in default and change what gets distributed. A
 		// failed refresh also backs off before retrying instead of hammering
 		// the DB on every request (P1-A).
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			// Caller-scoped failure, not a DB outage: caching it would
-			// fail every later request for the whole backoff window
-			// (cross-review R11).
-			if h.cfgValues != nil {
-				return h.cfgValues, h.cfgSel, nil
-			}
-			return nil, nil, err
-		}
 		log.Warn().Err(err).Msg("distribution: config snapshot failed, keeping previous values")
 		// The backoff runs from when the failure landed, not from when the
 		// query started: a query slower than the backoff would otherwise
 		// write an already-expired deadline and every request would retry
-		// the DB under the write lock (R12/B-1).
+		// the DB (R12/B-1).
 		h.cfgExpire = time.Now().Add(configFailBackoff)
 		if h.cfgValues != nil {
-			return h.cfgValues, h.cfgSel, nil
+			return h.cfgValues, h.cfgSel, h.cfgLoadedAt, nil
 		}
 		// Record the error so the fast path returns it during backoff
 		// without re-entering the DB (audit R11/A7).
 		h.cfgErr = err
 		// No previous snapshot: refuse the request (503) rather than serve the
 		// factory defaults, which can only widen the selection policy.
-		return nil, nil, err
+		return nil, nil, time.Time{}, err
 	}
 	values := make(map[string]string, len(rows))
 	for _, r := range rows {
 		values[r.Key] = r.Value
 	}
 	sel := buildSelectionConfig(values)
+	loadedAt := time.Now()
+	h.cfgMu.Lock()
 	h.cfgValues = values
 	h.cfgSel = sel
+	h.cfgLoadedAt = loadedAt
 	h.cfgErr = nil // clear any first-load failure (audit R11/A7)
 	selectionCfg.Store(sel)
 	// TTL likewise runs from query completion, so a slow refresh does not
 	// publish an already-stale snapshot (R12/B-1).
 	h.cfgExpire = time.Now().Add(configCacheTTL)
-	return values, sel, nil
+	h.cfgMu.Unlock()
+	return values, sel, loadedAt, nil
 }
 
 // applySelectionConfig remains for tests and legacy callers; requests publish
@@ -223,6 +328,9 @@ func (h *Handler) Distribute(
 	formatName api.DistributeParamsFormat,
 	params api.DistributeParams,
 ) {
+	// The body carries usable node credentials; no intermediary may store
+	// it (reaudit5 L2). Set before every return path below.
+	c.Header("Cache-Control", "private, no-store")
 	factory, ok := format.Get(string(formatName))
 	if !ok {
 		c.JSON(http.StatusNotFound, gin.H{"error": "unknown format: " + string(formatName)})
@@ -231,19 +339,56 @@ func (h *Handler) Distribute(
 
 	// A cold cache is not evidence of an empty pool. Do not let a refresh
 	// replace a client's last working subscription before the first rebuild.
-	if !h.cache.Ready() {
-		c.Header("Retry-After", "3")
+	if state, graceLeft := h.cache.Readiness(); state != cache.ReadinessReady {
+		if state == cache.ReadinessEmptyGrace {
+			// Rebuilds succeed but the pool was never non-empty: say so
+			// distinctly, with a Retry-After matched to the remaining
+			// grace period (capped so clients re-check for first nodes
+			// reasonably soon). After the grace period a still-empty
+			// pool serves a 200 empty subscription instead of 503ing
+			// forever on a fresh install (reaudit5 cross-review M3).
+			retry := int(graceLeft / time.Second)
+			if retry < 30 {
+				retry = 30
+			}
+			if retry > 600 {
+				retry = 600
+			}
+			c.Header("Retry-After", strconv.Itoa(retry))
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "subscription pool is empty; waiting for first nodes"})
+			return
+		}
+		// A healthy rebuild takes about a minute (debounce plus the
+		// rebuild itself); 3s sent clients spinning against a snapshot
+		// that could not exist yet (reaudit5 concurrency L2).
+		c.Header("Retry-After", "30")
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "subscription snapshot not ready"})
 		return
 	}
 
 	// One snapshot per request: every knob below is read from the same configs
 	// table, and the snapshot refreshes at most every configCacheTTL.
-	values, sel, err := h.configSnapshot(c.Request.Context())
+	values, sel, cfgLoadedAt, err := h.configSnapshotWithLoadedAt(c.Request.Context())
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "config snapshot unavailable"})
 		return
 	}
+	// Age of the generation actually served (captured with the values
+	// under cfgMu), not of whatever generation is current by now.
+	if !cfgLoadedAt.IsZero() && time.Since(cfgLoadedAt) > configSnapshotMaxAge {
+		c.Header("Retry-After", "60")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "config snapshot too stale"})
+		return
+	}
+	// The auxiliary DB reads that must describe one generation (format
+	// config, origins, ECH proofs, naming, userinfo) run in one short
+	// read-only transaction opened AFTER selection, below. The DNS
+	// prefetch and candidate filtering used to sit inside that
+	// transaction: a cold resolver cache held a repeatable-read snapshot
+	// (and a pool connection) for seconds per subscription request,
+	// pinning xmin and starving writers (reaudit5 cross-review M2).
+	// Time-health and the worker breaker are single queries loaded
+	// outside the transaction; each is its own snapshot by nature.
 
 	// ── 1. Collect alive entries and apply unlock filter ──────────────────────
 	tag := ""
@@ -312,7 +457,13 @@ func (h *Handler) Distribute(
 	pathFilterEnabled := cfgInt(values, "dist_require_path_ok", 1) != 0
 
 	// Time-of-day alive rates for the current UTC hour (pre-aggregated by cleanup).
-	timeHealth := h.loadTimeHealth(c.Request.Context())
+	timeHealth, err := h.loadTimeHealth(c.Request.Context(), h.db)
+	if err != nil {
+		// Fail closed (reaudit5 L8): silently skipping the hourly filter
+		// changes the subscription with no client signal.
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "time-health unavailable"})
+		return
+	}
 	// Warm the DNS verdict cache in parallel (bounded, deduped by host)
 	// before the candidate and chain-entry loops below consult it per
 	// node: serial resolution made cold-cache subscriptions pay one
@@ -451,7 +602,11 @@ func (h *Handler) Distribute(
 	}
 	if err := h.db.WithContext(c.Request.Context()).Raw(
 		`SELECT worker_id, state FROM worker_health WHERE state <> 'healthy'`).Scan(&workerStates).Error; err != nil {
-		log.Warn().Err(err).Msg("distribution: worker health query failed (treating as healthy)")
+		// Fail closed (reaudit5 L8): treating a failed breaker read as
+		// healthy re-admits exactly the Workers the breaker exists to cut.
+		log.Warn().Err(err).Msg("distribution: worker health query failed")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "worker health unavailable"})
+		return
 	}
 	// Apply the breaker per Worker, never pool-wide. worker_health is keyed by
 	// Worker SNI, so a node belongs to a Worker only when it presents that SNI.
@@ -545,9 +700,61 @@ func (h *Handler) Distribute(
 		}
 		cnEntries = append(cnEntries, e)
 	}
+	// Short read-only snapshot transaction for the auxiliary reads that
+	// must agree with each other (reaudit5 M2), opened only now that
+	// DNS/filtering/selection are done and bounded by a timeout so a
+	// sick DB cannot pin the snapshot (cross-review M2). Rolled back
+	// before any rendering; the defer covers early returns.
+	txCtx, txCancel := context.WithTimeout(c.Request.Context(), readSnapshotTimeout)
+	readTx, err := beginReadSnapshot(txCtx, h.db)
+	if err != nil {
+		txCancel()
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "subscription snapshot unavailable"})
+		return
+	}
+	defer func() {
+		readTx.Rollback()
+		txCancel()
+	}()
+	fmtConfig, ferr := loadFormatConfig(txCtx, readTx, string(formatName), factory)
+	if ferr != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "format config unavailable"})
+		return
+	}
+	// Resolve source origins once for the whole batch: a subscription may emit
+	// hundreds of nodes, and a per-node query would mean hundreds of round-trips
+	// on the hottest request path.
+	originPrefix, err := h.originPrefixResolver(txCtx, readTx, selected)
+	if err != nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "source origins unavailable"})
+		return
+	}
+	// ECH is added only for this node's fresh, same-path A/B evidence.
+	// DNS capability alone never enables it; source-supplied ECH is preserved.
+	proofs, err := h.loadECHProofs(txCtx, readTx, selected, tag, values)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ECH policy lookup failed"})
+		log.Error().Err(err).Msg("distribution: ECH policy lookup failed")
+		return
+	}
+	// Naming inputs are loaded once per generation: Render used to run five
+	// config queries per node (thousands of round trips on a big subscription).
+	nameCfg, err := naming.LoadNameConfigWithError(txCtx, readTx)
+	if err != nil {
+		// Fail closed (reaudit5 L8): default-template names silently
+		// rename every node in the subscription.
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "naming config unavailable"})
+		return
+	}
+	userinfo := h.subscriptionUserinfo(txCtx, readTx, selected)
+	readTx.Rollback()
+	txCancel()
+
 	chainPlan, usedEntries, entryNames := buildChainPlan(
 		c.Request.Context(), selected, cnEntries,
-		chainRenderFunc(c.Request.Context(), h.db, preset, filterMode),
+		func(e *cache.NodeCacheEntry, seq int, flags string) string {
+			return naming.Render(c.Request.Context(), e, seq, flags, filterMode, preset, nameCfg)
+		},
 	)
 
 	// Smart balance (C/D ·智能 load-balance groups). Config-gated, default off:
@@ -560,11 +767,6 @@ func (h *Handler) Distribute(
 	}
 	smartBest := make(map[string]smartPick)
 	// Entry relays, mains, port variants and WARP all spend the final budget.
-	fmtConfig, ferr := loadFormatConfig(c.Request.Context(), h.db, string(formatName), factory)
-	if ferr != nil {
-		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "format config unavailable"})
-		return
-	}
 	// Entries are emitted first so every "dialer-proxy" target exists in the
 	// output before the exits that reference it (mihomo resolves by name).
 	// Entry names have distinct seq values and chain planning is disabled.
@@ -585,18 +787,6 @@ func (h *Handler) Distribute(
 			budget.pushed()
 		}
 	}
-	// Resolve source origins once for the whole batch: a subscription may emit
-	// hundreds of nodes, and a per-node query would mean hundreds of round-trips
-	// on the hottest request path.
-	originPrefix := h.originPrefixResolver(c.Request.Context(), selected)
-	// ECH is added only for this node's fresh, same-path A/B evidence.
-	// DNS capability alone never enables it; source-supplied ECH is preserved.
-	proofs, err := h.loadECHProofs(c.Request.Context(), selected, tag, values)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ECH policy lookup failed"})
-		log.Error().Err(err).Msg("distribution: ECH policy lookup failed")
-		return
-	}
 	// Port redundancy: one extra dialable port per CF entry, no probe cost.
 	portVariants := cfPortVariants(values)
 	rg, hasRegion := gen.(interface {
@@ -609,9 +799,6 @@ func (h *Handler) Distribute(
 	if regionMain {
 		clashGen.EnableRegionMainSelection()
 	}
-	// Naming inputs are loaded once per generation: Render used to run five
-	// config queries per node (thousands of round trips on a big subscription).
-	nameCfg := naming.LoadNameConfig(c.Request.Context(), h.db)
 	// Served-set accounting follows actual emission, not Push: synchronous
 	// generators accept or reject at Push (EntryCount delta), while the
 	// deferred link encoders (links/base64) only reveal failures at
@@ -818,10 +1005,31 @@ func (h *Handler) Distribute(
 	// with an empty selection it is the only entry, singbox drops its
 	// masque form, and a 200 empty config would overwrite the client's
 	// last good subscription exactly as in the selected-nodes case.
-	// Deferred links/base64 likewise refuse an empty 200 whenever nodes or
-	// WARP were selected; only a genuinely empty pool with WARP off emits 200.
-	if (string(formatName) == "singbox" || deferredEncoding) && (len(selected) > 0 || warpEligible) && counter != nil && counter.EntryCount() == 0 {
+	// Every format likewise refuses an empty 200 whenever nodes or WARP
+	// were selected; only a genuinely empty pool with WARP off emits 200.
+	if (len(selected) > 0 || warpEligible) && counter != nil && counter.EntryCount() == 0 {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "no nodes could be rendered in the requested format"})
+		return
+	}
+	// EntryCount alone cannot prove an exit was emitted: entry relays
+	// pushed before the render loop inflate it, so a clash subscription
+	// whose exits were all rejected (or starved by relays eating the
+	// budget) shipped a relay-only 200 that overwrote the client's last
+	// working list (reaudit5 cross-review L6; the guard above used to
+	// cover only singbox/deferred formats). renderedIDs records actual
+	// exit acceptance per format, WARP included via warpAccepted.
+	if (len(selected) > 0 || warpEligible) && counter != nil && len(renderedIDs) == 0 && !warpAccepted {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "no nodes could be rendered in the requested format"})
+		return
+	}
+	// An empty exit set while the pool is non-empty (narrow tag/region/
+	// unlock filter, quality floors, breaker) must not overwrite the
+	// client's last working subscription with a 200 empty config
+	// (reaudit5 M1). Only a genuinely empty global pool — reachable only
+	// after a non-empty snapshot was seen, see cache.Ready — emits 200.
+	if rendered == 0 && !warpAccepted && (len(all) > 0 || h.cache.Size() > 0) {
+		c.Header("Retry-After", "60")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "no nodes selected for this subscription"})
 		return
 	}
 
@@ -829,11 +1037,19 @@ func (h *Handler) Distribute(
 	if filename := cfgString(values, "filename_"+string(formatName), ""); filename != "" {
 		c.Header("Content-Disposition", contentDisposition(filename))
 	}
-	if ui := h.subscriptionUserinfo(c.Request.Context()); ui != "" {
+	if ui := userinfo; ui != "" {
 		c.Header("Subscription-Userinfo", ui)
 	}
-	c.Header("Profile-Update-Interval",
-		strconv.Itoa(cfgInt(values, "dist_profile_update_interval", 24)))
+	// Clamp legacy/hand-edited values: a negative or absurd interval in the
+	// header is meaningless to clients (reaudit5 L3).
+	profileInterval := cfgInt(values, "dist_profile_update_interval", 24)
+	if profileInterval < 1 {
+		profileInterval = 24
+	}
+	if profileInterval > 24*365 {
+		profileInterval = 24 * 365
+	}
+	c.Header("Profile-Update-Interval", strconv.Itoa(profileInterval))
 	c.Header("Content-Type", contentType)
 	c.Status(http.StatusOK)
 	n, writeErr := c.Writer.Write(output)
@@ -895,7 +1111,7 @@ func publishRenderedSelectionAfterResponse(ctxErr error, publish func()) {
 // Worker identity for port variants is NOT derived here: origin alone
 // misclassifies self-built VPS exits as Workers (B3-S5); callers use the
 // cache-computed NodeCacheEntry.WorkerEntry.
-func (h *Handler) originPrefixResolver(ctx context.Context, selected []SelectedNode) func(*cache.NodeCacheEntry) string {
+func (h *Handler) originPrefixResolver(ctx context.Context, db *gorm.DB, selected []SelectedNode) (func(*cache.NodeCacheEntry) string, error) {
 	seen := make(map[string]struct{}, 64)
 	ids := make([]string, 0, 64)
 	for _, sn := range selected {
@@ -912,22 +1128,17 @@ func (h *Handler) originPrefixResolver(ctx context.Context, selected []SelectedN
 	origin := make(map[string]string, len(ids))
 	isApex := make(map[string]bool, len(ids))
 	if len(ids) > 0 {
-		warned := false
 		for _, chunk := range chunkStrings(ids, 5000) {
 			var rows []struct {
 				ID         string
 				Identifier string
 				Origin     string
 			}
-			if err := h.db.WithContext(ctx).Table("sources").
+			if err := db.WithContext(ctx).Table("sources").
 				Select("id, identifier, origin").Where("id IN ?", chunk).Scan(&rows).Error; err != nil {
-				// Failed chunks use the defaults; keep trying other chunks, but
-				// report only the first failure to avoid flooding the logs.
-				if !warned {
-					log.Warn().Err(err).Msg("distribution: source origin query failed; prefixes fall back")
-					warned = true
-				}
-				continue
+				// Fail closed (reaudit5 L8): falling back to [免费] for
+				// every node silently relabels self-built/paid exits.
+				return nil, fmt.Errorf("source origin query: %w", err)
 			}
 			for _, r := range rows {
 				origin[r.ID] = r.Origin
@@ -970,25 +1181,60 @@ func (h *Handler) originPrefixResolver(ctx context.Context, selected []SelectedN
 		}
 		return "[免费]"
 	}
-	return prefix
+	return prefix, nil
 }
 
-func (h *Handler) subscriptionUserinfo(ctx context.Context) string {
+func (h *Handler) subscriptionUserinfo(ctx context.Context, db *gorm.DB, selected []SelectedNode) string {
+	// Aggregate only the sources behind the nodes actually served
+	// (reaudit5 L7): a tag/region/unlock-filtered subscription used to
+	// display the whole pool's quota and soonest expiry, numbers with no
+	// relation to the delivered nodes.
+	seen := make(map[string]struct{})
+	ids := make([]string, 0, len(selected))
+	for _, sn := range selected {
+		if sn.Entry == nil {
+			continue
+		}
+		for _, id := range sn.Entry.SourceIDs {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				ids = append(ids, id)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return ""
+	}
 	var agg struct {
 		Upload   int64
 		Download int64
 		Total    int64
 		Expire   *int64
 	}
-	if err := h.db.WithContext(ctx).Raw(`
+	for _, chunk := range chunkStrings(ids, 5000) {
+		var part struct {
+			Upload   int64
+			Download int64
+			Total    int64
+			Expire   *int64
+		}
+		if err := db.WithContext(ctx).Raw(`
 		SELECT COALESCE(SUM(upload), 0)   AS upload,
 		       COALESCE(SUM(download), 0) AS download,
 		       COALESCE(SUM(total), 0)    AS total,
 		       MIN(CASE WHEN expire > 0 THEN expire END) AS expire
 		FROM sources
-		WHERE status = 'active' AND total > 0
-	`).Scan(&agg).Error; err != nil {
-		log.Warn().Err(err).Msg("distribution: subscription-userinfo query failed; header omitted")
+		WHERE status = 'active' AND total > 0 AND id IN ?
+	`, chunk).Scan(&part).Error; err != nil {
+			log.Warn().Err(err).Msg("distribution: subscription-userinfo query failed; header omitted")
+			return ""
+		}
+		agg.Upload += part.Upload
+		agg.Download += part.Download
+		agg.Total += part.Total
+		if part.Expire != nil && (agg.Expire == nil || *part.Expire < *agg.Expire) {
+			agg.Expire = part.Expire
+		}
 	}
 	if agg.Total <= 0 {
 		return ""
@@ -1186,7 +1432,22 @@ func cfgInt(values map[string]string, key string, def int) int {
 	if !ok {
 		return def
 	}
-	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		// A cleared row means "back to default", matching the save-time
+		// validation that skips empty values (cross-review L9).
+		return def
+	}
+	// Boolean spellings in legacy/hand-edited rows: dist_require_ipv4=true
+	// used to parse-fail into the default and silently stay off (L3).
+	// Same tolerant set validateDistConfigs accepts (L9).
+	switch strings.ToLower(trimmed) {
+	case "true", "yes", "on":
+		return 1
+	case "false", "no", "off":
+		return 0
+	}
+	v, err := strconv.Atoi(trimmed)
 	if err != nil {
 		return def
 	}
@@ -1287,21 +1548,20 @@ type hourlyHealth struct {
 }
 
 // loadTimeHealth returns nodeID → alive rate for the current UTC hour.
-func (h *Handler) loadTimeHealth(ctx context.Context) map[uuid.UUID]hourlyHealth {
+func (h *Handler) loadTimeHealth(ctx context.Context, db *gorm.DB) (map[uuid.UUID]hourlyHealth, error) {
 	hour := time.Now().UTC().Hour()
 	var rows []struct {
 		NodeID     uuid.UUID
 		AliveCount int
 		TotalCount int
 	}
-	if err := h.db.WithContext(ctx).Table("node_time_health").
+	if err := db.WithContext(ctx).Table("node_time_health").
 		Select("node_id, alive_count, total_count").Where("hour = ?", hour).
 		Scan(&rows).Error; err != nil {
-		log.Warn().Err(err).Msg("distribution: time-health query failed; hourly filter skipped")
-		return nil
+		return nil, fmt.Errorf("time-health query: %w", err)
 	}
 	if len(rows) == 0 {
-		return nil
+		return nil, nil
 	}
 	m := make(map[uuid.UUID]hourlyHealth, len(rows))
 	for _, r := range rows {
@@ -1310,5 +1570,5 @@ func (h *Handler) loadTimeHealth(ctx context.Context) map[uuid.UUID]hourlyHealth
 		}
 		m[r.NodeID] = hourlyHealth{Rate: float64(r.AliveCount) / float64(r.TotalCount), Total: r.TotalCount}
 	}
-	return m
+	return m, nil
 }

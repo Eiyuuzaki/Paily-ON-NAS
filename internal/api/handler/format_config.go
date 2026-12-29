@@ -1,6 +1,9 @@
 package handler
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +17,10 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
+
+var errFormatConfigConflict = errors.New("format config changed since it was read")
 
 // FormatConfigHandler handles GET/PUT /api/v1/format-configs.
 type FormatConfigHandler struct {
@@ -73,12 +79,20 @@ func (h *FormatConfigHandler) Get(c *gin.Context, formatName string) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "unknown format: " + formatName})
 		return
 	}
-	entry, err := h.toEntry(c, formatName, factory)
+	entry, etag, err := h.toEntry(c, formatName, factory)
 	if err != nil {
 		formatReadError(c, err)
 		return
 	}
+	c.Header("ETag", etag)
 	c.JSON(http.StatusOK, entry)
+}
+
+// formatConfigETagValue fingerprints one config document for If-Match
+// optimistic concurrency.
+func formatConfigETagValue(data []byte) string {
+	sum := sha256.Sum256(data)
+	return `"` + hex.EncodeToString(sum[:]) + `"`
 }
 
 // Update persists a new config JSON for one format.
@@ -112,38 +126,167 @@ func (h *FormatConfigHandler) Update(c *gin.Context, formatName string) {
 		return
 	}
 
-	now := time.Now()
+	expected := c.GetHeader("If-Match")
 	row := model.FormatConfig{
 		FormatName: formatName,
 		Config:     string(raw),
-		UpdatedAt:  now,
+		UpdatedAt:  time.Now(),
 	}
-	if err := h.db.WithContext(c.Request.Context()).Save(&row).Error; err != nil {
+	err = h.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		return saveFormatConfig(tx, &row, factory, expected)
+	})
+	if errors.Is(err, errFormatConfigConflict) {
+		c.JSON(http.StatusConflict, gin.H{"error": "format config changed; reload before saving"})
+		return
+	}
+	if err != nil {
 		log.Error().Err(err).Str("format", formatName).Msg("format-config: save failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save format config"})
 		return
 	}
 
+	c.Header("ETag", formatConfigETagValue(raw))
 	c.JSON(http.StatusOK, api.FormatConfigEntry{FormatName: formatName, Config: req.Config, UpdatedAt: &row.UpdatedAt})
 }
 
-// trialGenerate runs one generation with a synthetic node under the
+// saveFormatConfig checks the editor's read version in the same transaction
+// as its write. Clients without If-Match retain last-write-wins behavior.
+func saveFormatConfig(tx *gorm.DB, row *model.FormatConfig, factory format.FormatFactory, expected string) error {
+	if expected == "" {
+		return tx.Save(row).Error
+	}
+	q := tx
+	if tx.Dialector.Name() == "postgres" {
+		q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	var current model.FormatConfig
+	err := q.First(&current, "format_name = ?", row.FormatName).Error
+	missing := errors.Is(err, gorm.ErrRecordNotFound)
+	if err != nil && !missing {
+		return err
+	}
+	data := []byte(current.Config)
+	if missing {
+		data = factory.DefaultConfig()
+	}
+	if expected != formatConfigETagValue(data) {
+		return errFormatConfigConflict
+	}
+	if !missing {
+		return tx.Save(row).Error
+	}
+
+	// An absent row cannot be locked. Save would first UPDATE a row that
+	// appeared after our read, then upsert on a miss. Only an insert is safe.
+	result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(row)
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected == 0 {
+		return errFormatConfigConflict
+	}
+	return nil
+}
+
+// newTrialNode fills only the fields required by the offline formatters.
+// These values live for one validation and never belong to a saved config.
+func newTrialNode(raw map[string]any) (*node.ProxyNode, error) {
+	switch raw["type"] {
+	case "trojan", "ss":
+		raw["password"] = rand.Text()
+	case "masque":
+		raw["private-key"] = rand.Text()
+		raw["public-key"] = rand.Text()
+	}
+	return node.New(raw)
+}
+
+// trialGenerate runs one generation with synthetic nodes under the
 // candidate config, so a config that parses as JSON but breaks the format's
-// template or option handling is rejected at save time.
+// template or option handling is rejected at save time. The fixture spans
+// several regions and protocols and exercises the region-grouping surface
+// (PushWithRegion/PushSmart/region-main) that a single vless node never
+// touches: template errors that only fire with multiple groups used to
+// save cleanly and fail at subscription time (reaudit5 L6).
 func trialGenerate(factory format.FormatFactory, raw []byte) error {
 	gen := factory.NewGenerator()
-	if n, err := node.New(map[string]any{
-		"name":       "trial",
-		"type":       "vless",
-		"server":     "example.com",
-		"port":       443,
-		"uuid":       "00000000-0000-0000-0000-000000000000",
-		"tls":        true,
-		"network":    "ws",
-		"servername": "example.com",
-		"ws-opts":    map[string]any{"path": "/"},
+	if rg, ok := gen.(interface{ EnableRegionMainSelection() }); ok {
+		rg.EnableRegionMainSelection()
+	}
+	fixtures := []struct {
+		name   string
+		region string
+		raw    map[string]any
+	}{
+		{"trial-hk-1", "HK", map[string]any{
+			"name": "trial-hk-1", "type": "vless", "server": "hk.example.com",
+			"port": 443, "uuid": "00000000-0000-0000-0000-000000000000",
+			"tls": true, "network": "ws", "servername": "hk.example.com",
+			"ws-opts": map[string]any{"path": "/"},
+		}},
+		{"trial-hk-2", "HK", map[string]any{
+			"name": "trial-hk-2", "type": "trojan", "server": "hk2.example.com",
+			"port": 443, "sni": "hk2.example.com",
+		}},
+		{"trial-jp-1", "JP", map[string]any{
+			"name": "trial-jp-1", "type": "ss", "server": "jp.example.com",
+			"port": 8388, "cipher": "aes-256-gcm",
+		}},
+		{"trial-us-1", "US", map[string]any{
+			"name": "trial-us-1", "type": "vmess", "server": "us.example.com",
+			"port": 443, "uuid": "00000000-0000-0000-0000-000000000000",
+			"alterId": 0, "cipher": "auto", "tls": true, "network": "ws",
+			"servername": "us.example.com", "ws-opts": map[string]any{"path": "/"},
+		}},
+	}
+	for _, f := range fixtures {
+		n, err := newTrialNode(f.raw)
+		if err != nil {
+			continue
+		}
+		if rg, ok := gen.(interface {
+			PushWithRegion(n *node.ProxyNode, name, region string)
+		}); ok {
+			rg.PushWithRegion(n, f.name, f.region)
+		} else {
+			gen.Push(n, f.name)
+		}
+		if sg, ok := gen.(interface{ PushSmart(region, name string) }); ok {
+			sg.PushSmart(f.region, f.name)
+		}
+	}
+	// Feature surfaces beyond plain pushes (reaudit5 cross-review L8):
+	// a template/config that only breaks when fallback groups, chain
+	// dialer-proxy entries or a MASQUE/WARP leaf are present used to
+	// save cleanly and fail at subscription time. Exercise each surface
+	// the generator exposes, mirroring how distribution drives it.
+	if fb, ok := gen.(interface {
+		PushFallback(n *node.ProxyNode, name string, servers []string) []string
+		AddRegionMember(name, region string)
+	}); ok {
+		if n, err := newTrialNode(map[string]any{
+			"name": "trial-fallback", "type": "vless", "server": "fb.example.com",
+			"port": 443, "uuid": "00000000-0000-0000-0000-000000000000",
+			"tls": true, "network": "ws", "servername": "fb.example.com",
+			"ws-opts": map[string]any{"path": "/"},
+		}); err == nil {
+			fb.PushFallback(n, "trial-fallback", []string{"192.0.2.1", "192.0.2.2"})
+			fb.AddRegionMember("trial-fallback", "HK")
+		}
+	}
+	if n, err := newTrialNode(map[string]any{
+		"name": "trial-chained", "type": "trojan", "server": "chain.example.com",
+		"port": 443, "sni": "chain.example.com",
+		"dialer-proxy": "trial-hk-1",
 	}); err == nil {
-		gen.Push(n, "trial")
+		gen.Push(n, "trial-chained")
+	}
+	if n, err := newTrialNode(map[string]any{
+		"name": "trial-warp", "type": "masque", "server": "192.0.2.3",
+		"port": 443,
+		"ip":   "192.0.2.4/32", "network": "h3", "udp": true, "mtu": 1280,
+	}); err == nil {
+		gen.Push(n, "trial-warp")
 	}
 	_, err := gen.Generate(format.FormatConfig(raw))
 	return err
@@ -155,8 +298,10 @@ func formatReadError(c *gin.Context, err error) {
 }
 
 // Only a missing row may use the factory template. Otherwise the editor
-// would replace a valid custom template after a failed read.
-func (h *FormatConfigHandler) toEntry(c *gin.Context, name string, factory format.FormatFactory) (api.FormatConfigEntry, error) {
+// would replace a valid custom template after a failed read. The ETag is
+// derived from the same read as the entry: fingerprinting a second read
+// could pair this body with another save's ETag and defeat If-Match.
+func (h *FormatConfigHandler) toEntry(c *gin.Context, name string, factory format.FormatFactory) (api.FormatConfigEntry, string, error) {
 	entry := api.FormatConfigEntry{FormatName: name}
 	var row model.FormatConfig
 	err := h.db.WithContext(c.Request.Context()).First(&row, "format_name = ?", name).Error
@@ -165,13 +310,13 @@ func (h *FormatConfigHandler) toEntry(c *gin.Context, name string, factory forma
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		data = factory.DefaultConfig()
 	case err != nil:
-		return entry, err
+		return entry, "", err
 	default:
 		data = []byte(row.Config)
 		entry.UpdatedAt = &row.UpdatedAt
 	}
 	if err := json.Unmarshal(data, &entry.Config); err != nil || entry.Config == nil {
-		return entry, fmt.Errorf("invalid configuration for %s", name)
+		return entry, "", fmt.Errorf("invalid configuration for %s", name)
 	}
-	return entry, nil
+	return entry, formatConfigETagValue(data), nil
 }

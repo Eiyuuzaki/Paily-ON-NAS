@@ -60,7 +60,7 @@ cp config.example.yaml config.yaml
 
 ```text
 paily-on-nas/
-├── docker-compose.yml           # 四服务编排
+├── docker-compose.yml           # 五服务编排（含 ui profile）
 ├── .env.example                 # 环境变量模板 → 复制为 .env
 ├── etc/
 │   ├── core.yaml.example        # 主服务配置 → 复制为 core.yaml
@@ -123,7 +123,7 @@ docker compose --profile ui up -d
 | `auth.admin_password` | `PAILY_AUTH_ADMIN_PASSWORD` | 管理端登录密码 |
 | `auth.service_secret` | `PAILY_AUTH_SERVICE_SECRET` | fetch / check 上报用的共享密钥 |
 | `auth.jwt_secret` | `PAILY_AUTH_JWT_SECRET` | JWT 签名密钥（≥32 字符） |
-| `checkers[].secret` | — | 每个测活后端的独立密钥（**列表，无法用环境变量覆盖**） |
+| `checkers[].secret` | `PAILY_CHECKERS`（JSON 数组，整体覆盖列表） | 每个测活后端的独立密钥；compose 部署仍手工写两份 YAML，不走环境变量 |
 
 环境变量优先级高于配置文件，前缀 `PAILY_`，嵌套键的 `.` 替换为 `_`。
 
@@ -192,8 +192,77 @@ checker 日志应先出现 `checker: processing done`，再出现 `cache: rebuil
 ### 6. 管理界面容器
 
 nginx 配置做了同源反代（`/api/` → core，`/clash`、`/singbox`、`/base64` 同步代理）。
-界面里的订阅链接按当前访问地址推导出完整 URL（`http://<主机>:21380/clash` 等），
-复制在 http 内网也可用（Clipboard API 不可用时退回 execCommand）。
+界面里的订阅链接按部署形态推导：`CORE_BIND` 为回环/`localhost` 时走 UI 同源
+反代（链接即面板的协议/主机/端口）；填具体 LAN IP 时直连链接携带该 IP 与
+`CORE_PORT`；未设/全网卡时用打开面板的主机名加 `CORE_PORT`（默认 21380）。
+`PAILY_SERVER_LAN_VIA_UI` 可强制选择。收紧暴露面时 `CORE_BIND` 与 `UI_BIND`
+要一起设——ui 反代的是同一套管理/订阅面。复制在 http 内网也可用
+（Clipboard API 不可用时退回 execCommand）。
 
 前端构建产物放 `ui/dist/`（`cd ui && npm ci && npm run build` 生成，不入库），
 用 `docker compose --profile ui up -d` 启动。
+
+### 7. 网络排查：网段冲突 / 宿主 IPv6 受限
+
+compose 固定网段 `172.20.0.0/16` + `fd00:beef:10::/64` 并强制
+`enable_ipv6: true`。与宿主既有网段冲突、或宿主 Docker 的 IPv6
+受限时整栈起不来（`docker compose up` 在建网络阶段报错）。
+
+换网段须三处同步（compose 文件注释亦有）：① `networks.paily` 的两个
+subnet；② ui 服务的静态 `ipv4_address`/`ipv6_address`（须落在新网段）；
+③ core 的 `PAILY_SERVER_TRUSTED_PROXIES`（`.env` 覆盖或 compose 默认值，
+须与 ui 新静态 IP 一致），否则登录节流按 ui 容器 IP 合并计数。
+
+宿主完全不能开 IPv6 时，用 override 关掉（`docker-compose.override.yml`，
+与测 WARP 的 override 是同一文件，按需合并两段）：
+
+```yaml
+services:
+  ui:
+    networks:
+      paily:
+        ipv6_address: !reset null
+networks:
+  paily:
+    enable_ipv6: false
+    ipam:
+      config: !override
+        - subnet: 172.20.0.0/16
+```
+
+关 IPv6 后 v6 入口那套（entryip 的 v6 colo、v6 节点分发）不可用；
+`PAILY_SERVER_TRUSTED_PROXIES` 里的 v6 条目留着无害，ui 的 v4 静态
+地址仍被信任。改完先 `docker compose --profile ui config` 校验渲染，
+再 `docker compose down` 后重新 `up -d`（旧网络需先删）。
+
+### 8. 宿主文件权限（cap_drop 之后）
+
+五服务都 `cap_drop: [ALL]` 只按需 `cap_add`。core/check 以 root 跑并补了
+`DAC_OVERRIDE`（core 另有 `FOWNER`），所以宿主属主非 root、权限
+0600/0700 的 `tokens/`、`data/core/`、`etc/*.yaml`、`scripts/`、`bin/`
+仍可读写执行；若自行改 compose 去掉这两个 cap，上述文件必须改成容器
+root 可读（或把属主改成 root），否则 core 起不来或 token 写不进去。
+
+fetch 以 `nobody`（65534）跑且无任何 cap：宿主 `./bin/paily-fetch`
+必须对 other 可读可执行、`bin/` 目录对 other 可穿越，建议
+`chmod 755 bin bin/paily-fetch`。二进制是 700/750 时 fetch 会
+`permission denied` 反复重启；compose 无法代改宿主权限，换二进制后
+请复查。校验：`docker compose ps` 中 fetch 为 healthy，且
+`docker compose exec fetch ls -l /app/paily-fetch` 能列出文件。
+
+### 9. 已知限制（文档注明，不修）
+
+- **订阅限速按 IP 计数**：同一 NAT 出口后的多个客户端共享失败额度；
+  正确 token 始终放行并清零，所以正常客户端不会被邻居的失败锁死，
+  但错误 token 的客户端在额度耗尽后要等窗口结束才恢复 401（期间
+  429）。这是有意取舍：按 token 计数无法区分猜测者与持错 token 者。
+- **空池宽限期**：全新安装、节点池从未非空时，订阅先返回 503
+  （`subscription pool is empty; waiting for first nodes`，带
+  `Retry-After`），首次成功重建满 2 小时且至少两次重建后仍为空才
+  放行空订阅 200。冷启动时节点因停机过期也不会把客户端最后一份
+  可用订阅覆盖成空。急需立刻验证链路时先加一个可用源等节点入池，
+  不要靠改宽限期绕过。
+- 部分 NAS 挂载不支持 SQLite 的 WAL 辅助文件。程序自动启用 WAL 后若打开数据库失败，
+  会记录警告，保留 `busy_timeout` 并去掉自动添加的 WAL 设置重试一次。
+  若重试仍失败，启动会停止。DSN 中明确指定的 `journal_mode` 始终保留。
+  回退无法解决目录只读或数据库损坏等问题，生产部署仍建议使用 PostgreSQL。

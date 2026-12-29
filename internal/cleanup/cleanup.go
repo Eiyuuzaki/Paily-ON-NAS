@@ -10,6 +10,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/node"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/scoring"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/source"
 	"github.com/google/uuid"
@@ -30,7 +31,10 @@ type RebuildTrigger interface {
 }
 
 func Start(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger, scorer *scoring.Service) {
-	go run(ctx, db, rebuild, scorer)
+	// safe.GoLoop, not a bare goroutine: a panic in any cleanup pass must
+	// neither crash the process nor silently end periodic pruning
+	// (reaudit5 concurrency M1/M2).
+	safe.GoLoop(ctx, "cleanup", func() { run(ctx, db, rebuild, scorer) })
 }
 
 func run(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger, scorer *scoring.Service) {
@@ -239,7 +243,13 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger, scorer 
 	if scorer == nil {
 		log.Warn().Msg("cleanup: scoring service unavailable; skipping orphan tag-score prune")
 	} else if pruned, err := pruneOrphanTagScores(ctx, db, scorer); err != nil {
-		log.Warn().Err(err).Msg("cleanup: prune orphan tag scores failed")
+		// Batches commit independently now (L5): a later batch failing
+		// does not roll back earlier prunes, so changed must still be
+		// recorded or the rebuild trigger is lost.
+		if pruned > 0 {
+			changed = true
+		}
+		log.Warn().Err(err).Int64("rows", pruned).Msg("cleanup: prune orphan tag scores failed")
 	} else if pruned > 0 {
 		changed = true
 		log.Info().Int64("rows", pruned).Msg("cleanup: pruned orphan tag scores")
@@ -258,28 +268,35 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger, scorer 
 	return interval, nil
 }
 
-// pruneOrphanTagScores removes tag scores that no longer have a direct check.
-func pruneOrphanTagScores(ctx context.Context, db *gorm.DB, scorer *scoring.Service) (int64, error) {
-	var pruned int64
-	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var affectedNodeIDs []uuid.UUID
-		if err := tx.Raw(`
-			SELECT DISTINCT s.node_id
-			FROM node_tag_scores s
-			LEFT JOIN node_deep_checks d
-				ON d.node_id = s.node_id
-				AND d.checker_tag = s.checker_tag
-				AND d.source = 'direct'
-			WHERE d.node_id IS NULL
-			ORDER BY s.node_id`).Scan(&affectedNodeIDs).Error; err != nil {
-			return err
-		}
-		if len(affectedNodeIDs) == 0 {
-			return nil
-		}
+// orphanPruneBatchSize bounds one prune transaction's node locks. The
+// previous shape locked every affected node (5000-row batches accumulating
+// in ONE transaction) until the whole prune committed, queueing node
+// writes behind it for the duration (reaudit5 concurrency L5).
+const orphanPruneBatchSize = 1000
 
-		// Batches cap bound parameters below SQLite and PostgreSQL limits.
-		for _, nodeIDBatch := range chunkUUIDs(affectedNodeIDs, deleteBatchSize) {
+// pruneOrphanTagScores removes tag scores that no longer have a direct check.
+// Each batch is its own transaction: locks are released between batches, and
+// a failed batch leaves earlier batches committed (the caller treats a
+// partial count as changed). The anti-join is re-run inside each batch
+// transaction after locking, so the initial scan being outside any
+// transaction cannot delete evidence that landed meanwhile.
+func pruneOrphanTagScores(ctx context.Context, db *gorm.DB, scorer *scoring.Service) (int64, error) {
+	var affectedNodeIDs []uuid.UUID
+	if err := db.WithContext(ctx).Raw(`
+		SELECT DISTINCT s.node_id
+		FROM node_tag_scores s
+		LEFT JOIN node_deep_checks d
+			ON d.node_id = s.node_id
+			AND d.checker_tag = s.checker_tag
+			AND d.source = 'direct'
+		WHERE d.node_id IS NULL
+		ORDER BY s.node_id`).Scan(&affectedNodeIDs).Error; err != nil {
+		return 0, err
+	}
+	var pruned int64
+	for _, nodeIDBatch := range chunkUUIDs(affectedNodeIDs, orphanPruneBatchSize) {
+		var batchPruned int64
+		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			// Scoring locks nodes before writing tag scores. Cleanup uses the
 			// same order so prune and scoring cannot form a lock cycle (C-L14).
 			lock := tx
@@ -294,7 +311,7 @@ func pruneOrphanTagScores(ctx context.Context, db *gorm.DB, scorer *scoring.Serv
 				return err
 			}
 			if len(lockedNodes) == 0 {
-				continue
+				return nil
 			}
 
 			lockedNodeIDs := make([]uuid.UUID, 0, len(lockedNodes))
@@ -322,7 +339,7 @@ func pruneOrphanTagScores(ctx context.Context, db *gorm.DB, scorer *scoring.Serv
 				return err
 			}
 			if len(orphanPairs) == 0 {
-				continue
+				return nil
 			}
 
 			result := tx.Exec(`
@@ -341,9 +358,9 @@ func pruneOrphanTagScores(ctx context.Context, db *gorm.DB, scorer *scoring.Serv
 				return result.Error
 			}
 			if result.RowsAffected == 0 {
-				continue
+				return nil
 			}
-			pruned += result.RowsAffected
+			batchPruned = result.RowsAffected
 
 			// Rechecked pairs identify nodes whose aggregates may have changed.
 			// Recompute in this transaction so scores match the remaining evidence (C-L14).
@@ -356,17 +373,12 @@ func pruneOrphanTagScores(ctx context.Context, db *gorm.DB, scorer *scoring.Serv
 				seen[pair.NodeID] = struct{}{}
 				recomputeIDs = append(recomputeIDs, pair.NodeID)
 			}
-			if err := scorer.RecomputeNodeAggregates(ctx, tx, recomputeIDs); err != nil {
-				return err
-			}
+			return scorer.RecomputeNodeAggregates(ctx, tx, recomputeIDs)
+		})
+		if err != nil {
+			return pruned, err
 		}
-
-		return nil
-	})
-	if err != nil {
-		// The delete and aggregate updates are one transaction. Returning zero
-		// on rollback keeps the caller's row count truthful (C-L14).
-		return 0, err
+		pruned += batchPruned
 	}
 	return pruned, nil
 }
@@ -406,11 +418,14 @@ func refreshTimeHealth(ctx context.Context, db *gorm.DB) error {
 		// The aggregation above ran outside this transaction: a node
 		// deleted since then must not get its summary re-inserted as an
 		// orphan (F13). Re-check parent existence here, locking parents
-		// FOR SHARE on PostgreSQL (ordered by id, the same order node
-		// deletion locks its single row) so a concurrent delete either
-		// commits first and the row is filtered out, or waits and then
-		// deletes the summary we just wrote. SQLite serializes writers,
-		// so the in-transaction check alone is enough there.
+		// FOR KEY SHARE on PostgreSQL (ordered by id) so a concurrent
+		// delete either commits first and the row is filtered out, or
+		// waits and then deletes the summary we just wrote. KEY SHARE
+		// conflicts with deletion's FOR UPDATE but not with ordinary
+		// node UPDATEs, so holding it for every aggregated node no
+		// longer queues the whole write path behind this refresh
+		// (reaudit5 concurrency L5; FOR SHARE did). SQLite serializes
+		// writers, so the in-transaction check alone is enough there.
 		ids := make([]uuid.UUID, 0, len(rows))
 		seen := make(map[uuid.UUID]struct{}, len(rows))
 		for _, r := range rows {
@@ -424,7 +439,7 @@ func refreshTimeHealth(ctx context.Context, db *gorm.DB) error {
 			end := min(start+5000, len(ids))
 			q := tx.Table("nodes").Select("id").Where("id IN ?", ids[start:end]).Order("id")
 			if tx.Dialector.Name() == "postgres" {
-				q = q.Clauses(clause.Locking{Strength: "SHARE"})
+				q = q.Clauses(clause.Locking{Strength: "KEY SHARE"})
 			}
 			var found []uuid.UUID
 			if err := q.Pluck("id", &found).Error; err != nil {
@@ -571,26 +586,83 @@ func probeCutoff(now time.Time) time.Time { return now.Add(-probeEvidenceWindow)
 // archive queries exactly, so the marker and the row-based guard can
 // never disagree about what counts as a success.
 func stampEverSucceeded(ctx context.Context, db *gorm.DB) error {
-	if err := db.WithContext(ctx).Exec(
-		"UPDATE nodes SET ever_succeeded = true" +
-			" WHERE ever_succeeded = false" +
-			" AND (alive = true OR EXISTS (SELECT 1 FROM node_initial_checks c" +
-			" WHERE c.node_id = nodes.id AND c.latency_ms <> -1))",
-	).Error; err != nil {
-		return err
-	}
-	// last_success_at only moves forward: once the newest success row is
-	// pruned, MAX over surviving rows would regress it.
+	// Keyset pages with id-ordered pre-locking (reaudit5 concurrency
+	// L4/L5): the previous two whole-table UPDATEs took row locks in
+	// scan order over the entire pool in single statements.
 	checked := dbtime.Column(db, "c.checked_at")
 	last := dbtime.Column(db, "nodes.last_success_at")
-	return db.WithContext(ctx).Exec(
-		"UPDATE nodes SET last_success_at = (" +
-			"SELECT MAX(" + checked + ") FROM node_initial_checks c" +
-			" WHERE c.node_id = nodes.id AND c.latency_ms <> -1)" +
-			" WHERE EXISTS (SELECT 1 FROM node_initial_checks c" +
-			" WHERE c.node_id = nodes.id AND c.latency_ms <> -1" +
-			" AND (nodes.last_success_at IS NULL OR " + checked + " > " + last + "))",
-	).Error
+	var lastID string
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pageSQL := "SELECT id FROM nodes"
+		var pageArgs []any
+		if lastID != "" {
+			pageSQL += " WHERE id > ?"
+			pageArgs = append(pageArgs, lastID)
+		}
+		pageSQL += " ORDER BY id LIMIT ?"
+		pageArgs = append(pageArgs, deleteBatchSize)
+		var ids []string
+		if err := db.WithContext(ctx).Raw(pageSQL, pageArgs...).Scan(&ids).Error; err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		lastID = ids[len(ids)-1]
+		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := lockNodesOrdered(tx, ids); err != nil {
+				return err
+			}
+			if err := tx.Exec(
+				"UPDATE nodes SET ever_succeeded = true"+
+					" WHERE ever_succeeded = false AND id IN ?"+
+					" AND (alive = true OR EXISTS (SELECT 1 FROM node_initial_checks c"+
+					" WHERE c.node_id = nodes.id AND c.latency_ms <> -1))",
+				ids,
+			).Error; err != nil {
+				return err
+			}
+			// last_success_at only moves forward: once the newest success row is
+			// pruned, MAX over surviving rows would regress it.
+			return tx.Exec(
+				"UPDATE nodes SET last_success_at = ("+
+					"SELECT MAX("+checked+") FROM node_initial_checks c"+
+					" WHERE c.node_id = nodes.id AND c.latency_ms <> -1)"+
+					" WHERE id IN ? AND EXISTS (SELECT 1 FROM node_initial_checks c"+
+					" WHERE c.node_id = nodes.id AND c.latency_ms <> -1"+
+					" AND (nodes.last_success_at IS NULL OR "+checked+" > "+last+"))",
+				ids,
+			).Error
+		})
+		if err != nil {
+			return err
+		}
+		if len(ids) < deleteBatchSize {
+			return nil
+		}
+	}
+}
+
+// lockNodesOrdered pre-locks node rows in id order inside tx (PostgreSQL
+// only; SQLite serializes writers). A bulk UPDATE's own lock order follows
+// its scan plan, which can invert against the id-ordered multi-statement
+// paths (alive votes, prune, convergence) and deadlock; holding the rows
+// first, in the shared order, removes the cycle (reaudit5 concurrency L4).
+// FOR NO KEY UPDATE, not FOR UPDATE (cross-review M5): these passes only
+// rewrite non-key columns (archived_at, ever_succeeded, last_success_at),
+// so the weaker lock still conflicts with deletion's FOR UPDATE and with
+// other writers, but no longer blocks KEY SHARE holders — FK child
+// inserts (initial/deep checks) for a whole 5000-row page behind cleanup.
+func lockNodesOrdered(tx *gorm.DB, ids []string) error {
+	if tx.Dialector.Name() != "postgres" || len(ids) == 0 {
+		return nil
+	}
+	var locked []string
+	return tx.Raw("SELECT id FROM nodes WHERE id IN ? ORDER BY id FOR NO KEY UPDATE", ids).
+		Scan(&locked).Error
 }
 
 // archiveNeverAliveNodes retires nodes created before cutoff that have no
@@ -626,11 +698,19 @@ func archiveCandidatePages(ctx context.Context, db *gorm.DB, updateSQL string, a
 		}
 		lastID = ids[len(ids)-1]
 		now := time.Now().UTC()
-		res := db.WithContext(ctx).Exec(updateSQL, args(now, probeCutoff(now), ids)...)
-		if res.Error != nil {
-			return total, res.Error
+		var affected int64
+		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			if err := lockNodesOrdered(tx, ids); err != nil {
+				return err
+			}
+			res := tx.Exec(updateSQL, args(now, probeCutoff(now), ids)...)
+			affected = res.RowsAffected
+			return res.Error
+		})
+		if err != nil {
+			return total, err
 		}
-		total += res.RowsAffected
+		total += affected
 		if len(ids) < deleteBatchSize {
 			return total, nil
 		}

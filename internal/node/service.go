@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
@@ -183,10 +184,21 @@ func (s *Service) Delete(ctx context.Context, id uuid.UUID) error {
 		if err := lock.Select("id").Where("id = ?", id).First(&node).Error; err != nil {
 			return err
 		}
-		for _, m := range []any{&model.NodeSource{}, &model.NodeInitialCheck{}, &model.NodeDeepCheck{}, &model.NodeTagScore{}, &model.UrgentCheck{}, &model.NodeTimeHealth{}} {
+		for _, m := range []any{&model.NodeSource{}, &model.NodeInitialCheck{}, &model.NodeDeepCheck{}, &model.NodeTagScore{}, &model.NodeTimeHealth{}} {
 			if err := tx.Delete(m, "node_id = ?", id).Error; err != nil {
 				return err
 			}
+		}
+		// Reaudit5 concurrency L3: a live urgent lease row outlives its
+		// node. Deleting it here made the checker's whole round fail
+		// with a permanent ErrLease (the row can never come back, so
+		// every retry of the same payload fails identically). The
+		// retained row lets AcknowledgeRun release the lease; after
+		// expiry pruneRetired reaps it as a dead-node row.
+		if err := tx.Delete(&model.UrgentCheck{},
+			"node_id = ? AND (run_id IS NULL OR lease_until IS NULL OR "+dbtime.Column(tx, "lease_until")+" <= ?)",
+			id, dbtime.Value(tx, time.Now().UTC())).Error; err != nil {
+			return err
 		}
 		return tx.Delete(&model.Node{}, "id = ?", id).Error
 	})

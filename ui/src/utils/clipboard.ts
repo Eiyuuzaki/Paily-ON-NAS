@@ -8,6 +8,8 @@
  * @returns 是否复制成功
  */
 export async function copyText(text: string): Promise<boolean> {
+  // Copying '' would clear the clipboard and still report success.
+  if (!text) return false
   // 首选：Clipboard API（HTTPS / localhost）
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard && window.isSecureContext) {

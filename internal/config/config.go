@@ -34,7 +34,13 @@ type ServerConfig struct {
 	// it differs from the listen port — compose maps CORE_PORT onto the
 	// fixed container port and injects it here (PAILY_SERVER_LAN_PORT).
 	// Zero means "same as Port" (direct binary runs).
-	LanPort        int      `mapstructure:"lan_port"`
+	LanPort int `mapstructure:"lan_port"`
+	// LanBind is the host address compose bound CORE_PORT to
+	// (PAILY_SERVER_LAN_BIND, brackets stripped). A specific non-loopback
+	// address is the only host direct subscription links can use: the
+	// panel may be opened via another hostname/interface where core is
+	// not listening (reaudit5 deploy M2).
+	LanBind        string   `mapstructure:"lan_bind"`
 	LanViaUI       bool     `mapstructure:"lan_via_ui"`
 	CORSOrigins    []string `mapstructure:"cors_origins"`
 	TrustedProxies []string `mapstructure:"trusted_proxies"` // 默认空：不信任任何代理，ClientIP 使用 RemoteAddr；经反代部署时填写反代网段 CIDR 或具体 IP。
@@ -48,6 +54,30 @@ func (c ServerConfig) EffectiveLanPort() int {
 		return c.LanPort
 	}
 	return c.Port
+}
+
+// normalizeLanBind strips the brackets compose/Docker require around an
+// IPv6 host binding (CORE_BIND=[::1]): LanBind carries the bare address,
+// and link builders re-bracket IPv6 literals when forming URLs.
+func normalizeLanBind(bind string) string {
+	bind = strings.TrimSpace(bind)
+	if len(bind) >= 2 && bind[0] == '[' && bind[len(bind)-1] == ']' {
+		if inner := strings.TrimSpace(bind[1 : len(bind)-1]); net.ParseIP(inner) != nil {
+			return inner
+		}
+	}
+	return bind
+}
+
+// isLoopbackLanBind reports whether a normalized lan_bind is loopback-only:
+// a loopback IP (127.0.0.0/8, ::1) or "localhost" in any case, with or
+// without the trailing root dot. Wildcards (0.0.0.0, ::) and specific LAN
+// addresses are not loopback.
+func isLoopbackLanBind(bind string) bool {
+	if ip := net.ParseIP(bind); ip != nil {
+		return ip.IsLoopback()
+	}
+	return strings.EqualFold(strings.TrimSuffix(bind, "."), "localhost")
 }
 
 type DatabaseConfig struct {
@@ -153,9 +183,18 @@ func Load(cfgFile string) (*Config, error) {
 	// PAILY_SERVER_LAN_PORT; zero falls back to server.port.
 	v.SetDefault("server.lan_port", 0)
 	// Compose exposes the host binding only to the core. When the listener
-	// is loopback-only the UI's subscription proxy is the reachable origin.
-	bind := strings.Trim(strings.TrimSpace(os.Getenv("PAILY_SERVER_LAN_BIND")), "[]")
-	v.SetDefault("server.lan_via_ui", net.ParseIP(bind).IsLoopback())
+	// is loopback-only the UI's subscription proxy is the reachable origin;
+	// "localhost" is loopback too even though it is not an IP literal.
+	// A specific LAN address stays direct, but links must carry that
+	// address itself (server.lan_bind), not whatever hostname the panel
+	// was opened through.
+	// These defaults only register the keys for AutomaticEnv: the env
+	// value (e.g. the bracketed IPv6 form "[::1]" compose passes through
+	// from CORE_BIND) overrides any default verbatim, so bracket
+	// stripping and the loopback derivation happen after Unmarshal,
+	// on whichever source actually won.
+	v.SetDefault("server.lan_bind", "")
+	v.SetDefault("server.lan_via_ui", false)
 
 	if configFile != "" {
 		if err := v.ReadInConfig(); err != nil {
@@ -184,6 +223,14 @@ func Load(cfgFile string) (*Config, error) {
 	var cfg Config
 	if err := v.Unmarshal(&cfg); err != nil {
 		return nil, err
+	}
+	cfg.Server.LanBind = normalizeLanBind(cfg.Server.LanBind)
+	// Derive the link mode from the normalized bind unless the operator
+	// set lan_via_ui explicitly (env or config file); the registered
+	// default above is only a placeholder for AutomaticEnv.
+	if strings.TrimSpace(os.Getenv("PAILY_SERVER_LAN_VIA_UI")) == "" &&
+		!v.InConfig("server.lan_via_ui") {
+		cfg.Server.LanViaUI = isLoopbackLanBind(cfg.Server.LanBind)
 	}
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("config: %w", err)
@@ -262,6 +309,11 @@ func normalizePlaceholder(s string) string {
 // is 42 characters — long enough to satisfy minJWTSecretLen, so an exact-match
 // blacklist accepted it and a copied .env.example started a server whose JWT
 // key was public. Any suffix, any separator spelling is now rejected.
+// IsWeakSecret exposes the startup placeholder check to the panel token
+// setter: a token the binary would refuse at boot must not become
+// acceptable just because it was typed into the panel (reaudit5 M5).
+func IsWeakSecret(v string) bool { return isWeakSecret(v) }
+
 func isWeakSecret(v string) bool {
 	n := normalizePlaceholder(v)
 	if weakSecrets[n] {

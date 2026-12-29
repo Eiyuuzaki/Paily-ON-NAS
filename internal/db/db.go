@@ -19,36 +19,54 @@ import (
 	"gorm.io/gorm/logger"
 )
 
-// Init opens the database connection and runs AutoMigrate for all models.
-func Init(cfg *config.Config) (*gorm.DB, error) {
-	// Reject an unknown type instead of falling through to sqlite.
-	//
-	// A mistyped database.type ("postgresql", "pg", an empty value) used to
-	// surface as a sqlite error from the first query, pointing the operator
-	// at a driver the deployment never uses. Naming the accepted values
-	// here turns that into one actionable line at startup. The sqlite
-	// driver is the pure-Go glebarez/modernc build, so the CGO_ENABLED=0
-	// release binary can really open SQLite (verify 8-8).
-	var dialector gorm.Dialector
-	switch cfg.Database.Type {
-	case "postgres":
-		dialector = postgres.Open(cfg.Database.DSN)
-	case "sqlite":
-		dialector = sqlite.Open(cfg.Database.DSN)
-	default:
-		return nil, fmt.Errorf("unsupported database.type %q: use \"postgres\" or \"sqlite\"", cfg.Database.Type)
-	}
-
-	db, err := gorm.Open(dialector, &gorm.Config{
-		// Normalize dialect-specific duplicate key errors so callers can handle
-		// PostgreSQL and SQLite conflicts through gorm.ErrDuplicatedKey.
+func openDialector(d gorm.Dialector) (*gorm.DB, error) {
+	db, err := gorm.Open(d, &gorm.Config{
 		TranslateError: true,
 		Logger:         logger.Default.LogMode(logger.Silent),
 	})
-	if err != nil {
-		return nil, fmt.Errorf("open db: %w", err)
+	if err == nil {
+		return db, nil
 	}
+	// A failed automatic Ping can leave a pool attached to the returned DB.
+	if db != nil {
+		if pool, poolErr := db.DB(); poolErr == nil && pool != nil {
+			_ = pool.Close()
+		}
+	}
+	return nil, fmt.Errorf("open db: %w", err)
+}
 
+func openDatabase(cfg *config.Config) (*gorm.DB, error) {
+	dsn := cfg.Database.DSN
+	switch cfg.Database.Type {
+	case "postgres":
+		return openDialector(postgres.Open(dsn))
+	case "sqlite":
+		// SQLite applies pragmas while GORM reads sqlite_version(), before
+		// Open returns. Only retry if removing our own WAL setting changes
+		// the DSN. This keeps the operator's pragmas and busy_timeout intact.
+		primary, fallback := sqliteDSN(dsn), sqliteDSNNoWAL(dsn)
+		db, err := openDialector(sqlite.Open(primary))
+		if err == nil || primary == fallback {
+			return db, err
+		}
+		log.Warn().Msg("db: sqlite open failed with automatic WAL; retrying without it")
+		db, retryErr := openDialector(sqlite.Open(fallback))
+		if retryErr != nil {
+			return nil, errors.Join(err, fmt.Errorf("without automatic WAL: %w", retryErr))
+		}
+		return db, nil
+	default:
+		return nil, fmt.Errorf("unsupported database.type %q: use \"postgres\" or \"sqlite\"", cfg.Database.Type)
+	}
+}
+
+// Init opens the database connection and runs AutoMigrate for all models.
+func Init(cfg *config.Config) (*gorm.DB, error) {
+	db, err := openDatabase(cfg)
+	if err != nil {
+		return nil, err
+	}
 	sqlDB, err := db.DB()
 	if err != nil {
 		return nil, fmt.Errorf("get sql.DB: %w", err)
@@ -165,6 +183,35 @@ func ensureNodeSourceCreatedAt(db *gorm.DB) error {
 		time.Now(), time.Unix(0, 0).UTC()).Error
 }
 
+// sqliteDSN appends the pragmas a plain file-path DSN needs: WAL so
+// readers do not block the single writer, and a busy_timeout so a writer
+// in another process waits instead of failing with SQLITE_BUSY
+// (reaudit5 concurrency L6). Pragmas the operator already set are kept.
+func sqliteDSN(dsn string) string { return sqliteDSNWithWAL(dsn, true) }
+
+// sqliteDSNNoWAL is sqliteDSN without the WAL pragma, for the degrade
+// path when the filesystem cannot host WAL sidecars (L13).
+func sqliteDSNNoWAL(dsn string) string { return sqliteDSNWithWAL(dsn, false) }
+
+func sqliteDSNWithWAL(dsn string, wal bool) string {
+	var params []string
+	lower := strings.ToLower(dsn)
+	if !strings.Contains(lower, "busy_timeout") {
+		params = append(params, "_pragma=busy_timeout(10000)")
+	}
+	if wal && !strings.Contains(lower, "journal_mode") {
+		params = append(params, "_pragma=journal_mode(WAL)")
+	}
+	if len(params) == 0 {
+		return dsn
+	}
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	return dsn + sep + strings.Join(params, "&")
+}
+
 func connectionPoolSettings(cfg *config.Config) (maxOpenConns, maxIdleConns int, connMaxLifetime time.Duration) {
 	maxOpenConns = cfg.Database.MaxOpenConns
 	maxIdleConns = cfg.Database.MaxIdleConns
@@ -194,12 +241,15 @@ func connectionPoolSettings(cfg *config.Config) (maxOpenConns, maxIdleConns int,
 	default: // sqlite
 		// Reached only after Init validated the type; kept as a fallback so this
 		// helper stays total rather than panicking on an unexpected value.
-		if maxOpenConns <= 0 {
-			maxOpenConns = 1
-		}
-		if maxIdleConns <= 0 {
-			maxIdleConns = 1
-		}
+		// Clamp to one connection even when the config carries the
+		// PostgreSQL example values (6/2): following config.example.yaml
+		// to sqlite used to keep a 6-connection pool with no busy_timeout,
+		// so concurrent writers scattered SQLITE_BUSY across write paths
+		// (reaudit5 concurrency L6). One connection serializes writers in
+		// the pool instead; sqliteDSN's WAL + busy_timeout cover other
+		// processes.
+		maxOpenConns = 1
+		maxIdleConns = 1
 		connMaxLifetime = 0
 	}
 

@@ -3,7 +3,8 @@
 #   docker compose up -d
 # compose 自动叠加同目录的 docker-compose.override.yml。
 # NET_ADMIN 是额外容器权限；宿主没有 /dev/net/tun 时 check 会起不来，
-# 不测 WARP/WireGuard 就不要启用本文件。
+# 不测 WARP/WireGuard 就不要启用本文件。主 compose 的 cap_drop: [ALL]
+# 不影响这里 cap_add 的 NET_ADMIN（add 在 drop 之后生效）。
 services:
   check:
     cap_add:
@@ -18,3 +19,17 @@ services:
 #   core:
 #     ports: !override
 #       - "127.0.0.1:21380:21380"
+
+# 宿主 Docker IPv6 受限时关 IPv6（与上面的 check 段可合并在同一文件；
+# 说明见 docs/build-and-deploy.md「网络排查」）：
+# services:
+#   ui:
+#     networks:
+#       paily:
+#         ipv6_address: !reset null
+# networks:
+#   paily:
+#     enable_ipv6: false
+#     ipam:
+#       config: !override
+#         - subnet: 172.20.0.0/16

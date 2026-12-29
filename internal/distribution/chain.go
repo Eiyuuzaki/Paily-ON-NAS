@@ -5,9 +5,7 @@ import (
 	"strings"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cache"
-	"github.com/Eiyuuzaki/paily-on-nas/internal/naming"
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
-	"gorm.io/gorm"
 )
 
 // buildChainPlan picks domestic entry nodes and assigns each selected
@@ -132,15 +130,4 @@ func proxyWithChain(orig *node.ProxyNode, entryName string) *node.ProxyNode {
 	}
 	// Push() overrides the output name, so the clone only needs the raw map.
 	return clone
-}
-
-// chainRenderFunc builds the naming.Render callback used for entry names. The
-// naming inputs are loaded once per generation: Render used to run five config
-// queries per node, which multiplied into thousands of round trips on a
-// thousand-node subscription.
-func chainRenderFunc(ctx context.Context, db *gorm.DB, preset, filterMode string) func(*cache.NodeCacheEntry, int, string) string {
-	cfg := naming.LoadNameConfig(ctx, db)
-	return func(e *cache.NodeCacheEntry, seq int, flags string) string {
-		return naming.Render(ctx, e, seq, flags, filterMode, preset, cfg)
-	}
 }

@@ -46,6 +46,15 @@ x-logging: &default-logging
     max-size: "10m"
     max-file: "3"
 
+# 五服务统一禁止提权（reaudit5 deploy L10）。各服务另有 cap_drop: ALL，
+# 只按需 cap_add（postgres/ui 的入口需要 setuid/chown，ui 还要绑 80；
+# core/check 以 root 跑但 cap 全 drop 时，宿主属主非 root、权限 0600/0700
+# 的 bind 文件（tokens/、data/core/、etc/*.yaml、scripts/、bin/）连读都
+# 读不了，core 还要写 tokens/data 并 chmod，故补 DAC_OVERRIDE（+core
+# FOWNER）；fetch 以 nobody 跑，见其服务注释的权限要求）。
+x-security: &default-security
+  - no-new-privileges:true
+
 services:
   # ─────────────────────────────────────────────────────────────── 数据库
   postgres:
@@ -53,6 +62,11 @@ services:
     container_name: paily-postgres
     logging: *default-logging
     restart: unless-stopped
+    security_opt: *default-security
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    read_only: true
+    tmpfs: [/var/run/postgresql, /tmp]
     environment:
       POSTGRES_USER: paily
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 中设置 POSTGRES_PASSWORD}
@@ -80,6 +94,11 @@ services:
     image: alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
     container_name: paily-core
     logging: *default-logging
+    security_opt: *default-security
+    cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE, FOWNER]
+    read_only: true
+    tmpfs: [/tmp]
     restart: unless-stopped
     # 停机时 core 会先排空在途请求（≤25s）再等后台提交（≤20s），docker 默认只给 10s
     # 就 SIGKILL，宽限太短会让优雅停机的代码形同虚设。
@@ -171,6 +190,20 @@ services:
     image: alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
     container_name: paily-fetch
     logging: *default-logging
+    # fetch 无写卷（只有只读二进制挂载），直接以 nobody 跑；
+    # core/check/ui/postgres 的入口或数据卷权限仍需 root 起步
+    # （postgres/ui 入口会自行降权到服务用户）。
+    # ⚠️ nobody 权限要求：宿主 ./bin/paily-fetch 必须对 other 可读可执行
+    # （chmod 755 bin/paily-fetch），且其父目录 bin/ 须 other 可穿越（755）。
+    # 二进制若是 700/750（属主为 NAS 用户），fetch 会 permission denied
+    # 反复重启——compose 无法代改宿主文件权限，升级/换二进制后请复查。
+    # 校验：docker compose exec fetch ls -l /app/paily-fetch 应能列出且
+    # 容器 healthy；起不来先在宿主 ls -l bin/ 核对权限位。
+    user: "65534:65534"
+    security_opt: *default-security
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: [/tmp]
     restart: unless-stopped
     depends_on:
       core:
@@ -200,6 +233,14 @@ services:
         read_only: true
         bind:
           create_host_path: false
+    # 无 HTTP 面可探：PID 1 存活即 healthy，至少让 compose ps 能区分
+    # 「在跑」与「反复重启/僵死」（reaudit5 deploy L10）。
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     networks:
       - paily
 
@@ -209,6 +250,11 @@ services:
     image: alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
     container_name: paily-check
     logging: *default-logging
+    security_opt: *default-security
+    cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE]
+    read_only: true
+    tmpfs: [/tmp]
     # 关闭时给 checker 收尾的时间：先取消在途周期、最多等 60s 再退出。
     # 默认 10s 会让它被 SIGKILL，丢掉一轮已测完但未上报的结果。
     stop_grace_period: 75s
@@ -244,12 +290,13 @@ services:
       DEEP_PING_FILTER_DEAD: ${DEEP_PING_FILTER_DEAD:-true}
       GEO_MODE: ${GEO_MODE:-native_api}
       SPEED_ENABLED: ${SPEED_ENABLED:-false}
-      # 下载测速目标；开启 SPEED_ENABLED 时必须给值，否则测速项整体跳过。
+      # 下载测速目标；开启 SPEED_ENABLED 时在此给值（环境变量优先于
+      # etc/check.yaml 的 deep.speed.url），两处都空则测速项整体跳过。
       SPEED_URL: ${SPEED_URL:-}
       SCRIPT_DIR: "/app/scripts"
       # 节点级并发：yaml 默认 2 是脚本检查 90 分钟瓶颈（423 节点 0.08/s）
-      DEEP_SCRIPT_NODE_CONCURRENCY: "12"
-      DEEP_SCRIPT_CONCURRENCY: "64"  # config.go reads this exact variable; 12 nodes x 5 scripts = 60 demand
+      DEEP_SCRIPT_NODE_CONCURRENCY: ${DEEP_SCRIPT_NODE_CONCURRENCY:-12}
+      DEEP_SCRIPT_CONCURRENCY: ${DEEP_SCRIPT_CONCURRENCY:-64}  # config.go reads this exact variable; 12 nodes x 5 scripts = 60 demand
       PROGRESS_BAR: ${PROGRESS_BAR:-false}
     # WireGuard/WARP 测试需要的 NET_ADMIN + /dev/net/tun 不写死在主 compose：
     # 无 tun 的宿主整栈会起不来（R13/E-12）。测 WARP/WireGuard 时启用：
@@ -273,6 +320,12 @@ services:
         bind:
           create_host_path: false
       - ./scripts:/app/scripts:ro
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     networks:
       - paily
 
@@ -284,6 +337,11 @@ services:
     container_name: paily-ui
     logging: *default-logging
     restart: unless-stopped
+    security_opt: *default-security
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, NET_BIND_SERVICE, SETGID, SETUID]
+    read_only: true
+    tmpfs: [/var/cache/nginx, /var/run, /tmp]
     depends_on:
       core:
         condition: service_healthy
@@ -305,7 +363,18 @@ services:
         bind:
           create_host_path: false
     ports:
-      - "${UI_PORT:-21381}:80"
+      # UI_BIND 与 CORE_BIND 对称（reaudit5 deploy M1）：ui 同时反代
+      # /api/（管理登录）与订阅路径，暴露面与 core 相同。只收紧
+      # CORE_BIND 而不收紧 UI_BIND，管理/订阅面仍经 ui 全网卡可达。
+      # 不设 = 全网卡（旧行为）；127.0.0.1 只本机、LAN IP 只内网，
+      # IPv6 地址需带方括号。UI_PORT 仍须纯数字。
+      - "${UI_BIND:+${UI_BIND}:}${UI_PORT:-21381}:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     networks:
       paily:
         # 固定 IP：core 的 trusted_proxies 只信任这一个地址（见 core 环境变量）。
@@ -322,6 +391,9 @@ networks:
     #   2. ui 服务的静态 ipv4_address / ipv6_address（须落在新网段内）；
     #   3. core 的 PAILY_SERVER_TRUSTED_PROXIES 默认值（或 .env 覆盖值），
     #      须与 ui 的新静态 IP 一致。
+    # 宿主 Docker IPv6 受限/网段冲突时的关 IPv6 与换网段路径见
+    # docs/build-and-deploy.md「网络排查」（override 示例在
+    # docker-compose.override.yml.example 注释里）。
     enable_ipv6: true
     ipam:
       config:

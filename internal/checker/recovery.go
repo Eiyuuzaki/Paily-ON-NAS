@@ -91,7 +91,7 @@ func waitRecovery(ctx context.Context, wake <-chan struct{}, tick <-chan time.Ti
 // The database is the source of truth. The buffered notification only shortens
 // the delay; a restart or a lost notification never loses committed work.
 func (h *Handler) StartRecovery(ctx context.Context) {
-	h.runDetached("checker-recovery", func() {
+	h.runDetachedLoop(ctx, "checker-recovery", func() {
 		tick := time.NewTicker(time.Minute)
 		defer tick.Stop()
 		for ctx.Err() == nil {

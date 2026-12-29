@@ -30,6 +30,12 @@ type fakeDistributionCache struct {
 
 func (f *fakeDistributionCache) Ready() bool { return true }
 
+func (f *fakeDistributionCache) Readiness() (cache.Readiness, time.Duration) {
+	return cache.ReadinessReady, 0
+}
+
+func (f *fakeDistributionCache) Size() int { return len(f.entries) }
+
 func (f *fakeDistributionCache) ForTag(_ string) []*cache.NodeCacheEntry {
 	return f.entries
 }
@@ -59,7 +65,7 @@ func newDistributionE2EHandler(t *testing.T, entries []*cache.NodeCacheEntry) (*
 	}
 	sqlDB.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = sqlDB.Close() })
-	if err := db.AutoMigrate(&model.Config{}, &model.FormatConfig{}, &model.Source{}); err != nil {
+	if err := db.AutoMigrate(&model.Config{}, &model.FormatConfig{}, &model.Source{}, &model.NodeTimeHealth{}, &model.WorkerHealth{}); err != nil {
 		t.Fatal(err)
 	}
 

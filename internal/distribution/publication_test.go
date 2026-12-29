@@ -23,13 +23,13 @@ func (r *selectionPublicationRecorder) RecordDistributionSelection(served map[uu
 
 func TestRenderedSelectionExcludesSkippedEntries(t *testing.T) {
 	good := bucketEntry(t, "secure-HK", "93.184.216.101", false, 0.90)
-	good.ID = uuid.MustParse("00000000-0000-0000-0000-000000000001")
+	good.ID = uuid.New()
 
 	echFailed := *good
-	echFailed.ID = uuid.MustParse("00000000-0000-0000-0000-000000000002")
+	echFailed.ID = uuid.New()
 
 	unrenderable := *good
-	unrenderable.ID = uuid.MustParse("00000000-0000-0000-0000-000000000003")
+	unrenderable.ID = uuid.New()
 	unrenderable.ProxyNode = nil
 
 	rendered := make(map[uuid.UUID]struct{})
@@ -48,9 +48,9 @@ func TestRenderedSelectionExcludesSkippedEntries(t *testing.T) {
 }
 
 func TestRecordEmittedNamesCountsOnlyEncodedEntries(t *testing.T) {
-	encoded := uuid.MustParse("00000000-0000-0000-0000-000000000021")
-	variantOnly := uuid.MustParse("00000000-0000-0000-0000-000000000022")
-	unencoded := uuid.MustParse("00000000-0000-0000-0000-000000000023")
+	encoded := uuid.New()
+	variantOnly := uuid.New()
+	unencoded := uuid.New()
 	candidates := map[string]uuid.UUID{
 		"node-a":      encoded,
 		"node-b":      variantOnly,
@@ -74,8 +74,8 @@ func TestRecordEmittedNamesCountsOnlyEncodedEntries(t *testing.T) {
 }
 
 func TestGenerationFailurePreservesPublishedSelection(t *testing.T) {
-	oldID := uuid.MustParse("00000000-0000-0000-0000-000000000011")
-	newID := uuid.MustParse("00000000-0000-0000-0000-000000000012")
+	oldID := uuid.New()
+	newID := uuid.New()
 	recorder := &selectionPublicationRecorder{
 		served: map[uuid.UUID]struct{}{oldID: {}},
 	}
@@ -105,10 +105,10 @@ func TestPublishRenderedSelectionWithoutCache(t *testing.T) {
 // Keep the collector's entry type tied to the cache row used by the handler.
 var _ = (*cache.NodeCacheEntry)(nil)
 
-// F1-9: an empty rendered set with a non-empty selection must not wipe
-// the coverage set; a genuinely empty selection publishes empty.
+// F1-9/L1: an empty rendered set must not wipe the coverage set,
+// whatever the selection size.
 func TestPublishRenderedSelectionEmptyRenderedKeepsPrevious(t *testing.T) {
-	oldID := uuid.MustParse("00000000-0000-0000-0000-000000000031")
+	oldID := uuid.New()
 	recorder := &selectionPublicationRecorder{served: map[uuid.UUID]struct{}{oldID: {}}}
 	publishRenderedSelection(recorder, map[uuid.UUID]struct{}{}, 3, nil)
 	if recorder.calls != 0 {
@@ -119,15 +119,15 @@ func TestPublishRenderedSelectionEmptyRenderedKeepsPrevious(t *testing.T) {
 	}
 }
 
-func TestPublishRenderedSelectionEmptySelectionPublishesEmpty(t *testing.T) {
-	oldID := uuid.MustParse("00000000-0000-0000-0000-000000000032")
+func TestPublishRenderedSelectionEmptySelectionKeepsPrevious(t *testing.T) {
+	oldID := uuid.New()
 	recorder := &selectionPublicationRecorder{served: map[uuid.UUID]struct{}{oldID: {}}}
 	publishRenderedSelection(recorder, map[uuid.UUID]struct{}{}, 0, nil)
-	if recorder.calls != 1 {
-		t.Fatalf("empty selection published %d times, want one", recorder.calls)
+	if recorder.calls != 0 {
+		t.Fatalf("empty selection published %d times, want none", recorder.calls)
 	}
-	if len(recorder.served) != 0 {
-		t.Fatal("empty selection did not publish the empty set")
+	if _, exists := recorder.served[oldID]; !exists || len(recorder.served) != 1 {
+		t.Fatal("empty selection wiped the previous coverage set")
 	}
 }
 

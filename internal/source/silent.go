@@ -2,6 +2,8 @@ package source
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
@@ -57,16 +59,40 @@ func (s *Service) SweepSilentSubscriptions(ctx context.Context, now time.Time, d
 		return 0, nil
 	}
 	changed := 0
+	var deferred error
 	for _, src := range candidates {
 		ok, err := s.markFetchDeadAndClean(ctx, src.ID, src.ContentHash, &check)
 		if err != nil {
+			if isLockContention(err) {
+				// Reaudit5 concurrency L1: the NOWAIT table lock in
+				// stillSilent loses to any in-flight admission
+				// transaction. That is per-candidate bad luck, not a
+				// batch failure — skip this source (it stays a
+				// candidate next pass) and keep sweeping; the
+				// admission usually commits within the batch.
+				deferred = err
+				continue
+			}
 			return changed, err
 		}
 		if ok {
 			changed++
 		}
 	}
-	return changed, nil
+	return changed, deferred
+}
+
+// isLockContention reports PostgreSQL lock_not_available (55P03, the NOWAIT
+// failure) and deadlock_detected (40P01): both are transient, candidate-
+// scoped, and safe to defer to the next sweep.
+func isLockContention(err error) bool {
+	var state interface{ SQLState() string }
+	if errors.As(err, &state) {
+		return state.SQLState() == "55P03" || state.SQLState() == "40P01"
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "55P03") || strings.Contains(msg, "40P01") ||
+		strings.Contains(msg, "could not obtain lock") || strings.Contains(msg, "deadlock detected")
 }
 
 type silentCheck struct {

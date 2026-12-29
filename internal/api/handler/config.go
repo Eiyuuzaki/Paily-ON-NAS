@@ -94,6 +94,92 @@ func validateNumericConfigs(incoming map[string]string) error {
 	return nil
 }
 
+// validateDistConfigs bounds the dist_* distribution knobs (reaudit5 L3).
+// They used to bypass numeric validation entirely: a negative
+// dist_profile_update_interval went into the response header verbatim,
+// score floors outside [0,1] were silently clamped (so -1 read as "set"
+// but behaved as 0 = admit everything), and boolean keys written as
+// "true" parse-failed into their defaults. Only keys present in the
+// request are checked; legacy rows keep runtime clamping as backstop.
+// dist_max_nodes=0 remains the documented "no cap" spelling.
+func validateDistConfigs(incoming map[string]string) error {
+	intKeys := map[string][2]int{ // key -> [min, max]
+		"dist_max_nodes":               {0, 100000},
+		"dist_profile_update_interval": {1, 24 * 365},
+		"dist_region_other_max":        {0, 100000},
+		"dist_per_path_max":            {0, 100000},
+	}
+	for key, bounds := range intKeys {
+		raw, present := incoming[key]
+		if !present || strings.TrimSpace(raw) == "" {
+			// Empty means "clear back to default" (the panel submits
+			// every field, blank ones included); runtime cfgInt falls
+			// back to the default for an empty row (cross-review L9).
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(raw))
+		if err != nil || n < bounds[0] || n > bounds[1] {
+			return fmt.Errorf("config %q must be an integer between %d and %d", key, bounds[0], bounds[1])
+		}
+	}
+	for _, key := range []string{"dist_other_min_score", "dist_other_fallback_min", "dist_selfbuilt_min_score"} {
+		raw, present := incoming[key]
+		if !present || strings.TrimSpace(raw) == "" {
+			continue
+		}
+		n, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < 0 || n > 1 {
+			return fmt.Errorf("config %q must be a finite number between 0 and 1", key)
+		}
+	}
+	for _, key := range []string{
+		"dist_allow_paid_selfsigned", "dist_allow_plaintext", "dist_dedupe_same_server",
+		"dist_require_ipv4", "dist_require_path_ok",
+	} {
+		raw, present := incoming[key]
+		if !present || strings.TrimSpace(raw) == "" {
+			continue
+		}
+		// Tolerant boolean spellings (cross-review L9): hand-edited rows
+		// and other tools write yes/no/on/off; cfgInt reads the same set
+		// at runtime, so validation must not reject what runtime honours.
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "0", "1", "true", "false", "yes", "no", "on", "off":
+		default:
+			return fmt.Errorf("config %q must be a boolean (0/1, true/false, yes/no, on/off)", key)
+		}
+	}
+	if raw, present := incoming["dist_selfsigned_fallback"]; present && strings.TrimSpace(raw) != "" {
+		switch strings.TrimSpace(raw) {
+		case "short", "empty", "none":
+		default:
+			return fmt.Errorf("config %q must be short, empty or none", "dist_selfsigned_fallback")
+		}
+	}
+	if raw, present := incoming["dist_cf_port_variants"]; present && strings.TrimSpace(raw) != "" {
+		for _, part := range strings.Split(raw, ",") {
+			port, err := strconv.Atoi(strings.TrimSpace(part))
+			if err != nil || port < 1 || port > 65535 {
+				return fmt.Errorf("config %q must be a comma-separated list of ports", "dist_cf_port_variants")
+			}
+		}
+	}
+	if raw, present := incoming["dist_smart_regions"]; present && strings.TrimSpace(raw) != "" {
+		for _, part := range strings.Split(raw, ",") {
+			code := strings.TrimSpace(part)
+			if len(code) != 2 {
+				return fmt.Errorf("config %q must be a comma-separated list of two-letter region codes", "dist_smart_regions")
+			}
+			for i := 0; i < 2; i++ {
+				if c := code[i]; (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') {
+					return fmt.Errorf("config %q must be a comma-separated list of two-letter region codes", "dist_smart_regions")
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // validateUnmeasuredScoreCap ensures the configured ceiling is finite, in [0,1],
 // and below the effective S-grade threshold. 0 explicitly disables the cap.
 func validateUnmeasuredScoreCap(capRaw, gradeRaw string) error {
@@ -506,6 +592,8 @@ func configETag(rows []model.Config) string {
 
 // Get handles GET /api/v1/config — returns the full KV config map.
 func (h *ConfigHandler) Get(c *gin.Context) {
+	// The map can carry subscribe_token; never store it (reaudit5 L2).
+	c.Header("Cache-Control", "private, no-store")
 	var rows []model.Config
 	if err := h.db.Find(&rows).Error; err != nil {
 		response.InternalError(c, "failed to get configs")
@@ -545,6 +633,7 @@ func (h *ConfigHandler) Docs(c *gin.Context) {
 // Update handles PUT /api/v1/config — upserts each key/value pair and returns
 // the full updated config map.
 func (h *ConfigHandler) Update(c *gin.Context) {
+	c.Header("Cache-Control", "private, no-store")
 	var req api.ConfigUpdateJSONRequestBody
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "invalid request body")
@@ -610,6 +699,10 @@ func (h *ConfigHandler) Update(c *gin.Context) {
 			log.Warn().Strs("keys", undeclaredKeys).Msg("config update: ignored undeclared persisted keys")
 		}
 		if err := validateNumericConfigs(req); err != nil {
+			validationErr = err
+			return err
+		}
+		if err := validateDistConfigs(req); err != nil {
 			validationErr = err
 			return err
 		}

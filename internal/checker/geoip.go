@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
@@ -78,7 +79,9 @@ func lookupGeoIPCountries(ctx context.Context, ips []string) map[string]string {
 		rateLimited := false
 		for _, ip := range uniqueIPs[start:end] {
 			wg.Add(1)
-			go func(ip string) {
+			// safe.Go: see reservedHosts — a worker panic skips this IP
+			// instead of crashing the process (reaudit5 M1).
+			safe.Go("geoip-http", func() {
 				defer wg.Done()
 				req, err := http.NewRequestWithContext(lookupCtx, "GET", geoIPLookupBaseURL+"/"+ip, nil)
 				if err != nil {
@@ -110,7 +113,7 @@ func lookupGeoIPCountries(ctx context.Context, ips []string) map[string]string {
 					countries[ip] = country
 					mu.Unlock()
 				}
-			}(ip)
+			})
 		}
 		wg.Wait()
 		if rateLimited {
@@ -201,7 +204,7 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 		const dnsWorkers = 8
 		for i := 0; i < dnsWorkers; i++ {
 			wg.Add(1)
-			go func() {
+			safe.Go("geoip-dns", func() {
 				defer wg.Done()
 				for {
 					select {
@@ -219,9 +222,9 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 						}
 					}
 				}
-			}()
+			})
 		}
-		go func() {
+		safe.Go("geoip-dns-feed", func() {
 			defer close(jobs)
 			for _, host := range hosts {
 				select {
@@ -230,15 +233,28 @@ func enrichRegionGeoIP(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID, re
 					return
 				}
 			}
-		}()
-		go func() {
+		})
+		safe.Go("geoip-dns-close", func() {
 			wg.Wait()
 			close(results)
-		}()
+		})
 
 		hostIPs := make(map[string][]string, len(hosts))
-		for res := range results {
-			hostIPs[res.host] = res.addrs
+		// L9: observe enrichCtx while consuming. A resolver that ignores
+		// cancellation (cgo getaddrinfo) otherwise wedges this recovery
+		// goroutine past the enrich deadline; results is fully buffered,
+		// so abandoning the range leaks nothing.
+	consume:
+		for {
+			select {
+			case <-enrichCtx.Done():
+				return
+			case res, ok := <-results:
+				if !ok {
+					break consume
+				}
+				hostIPs[res.host] = res.addrs
+			}
 		}
 		for _, n := range nodes {
 			if !n.Alive || net.ParseIP(n.Server) != nil {

@@ -1,6 +1,7 @@
 package safe
 
 import (
+	"context"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -98,5 +99,45 @@ func TestGroupWaitSurvivesPanickingTask(t *testing.T) {
 	g.Go("panics", func() { panic("boom") })
 	if !g.Wait(2 * time.Second) {
 		t.Fatal("Wait blocked on a task that panicked")
+	}
+}
+
+// Call reports the panic so state-owning callers can fail closed.
+func TestCallReportsPanic(t *testing.T) {
+	if !Call("panics", func() { panic("boom") }) {
+		t.Fatal("Call did not report the panic")
+	}
+	if Call("fine", func() {}) {
+		t.Fatal("Call reported a panic that did not happen")
+	}
+}
+
+// A panicking resident loop must restart, not die silently until process
+// restart (reaudit5 concurrency M2); cancellation still stops it for good.
+func TestGoLoopRestartsAfterPanic(t *testing.T) {
+	oldBase, oldMax := loopRestartBase, loopRestartMax
+	loopRestartBase, loopRestartMax = time.Millisecond, 5*time.Millisecond
+	t.Cleanup(func() { loopRestartBase, loopRestartMax = oldBase, oldMax })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var runs atomic.Int32
+	restarted := make(chan struct{})
+	GoLoop(ctx, "flaky", func() {
+		if runs.Add(1) == 1 {
+			panic("boom")
+		}
+		close(restarted)
+		<-ctx.Done()
+	})
+	select {
+	case <-restarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("loop never restarted after panic")
+	}
+	cancel()
+	// A normal return is final: no restart spin after cancellation.
+	time.Sleep(50 * time.Millisecond)
+	if got := runs.Load(); got != 2 {
+		t.Fatalf("runs = %d, want 2 (panic + restart, then stop)", got)
 	}
 }

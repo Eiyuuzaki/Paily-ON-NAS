@@ -104,6 +104,8 @@ func TestArchiveOuterEvidencePredicates(t *testing.T) {
 						}
 					},
 				},
+				dbtest.Step{SQL: "BEGIN", Write: true},
+				dbtest.Step{SQL: "ORDER BY id FOR NO KEY UPDATE", Columns: "id"},
 				dbtest.Step{
 					SQL:   "UPDATE nodes SET archived_at =",
 					Write: true,
@@ -140,7 +142,8 @@ func TestArchiveOuterEvidencePredicates(t *testing.T) {
 							t.Errorf("history aggregate missing page ID filter: %s", query)
 						}
 					},
-				})
+				},
+				dbtest.Step{SQL: "COMMIT", Write: true})
 			rows, err := tt.archive(db)
 			if err != nil {
 				t.Fatalf("%s() error = %v", tt.name, err)

@@ -55,6 +55,17 @@ func (m *SubscribeTokenManager) Get() (string, error) {
 	return m.GetContext(context.Background())
 }
 
+// tokenStaleGrace bounds how long an expired snapshot may still answer
+// while a refresh is in flight or failing. It is deliberately short: this
+// is an auth credential, so a rotation must take effect promptly once the
+// DB is reachable again, but a slow query must not stall every
+// subscription request behind the refresh mutex (reaudit5 concurrency M3).
+const tokenStaleGrace = 2 * time.Minute
+
+// tokenRefreshTimeout bounds one refresh so the mutex (and a queued Set)
+// is never held for a hung query's full duration.
+const tokenRefreshTimeout = 10 * time.Second
+
 // GetContext is Get on the caller's context: the subscription middleware
 // passes the request context so a disconnected client cancels the cache-miss
 // database read instead of leaving it running under context.Background()
@@ -63,23 +74,45 @@ func (m *SubscribeTokenManager) GetContext(ctx context.Context) (string, error) 
 	if s := m.snap.Load(); s != nil && time.Now().Before(s.until) {
 		return s.value, nil
 	}
-	m.mu.Lock()
+	if !m.mu.TryLock() {
+		// Another request is refreshing (or rotating). Serve the expired
+		// snapshot within its grace window instead of queueing; only a
+		// cold start (no snapshot) or an exhausted grace waits.
+		if s := m.snap.Load(); s != nil && time.Now().Before(s.until.Add(tokenStaleGrace)) {
+			return s.value, nil
+		}
+		m.mu.Lock()
+	}
 	defer m.mu.Unlock()
 	if s := m.snap.Load(); s != nil && time.Now().Before(s.until) {
 		return s.value, nil
 	}
+	stale := func() (string, bool) {
+		if s := m.snap.Load(); s != nil && time.Now().Before(s.until.Add(tokenStaleGrace)) {
+			return s.value, true
+		}
+		return "", false
+	}
+	ctx, cancel := context.WithTimeout(ctx, tokenRefreshTimeout)
+	defer cancel()
 	var stored string
 	read := func() *gorm.DB {
 		return m.db.WithContext(ctx).Raw("SELECT value FROM configs WHERE key = ?", subscribeTokenKey).Scan(&stored)
 	}
 	res := read()
 	if res.Error != nil {
+		if v, ok := stale(); ok {
+			return v, nil
+		}
 		return "", res.Error
 	}
 	if res.RowsAffected == 0 && m.yamlVal != "" {
 		// Another process may have set the token since the initial read.
 		result := m.db.WithContext(ctx).Exec("INSERT INTO configs (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING", subscribeTokenKey, m.yamlVal, time.Now())
 		if result.Error != nil {
+			if v, ok := stale(); ok {
+				return v, nil
+			}
 			return "", result.Error
 		}
 		if result.RowsAffected == 1 {
@@ -87,6 +120,9 @@ func (m *SubscribeTokenManager) GetContext(ctx context.Context) (string, error) 
 		} else {
 			res = read()
 			if res.Error != nil {
+				if v, ok := stale(); ok {
+					return v, nil
+				}
 				return "", res.Error
 			}
 			if res.RowsAffected == 0 {
@@ -176,6 +212,7 @@ type ExtAccessHandler struct {
 	// container listen port: hardcoding 21380 here sent every copied
 	// link to a dead port once CORE_PORT was remapped.
 	lanPort  int
+	lanBind  string
 	lanViaUI bool
 	// requireToken mirrors auth.subscribe_require_token so the panel can
 	// tell "open because explicitly allowed" apart from "disabled: empty
@@ -185,12 +222,14 @@ type ExtAccessHandler struct {
 }
 
 func NewExtAccessHandler(db *gorm.DB, mgr *SubscribeTokenManager, server config.ServerConfig, requireToken bool) *ExtAccessHandler {
-	return &ExtAccessHandler{db: db, mgr: mgr, lanPort: server.EffectiveLanPort(), lanViaUI: server.LanViaUI, requireToken: requireToken}
+	return &ExtAccessHandler{db: db, mgr: mgr, lanPort: server.EffectiveLanPort(), lanBind: server.LanBind, lanViaUI: server.LanViaUI, requireToken: requireToken}
 }
 
 // GET /api/v1/extaccess — full token included: the card copies URLs for the
 // admin, and the route is behind adminJWT.
 func (h *ExtAccessHandler) Root(c *gin.Context) {
+	// Full token in the body: never store in any cache (reaudit5 L2).
+	c.Header("Cache-Control", "private, no-store")
 	tok, err := h.mgr.GetContext(c.Request.Context())
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "subscription settings unavailable"})
@@ -208,6 +247,7 @@ func (h *ExtAccessHandler) Root(c *gin.Context) {
 		"public_host":   host,
 		"urls":          subURLs(host, tok),
 		"lan_port":      h.lanPort,
+		"lan_bind":      h.lanBind,
 		"lan_via_ui":    h.lanViaUI,
 	})
 }
@@ -224,6 +264,10 @@ func (h *ExtAccessHandler) SetToken(c *gin.Context) {
 		return
 	}
 	tok := strings.TrimSpace(req.Token)
+	if config.IsWeakSecret(tok) {
+		response.BadRequest(c, "token must not be a placeholder value")
+		return
+	}
 	if len(tok) < 16 {
 		response.BadRequest(c, "token must be at least 16 characters")
 		return
@@ -232,6 +276,7 @@ func (h *ExtAccessHandler) SetToken(c *gin.Context) {
 		response.BadRequest(c, "token must be at most 256 characters")
 		return
 	}
+	c.Header("Cache-Control", "private, no-store")
 	if err := h.mgr.SetContext(c.Request.Context(), tok); err != nil {
 		log.Error().Err(err).Msg("extaccess: store subscribe token failed")
 		response.InternalError(c, "failed to store token")
@@ -249,6 +294,7 @@ func (h *ExtAccessHandler) RotateToken(c *gin.Context) {
 		return
 	}
 	tok := base64.RawURLEncoding.EncodeToString(buf)
+	c.Header("Cache-Control", "private, no-store")
 	if err := h.mgr.SetContext(c.Request.Context(), tok); err != nil {
 		log.Error().Err(err).Msg("extaccess: store rotated token failed")
 		response.InternalError(c, "failed to store token")

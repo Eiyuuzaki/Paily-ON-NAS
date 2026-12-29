@@ -124,3 +124,60 @@ func TestConfigSnapshotRefreshPublishesMatchingGeneration(t *testing.T) {
 		t.Fatal("fast path returned a different selector pointer")
 	}
 }
+
+// Reaudit5 concurrency M3: while one request refreshes an expired snapshot,
+// concurrent requests serve the previous generation instead of queueing
+// behind the configs query.
+func TestConfigSnapshotServesStaleDuringRefresh(t *testing.T) {
+	t.Cleanup(func() {
+		SetPerEgressCap(DefaultPerEgressMax)
+		SetOtherMinScore(DefaultOtherMinScore)
+		SetSelfBuiltMinScore(DefaultSelfBuiltMinScore)
+		SetOtherFallbackMin(DefaultOtherFallbackMin)
+		SetSameServerDedup(true)
+	})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	db := dbtest.Open(t, dbtest.Step{
+		SQL:     "configs",
+		Columns: "key value",
+		Rows:    []dbtest.Row{{"dist_other_min_score", "0.83"}},
+		Check: func(string) {
+			close(entered)
+			<-release
+		},
+	})
+	stale := map[string]string{"dist_other_min_score": "0.2"}
+	h := &Handler{
+		db:        db,
+		cfgValues: stale,
+		cfgSel:    buildSelectionConfig(stale),
+		cfgExpire: time.Now().Add(-time.Second),
+	}
+	claimer := make(chan error, 1)
+	go func() {
+		_, _, err := h.configSnapshot(context.Background())
+		claimer <- err
+	}()
+	<-entered // claimer is inside the blocked query
+
+	start := time.Now()
+	values, _, err := h.configSnapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if values["dist_other_min_score"] != "0.2" {
+		t.Fatalf("concurrent request got %v, want stale generation", values)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("concurrent request queued behind refresh for %v", elapsed)
+	}
+	close(release)
+	if err := <-claimer; err != nil {
+		t.Fatal(err)
+	}
+	values, _, err = h.configSnapshot(context.Background())
+	if err != nil || values["dist_other_min_score"] != "0.83" {
+		t.Fatalf("after refresh values = %v, err = %v", values, err)
+	}
+}

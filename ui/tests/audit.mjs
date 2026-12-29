@@ -126,9 +126,10 @@ for (const kind of ['Initial','Deep']) test('16 latest page and tag win: '+kind,
 test('17 IPv6 and userinfo round trip',()=>{
   const {rawToShareUri} = setup(src('utils/share.ts').replaceAll('export function','function'),'rawToShareUri')
   for (const type of ['vless','trojan']) for (const server of ['2001:db8::1','[2001:db8::1]']) {
-    const secret = String.fromCharCode(97,35,98,64,47,63,37,58)
-    const url = new URL(rawToShareUri({type,server,port:443,uuid:secret,password:secret}))
-    assert.deepEqual([url.hostname,url.port,decodeURIComponent(url.username)],['[2001:db8::1]','443',secret])
+    const userinfo = 'a#b@/?%:'
+    const field = type === 'vless' ? 'uuid' : 'password'
+    const url = new URL(rawToShareUri({ type, server, port: 443, [field]: userinfo }))
+    assert.deepEqual([url.hostname,url.port,decodeURIComponent(url.username)],['[2001:db8::1]','443',userinfo])
   }
 })
 
@@ -1142,7 +1143,7 @@ test('R12 CFPanel ECH unknown state and single-check summary refresh', async () 
   const s = src('pages/CFPanel.vue')
   assert.match(s, /ECH \{\{ !summary \? "—" : summary\.ech_enabled \? "已开启" : "已关闭" \}\}/)
   assert.match(s, /:color="!summary \? 'grey'/)
-  const code = block(s, 'const checking', '// ── summary') + block(s, 'async function checkAll', '// 加载失败时')
+  const code = block(s, 'const checking', '// ── summary') + block(s, 'const checkingAll', '// 加载失败时')
   const accounts = ref([
     { id: 'a', name: 'a', worker_url: 'https://a.example.com', health: 'down' },
     { id: 'b', name: 'b', worker_url: 'https://b.example.com', health: 'down' },
@@ -1223,23 +1224,29 @@ test('R12 FormatConfigs save snapshots and warns about in-flight edits', async (
   const s = src('pages/FormatConfigs.vue')
   const code = block(s, 'async function saveTab', 'async function copyUrl')
   const tabs = reactive({
-    clash: { config: { template: 'original' }, loading: false, saving: false, loaded: true },
+    clash: { config: { template: 'original' }, loading: false, saving: false, loaded: true, etag: '"etag-1"' },
     singbox: { config: { template: 'clean' }, loading: false, saving: false, loaded: true },
     base64: { config: {}, loading: false, saving: false, loaded: false },
   })
   const notices = []
-  let sent
+  let sent, sentEtag
   const page = setup(code, 'saveTab', {
     tabs,
     formatLabels: { clash: 'Clash', singbox: 'Sing-box', base64: 'Base64' },
-    updateFormatConfig: async (fmt, payload) => {
+    updateFormatConfig: async (fmt, payload, etag) => {
       sent = payload
+      sentEtag = etag
       if (fmt === 'clash') tabs.clash.config.template = 'edited during save'
+      return { headers: { etag: '"etag-2"' } }
     },
     notify: (...args) => notices.push(args),
   })
   await page.saveTab('clash')
   assert.equal(sent.config.template, 'original')
+  // The loaded generation's ETag travels as If-Match (cross-review L7),
+  // and the response ETag replaces it for the next save.
+  assert.equal(sentEtag, '"etag-1"')
+  assert.equal(tabs.clash.etag, '"etag-2"')
   assert.equal(tabs.clash.config.template, 'edited during save')
   assert.ok(notices.some(([text, color]) => String(text).includes('新的未保存修改') && color === 'warning'))
   await page.saveTab('singbox')
@@ -1462,9 +1469,11 @@ test('subscription proxy access logs omit query arguments', () => {
   const fmt = block(conf, 'log_format subscription_no_args', ';\n\nserver')
   assert.match(fmt, /\$uri/)
   assert.doesNotMatch(fmt, /\$args\b|\$request\b/)
-  for (const loc of ['clash', 'singbox', 'base64']) {
-    assert.match(conf, new RegExp('location /' + loc + '\\s*\\{[^}]*access_log[^;]*subscription_no_args'))
-  }
+  // One anchored regex location covers all three subscription paths
+  // (and case variants); unanchored prefix locations also proxied
+  // /clashXYZ and /clash/foo to core (reaudit5 cross-review L14).
+  assert.match(conf, /location ~\* \^\/\(clash\|singbox\|base64\)\/\?\$ \{[^}]*access_log[^;]*subscription_no_args/)
+  assert.doesNotMatch(conf, /location \/(clash|singbox|base64)\s*\{/)
 })
 
 test('saving states lock account, token and quota views', () => {
@@ -1638,4 +1647,82 @@ test('node and source lists isolate expression mode and handle only the current 
     assert.equal(warnings.length, 1)
     assert.ok(warnings[0][1] instanceof Error)
   }
+})
+
+test('reaudit5 linkBase carries a specific bind address, not the panel hostname', () => {
+  const code = src('utils/apiBase.ts').replaceAll('import.meta.env', 'env').replace(/^export /gm, '')
+  const { linkBase } = setup(code, 'linkBase', {
+    env: {}, window: { location: new URL('http://panel.example.invalid:21381/') },
+  })
+  assert.equal(linkBase(21380, false, '192.0.2.20'), 'http://192.0.2.20:21380')
+  assert.equal(linkBase(21380, false, '[2001:db8::20]'), 'http://[2001:db8::20]:21380')
+  assert.equal(linkBase(21380, false, '0.0.0.0'), 'http://panel.example.invalid:21380')
+  assert.equal(linkBase(21380, false, '::'), 'http://panel.example.invalid:21380')
+  assert.equal(linkBase(21380, false, 'localhost'), 'http://panel.example.invalid:21380')
+  assert.equal(linkBase(21380, true, '192.0.2.20'), 'http://panel.example.invalid:21381')
+})
+
+test('reaudit5 Dashboard renders no subscription links until extaccess is ready', () => {
+  const s = src('pages/Dashboard.vue')
+  const code = block(s, 'const extToken', 'let extAccessSeq')
+  const page = setup(code, 'subscriptions,extAccessReady,extToken,extRequireToken,linkMode,publicHost,lanBind', {
+    linkBase: (port, viaUI, bind) => `http://${bind || 'panel.example.invalid'}:${port}`,
+    formatPublicHostForUrl: h => h,
+  })
+  page.extToken.value = 'example'
+  assert.deepEqual(page.subscriptions.value, []) // not ready: no stale-token links
+  page.extAccessReady.value = true
+  page.lanBind.value = '192.0.2.20'
+  const target = new URL(page.subscriptions.value[0].url)
+  assert.equal(target.origin, `http://${page.lanBind.value}:21380`)
+  assert.equal(target.pathname, '/clash')
+  assert.deepEqual([...target.searchParams], [['token', page.extToken.value]])
+  page.linkMode.value = 'public' // publicMissing: no LAN links under a public label
+  assert.deepEqual(page.subscriptions.value, [])
+})
+
+test('reaudit5 Sponsors preview invalidates on edit and on close', async () => {
+  const s = src('pages/Sponsors.vue')
+  const code = block(s, 'const tableData', 'const headers')
+  const requests = []
+  const page = setup(code, 'form,openCreate,closeForm,handlePreview,previewNodes,previewVisible', {
+    useListRequest: stubListRequest,
+    previewFilter: () => new Promise(resolve => requests.push(resolve)),
+    getSponsors: async () => ({ data: { data: [], pagination: { total: 0 } } }),
+    createSponsor: async () => {}, updateSponsor: async () => {}, deleteSponsor: async () => {},
+    notify: () => {}, errMsg: e => e.message,
+  })
+  page.openCreate()
+  page.form.filter_expr = 'true'
+  const first = page.handlePreview()
+  requests[0]({ data: { nodes: [{ id: 'n1' }] } })
+  await first
+  assert.equal(page.previewNodes.value.length, 1)
+  page.form.filter_expr = 'false' // edit invalidates the old expression's matches
+  assert.deepEqual(page.previewNodes.value, [])
+  const second = page.handlePreview()
+  page.closeForm() // late reply must not refill state after close
+  requests[1]({ data: { nodes: [{ id: 'n2' }] } })
+  await second
+  assert.deepEqual(page.previewNodes.value, [])
+  assert.equal(page.previewVisible.value, false)
+})
+
+test('reaudit5 empty copy is refused and empty links disable their copy button', async () => {
+  const s = src('utils/clipboard.ts').replace('export async function', 'async function')
+  const { copyText } = setup(s, 'copyText', {
+    navigator: { clipboard: { writeText: async () => { throw new Error('must not be called') } } },
+    window: { isSecureContext: true },
+    document: { createElement: () => { throw new Error('must not be called') } },
+  })
+  assert.equal(await copyText(''), false)
+  assert.match(src('pages/FormatConfigs.vue'), /:disabled="!extAccessReady \|\| !subUrls\[fmt\]"/)
+})
+
+test('reaudit5 CFPanel deactivate/checkAll are re-entry guarded', () => {
+  const s = src('pages/CFPanel.vue')
+  assert.match(s, /if \(deactivating\.value\) return/)
+  assert.match(s, /reloadSeq\+\+[\s\S]*?accountsSeq\+\+[\s\S]*?usagesSeq\+\+/)
+  assert.match(s, /if \(checkingAll\.value\) return/)
+  assert.match(s, /:disabled="checkingAll"/)
 })

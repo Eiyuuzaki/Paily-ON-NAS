@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, onMounted, watch } from 'vue'
 import ExprEditor from '../components/ExprEditor.vue'
 import StatusTag from '../components/StatusTag.vue'
 import { getSponsors, createSponsor, updateSponsor, deleteSponsor } from '../api/sponsors'
@@ -32,6 +32,17 @@ const previewLoading = ref(false)
 const previewNodes = ref<NodeSummary[]>([])
 const previewTruncated = ref(false)
 let previewSeq = 0
+
+// Editing the expression invalidates the displayed matches and any
+// reply in flight (mirrors Filter.vue): a preview of the previous
+// expression must never stand under the new one (reaudit5 deploy L3).
+function invalidatePreview() {
+  previewSeq++
+  previewNodes.value = []
+  previewTruncated.value = false
+  previewLoading.value = false
+}
+watch(() => form.filter_expr, invalidatePreview, { flush: 'sync' })
 
 async function fetchSponsors() {
   const token = begin(page.value)
@@ -66,6 +77,8 @@ async function handleDelete(row: SponsorSummary) {
 }
 
 function openCreate() {
+  invalidatePreview()
+  previewVisible.value = false
   formSession += 1
   formLoading.value = false
   isEditing.value = false
@@ -74,12 +87,16 @@ function openCreate() {
 }
 
 function closeForm() {
+  invalidatePreview()
+  previewVisible.value = false
   formSession += 1
   dialogVisible.value = false
   formLoading.value = false
 }
 
 function openEdit(row: SponsorSummary) {
+  invalidatePreview()
+  previewVisible.value = false
   formSession += 1
   formLoading.value = false
   isEditing.value = true
@@ -121,6 +138,8 @@ async function handlePreview() {
     return
   }
   const seq = ++previewSeq
+  previewNodes.value = []
+  previewTruncated.value = false
   previewLoading.value = true
   previewVisible.value = true
   try {
@@ -219,7 +238,7 @@ onMounted(fetchSponsors)
     </v-dialog>
 
     <!-- 预览 -->
-    <v-dialog v-model="previewVisible" max-width="720" scrollable>
+    <v-dialog :model-value="previewVisible" @update:model-value="!$event && (invalidatePreview(), previewVisible = false)" max-width="720" scrollable>
       <v-card flat rounded="xl" class="bg-surface-container-low">
         <v-card-title class="d-flex align-center">
           预览匹配节点
@@ -241,7 +260,7 @@ onMounted(fetchSponsors)
         </v-card-text>
         <v-card-actions>
           <v-spacer />
-          <v-btn color="primary" @click="previewVisible = false">关闭</v-btn>
+          <v-btn color="primary" @click="invalidatePreview(); previewVisible = false">关闭</v-btn>
         </v-card-actions>
       </v-card>
     </v-dialog>

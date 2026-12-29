@@ -98,11 +98,23 @@ func TestArchiveKeysetCursorAdvancesAcrossEmptyPages(t *testing.T) {
 				}
 			}
 			last1, last2 := ids1[len(ids1)-1], ids2[len(ids2)-1]
-			db := dbtest.Open(t,
-				pageStep(rows1, nil), updateStep(true),
-				pageStep(rows2, &last1), updateStep(true),
-				pageStep(rows3, &last2), updateStep(false),
-			)
+			// Each page update runs in a transaction that pre-locks the
+			// page in id order (reaudit5 concurrency L4).
+			lockSteps := func(noMatch bool) []dbtest.Step {
+				return []dbtest.Step{
+					{SQL: "BEGIN", Write: true},
+					{SQL: "ORDER BY id FOR NO KEY UPDATE", Columns: "id"},
+					updateStep(noMatch),
+					{SQL: "COMMIT", Write: true},
+				}
+			}
+			steps := []dbtest.Step{pageStep(rows1, nil)}
+			steps = append(steps, lockSteps(true)...)
+			steps = append(steps, pageStep(rows2, &last1))
+			steps = append(steps, lockSteps(true)...)
+			steps = append(steps, pageStep(rows3, &last2))
+			steps = append(steps, lockSteps(false)...)
+			db := dbtest.Open(t, steps...)
 			rows, err := run.fn(db)
 			if err != nil {
 				t.Fatalf("archive returned error: %v", err)

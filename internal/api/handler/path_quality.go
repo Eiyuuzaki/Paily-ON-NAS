@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/cache"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/distribution"
@@ -161,7 +162,8 @@ func (h *PathQualityHandler) Coverage(c *gin.Context) {
 		Distributable  int64 `gorm:"column:distributable"`
 	}
 	cutoff := dbtime.Value(h.db, time.Now().UTC().Add(-24*time.Hour))
-	args := pathCoverageArgs(common, minScore, otherFloorPct, requirePathOK, cutoff)
+	verdictCutoff := dbtime.Value(h.db, time.Now().UTC().Add(-cache.PathVerdictMaxAge))
+	args := pathCoverageArgs(common, minScore, otherFloorPct, requirePathOK, cutoff, verdictCutoff)
 	if err := h.db.WithContext(c.Request.Context()).Raw(q, args...).Scan(&row).Error; err != nil {
 		response.InternalError(c, "failed to compute path coverage")
 		return
@@ -208,27 +210,28 @@ func pathCoverageVerdictExpressions(dialect string) (verdict, verdictType string
 }
 
 // pathCoverageVerdictPredicates returns the outer-query predicates for the
-// same five verdict facts. They read only the l.* columns projected by the
-// latest CTE — the outer FROM joins nodes n to latest l, where dc.metadata
-// no longer exists, so any dc reference here fails on both dialects — and
+// same five verdict facts. They read only the v.* columns projected by the
+// latest_verdict CTE — the outer FROM joins nodes n to latest v, where
+// dc.metadata no longer exists, so any dc reference here fails on both
+// dialects — and
 // the SQLite and PostgreSQL branches agree on every row: only booleans in
 // has_verdict / passed / failed, everything else unverified, only a measured
 // false fails the path gate, and a node without a verdict stays unverified
 // and not_failed.
 func pathCoverageVerdictPredicates(dialect string) (hasVerdict, passed, failed, unverified, notFailed string) {
 	if dialect == "sqlite" {
-		hasVerdict = `l.verdict_type IN ('true', 'false')`
-		passed = `l.verdict_type = 'true'`
-		failed = `l.verdict_type = 'false'`
-		unverified = `(l.verdict_type IS NULL OR l.verdict_type NOT IN ('true', 'false'))`
-		notFailed = `(l.verdict_type IS NULL OR l.verdict_type <> 'false')`
+		hasVerdict = `v.verdict_type IN ('true', 'false')`
+		passed = `v.verdict_type = 'true'`
+		failed = `v.verdict_type = 'false'`
+		unverified = `(v.verdict_type IS NULL OR v.verdict_type NOT IN ('true', 'false'))`
+		notFailed = `(v.verdict_type IS NULL OR v.verdict_type <> 'false')`
 		return
 	}
-	hasVerdict = `jsonb_typeof(l.verdict) = 'boolean'`
-	passed = `l.verdict = 'true'::jsonb`
-	failed = `l.verdict = 'false'::jsonb`
-	unverified = `jsonb_typeof(l.verdict) IS DISTINCT FROM 'boolean'`
-	notFailed = `l.verdict IS DISTINCT FROM 'false'::jsonb`
+	hasVerdict = `jsonb_typeof(v.verdict) = 'boolean'`
+	passed = `v.verdict = 'true'::jsonb`
+	failed = `v.verdict = 'false'::jsonb`
+	unverified = `jsonb_typeof(v.verdict) IS DISTINCT FROM 'boolean'`
+	notFailed = `v.verdict IS DISTINCT FROM 'false'::jsonb`
 	return
 }
 
@@ -243,19 +246,40 @@ func pathCoverageQuery(common []string, dialect string) string {
 	verdict, verdictType := pathCoverageVerdictExpressions(dialect)
 	hasVerdict, passed, failed, unverified, notFailed := pathCoverageVerdictPredicates(dialect)
 	checked := dbtime.ColumnSQL(dialect, "dc.checked_at")
+	// The verdict comes from the latest row that CARRIES one, within
+	// cache.PathVerdictMaxAge — the same row and window distribution's
+	// rebuild reads (reaudit5 M4). Ranking only the latest deep row made
+	// coverage call a node unverified while distribution was still
+	// excluding it on an older path_ok=false (or the reverse once that
+	// verdict expired). checked_last_24h still dates the latest row of
+	// any kind, hence the separate ranked CTE.
 	return fmt.Sprintf(`
 WITH ranked AS (
-	SELECT dc.node_id, %s AS checked_at, %s AS verdict, %s AS verdict_type,
-		ROW_NUMBER() OVER (
-			PARTITION BY dc.node_id
-			ORDER BY %s DESC, dc.id DESC
-		) AS rn
+	SELECT dc.node_id, %s AS checked_at,
+	       ROW_NUMBER() OVER (
+		PARTITION BY dc.node_id
+		ORDER BY %s DESC, dc.id DESC
+	) AS rn
 	FROM node_deep_checks dc
 	WHERE dc.source = 'direct'
 ),
 latest AS (
-	SELECT node_id, checked_at, verdict, verdict_type
+	SELECT node_id, checked_at
 	FROM ranked
+	WHERE rn = 1
+),
+ranked_verdict AS (
+	SELECT dc.node_id, %s AS checked_at, %s AS verdict, %s AS verdict_type,
+	       ROW_NUMBER() OVER (
+		PARTITION BY dc.node_id
+		ORDER BY %s DESC, dc.id DESC
+	) AS rn
+	FROM node_deep_checks dc
+	WHERE dc.source = 'direct' AND %s AND %s > ?
+),
+latest_verdict AS (
+	SELECT node_id, checked_at, verdict, verdict_type
+	FROM ranked_verdict
 	WHERE rn = 1
 )
 SELECT
@@ -274,14 +298,29 @@ SELECT
 	END), 0) AS distributable
 FROM nodes n
 LEFT JOIN latest l ON l.node_id = n.id
+LEFT JOIN latest_verdict v ON v.node_id = n.id
 WHERE n.alive AND n.archived_at IS NULL`,
-		checked, verdict, verdictType, checked, passed, hasVerdict, failed, unverified, unverified,
+		checked, checked,
+		checked, verdict, verdictType, checked,
+		verdictBooleanPredicate(dialect, verdict, verdictType), checked,
+		passed, hasVerdict, failed, unverified, unverified,
 		strings.Join(placeholders, ","), notFailed)
 }
 
-func pathCoverageArgs(common []string, minScore int, otherFloorPct float64, requirePathOK bool, cutoff24h any) []any {
-	args := make([]any, 0, 5+len(common))
-	args = append(args, minScore > 0, minScore, cutoff24h)
+// verdictBooleanPredicate filters ranked_verdict rows to real JSON booleans
+// BEFORE ranking, so rn=1 is the latest verdict row, not the latest row
+// that happens to carry one. It inlines the dc.metadata expressions
+// because WHERE cannot reference the CTE's projected aliases.
+func verdictBooleanPredicate(dialect, verdict, verdictType string) string {
+	if dialect == "sqlite" {
+		return verdictType + ` IN ('true', 'false')`
+	}
+	return `jsonb_typeof(` + verdict + `) = 'boolean'`
+}
+
+func pathCoverageArgs(common []string, minScore int, otherFloorPct float64, requirePathOK bool, cutoff24h, verdictCutoff any) []any {
+	args := make([]any, 0, 6+len(common))
+	args = append(args, verdictCutoff, minScore > 0, minScore, cutoff24h)
 	for _, region := range common {
 		args = append(args, region)
 	}

@@ -14,8 +14,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/Eiyuuzaki/paily-on-nas/third_party/paily-fetch/node"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 const echEvidenceMaxAge = 3 * time.Hour
@@ -205,7 +207,7 @@ func parseECHProof(row echProofRow, now time.Time) (echAssessment, bool) {
 
 // latest initial -> same run's direct deep prevents an older ECH success from
 // overriding a newer plaintext success, failed check, or a legacy checker report.
-func (h *Handler) loadECHProofs(ctx context.Context, selected []SelectedNode, tag string, values map[string]string) (map[uuid.UUID]echAssessment, error) {
+func (h *Handler) loadECHProofs(ctx context.Context, db *gorm.DB, selected []SelectedNode, tag string, values map[string]string) (map[uuid.UUID]echAssessment, error) {
 	proofs := make(map[uuid.UUID]echAssessment)
 	// The caller passes its request snapshot: re-reading here could
 	// pair a newer ech_enabled generation with the request's selection.
@@ -229,20 +231,24 @@ func (h *Handler) loadECHProofs(ctx context.Context, selected []SelectedNode, ta
 	var rows []echProofRow
 	for _, chunk := range chunkUUIDs(ids, 5000) {
 		var batch []echProofRow
-		err := h.db.WithContext(ctx).Raw(`
+		// dbtime-normalised comparisons (reaudit5 L4): legacy SQLite rows
+		// with UTC offsets misorder under a bare checked_at comparison.
+		initialChecked := dbtime.Column(db, "checked_at")
+		deepChecked := dbtime.Column(db, "d.checked_at")
+		err := db.WithContext(ctx).Raw(`
 WITH latest AS (
  SELECT node_id, check_run_id, latency_ms, checked_at,
-        ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY checked_at DESC, id DESC) AS seq
+        ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY `+initialChecked+` DESC, id DESC) AS seq
  FROM node_initial_checks
- WHERE node_id IN ? AND checker_tag = ? AND checked_at >= ?
+ WHERE node_id IN ? AND checker_tag = ? AND `+initialChecked+` >= ?
 ), paired AS (
  SELECT i.node_id, d.metadata, i.checked_at, d.avg_latency_ms,
-        ROW_NUMBER() OVER (PARTITION BY i.node_id ORDER BY d.checked_at DESC,d.id DESC) AS seq
+        ROW_NUMBER() OVER (PARTITION BY i.node_id ORDER BY `+deepChecked+` DESC,d.id DESC) AS seq
  FROM latest i JOIN node_deep_checks d
   ON d.node_id=i.node_id AND d.check_run_id=i.check_run_id AND d.checker_tag=?
- WHERE i.seq=1 AND i.latency_ms >= 0 AND d.source='direct' AND d.checked_at >= ?
+ WHERE i.seq=1 AND i.latency_ms >= 0 AND d.source='direct' AND `+deepChecked+` >= ?
 )
-SELECT node_id, metadata, checked_at FROM paired WHERE seq=1 AND avg_latency_ms >= 0`, chunk, tag, cutoff, tag, cutoff).Scan(&batch).Error
+SELECT node_id, metadata, checked_at FROM paired WHERE seq=1 AND avg_latency_ms >= 0`, chunk, tag, dbtime.Value(db, cutoff), tag, dbtime.Value(db, cutoff)).Scan(&batch).Error
 		if err != nil {
 			return nil, fmt.Errorf("load ECH necessity evidence: %w", err)
 		}

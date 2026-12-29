@@ -38,8 +38,7 @@ func TestSameClaimAfterDroppedResponse(t *testing.T) {
 		// The lease comparison binds a Go time (R3-01), so Args is left
 		// unchecked: its value is the wall clock at call time.
 		dbtest.Step{SQL: "lease_until >", Columns: "node_id", Rows: []dbtest.Row{{node.String()}}},
-		// Retry drops held rows whose node died after the claim (audit 1-11).
-		dbtest.Step{SQL: "DELETE FROM urgent_checks", Write: true},
+		// Retry keeps held rows as lease tombstones (reaudit5 L3).
 		dbtest.Step{SQL: "nodes", Columns: "id", Rows: []dbtest.Row{{node.String()}}}, dbtest.Step{SQL: "COMMIT", Write: true})...)
 	got, err := Claim(db, "one", run, time.Minute)
 	if err != nil || len(got) != 1 || got[0].ID != node {

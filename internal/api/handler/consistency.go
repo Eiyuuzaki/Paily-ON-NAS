@@ -47,7 +47,10 @@ var orphanPairs = []orphanPair{
 	{"node_deep_checks.node_id", `SELECT count(*) FROM node_deep_checks c LEFT JOIN nodes p ON p.id = c.node_id WHERE p.id IS NULL`, nil},
 	{"node_initial_checks.check_run_id", `SELECT count(*) FROM node_initial_checks c LEFT JOIN checker_runs p ON p.id = c.check_run_id WHERE p.id IS NULL AND c.check_run_id <> '` + zeroUUID + `'`, nil},
 	{"node_deep_checks.check_run_id", `SELECT count(*) FROM node_deep_checks c LEFT JOIN checker_runs p ON p.id = c.check_run_id WHERE p.id IS NULL AND c.check_run_id <> '` + zeroUUID + `'`, nil},
-	{"urgent_checks.node_id", `SELECT count(*) FROM urgent_checks c LEFT JOIN nodes p ON p.id = c.node_id WHERE p.id IS NULL`, nil},
+	// A live-leased urgent row deliberately outlives its deleted node
+	// as the lease tombstone (reaudit5 concurrency L3); only expired
+	// or unleased rows without a node are orphans.
+	{"urgent_checks.node_id", `SELECT count(*) FROM urgent_checks c LEFT JOIN nodes p ON p.id = c.node_id WHERE p.id IS NULL AND (c.run_id IS NULL OR c.lease_until IS NULL OR c.lease_until < ?)`, func() []any { return []any{time.Now().UTC()} }},
 	// A leased urgent row's run lands only at submission time, so only
 	// expired leases with a run id can be orphans.
 	{"urgent_checks.run_id", `SELECT count(*) FROM urgent_checks c LEFT JOIN checker_runs p ON p.id = c.run_id WHERE p.id IS NULL AND c.run_id IS NOT NULL AND (c.lease_until IS NULL OR c.lease_until < ?)`, func() []any { return []any{time.Now().UTC()} }},

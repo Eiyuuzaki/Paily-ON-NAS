@@ -102,32 +102,67 @@ type AliveCache struct {
 	tags      map[string]*tagSubCache // tag → sub-cache; "" = global view
 	rebuildCh chan struct{}           // capacity 1 debounce channel
 	status    RebuildStatus
-	// distSelected is the node set the distribution handler most recently
-	// served; checker speed relevance unions it (B2-S3).
+	// everNonEmpty records whether any published snapshot ever held a node.
+	// Until it is true an empty snapshot is indistinguishable from a cold
+	// start whose nodes all aged out during downtime, so it must not be
+	// served as a genuine empty pool (reaudit5 M1).
+	everNonEmpty bool
+	// firstSuccessAt dates the first published snapshot and successes
+	// counts them. Together they bound the empty-pool grace period: a
+	// pool that is still empty long after the first rebuild (and after
+	// several more) is genuinely empty — a fresh install with no nodes
+	// yet — not a cold start, and must not 503 forever (cross-review M3).
+	firstSuccessAt time.Time
+	successes      int
+	// distSelected is the union of node sets distribution served recently,
+	// each stamped with its last serve time; checker speed relevance unions
+	// it (B2-S3). A union with expiry, not last-write-wins: a narrow
+	// ?region=/?tag= request must not evict the main subscription's nodes
+	// from speed coverage (reaudit5 L1).
 	distMu       sync.RWMutex
-	distSelected map[uuid.UUID]struct{}
+	distSelected map[uuid.UUID]time.Time
 }
 
-// RecordDistributionSelection stores the ids a distribution response just
-// served. Called by the distribution handler after selection.
+// servedSelectionTTL bounds how long a served node keeps its speed-coverage
+// relevance without being served again. 24h matches the default
+// Profile-Update-Interval: a node no client has polled for a full refresh
+// cycle is no longer part of any live subscription.
+const servedSelectionTTL = 24 * time.Hour
+
+// RecordDistributionSelection unions the ids a distribution response just
+// served into the recent served set. Called by the distribution handler
+// after selection. An empty set is a no-op: it carries no coverage signal
+// and must not wipe what earlier responses served.
 func (c *AliveCache) RecordDistributionSelection(ids map[uuid.UUID]struct{}) {
-	// Copy: the caller may reuse or mutate its map after publishing.
-	copied := make(map[uuid.UUID]struct{}, len(ids))
-	for id := range ids {
-		copied[id] = struct{}{}
+	if len(ids) == 0 {
+		return
 	}
+	now := time.Now().UTC()
 	c.distMu.Lock()
 	defer c.distMu.Unlock()
-	c.distSelected = copied
+	if c.distSelected == nil {
+		c.distSelected = make(map[uuid.UUID]time.Time, len(ids))
+	}
+	for id, at := range c.distSelected {
+		if now.Sub(at) > servedSelectionTTL {
+			delete(c.distSelected, id)
+		}
+	}
+	for id := range ids {
+		c.distSelected[id] = now
+	}
 }
 
-// DistributionSelection returns a copy of the last served node set.
+// DistributionSelection returns the node set served within servedSelectionTTL.
 func (c *AliveCache) DistributionSelection() map[uuid.UUID]struct{} {
+	cutoff := time.Now().UTC().Add(-servedSelectionTTL)
 	c.distMu.RLock()
 	defer c.distMu.RUnlock()
 	out := make(map[uuid.UUID]struct{}, len(c.distSelected))
-	for id := range c.distSelected {
-		out[id] = struct{}{}
+	for id, at := range c.distSelected {
+		if at.After(cutoff) {
+			out[id] = struct{}{}
+		}
 	}
 	return out
 }
@@ -140,7 +175,7 @@ func New(ctx context.Context, db *gorm.DB, cfg *config.Config) *AliveCache {
 		tags:      make(map[string]*tagSubCache),
 		rebuildCh: make(chan struct{}, 1),
 	}
-	safe.Go("cache-rebuild-loop", func() {
+	safe.GoLoop(ctx, "cache-rebuild-loop", func() {
 		c.rebuildLoop(ctx, rebuildDebounce, func(ctx context.Context) error { return Rebuild(ctx, db, cfg, c) })
 	})
 	return c
@@ -161,12 +196,72 @@ func (c *AliveCache) TriggerRebuild(_ context.Context) {
 // rebuild requested after it. A healthy rebuild takes about a minute.
 const rebuildTimeout = 10 * time.Minute
 
-// Ready means a complete snapshot has been published, even if it was empty.
-// A later rebuild failure keeps the last successful snapshot available.
-func (c *AliveCache) Ready() bool {
+// snapshotMaxAge caps how long a snapshot may be served without a
+// successful rebuild. Refresh failure keeps the previous snapshot (that is
+// what protects clients from a transient DB hiccup), but unbounded
+// staleness would keep serving dead/revoked nodes forever with no client
+// signal. 24h is twice the 12h stale flag in Status and one default
+// Profile-Update-Interval: rebuilds tick hourly and retry with backoff, so
+// a full day without one success is a broken pipeline, not a hiccup, and
+// 503 preserves the client's last subscription instead (reaudit5 M3).
+const snapshotMaxAge = 24 * time.Hour
+
+// emptyPoolGrace bounds how long a never-non-empty pool stays unready
+// after the first successful rebuild. Cold-start protection exists so a
+// restart whose nodes aged out during downtime does not overwrite
+// clients' last working subscription with an empty one before the
+// checker has had a cycle to re-probe; the default checker cadence is
+// 2h and rebuilds tick hourly, so 2h plus a second successful rebuild
+// means the pool had its chance and is genuinely empty (fresh install,
+// all sources removed). Serving the empty subscription then is the only
+// exit from a permanent 503 (reaudit5 cross-review M3).
+const emptyPoolGrace = 2 * time.Hour
+
+// Readiness distinguishes why a snapshot may not be served, so the
+// distribution handler can answer with a matching message and
+// Retry-After instead of one opaque 503.
+type Readiness int
+
+const (
+	// ReadinessReady: serve the snapshot (possibly a genuine empty pool).
+	ReadinessReady Readiness = iota
+	// ReadinessCold: no successful rebuild yet, or the last success is
+	// older than snapshotMaxAge.
+	ReadinessCold
+	// ReadinessEmptyGrace: rebuilds succeed but no snapshot was ever
+	// non-empty and the empty-pool grace period has not elapsed.
+	ReadinessEmptyGrace
+)
+
+// Readiness reports the serving state and, for ReadinessEmptyGrace, how
+// long until the grace period elapses.
+func (c *AliveCache) Readiness() (Readiness, time.Duration) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.status.LastSuccess != nil
+	if c.status.LastSuccess == nil || time.Since(*c.status.LastSuccess) > snapshotMaxAge {
+		return ReadinessCold, 0
+	}
+	if c.everNonEmpty {
+		return ReadinessReady, 0
+	}
+	if c.successes >= 2 && !c.firstSuccessAt.IsZero() {
+		if elapsed := time.Since(c.firstSuccessAt); elapsed >= emptyPoolGrace {
+			return ReadinessReady, 0
+		} else {
+			return ReadinessEmptyGrace, emptyPoolGrace - elapsed
+		}
+	}
+	return ReadinessEmptyGrace, emptyPoolGrace
+}
+
+// Ready means a complete snapshot has been published and may be served:
+// either some published snapshot was non-empty, or the empty-pool grace
+// period elapsed with the pool still empty. The latest success must be
+// within snapshotMaxAge either way; a later rebuild failure keeps the
+// last successful snapshot available until that age cap.
+func (c *AliveCache) Ready() bool {
+	state, _ := c.Readiness()
+	return state == ReadinessReady
 }
 
 // swap atomically replaces the entire tag cache map.
@@ -174,7 +269,14 @@ func (c *AliveCache) swap(tags map[string]*tagSubCache) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.tags = tags
+	if global := tags[""]; global != nil && len(global.entries) > 0 {
+		c.everNonEmpty = true
+	}
 	now := time.Now().UTC()
+	if c.firstSuccessAt.IsZero() {
+		c.firstSuccessAt = now
+	}
+	c.successes++
 	c.status.LastSuccess = &now
 	c.status.Version++
 	c.status.Failures = 0

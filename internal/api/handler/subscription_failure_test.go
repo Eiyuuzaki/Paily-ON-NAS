@@ -1,9 +1,11 @@
 package handler
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/auth"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtest"
@@ -38,5 +40,40 @@ func TestSubscriptionSeedDoesNotReplaceConcurrentSetting(t *testing.T) {
 	}
 	if v, err := mgr.Get(); err != nil || v != "new" {
 		t.Fatal("unsaved setting entered cache")
+	}
+}
+
+// Reaudit5 concurrency M3: while one request refreshes an expired token
+// snapshot, concurrent subscription auth serves the previous token within
+// its grace window instead of queueing behind the refresh.
+func TestTokenServesStaleDuringRefresh(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	db := dbtest.Open(t, dbtest.Step{
+		SQL: "SELECT value", Columns: "value", Rows: []dbtest.Row{{"new"}},
+		Check: func(string) { close(entered); <-release },
+	})
+	mgr := NewSubscribeTokenManager(db, "")
+	mgr.snap.Store(&tokenSnapshot{value: "old", until: time.Now().Add(-time.Second)})
+	claimer := make(chan error, 1)
+	go func() {
+		_, err := mgr.GetContext(context.Background())
+		claimer <- err
+	}()
+	<-entered
+	start := time.Now()
+	v, err := mgr.GetContext(context.Background())
+	if err != nil || v != "old" {
+		t.Fatalf("concurrent Get = %q, %v; want stale token", v, err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("concurrent Get queued behind refresh for %v", elapsed)
+	}
+	close(release)
+	if err := <-claimer; err != nil {
+		t.Fatal(err)
+	}
+	if v, err := mgr.Get(); err != nil || v != "new" {
+		t.Fatalf("after refresh Get = %q, %v", v, err)
 	}
 }

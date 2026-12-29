@@ -37,6 +37,16 @@ var migrateTables = []string{"sources", "configs", "sponsors", "format_configs",
 // cannot leave a half-migrated target (audit 8-4), and changed configuration
 // rows abort rather than being silently skipped (verify 8-2, audit A-21).
 func Run(srcPath, dstDSN string) error {
+	// A WAL-mode source copied without its -wal sidecar reads as an older
+	// snapshot with no error (reaudit5 L5). That state is undetectable
+	// from the main file alone, so say it out loud every run; when the
+	// sidecar IS present beside the source, SQLite replays it normally.
+	if wal, err := os.Stat(srcPath + "-wal"); err == nil && wal.Size() > 0 {
+		log.Warn().Str("wal", srcPath+"-wal").
+			Msg("migrate: source has a non-empty WAL sidecar; it will be read with the database — if you copied the source, copy -wal/-shm too or checkpoint first")
+	} else {
+		log.Warn().Msg("migrate: if the source was copied from a WAL-mode database, ensure it was checkpointed or copied with its -wal/-shm sidecars, or this reads a stale snapshot")
+	}
 	info, err := os.Stat(srcPath)
 	if err != nil {
 		return fmt.Errorf("stat source sqlite %q: %w", srcPath, err)
@@ -101,6 +111,7 @@ func Run(srcPath, dstDSN string) error {
 		sources[i].ContentHash = model.ContentHashFor(sources[i].Content)
 		sources[i].ContentChangedAt = &importedAt
 	}
+	configs = filterMachineConfigs(configs)
 	sources, err = dedupeSources(sources)
 	if err != nil {
 		return err
@@ -449,4 +460,49 @@ func checkConflicts(dst *gorm.DB, sources []model.Source, configs []model.Config
 		conflictError("format_configs", formatConflicts(formats, existingFormats)),
 		conflictError("cf_accounts", accountIDs),
 	)
+}
+
+// machineConfigKeys are runtime state written by the old instance, not
+// operator configuration: quota-exhausted snapshots and check queues from
+// a previous life would mis-block CF nodes or resurrect stale queue
+// intent in the new database (reaudit5 L5). subscribe_token and
+// extaccess_public_host DO migrate — carrying the subscription identity
+// over is the point of the migration. Keep in sync with
+// internal/api/handler/config_keys.go (importing handler here would
+// invert the layering).
+var machineConfigKeys = map[string]bool{
+	"check_urgent_ids":      true,
+	"cf_exhausted_ids":      true,
+	"cf_exhausted_day":      true,
+	"cf_retest_ids":         true,
+	"cf_retest_generations": true,
+	"cf_retest_queued_at":   true,
+	"cf_exhausted_state":    true,
+	"cf_module":             true,
+}
+
+var machineConfigPrefixes = []string{"cf_usage_", "cf_retest_claim_"}
+
+func filterMachineConfigs(configs []model.Config) []model.Config {
+	kept := configs[:0]
+	for _, c := range configs {
+		if machineConfigKeys[c.Key] {
+			continue
+		}
+		machine := false
+		for _, prefix := range machineConfigPrefixes {
+			if strings.HasPrefix(c.Key, prefix) {
+				machine = true
+				break
+			}
+		}
+		if !machine {
+			kept = append(kept, c)
+		}
+	}
+	if dropped := len(configs) - len(kept); dropped > 0 {
+		log.Info().Int("dropped", dropped).
+			Msg("migrate: machine-state config rows not migrated (quota/queue state belongs to the old instance)")
+	}
+	return kept
 }

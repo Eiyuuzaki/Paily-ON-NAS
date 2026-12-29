@@ -82,9 +82,54 @@ jobs:
           # CORE_BIND 收紧绑定路径必须真能渲染出 host_ip（reaudit4 部署 M3），
           # 否则文档给的仅本机绑定写法是摆设。
           CORE_BIND=127.0.0.1 docker compose --profile ui config | grep -q 'host_ip: 127.0.0.1'
+          # UI_BIND 与 CORE_BIND 对称（reaudit5 deploy M1）：ui 反代同一
+          # 管理/订阅面，只验 core 的收紧会漏掉 ui 全网卡发布。
+          rendered=$(CORE_BIND=127.0.0.1 UI_BIND=192.0.2.10 docker compose --profile ui config)
+          echo "$rendered" | grep -q 'host_ip: 127.0.0.1'
+          echo "$rendered" | grep -q 'host_ip: 192.0.2.10'
           # 镜像钉了 digest：config 校验不拉镜像，digest 写错要到用户
           # 首次 pull 才暴露。在 CI 真拉一遍五处钉版验证可达。
           docker compose --profile ui pull --quiet
+          # pull 只验 amd64 runner 本机架构；发布含 arm64/armv7，钉版
+          # 若误抄单架构 manifest 要在这里暴露（reaudit5 deploy L6）。
+          python3 - <<'PYEOF'
+          import json, re, subprocess, sys, time
+          # Strip comment lines first: a commented-out '# image: ...'
+          # example must not be manifest-inspected (cross-review L12).
+          compose = '\n'.join(
+              line for line in open('docker-compose.yml')
+              if not line.lstrip().startswith('#'))
+          images = sorted(set(re.findall(r'^\s*image:\s*(\S+)', compose, re.M)))
+          assert images, 'no images found in docker-compose.yml'
+          want = {('linux', 'amd64', ''), ('linux', 'arm64', ''), ('linux', 'arm', 'v7')}
+          for img in images:
+              # Registry flakes (rate limit, transient 5xx) must not red
+              # the build: retry with backoff before failing (L12).
+              out = None
+              for attempt in range(3):
+                  out = subprocess.run(['docker', 'manifest', 'inspect', '-v', img],
+                                       capture_output=True, text=True)
+                  if out.returncode == 0:
+                      break
+                  print(f'{img}: manifest inspect attempt {attempt + 1} failed')
+                  time.sleep(5 * (attempt + 1))
+              if out.returncode != 0:
+                  print(f'{img}: manifest inspect failed\n{out.stderr}'); sys.exit(1)
+              data = json.loads(out.stdout)
+              entries = data if isinstance(data, list) else [data]
+              got = set()
+              for e in entries:
+                  plat = (e.get('Descriptor') or {}).get('platform') or {}
+                  arch, variant = plat.get('architecture', ''), plat.get('variant', '')
+                  if arch == 'arm64' and variant == 'v8':
+                      variant = ''
+                  got.add((plat.get('os', ''), arch, variant))
+              missing = want - got
+              if missing:
+                  print(f'{img}: missing platforms {sorted(missing)} (has {sorted(got)})')
+                  sys.exit(1)
+              print(f'{img}: amd64+arm64+arm/v7 ok')
+          PYEOF
           docker run --rm -v "$PWD/ui/nginx.conf:/etc/nginx/conf.d/default.conf:ro" nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce nginx -t
 
       # 上一步用步骤 env 占位，绕过了 .env.example：示例漏掉某个必填键时
@@ -112,6 +157,28 @@ jobs:
           }
           check --env-file .env.example --profile ui
           check --env-file .env.example -f docker-compose.yml -f docker-compose.override.yml.example --profile ui
+
+      # compose 插值变量与 .env.example 键集必须完全一致（含注释掉的
+      # 可选键如 CORE_BIND/UI_BIND）：新增变量漏登示例、或示例留死键，
+      # 都在这里红（reaudit5 deploy L8）。
+      - name: compose/.env.example key set symmetry
+        run: |
+          python3 - <<'PYEOF'
+          import re, sys
+          # Comment lines stripped: a ${VAR} mentioned in a comment is
+          # documentation, not an interpolation site (cross-review L12).
+          compose = '\n'.join(
+              line for line in open('docker-compose.yml')
+              if not line.lstrip().startswith('#'))
+          used = set(re.findall(r'\$\{([A-Z_][A-Z0-9_]*)', compose))
+          example = open('.env.example').read()
+          documented = set(re.findall(r'^#?\s*([A-Z_][A-Z0-9_]*)=', example, re.M))
+          if used != documented:
+              print('in compose, missing from .env.example:', sorted(used - documented))
+              print('in .env.example, unused by compose:', sorted(documented - used))
+              sys.exit(1)
+          print(f'key sets match ({len(used)} keys)')
+          PYEOF
 
       # spec-first 是明文规矩但此前无漂移门禁：改 spec 忘生成、或手改
       # 生成文件，CI 都能绿。用 README 钉版的生成命令重跑后比对。
@@ -159,7 +226,7 @@ jobs:
       # UI 回归套件此前未纳入 CI：CI 绿不代表 UI 测试绿。
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: '22'
+          node-version: '22.15.0' # ui/package.json engines 下限，钉补丁版保证可复现（reaudit5 L6）
 
       # build 含 vue-tsc type-check + vite build：只跑 test 时模板类型错误/
       # 缺失 import 能绿灯合并，直到用户在 NAS 上构建才暴露（R13/E-1）。
@@ -170,9 +237,23 @@ jobs:
           npm test
           npm run build
 
+      # 出货的 ui/dist 必须是被测的这一份（reaudit5 deploy L9）：
+      # verify 打包上传，release 直接解包，不再重建一份未测产物。
+      - name: Pack tested UI dist
+        run: tar -czf ui-dist.tar.gz -C ui dist
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ui-dist
+          path: ui-dist.tar.gz
+          if-no-files-found: error
+
   # ── 1b. PostgreSQL 隔离集群测试（opt-in 套件显式开启）──────────────────────
   test-postgres:
-    runs-on: ubuntu-latest
+    # 钉 runner 与 PG 大版本（reaudit5 deploy L5）：生产是
+    # postgres:16.16，ubuntu-latest 的 postgresql 随镜像漂移，
+    # 门禁测的就不是部署版本。ubuntu-24.04 自带 postgresql-16。
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -183,8 +264,9 @@ jobs:
       - name: Install PostgreSQL binaries
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq postgresql
-          echo "$(ls -d /usr/lib/postgresql/*/bin | tail -1)" >> "$GITHUB_PATH"
+          sudo apt-get install -y -qq postgresql-16
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+          /usr/lib/postgresql/16/bin/initdb --version | grep -q ' 16\.'
       - name: go test (PostgreSQL suites)
         env:
           CHECKER_TEST_POSTGRES: '1'
@@ -340,18 +422,13 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version: '22'
-
-      # 一键包必须含构建好的 UI，否则包内 README 的构建指令无源码可执行、
-      # compose ui profile 挂的是不存在的 ./ui/dist（R13/E-2）。
-      - name: Build UI for release bundles
-        working-directory: ui
+      # 一键包必须含构建好的 UI（R13/E-2），且必须是 verify 测过的
+      # 那一份（reaudit5 deploy L9）：解包 verify 上传的 ui-dist，
+      # 不在 release 里重建未测产物。
+      - name: Unpack tested UI dist
         run: |
-          npm ci
-          npm run build
-          test -f dist/index.html
+          tar -xzf artifacts/ui-dist.tar.gz -C ui
+          test -f ui/dist/index.html
 
       - name: Prepare release files
         run: |
@@ -368,6 +445,9 @@ jobs:
           #     所以 .env.example 只放进压缩包，不放根目录。
           mkdir -p cfgs/etc cfgs/scripts cfgs/ui
           cp docker-compose.yml docker-compose.override.yml.example config.example.yaml LICENSE README.md cfgs/
+          # README 大量相对链接指向 docs/*.md，包内不带 docs 全是死链
+          # （含免责声明全文，reaudit5 deploy L9）。
+          cp -r docs cfgs/
           cp .env.example cfgs/
           cp etc/core.yaml.example etc/check.yaml.example cfgs/etc/
           cp scripts/.keep cfgs/scripts/
@@ -380,6 +460,7 @@ jobs:
             d="bundle-$arch/paily-on-nas"
             mkdir -p "$d/bin"
             cp docker-compose.yml docker-compose.override.yml.example config.example.yaml LICENSE README.md "$d/"
+            cp -r docs "$d/"
             cp .env.example "$d/.env.example"
             mkdir -p "$d/etc" "$d/scripts" "$d/ui"
             cp etc/core.yaml.example etc/check.yaml.example "$d/etc/"

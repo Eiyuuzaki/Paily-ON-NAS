@@ -18,6 +18,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cfquota"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/checkqueue"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	nodePkg "github.com/Eiyuuzaki/paily-on-nas/internal/node"
@@ -82,6 +83,16 @@ func (h *Handler) runDetached(name string, fn func()) {
 		return
 	}
 	safe.Go(name, fn)
+}
+
+// runDetachedLoop is runDetached for resident workers: a panic restarts the
+// loop with backoff instead of leaving it silently dead (reaudit5 M2).
+func (h *Handler) runDetachedLoop(ctx context.Context, name string, fn func()) {
+	if h.tasks != nil {
+		h.tasks.GoLoop(ctx, name, fn)
+		return
+	}
+	safe.GoLoop(ctx, name, fn)
 }
 
 const (
@@ -550,7 +561,9 @@ func (h *Handler) GetNodes(c *gin.Context) {
 			if err := h.db.WithContext(c.Request.Context()).
 				Model(&model.NodeDeepCheck{}).
 				Select("node_id").
-				Where("source = 'direct' AND speed_kbps > 0 AND checked_at > ?", cutoff).
+				// dbtime-normalised (reaudit5 L4): legacy SQLite offset rows
+				// misjudge the freshness window under a bare comparison.
+				Where("source = 'direct' AND speed_kbps > 0 AND "+dbtime.Column(h.db, "checked_at")+" > ?", dbtime.Value(h.db, cutoff)).
 				Group("node_id").
 				Scan(&freshRows).Error; err != nil {
 				checkDBError(c, "failed to read speed history", err)
