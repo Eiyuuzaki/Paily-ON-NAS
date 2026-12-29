@@ -75,19 +75,24 @@ func (h *FormatConfigHandler) Get(c *gin.Context, formatName string) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "unknown format: " + formatName})
 		return
 	}
-	entry, err := h.toEntry(c, formatName, factory)
+	entry, etag, err := h.toEntry(c, formatName, factory)
 	if err != nil {
 		formatReadError(c, err)
 		return
 	}
-	if etag, err := h.formatConfigETag(c, formatName, factory); err == nil {
-		c.Header("ETag", etag)
-	}
+	c.Header("ETag", etag)
 	c.JSON(http.StatusOK, entry)
 }
 
+// formatConfigETagValue fingerprints one config document for If-Match
+// optimistic concurrency.
+func formatConfigETagValue(data []byte) string {
+	sum := sha256.Sum256(data)
+	return `"` + hex.EncodeToString(sum[:]) + `"`
+}
+
 // formatConfigETag fingerprints the stored config document (or the factory
-// default when no row exists) for If-Match optimistic concurrency.
+// default when no row exists).
 func (h *FormatConfigHandler) formatConfigETag(c *gin.Context, formatName string, factory format.FormatFactory) (string, error) {
 	var row model.FormatConfig
 	err := h.db.WithContext(c.Request.Context()).First(&row, "format_name = ?", formatName).Error
@@ -101,8 +106,7 @@ func (h *FormatConfigHandler) formatConfigETag(c *gin.Context, formatName string
 			data = []byte(row.Config)
 		}
 	}
-	sum := sha256.Sum256(data)
-	return `"` + hex.EncodeToString(sum[:]) + `"`, nil
+	return formatConfigETagValue(data), nil
 }
 
 // Update persists a new config JSON for one format.
@@ -164,8 +168,7 @@ func (h *FormatConfigHandler) Update(c *gin.Context, formatName string) {
 		return
 	}
 
-	sum := sha256.Sum256(raw)
-	c.Header("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
+	c.Header("ETag", formatConfigETagValue(raw))
 	c.JSON(http.StatusOK, api.FormatConfigEntry{FormatName: formatName, Config: req.Config, UpdatedAt: &row.UpdatedAt})
 }
 
@@ -233,8 +236,10 @@ func formatReadError(c *gin.Context, err error) {
 }
 
 // Only a missing row may use the factory template. Otherwise the editor
-// would replace a valid custom template after a failed read.
-func (h *FormatConfigHandler) toEntry(c *gin.Context, name string, factory format.FormatFactory) (api.FormatConfigEntry, error) {
+// would replace a valid custom template after a failed read. The ETag is
+// derived from the same read as the entry: fingerprinting a second read
+// could pair this body with another save's ETag and defeat If-Match.
+func (h *FormatConfigHandler) toEntry(c *gin.Context, name string, factory format.FormatFactory) (api.FormatConfigEntry, string, error) {
 	entry := api.FormatConfigEntry{FormatName: name}
 	var row model.FormatConfig
 	err := h.db.WithContext(c.Request.Context()).First(&row, "format_name = ?", name).Error
@@ -243,13 +248,13 @@ func (h *FormatConfigHandler) toEntry(c *gin.Context, name string, factory forma
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		data = factory.DefaultConfig()
 	case err != nil:
-		return entry, err
+		return entry, "", err
 	default:
 		data = []byte(row.Config)
 		entry.UpdatedAt = &row.UpdatedAt
 	}
 	if err := json.Unmarshal(data, &entry.Config); err != nil || entry.Config == nil {
-		return entry, fmt.Errorf("invalid configuration for %s", name)
+		return entry, "", fmt.Errorf("invalid configuration for %s", name)
 	}
-	return entry, nil
+	return entry, formatConfigETagValue(data), nil
 }

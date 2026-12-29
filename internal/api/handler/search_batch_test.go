@@ -41,7 +41,7 @@ func TestSearchBatches(t *testing.T) {
 		`CREATE TABLE nodes(id text primary key, server text, protocol text, hash text, region text, region_source text, alive boolean, score real, archived_at datetime)`,
 		`CREATE TABLE node_sources(node_id text, source_id text)`,
 		`CREATE TABLE node_initial_checks(id integer primary key, node_id text, checked_at datetime, latency_ms integer)`,
-		`CREATE TABLE node_deep_checks(id integer primary key, node_id text, checked_at datetime, streaming_result text)`,
+		`CREATE TABLE node_deep_checks(id integer primary key, node_id text, checked_at datetime, streaming_result text, source text)`,
 		`CREATE TABLE sources(id text primary key, identifier text, info text, status text, type text, origin text, content text, priority integer, content_changed_at datetime)`,
 		`CREATE TABLE source_fetch_histories(id integer primary key, source_id text, success boolean, node_count integer, fetched_at datetime)`,
 	} {
@@ -111,7 +111,7 @@ func TestSearchBatches(t *testing.T) {
 		t.Fatal("incorrect counts")
 	}
 	execR12(t, db, `INSERT INTO node_initial_checks VALUES(1,?,CURRENT_TIMESTAMP,23)`, ordinary.Data[18].Id)
-	execR12(t, db, `INSERT INTO node_deep_checks VALUES(1,?,CURRENT_TIMESTAMP,'{"demo":true}')`, ordinary.Data[18].Id)
+	execR12(t, db, `INSERT INTO node_deep_checks(id,node_id,checked_at,streaming_result,source) VALUES(1,?,CURRENT_TIMESTAMP,'{"demo":true}','direct')`, ordinary.Data[18].Id)
 	// Only a Sources expression needs the body. Inspect the SQL actually run.
 	var sourceReads []string
 	if err := db.Callback().Query().After("gorm:query").Register("test:source_columns", func(tx *gorm.DB) {
