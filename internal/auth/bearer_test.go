@@ -2,9 +2,11 @@ package auth
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -123,5 +125,44 @@ func TestSubscribeTokenFailureThrottle(t *testing.T) {
 	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/clash?token=wrong", nil))
 	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
 		t.Fatalf("over-limit attempt: got %d, want 429 with Retry-After", w.Code)
+	}
+}
+
+// A correct token passes and clears the failure count even while the IP
+// is over the limit (reaudit5 cross-review M4): the blocked check used to
+// run first, so a shared NAT address stayed locked out for the whole
+// window no matter who presented the right token.
+func TestSubscribeTokenCorrectWhileBlockedClears(t *testing.T) {
+	r := newSubscribeEngine(func() string { return "0123456789abcdef-token" }, true)
+	for i := 0; i < subscribeFailureLimit; i++ {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/clash?token=wrong", nil))
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: got %d, want 401", i, w.Code)
+		}
+	}
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/clash?token=0123456789abcdef-token", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("correct token while blocked: got %d, want 200", w.Code)
+	}
+	// Count cleared: a wrong token is a plain 401 again, not 429.
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/clash?token=wrong", nil))
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong token after clear: got %d, want 401", w.Code)
+	}
+}
+
+// The throttle map has a hard cap even when every entry is inside its
+// window (rotating source IPs): eviction drops the oldest windows.
+func TestSubscribeThrottleHardCap(t *testing.T) {
+	th := newSubscribeThrottle()
+	base := time.Now()
+	for i := 0; i < subscribeThrottleMax+500; i++ {
+		th.fail(fmt.Sprintf("192.0.2.%d.%d", i/256, i%256), base.Add(time.Duration(i)*time.Millisecond))
+	}
+	if len(th.seen) > subscribeThrottleMax {
+		t.Fatalf("throttle map size = %d, want <= %d", len(th.seen), subscribeThrottleMax)
 	}
 }

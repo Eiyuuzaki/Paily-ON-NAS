@@ -30,7 +30,9 @@ func TestRebuildKeepsPreviousSnapshotOnReadError(t *testing.T) {
 		t.Run(query.SQL, func(t *testing.T) {
 			prefix := append([]dbtest.Step(nil), steps[:i]...)
 			query.Err = dbtest.ErrRead
-			db := dbtest.Open(t, append(prefix, query)...)
+			script := append([]dbtest.Step{{SQL: "BEGIN", Write: true}}, prefix...)
+			script = append(script, query, dbtest.Step{SQL: "ROLLBACK", Write: true})
+			db := dbtest.Open(t, script...)
 			old := &NodeCacheEntry{ID: id, Server: "previous"}
 			c := &AliveCache{tags: map[string]*tagSubCache{"": {entries: map[uuid.UUID]*NodeCacheEntry{id: old}}}}
 			if err := Rebuild(context.Background(), db, &config.Config{}, c); !errors.Is(err, dbtest.ErrRead) {

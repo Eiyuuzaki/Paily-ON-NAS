@@ -135,7 +135,7 @@ func TestPublishUsageQuotaRestoreFailureRollsBackWithoutRebuild(t *testing.T) {
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
-		dbtest.Step{SQL: "ORDER BY id FOR UPDATE", Columns: "id"},
+		dbtest.Step{SQL: "ORDER BY id FOR NO KEY UPDATE", Columns: "id"},
 		dbtest.Step{SQL: "UPDATE nodes", Write: true, Err: dbtest.ErrRead},
 		dbtest.Step{SQL: "ROLLBACK", Write: true},
 	)
@@ -188,7 +188,7 @@ func TestPublishUsageQuotaRecoveryNotifiesAfterCommit(t *testing.T) {
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
 		dbtest.Step{SQL: "INSERT INTO configs", Write: true},
-		dbtest.Step{SQL: "ORDER BY id FOR UPDATE", Columns: "id"},
+		dbtest.Step{SQL: "ORDER BY id FOR NO KEY UPDATE", Columns: "id"},
 		dbtest.Step{
 			SQL: "UPDATE nodes", Write: true,
 			Check: func(sql string) {

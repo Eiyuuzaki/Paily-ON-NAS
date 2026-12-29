@@ -101,12 +101,19 @@ type AliveCache struct {
 	mu        sync.RWMutex
 	tags      map[string]*tagSubCache // tag → sub-cache; "" = global view
 	rebuildCh chan struct{}           // capacity 1 debounce channel
-	status RebuildStatus
+	status    RebuildStatus
 	// everNonEmpty records whether any published snapshot ever held a node.
 	// Until it is true an empty snapshot is indistinguishable from a cold
 	// start whose nodes all aged out during downtime, so it must not be
 	// served as a genuine empty pool (reaudit5 M1).
 	everNonEmpty bool
+	// firstSuccessAt dates the first published snapshot and successes
+	// counts them. Together they bound the empty-pool grace period: a
+	// pool that is still empty long after the first rebuild (and after
+	// several more) is genuinely empty — a fresh install with no nodes
+	// yet — not a cold start, and must not 503 forever (cross-review M3).
+	firstSuccessAt time.Time
+	successes      int
 	// distSelected is the union of node sets distribution served recently,
 	// each stamped with its last serve time; checker speed relevance unions
 	// it (B2-S3). A union with expiry, not last-write-wins: a narrow
@@ -199,17 +206,62 @@ const rebuildTimeout = 10 * time.Minute
 // 503 preserves the client's last subscription instead (reaudit5 M3).
 const snapshotMaxAge = 24 * time.Hour
 
-// Ready means a complete snapshot has been published, at least one published
-// snapshot was non-empty, and the latest success is within snapshotMaxAge.
-// A later rebuild failure keeps the last successful snapshot available
-// until that age cap.
-func (c *AliveCache) Ready() bool {
+// emptyPoolGrace bounds how long a never-non-empty pool stays unready
+// after the first successful rebuild. Cold-start protection exists so a
+// restart whose nodes aged out during downtime does not overwrite
+// clients' last working subscription with an empty one before the
+// checker has had a cycle to re-probe; the default checker cadence is
+// 2h and rebuilds tick hourly, so 2h plus a second successful rebuild
+// means the pool had its chance and is genuinely empty (fresh install,
+// all sources removed). Serving the empty subscription then is the only
+// exit from a permanent 503 (reaudit5 cross-review M3).
+const emptyPoolGrace = 2 * time.Hour
+
+// Readiness distinguishes why a snapshot may not be served, so the
+// distribution handler can answer with a matching message and
+// Retry-After instead of one opaque 503.
+type Readiness int
+
+const (
+	// ReadinessReady: serve the snapshot (possibly a genuine empty pool).
+	ReadinessReady Readiness = iota
+	// ReadinessCold: no successful rebuild yet, or the last success is
+	// older than snapshotMaxAge.
+	ReadinessCold
+	// ReadinessEmptyGrace: rebuilds succeed but no snapshot was ever
+	// non-empty and the empty-pool grace period has not elapsed.
+	ReadinessEmptyGrace
+)
+
+// Readiness reports the serving state and, for ReadinessEmptyGrace, how
+// long until the grace period elapses.
+func (c *AliveCache) Readiness() (Readiness, time.Duration) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if c.status.LastSuccess == nil || !c.everNonEmpty {
-		return false
+	if c.status.LastSuccess == nil || time.Since(*c.status.LastSuccess) > snapshotMaxAge {
+		return ReadinessCold, 0
 	}
-	return time.Since(*c.status.LastSuccess) <= snapshotMaxAge
+	if c.everNonEmpty {
+		return ReadinessReady, 0
+	}
+	if c.successes >= 2 && !c.firstSuccessAt.IsZero() {
+		if elapsed := time.Since(c.firstSuccessAt); elapsed >= emptyPoolGrace {
+			return ReadinessReady, 0
+		} else {
+			return ReadinessEmptyGrace, emptyPoolGrace - elapsed
+		}
+	}
+	return ReadinessEmptyGrace, emptyPoolGrace
+}
+
+// Ready means a complete snapshot has been published and may be served:
+// either some published snapshot was non-empty, or the empty-pool grace
+// period elapsed with the pool still empty. The latest success must be
+// within snapshotMaxAge either way; a later rebuild failure keeps the
+// last successful snapshot available until that age cap.
+func (c *AliveCache) Ready() bool {
+	state, _ := c.Readiness()
+	return state == ReadinessReady
 }
 
 // swap atomically replaces the entire tag cache map.
@@ -221,6 +273,10 @@ func (c *AliveCache) swap(tags map[string]*tagSubCache) {
 		c.everNonEmpty = true
 	}
 	now := time.Now().UTC()
+	if c.firstSuccessAt.IsZero() {
+		c.firstSuccessAt = now
+	}
+	c.successes++
 	c.status.LastSuccess = &now
 	c.status.Version++
 	c.status.Failures = 0

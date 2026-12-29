@@ -16,7 +16,10 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
+
+var errFormatConfigConflict = errors.New("format config changed since it was read")
 
 // FormatConfigHandler handles GET/PUT /api/v1/format-configs.
 type FormatConfigHandler struct {
@@ -91,24 +94,6 @@ func formatConfigETagValue(data []byte) string {
 	return `"` + hex.EncodeToString(sum[:]) + `"`
 }
 
-// formatConfigETag fingerprints the stored config document (or the factory
-// default when no row exists).
-func (h *FormatConfigHandler) formatConfigETag(c *gin.Context, formatName string, factory format.FormatFactory) (string, error) {
-	var row model.FormatConfig
-	err := h.db.WithContext(c.Request.Context()).First(&row, "format_name = ?", formatName).Error
-	data := factory.DefaultConfig()
-	switch {
-	case errors.Is(err, gorm.ErrRecordNotFound):
-	case err != nil:
-		return "", err
-	default:
-		if row.Config != "" {
-			data = []byte(row.Config)
-		}
-	}
-	return formatConfigETagValue(data), nil
-}
-
 // Update persists a new config JSON for one format.
 func (h *FormatConfigHandler) Update(c *gin.Context, formatName string) {
 	factory, ok := format.Get(formatName)
@@ -131,22 +116,6 @@ func (h *FormatConfigHandler) Update(c *gin.Context, formatName string) {
 		return
 	}
 
-	// Optimistic concurrency (reaudit5 L6): a client that read the config
-	// sends If-Match with the ETag it saw; a mismatch means someone else
-	// saved in between and this write would silently clobber theirs.
-	// Clients that send no If-Match keep the old last-write-wins behaviour.
-	if expected := c.GetHeader("If-Match"); expected != "" {
-		current, err := h.formatConfigETag(c, formatName, factory)
-		if err != nil {
-			formatReadError(c, err)
-			return
-		}
-		if expected != current {
-			c.JSON(http.StatusConflict, gin.H{"error": "format config changed; reload before saving"})
-			return
-		}
-	}
-
 	// Trial-generate before persisting: JSON validity alone let a config
 	// that breaks generation save cleanly and fail every subscription
 	// request afterwards (verify V-FormatConfig).
@@ -156,13 +125,52 @@ func (h *FormatConfigHandler) Update(c *gin.Context, formatName string) {
 		return
 	}
 
-	now := time.Now()
+	// Optimistic concurrency (reaudit5 L6, cross-review L7): a client
+	// that read the config sends If-Match with the ETag it saw; a
+	// mismatch means someone else saved in between and this write would
+	// silently clobber theirs. The check and the save run in ONE
+	// transaction with the row locked (FOR UPDATE on PostgreSQL; SQLite
+	// serializes writers), so two concurrent saves carrying the same
+	// ETag cannot both pass the check — the old read-then-save split
+	// let exactly that happen. Clients that send no If-Match keep the
+	// old last-write-wins behaviour.
+	expected := c.GetHeader("If-Match")
 	row := model.FormatConfig{
 		FormatName: formatName,
 		Config:     string(raw),
-		UpdatedAt:  now,
+		UpdatedAt:  time.Now(),
 	}
-	if err := h.db.WithContext(c.Request.Context()).Save(&row).Error; err != nil {
+	err = h.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+		if expected != "" {
+			var current model.FormatConfig
+			q := tx
+			if tx.Dialector.Name() == "postgres" {
+				q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+			}
+			err := q.First(&current, "format_name = ?", formatName).Error
+			data := factory.DefaultConfig()
+			switch {
+			case errors.Is(err, gorm.ErrRecordNotFound):
+			case err != nil:
+				return err
+			default:
+				if current.Config != "" {
+					data = []byte(current.Config)
+				}
+			}
+			if expected != formatConfigETagValue(data) {
+				return errFormatConfigConflict
+			}
+		}
+		return tx.Save(&row).Error
+	})
+	if errors.Is(err, errFormatConfigConflict) || errors.Is(err, gorm.ErrDuplicatedKey) {
+		// Duplicated key: a concurrent first save inserted the row
+		// between our check and insert — same conflict, same answer.
+		c.JSON(http.StatusConflict, gin.H{"error": "format config changed; reload before saving"})
+		return
+	}
+	if err != nil {
 		log.Error().Err(err).Str("format", formatName).Msg("format-config: save failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save format config"})
 		return
@@ -225,6 +233,39 @@ func trialGenerate(factory format.FormatFactory, raw []byte) error {
 		if sg, ok := gen.(interface{ PushSmart(region, name string) }); ok {
 			sg.PushSmart(f.region, f.name)
 		}
+	}
+	// Feature surfaces beyond plain pushes (reaudit5 cross-review L8):
+	// a template/config that only breaks when fallback groups, chain
+	// dialer-proxy entries or a MASQUE/WARP leaf are present used to
+	// save cleanly and fail at subscription time. Exercise each surface
+	// the generator exposes, mirroring how distribution drives it.
+	if fb, ok := gen.(interface {
+		PushFallback(n *node.ProxyNode, name string, servers []string) []string
+		AddRegionMember(name, region string)
+	}); ok {
+		if n, err := node.New(map[string]any{
+			"name": "trial-fallback", "type": "vless", "server": "fb.example.com",
+			"port": 443, "uuid": "00000000-0000-0000-0000-000000000000",
+			"tls": true, "network": "ws", "servername": "fb.example.com",
+			"ws-opts": map[string]any{"path": "/"},
+		}); err == nil {
+			fb.PushFallback(n, "trial-fallback", []string{"192.0.2.1", "192.0.2.2"})
+			fb.AddRegionMember("trial-fallback", "HK")
+		}
+	}
+	if n, err := node.New(map[string]any{
+		"name": "trial-chained", "type": "trojan", "server": "chain.example.com",
+		"port": 443, "password": "trial-password", "sni": "chain.example.com",
+		"dialer-proxy": "trial-hk-1",
+	}); err == nil {
+		gen.Push(n, "trial-chained")
+	}
+	if n, err := node.New(map[string]any{
+		"name": "trial-warp", "type": "masque", "server": "192.0.2.3",
+		"port": 443, "private-key": "trial-private-key", "public-key": "trial-public-key",
+		"ip": "192.0.2.4/32", "network": "h3", "udp": true, "mtu": 1280,
+	}); err == nil {
+		gen.Push(n, "trial-warp")
 	}
 	_, err := gen.Generate(format.FormatConfig(raw))
 	return err

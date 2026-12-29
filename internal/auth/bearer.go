@@ -116,15 +116,34 @@ func (t *subscribeThrottle) blocked(ip string, now time.Time) (int, bool) {
 func (t *subscribeThrottle) fail(ip string, now time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if len(t.seen) > subscribeThrottleMax {
-		for k, e := range t.seen {
-			if now.Sub(e.since) >= subscribeFailureWindow {
-				delete(t.seen, k)
-			}
-		}
-	}
 	e := t.seen[ip]
 	if e == nil || now.Sub(e.since) >= subscribeFailureWindow {
+		// Hard cap (reaudit5 cross-review M4): the old sweep only dropped
+		// expired windows, so rotating source IPs inside one window grew
+		// the map without bound. Expired entries go first; if the map is
+		// still at cap, evict the oldest windows (they are closest to
+		// expiry, so the guessing budget they lose is smallest) until
+		// there is room. The cap is never exceeded after insert.
+		if e == nil && len(t.seen) >= subscribeThrottleMax {
+			for k, v := range t.seen {
+				if now.Sub(v.since) >= subscribeFailureWindow {
+					delete(t.seen, k)
+				}
+			}
+			for len(t.seen) >= subscribeThrottleMax {
+				oldestKey, found := "", false
+				var oldest time.Time
+				for k, v := range t.seen {
+					if !found || v.since.Before(oldest) {
+						oldestKey, oldest, found = k, v.since, true
+					}
+				}
+				if !found {
+					break
+				}
+				delete(t.seen, oldestKey)
+			}
+		}
 		e = &subscribeFailures{since: now}
 		t.seen[ip] = e
 	}
@@ -177,20 +196,28 @@ func SubscribeTokenMiddleware(expected func(context.Context) (string, error), re
 				token = h
 			}
 		}
+		// Verify before the blocked check (reaudit5 cross-review M4): a
+		// correct token must pass and clear the count even while the IP
+		// is over the failure limit — otherwise one NAT neighbour's
+		// guessing (or a stale-token client) locks out every legitimate
+		// client behind the same address for the whole window, and the
+		// success that would clear it can never land. The compare is
+		// constant-time over hashes, so checking first leaks nothing the
+		// 401/429 split did not already reveal.
+		tokenHash := sha256.Sum256([]byte(token))
+		expectedHash := sha256.Sum256([]byte(exp))
+		if subtle.ConstantTimeCompare(tokenHash[:], expectedHash[:]) == 1 {
+			throttle.succeed(c.ClientIP())
+			c.Next()
+			return
+		}
 		if retry, blocked := throttle.blocked(c.ClientIP(), time.Now()); blocked {
 			c.Header("Retry-After", strconv.Itoa(retry))
 			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "too many failed subscribe token attempts"})
 			return
 		}
-		tokenHash := sha256.Sum256([]byte(token))
-		expectedHash := sha256.Sum256([]byte(exp))
-		if subtle.ConstantTimeCompare(tokenHash[:], expectedHash[:]) != 1 {
-			throttle.fail(c.ClientIP(), time.Now())
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing subscribe token"})
-			return
-		}
-		throttle.succeed(c.ClientIP())
-		c.Next()
+		throttle.fail(c.ClientIP(), time.Now())
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid or missing subscribe token"})
 	}
 }
 

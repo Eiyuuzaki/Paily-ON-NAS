@@ -84,6 +84,9 @@ func TestSQLitePoolClampAndDSNPragmas(t *testing.T) {
 	if got := sqliteDSN("file:paily.db?cache=shared"); !strings.Contains(got, "cache=shared&_pragma=busy_timeout(10000)") {
 		t.Fatalf("sqliteDSN with params = %q", got)
 	}
+	if got := sqliteDSNNoWAL("paily.db"); got != "paily.db?_pragma=busy_timeout(10000)" {
+		t.Fatalf("sqliteDSNNoWAL plain = %q", got)
+	}
 	custom := "file:paily.db?_pragma=busy_timeout(500)&_pragma=journal_mode(DELETE)"
 	if got := sqliteDSN(custom); got != custom {
 		t.Fatalf("sqliteDSN rewrote operator pragmas: %q", got)

@@ -30,6 +30,10 @@ type fakeDistributionCache struct {
 
 func (f *fakeDistributionCache) Ready() bool { return true }
 
+func (f *fakeDistributionCache) Readiness() (cache.Readiness, time.Duration) {
+	return cache.ReadinessReady, 0
+}
+
 func (f *fakeDistributionCache) Size() int { return len(f.entries) }
 
 func (f *fakeDistributionCache) ForTag(_ string) []*cache.NodeCacheEntry {

@@ -47,7 +47,11 @@ x-logging: &default-logging
     max-file: "3"
 
 # 五服务统一禁止提权（reaudit5 deploy L10）。各服务另有 cap_drop: ALL，
-# 只按需 cap_add（postgres/ui 的入口需要 setuid/chown，ui 还要绑 80）。
+# 只按需 cap_add（postgres/ui 的入口需要 setuid/chown，ui 还要绑 80；
+# core/check 以 root 跑但 cap 全 drop 时，宿主属主非 root、权限 0600/0700
+# 的 bind 文件（tokens/、data/core/、etc/*.yaml、scripts/、bin/）连读都
+# 读不了，core 还要写 tokens/data 并 chmod，故补 DAC_OVERRIDE（+core
+# FOWNER）；fetch 以 nobody 跑，见其服务注释的权限要求）。
 x-security: &default-security
   - no-new-privileges:true
 
@@ -92,6 +96,7 @@ services:
     logging: *default-logging
     security_opt: *default-security
     cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE, FOWNER]
     read_only: true
     tmpfs: [/tmp]
     restart: unless-stopped
@@ -188,6 +193,12 @@ services:
     # fetch 无写卷（只有只读二进制挂载），直接以 nobody 跑；
     # core/check/ui/postgres 的入口或数据卷权限仍需 root 起步
     # （postgres/ui 入口会自行降权到服务用户）。
+    # ⚠️ nobody 权限要求：宿主 ./bin/paily-fetch 必须对 other 可读可执行
+    # （chmod 755 bin/paily-fetch），且其父目录 bin/ 须 other 可穿越（755）。
+    # 二进制若是 700/750（属主为 NAS 用户），fetch 会 permission denied
+    # 反复重启——compose 无法代改宿主文件权限，升级/换二进制后请复查。
+    # 校验：docker compose exec fetch ls -l /app/paily-fetch 应能列出且
+    # 容器 healthy；起不来先在宿主 ls -l bin/ 核对权限位。
     user: "65534:65534"
     security_opt: *default-security
     cap_drop: [ALL]
@@ -241,6 +252,7 @@ services:
     logging: *default-logging
     security_opt: *default-security
     cap_drop: [ALL]
+    cap_add: [DAC_OVERRIDE]
     read_only: true
     tmpfs: [/tmp]
     # 关闭时给 checker 收尾的时间：先取消在途周期、最多等 60s 再退出。

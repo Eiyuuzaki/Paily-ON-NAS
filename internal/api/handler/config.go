@@ -111,7 +111,10 @@ func validateDistConfigs(incoming map[string]string) error {
 	}
 	for key, bounds := range intKeys {
 		raw, present := incoming[key]
-		if !present {
+		if !present || strings.TrimSpace(raw) == "" {
+			// Empty means "clear back to default" (the panel submits
+			// every field, blank ones included); runtime cfgInt falls
+			// back to the default for an empty row (cross-review L9).
 			continue
 		}
 		n, err := strconv.Atoi(strings.TrimSpace(raw))
@@ -121,7 +124,7 @@ func validateDistConfigs(incoming map[string]string) error {
 	}
 	for _, key := range []string{"dist_other_min_score", "dist_other_fallback_min", "dist_selfbuilt_min_score"} {
 		raw, present := incoming[key]
-		if !present {
+		if !present || strings.TrimSpace(raw) == "" {
 			continue
 		}
 		n, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
@@ -134,16 +137,19 @@ func validateDistConfigs(incoming map[string]string) error {
 		"dist_require_ipv4", "dist_require_path_ok",
 	} {
 		raw, present := incoming[key]
-		if !present {
+		if !present || strings.TrimSpace(raw) == "" {
 			continue
 		}
+		// Tolerant boolean spellings (cross-review L9): hand-edited rows
+		// and other tools write yes/no/on/off; cfgInt reads the same set
+		// at runtime, so validation must not reject what runtime honours.
 		switch strings.ToLower(strings.TrimSpace(raw)) {
-		case "0", "1", "true", "false":
+		case "0", "1", "true", "false", "yes", "no", "on", "off":
 		default:
-			return fmt.Errorf("config %q must be 0, 1, true or false", key)
+			return fmt.Errorf("config %q must be a boolean (0/1, true/false, yes/no, on/off)", key)
 		}
 	}
-	if raw, present := incoming["dist_selfsigned_fallback"]; present {
+	if raw, present := incoming["dist_selfsigned_fallback"]; present && strings.TrimSpace(raw) != "" {
 		switch strings.TrimSpace(raw) {
 		case "short", "empty", "none":
 		default:

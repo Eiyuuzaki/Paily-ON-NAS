@@ -651,12 +651,17 @@ func stampEverSucceeded(ctx context.Context, db *gorm.DB) error {
 // its scan plan, which can invert against the id-ordered multi-statement
 // paths (alive votes, prune, convergence) and deadlock; holding the rows
 // first, in the shared order, removes the cycle (reaudit5 concurrency L4).
+// FOR NO KEY UPDATE, not FOR UPDATE (cross-review M5): these passes only
+// rewrite non-key columns (archived_at, ever_succeeded, last_success_at),
+// so the weaker lock still conflicts with deletion's FOR UPDATE and with
+// other writers, but no longer blocks KEY SHARE holders — FK child
+// inserts (initial/deep checks) for a whole 5000-row page behind cleanup.
 func lockNodesOrdered(tx *gorm.DB, ids []string) error {
 	if tx.Dialector.Name() != "postgres" || len(ids) == 0 {
 		return nil
 	}
 	var locked []string
-	return tx.Raw("SELECT id FROM nodes WHERE id IN ? ORDER BY id FOR UPDATE", ids).
+	return tx.Raw("SELECT id FROM nodes WHERE id IN ? ORDER BY id FOR NO KEY UPDATE", ids).
 		Scan(&locked).Error
 }
 

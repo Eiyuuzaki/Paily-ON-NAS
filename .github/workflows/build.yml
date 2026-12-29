@@ -93,14 +93,26 @@ jobs:
           # pull 只验 amd64 runner 本机架构；发布含 arm64/armv7，钉版
           # 若误抄单架构 manifest 要在这里暴露（reaudit5 deploy L6）。
           python3 - <<'PYEOF'
-          import json, re, subprocess, sys
-          compose = open('docker-compose.yml').read()
+          import json, re, subprocess, sys, time
+          # Strip comment lines first: a commented-out '# image: ...'
+          # example must not be manifest-inspected (cross-review L12).
+          compose = '\n'.join(
+              line for line in open('docker-compose.yml')
+              if not line.lstrip().startswith('#'))
           images = sorted(set(re.findall(r'^\s*image:\s*(\S+)', compose, re.M)))
           assert images, 'no images found in docker-compose.yml'
           want = {('linux', 'amd64', ''), ('linux', 'arm64', ''), ('linux', 'arm', 'v7')}
           for img in images:
-              out = subprocess.run(['docker', 'manifest', 'inspect', '-v', img],
-                                   capture_output=True, text=True)
+              # Registry flakes (rate limit, transient 5xx) must not red
+              # the build: retry with backoff before failing (L12).
+              out = None
+              for attempt in range(3):
+                  out = subprocess.run(['docker', 'manifest', 'inspect', '-v', img],
+                                       capture_output=True, text=True)
+                  if out.returncode == 0:
+                      break
+                  print(f'{img}: manifest inspect attempt {attempt + 1} failed')
+                  time.sleep(5 * (attempt + 1))
               if out.returncode != 0:
                   print(f'{img}: manifest inspect failed\n{out.stderr}'); sys.exit(1)
               data = json.loads(out.stdout)
@@ -153,7 +165,11 @@ jobs:
         run: |
           python3 - <<'PYEOF'
           import re, sys
-          compose = open('docker-compose.yml').read()
+          # Comment lines stripped: a ${VAR} mentioned in a comment is
+          # documentation, not an interpolation site (cross-review L12).
+          compose = '\n'.join(
+              line for line in open('docker-compose.yml')
+              if not line.lstrip().startswith('#'))
           used = set(re.findall(r'\$\{([A-Z_][A-Z0-9_]*)', compose))
           example = open('.env.example').read()
           documented = set(re.findall(r'^#?\s*([A-Z_][A-Z0-9_]*)=', example, re.M))

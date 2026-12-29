@@ -105,7 +105,7 @@ func TestArchiveOuterEvidencePredicates(t *testing.T) {
 					},
 				},
 				dbtest.Step{SQL: "BEGIN", Write: true},
-				dbtest.Step{SQL: "ORDER BY id FOR UPDATE", Columns: "id"},
+				dbtest.Step{SQL: "ORDER BY id FOR NO KEY UPDATE", Columns: "id"},
 				dbtest.Step{
 					SQL:   "UPDATE nodes SET archived_at =",
 					Write: true,

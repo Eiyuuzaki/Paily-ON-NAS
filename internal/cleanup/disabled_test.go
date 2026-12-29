@@ -17,7 +17,7 @@ func TestDisabledPruningStillRefreshesTimeHealth(t *testing.T) {
 		// Stamp pages over nodes with id-ordered pre-locking (L4/L5).
 		dbtest.Step{SQL: "SELECT id FROM nodes", Columns: "id", Rows: []dbtest.Row{{"00000000-0000-0000-0000-000000000001"}}},
 		dbtest.Step{SQL: "BEGIN", Write: true},
-		dbtest.Step{SQL: "ORDER BY id FOR UPDATE", Columns: "id"},
+		dbtest.Step{SQL: "ORDER BY id FOR NO KEY UPDATE", Columns: "id"},
 		dbtest.Step{SQL: "UPDATE nodes SET ever_succeeded = true", Write: true},
 		dbtest.Step{SQL: "UPDATE nodes SET last_success_at", Write: true},
 		dbtest.Step{SQL: "COMMIT", Write: true},

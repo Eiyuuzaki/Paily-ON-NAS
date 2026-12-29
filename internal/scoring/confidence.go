@@ -104,7 +104,10 @@ WHERE n.id = t.id AND n.confidence IS DISTINCT FROM t.tier`,
 		err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 			if tx.Dialector.Name() == "postgres" {
 				var locked []uuid.UUID
-				if err := tx.Raw("SELECT id FROM nodes WHERE id IN ? ORDER BY id FOR UPDATE", ids).
+				// NO KEY UPDATE: only the confidence column is rewritten,
+				// so FK child inserts (KEY SHARE) must not queue behind a
+				// whole page pre-lock (reaudit5 cross-review M5).
+				if err := tx.Raw("SELECT id FROM nodes WHERE id IN ? ORDER BY id FOR NO KEY UPDATE", ids).
 					Scan(&locked).Error; err != nil {
 					return err
 				}

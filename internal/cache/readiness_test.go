@@ -59,3 +59,32 @@ func TestDistributionSelectionUnionsAndExpires(t *testing.T) {
 		t.Fatalf("expired entry still served: %v", got)
 	}
 }
+
+// A pool that stays empty past the grace period (and a second successful
+// rebuild) is genuinely empty and becomes ready: a fresh install must
+// not 503 forever (reaudit5 cross-review M3). Inside the grace period it
+// reports ReadinessEmptyGrace with time remaining.
+func TestEmptyPoolGracePeriod(t *testing.T) {
+	c := &AliveCache{}
+	empty := map[string]*tagSubCache{"": {entries: map[uuid.UUID]*NodeCacheEntry{}}}
+	c.swap(empty)
+	if state, left := c.Readiness(); state != ReadinessEmptyGrace || left <= 0 {
+		t.Fatalf("first empty snapshot: state=%v left=%v, want EmptyGrace with time left", state, left)
+	}
+	// Grace elapsed but only one successful rebuild so far: still grace.
+	c.firstSuccessAt = time.Now().Add(-emptyPoolGrace - time.Minute)
+	if c.Ready() {
+		t.Fatal("empty pool ready after grace but only one rebuild")
+	}
+	// Second successful rebuild, still empty, grace elapsed: ready.
+	c.swap(empty)
+	if !c.Ready() {
+		t.Fatal("genuinely empty pool after grace period is not ready")
+	}
+	// Staleness still wins over the grace exit.
+	old := time.Now().UTC().Add(-snapshotMaxAge - time.Minute)
+	c.status.LastSuccess = &old
+	if state, _ := c.Readiness(); state != ReadinessCold {
+		t.Fatalf("stale empty pool: state=%v, want Cold", state)
+	}
+}

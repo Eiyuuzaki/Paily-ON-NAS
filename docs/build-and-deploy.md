@@ -234,3 +234,35 @@ networks:
 `PAILY_SERVER_TRUSTED_PROXIES` 里的 v6 条目留着无害，ui 的 v4 静态
 地址仍被信任。改完先 `docker compose --profile ui config` 校验渲染，
 再 `docker compose down` 后重新 `up -d`（旧网络需先删）。
+
+### 8. 宿主文件权限（cap_drop 之后）
+
+五服务都 `cap_drop: [ALL]` 只按需 `cap_add`。core/check 以 root 跑并补了
+`DAC_OVERRIDE`（core 另有 `FOWNER`），所以宿主属主非 root、权限
+0600/0700 的 `tokens/`、`data/core/`、`etc/*.yaml`、`scripts/`、`bin/`
+仍可读写执行；若自行改 compose 去掉这两个 cap，上述文件必须改成容器
+root 可读（或把属主改成 root），否则 core 起不来或 token 写不进去。
+
+fetch 以 `nobody`（65534）跑且无任何 cap：宿主 `./bin/paily-fetch`
+必须对 other 可读可执行、`bin/` 目录对 other 可穿越，建议
+`chmod 755 bin bin/paily-fetch`。二进制是 700/750 时 fetch 会
+`permission denied` 反复重启；compose 无法代改宿主权限，换二进制后
+请复查。校验：`docker compose ps` 中 fetch 为 healthy，且
+`docker compose exec fetch ls -l /app/paily-fetch` 能列出文件。
+
+### 9. 已知限制（文档注明，不修）
+
+- **订阅限速按 IP 计数**：同一 NAT 出口后的多个客户端共享失败额度；
+  正确 token 始终放行并清零，所以正常客户端不会被邻居的失败锁死，
+  但错误 token 的客户端在额度耗尽后要等窗口结束才恢复 401（期间
+  429）。这是有意取舍：按 token 计数无法区分猜测者与持错 token 者。
+- **空池宽限期**：全新安装、节点池从未非空时，订阅先返回 503
+  （`subscription pool is empty; waiting for first nodes`，带
+  `Retry-After`），首次成功重建满 2 小时且至少两次重建后仍为空才
+  放行空订阅 200。冷启动时节点因停机过期也不会把客户端最后一份
+  可用订阅覆盖成空。急需立刻验证链路时先加一个可用源等节点入池，
+  不要靠改宽限期绕过。
+- **SQLite WAL 降级**：文件系统不支持 WAL 旁文件（部分 SMB/NFS
+  挂载）时自动降级默认 journal 模式并打 Warn 日志，功能不受影响、
+  并发写性能下降；生产仍推荐 PostgreSQL。DSN 里手写
+  `journal_mode` 则不降级、失败即启动失败。

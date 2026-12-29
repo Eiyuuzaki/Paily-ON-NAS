@@ -1223,23 +1223,29 @@ test('R12 FormatConfigs save snapshots and warns about in-flight edits', async (
   const s = src('pages/FormatConfigs.vue')
   const code = block(s, 'async function saveTab', 'async function copyUrl')
   const tabs = reactive({
-    clash: { config: { template: 'original' }, loading: false, saving: false, loaded: true },
+    clash: { config: { template: 'original' }, loading: false, saving: false, loaded: true, etag: '"etag-1"' },
     singbox: { config: { template: 'clean' }, loading: false, saving: false, loaded: true },
     base64: { config: {}, loading: false, saving: false, loaded: false },
   })
   const notices = []
-  let sent
+  let sent, sentEtag
   const page = setup(code, 'saveTab', {
     tabs,
     formatLabels: { clash: 'Clash', singbox: 'Sing-box', base64: 'Base64' },
-    updateFormatConfig: async (fmt, payload) => {
+    updateFormatConfig: async (fmt, payload, etag) => {
       sent = payload
+      sentEtag = etag
       if (fmt === 'clash') tabs.clash.config.template = 'edited during save'
+      return { headers: { etag: '"etag-2"' } }
     },
     notify: (...args) => notices.push(args),
   })
   await page.saveTab('clash')
   assert.equal(sent.config.template, 'original')
+  // The loaded generation's ETag travels as If-Match (cross-review L7),
+  // and the response ETag replaces it for the next save.
+  assert.equal(sentEtag, '"etag-1"')
+  assert.equal(tabs.clash.etag, '"etag-2"')
   assert.equal(tabs.clash.config.template, 'edited during save')
   assert.ok(notices.some(([text, color]) => String(text).includes('新的未保存修改') && color === 'warning'))
   await page.saveTab('singbox')
@@ -1462,9 +1468,11 @@ test('subscription proxy access logs omit query arguments', () => {
   const fmt = block(conf, 'log_format subscription_no_args', ';\n\nserver')
   assert.match(fmt, /\$uri/)
   assert.doesNotMatch(fmt, /\$args\b|\$request\b/)
-  for (const loc of ['clash', 'singbox', 'base64']) {
-    assert.match(conf, new RegExp('location /' + loc + '\\s*\\{[^}]*access_log[^;]*subscription_no_args'))
-  }
+  // One anchored regex location covers all three subscription paths
+  // (and case variants); unanchored prefix locations also proxied
+  // /clashXYZ and /clash/foo to core (reaudit5 cross-review L14).
+  assert.match(conf, /location ~\* \^\/\(clash\|singbox\|base64\)\/\?\$ \{[^}]*access_log[^;]*subscription_no_args/)
+  assert.doesNotMatch(conf, /location \/(clash|singbox|base64)\s*\{/)
 })
 
 test('saving states lock account, token and quota views', () => {

@@ -39,14 +39,38 @@ func Init(cfg *config.Config) (*gorm.DB, error) {
 		return nil, fmt.Errorf("unsupported database.type %q: use \"postgres\" or \"sqlite\"", cfg.Database.Type)
 	}
 
-	db, err := gorm.Open(dialector, &gorm.Config{
-		// Normalize dialect-specific duplicate key errors so callers can handle
-		// PostgreSQL and SQLite conflicts through gorm.ErrDuplicatedKey.
-		TranslateError: true,
-		Logger:         logger.Default.LogMode(logger.Silent),
-	})
+	openDB := func(d gorm.Dialector) (*gorm.DB, error) {
+		return gorm.Open(d, &gorm.Config{
+			// Normalize dialect-specific duplicate key errors so callers can handle
+			// PostgreSQL and SQLite conflicts through gorm.ErrDuplicatedKey.
+			TranslateError: true,
+			Logger:         logger.Default.LogMode(logger.Silent),
+		})
+	}
+	db, err := openDB(dialector)
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
+	}
+	if cfg.Database.Type == "sqlite" {
+		// WAL degrade (reaudit5 cross-review L13): on filesystems that
+		// cannot host WAL sidecars (some NAS SMB/NFS mounts, read-only
+		// directories) the journal_mode(WAL) pragma we add makes every
+		// connection fail, and startup died with it. Probe once; if the
+		// probe fails and WE added the WAL pragma (the operator did not
+		// pin a journal mode), reopen without it — busy_timeout stays,
+		// the pool is already clamped to one connection, and a working
+		// rollback-journal database beats no database. An operator-pinned
+		// journal mode is respected and its failure stays fatal.
+		if sqlDB, derr := db.DB(); derr == nil {
+			if perr := sqlDB.Ping(); perr != nil && !strings.Contains(cfg.Database.DSN, "journal_mode") {
+				log.Warn().Err(perr).Msg("db: sqlite WAL probe failed; degrading to default journal mode")
+				_ = sqlDB.Close()
+				db, err = openDB(sqlite.Open(sqliteDSNNoWAL(cfg.Database.DSN)))
+				if err != nil {
+					return nil, fmt.Errorf("open db (no WAL): %w", err)
+				}
+			}
+		}
 	}
 
 	sqlDB, err := db.DB()
@@ -169,12 +193,18 @@ func ensureNodeSourceCreatedAt(db *gorm.DB) error {
 // readers do not block the single writer, and a busy_timeout so a writer
 // in another process waits instead of failing with SQLITE_BUSY
 // (reaudit5 concurrency L6). Pragmas the operator already set are kept.
-func sqliteDSN(dsn string) string {
+func sqliteDSN(dsn string) string { return sqliteDSNWithWAL(dsn, true) }
+
+// sqliteDSNNoWAL is sqliteDSN without the WAL pragma, for the degrade
+// path when the filesystem cannot host WAL sidecars (L13).
+func sqliteDSNNoWAL(dsn string) string { return sqliteDSNWithWAL(dsn, false) }
+
+func sqliteDSNWithWAL(dsn string, wal bool) string {
 	var params []string
 	if !strings.Contains(dsn, "busy_timeout") {
 		params = append(params, "_pragma=busy_timeout(10000)")
 	}
-	if !strings.Contains(dsn, "journal_mode") {
+	if wal && !strings.Contains(dsn, "journal_mode") {
 		params = append(params, "_pragma=journal_mode(WAL)")
 	}
 	if len(params) == 0 {

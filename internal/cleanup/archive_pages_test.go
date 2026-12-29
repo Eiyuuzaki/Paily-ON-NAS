@@ -103,7 +103,7 @@ func TestArchiveKeysetCursorAdvancesAcrossEmptyPages(t *testing.T) {
 			lockSteps := func(noMatch bool) []dbtest.Step {
 				return []dbtest.Step{
 					{SQL: "BEGIN", Write: true},
-					{SQL: "ORDER BY id FOR UPDATE", Columns: "id"},
+					{SQL: "ORDER BY id FOR NO KEY UPDATE", Columns: "id"},
 					updateStep(noMatch),
 					{SQL: "COMMIT", Write: true},
 				}
