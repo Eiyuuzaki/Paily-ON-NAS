@@ -12,6 +12,7 @@ import (
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/safe"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/source"
@@ -270,8 +271,8 @@ func (h *Handler) PostResults(c *gin.Context) {
 					// reuse a processed row's position. Equal created_at
 					// marks same-batch siblings, whose retry is a duplicate.
 					if err := tx.Model(&model.FetchInbox{}).
-						Where("source_id = ? AND id <> ? AND created_at > ? AND dedupe_key IS NOT NULL AND dedupe_key NOT IN ?",
-							sourceID, existing.ID, existing.CreatedAt, batchKeyList).
+						Where("source_id = ? AND id <> ? AND "+dbtime.Column(tx, "created_at")+" > ? AND dedupe_key IS NOT NULL AND dedupe_key NOT IN ?",
+							sourceID, existing.ID, dbtime.Value(tx, existing.CreatedAt), batchKeyList).
 						Count(&intervening).Error; err != nil {
 						return false, err
 					}

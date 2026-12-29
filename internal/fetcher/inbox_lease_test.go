@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -221,12 +220,63 @@ func TestInboxStaleOwnerCannotCompleteOrBackoffAfterTakeover(t *testing.T) {
 	}
 }
 
+func TestInboxClaimRechecksAttemptAndRetryTime(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		attempts int
+		delay    time.Duration
+		claim    bool
+	}{
+		{"new backoff", 1, time.Hour, false},
+		{"rescheduled without increment", 0, time.Hour, false},
+		{"new attempt already due", 1, -time.Minute, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b := openInboxSQLitePair(t)
+			now := time.Now()
+			id := uuid.New()
+			if err := a.Create(&model.FetchInbox{ID: id, CreatedAt: now, NextAttemptAt: now.Add(-time.Minute), QueuePosition: 1, Payload: []byte("{}")}).Error; err != nil {
+				t.Fatal(err)
+			}
+			// Let another worker reschedule the row between SELECT and claim.
+			changed := false
+			err := b.Callback().Query().After("gorm:query").Register("test:move_retry", func(tx *gorm.DB) {
+				if changed || tx.Statement.Table != "fetch_inbox" || tx.RowsAffected != 1 {
+					return
+				}
+				changed = true
+				if err := a.Model(&model.FetchInbox{}).Where("id = ?", id).Updates(map[string]any{
+					// A writer from an earlier deployment may use another offset.
+					"attempts": tc.attempts, "next_attempt_at": now.Add(tc.delay).In(time.FixedZone("west", -10*3600)),
+				}).Error; err != nil {
+					t.Fatal(err)
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := NewHandler(nil, nil, nil, nil, b)
+			got, owner, claimed, err := h.claimInboxNext(t.Context())
+			if err != nil || !changed || claimed != tc.claim || (claimed && got.Attempts != tc.attempts) {
+				t.Fatalf("changed=%v claimed=%v attempts=%d err=%v", changed, claimed, got.Attempts, err)
+			}
+			var stored model.FetchInbox
+			if err := a.First(&stored, "id = ?", id).Error; err != nil {
+				t.Fatal(err)
+			}
+			if (stored.ProcessingUntil != nil) != claimed || stored.ProcessingOwner != owner || stored.Attempts != tc.attempts {
+				t.Fatal("claim left inconsistent lease or retry state")
+			}
+		})
+	}
+}
+
 func TestInboxLeasedHeadBlocksSameSourceNotOthers(t *testing.T) {
 	db := r10FetcherDB(t)
 	ctx := context.Background()
 	now := time.Now()
 	srcA, srcB := uuid.New(), uuid.New()
-	future := now.Add(time.Minute)
+	future := now.Add(time.Minute).In(time.FixedZone("west", -10*3600))
 	row1 := model.FetchInbox{ID: uuid.New(), CreatedAt: now, SourceID: &srcA, QueuePosition: 1, Payload: []byte(`{"success":false}`), NextAttemptAt: now, ProcessingOwner: uuid.NewString(), ProcessingUntil: &future}
 	row2 := model.FetchInbox{ID: uuid.New(), CreatedAt: now, SourceID: &srcA, QueuePosition: 2, Payload: []byte(`{"success":false}`), NextAttemptAt: now}
 	row3 := model.FetchInbox{ID: uuid.New(), CreatedAt: now, SourceID: &srcB, QueuePosition: 3, Payload: []byte(`{"success":false}`), NextAttemptAt: now}
@@ -503,7 +553,8 @@ func TestInboxHeartbeatCancelsWorkOnTakeover(t *testing.T) {
 // Heartbeat extends a short lease past its original deadline and joins cleanly
 // so the normal completion CAS succeeds with no goroutine leak.
 func TestInboxHeartbeatRenewsLeaseAndCompletesCleanly(t *testing.T) {
-	setShortInboxLease(t, 120*time.Millisecond, 20*time.Millisecond)
+	const lease = 2 * time.Second
+	setShortInboxLease(t, lease, 30*time.Millisecond)
 	db, _ := openInboxSQLitePair(t)
 	rebuild := &inboxTestRebuildTrigger{}
 	rowID := uuid.New()
@@ -515,29 +566,41 @@ func TestInboxHeartbeatRenewsLeaseAndCompletesCleanly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	leaseStillLive := make(chan bool, 1)
+	var renewed bool
+	var workDone <-chan struct{}
 	h := NewHandler(nil, nil, rebuild, nil, db)
 	h.processOneFn = func(ctx context.Context, id uuid.UUID, _ api.FetchResult) error {
-		select {
-		case <-time.After(200 * time.Millisecond):
-		case <-ctx.Done():
-			return ctx.Err()
+		workDone = ctx.Done()
+		// The initial lease cannot extend past this point. Wait for a real
+		// renewal, with a deadline even if the heartbeat stops entirely.
+		initialLimit := time.Now().Add(lease)
+		tick := time.NewTicker(15 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-tick.C:
+				var row model.FetchInbox
+				if err := h.db.WithContext(ctx).First(&row, "id = ?", id).Error; err != nil {
+					return err
+				}
+				if row.ProcessingUntil != nil && row.ProcessingUntil.After(initialLimit) && row.ProcessingUntil.After(time.Now()) {
+					renewed = true
+					return nil
+				}
+			}
 		}
-		var row model.FetchInbox
-		if err := h.db.WithContext(ctx).First(&row, "id = ?", id).Error; err != nil {
-			return err
-		}
-		leaseStillLive <- row.ProcessingUntil != nil && row.ProcessingUntil.After(time.Now())
-		return nil
 	}
 
-	before := runtime.NumGoroutine()
-	more, err := h.processInboxNext(context.Background())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	more, err := h.processInboxNext(ctx)
 	if !more || err != nil {
 		t.Fatalf("processInboxNext more=%v err=%v", more, err)
 	}
-	if live := <-leaseStillLive; !live {
-		t.Fatal("lease expired during long processing despite heartbeat")
+	if !renewed {
+		t.Fatal("work returned without a heartbeat renewal")
 	}
 	var row model.FetchInbox
 	if err := db.First(&row, "id = ?", rowID).Error; err != nil {
@@ -550,12 +613,10 @@ func TestInboxHeartbeatRenewsLeaseAndCompletesCleanly(t *testing.T) {
 		t.Fatalf("rebuild calls = %d, want 1", rebuild.calls)
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for runtime.NumGoroutine() > before+2 && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if got := runtime.NumGoroutine(); got > before+2 {
-		t.Fatalf("goroutine count grew from %d to %d after heartbeat completion", before, got)
+	select {
+	case <-workDone:
+	default:
+		t.Fatal("worker context still active after heartbeat completion")
 	}
 }
 

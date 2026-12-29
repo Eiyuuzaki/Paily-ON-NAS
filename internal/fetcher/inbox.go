@@ -9,6 +9,7 @@ import (
 	"time"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
@@ -126,11 +127,12 @@ func (h *Handler) cleanupProcessedInbox(ctx context.Context) {
 	// Batched delete: the first run against a long-lived database must not
 	// issue one unbounded DELETE (cross-audit X-inbox).
 	cutoff := time.Now().Add(-inboxProcessedRetention)
+	processed := dbtime.Column(h.db, "processed_at")
 	for ctx.Err() == nil {
 		batch := h.db.WithContext(ctx).Model(&model.FetchInbox{}).
 			Select("id").
-			Where("processed_at IS NOT NULL AND processed_at < ?", cutoff).
-			Order("processed_at, id").
+			Where("processed_at IS NOT NULL AND "+processed+" < ?", dbtime.Value(h.db, cutoff)).
+			Order(processed + ", id").
 			Limit(inboxCleanupBatchSize)
 		result := h.db.WithContext(ctx).
 			Where("id IN (?)", batch).
@@ -207,16 +209,28 @@ func (h *Handler) runWithInboxHeartbeat(ctx context.Context, id uuid.UUID, owner
 	return err, lostLease
 }
 
+// Use the same due/lease predicates for both the candidate read and CAS.
+func (h *Handler) claimableInbox(ctx context.Context, now time.Time) *gorm.DB {
+	at := dbtime.Value(h.db, now)
+	return h.db.WithContext(ctx).Model(&model.FetchInbox{}).
+		Where("processed_at IS NULL AND attempts < ?", inboxMaxAttempts).
+		Where(dbtime.Column(h.db, "next_attempt_at")+" <= ?", at).
+		Where("(processing_until IS NULL OR "+dbtime.Column(h.db, "processing_until")+" <= ?)", at)
+}
+
+func (h *Handler) ownedInbox(ctx context.Context, id uuid.UUID, owner string, now time.Time) *gorm.DB {
+	return h.db.WithContext(ctx).Model(&model.FetchInbox{}).
+		Where("id = ? AND processed_at IS NULL AND processing_owner = ?", id, owner).
+		Where(dbtime.Column(h.db, "processing_until")+" > ?", dbtime.Value(h.db, now))
+}
+
 // claimInboxNext atomically claims one due, unleased candidate with a fresh
 // owner token via a conditional UPDATE CAS. Concurrent claimants that pick
 // the same candidate cannot both win the CAS.
 func (h *Handler) claimInboxNext(ctx context.Context) (model.FetchInbox, string, bool, error) {
 	for attempt := 0; attempt < 4; attempt++ {
 		var row model.FetchInbox
-		now := time.Now()
-		err := h.db.WithContext(ctx).
-			Where("processed_at IS NULL AND attempts < ? AND next_attempt_at <= ?", inboxMaxAttempts, now).
-			Where("(processing_until IS NULL OR processing_until <= ?)", now).
+		err := h.claimableInbox(ctx, time.Now()).
 			// Rank all pending rows (including currently leased heads) so a
 			// leased head never lets a later same-source row overtake it.
 			Where(`id IN (
@@ -245,9 +259,13 @@ func (h *Handler) claimInboxNext(ctx context.Context) (model.FetchInbox, string,
 		}
 
 		leaseOwner := uuid.NewString()
-		until := now.Add(inboxLeaseDuration)
-		claim := h.db.WithContext(ctx).Model(&model.FetchInbox{}).
-			Where("id = ? AND processed_at IS NULL AND (processing_until IS NULL OR processing_until <= ?)", row.ID, now).
+		// A competing worker can schedule a retry and release its lease
+		// between our SELECT and UPDATE. Only claim the still-due attempt
+		// we selected. On a mismatch re-read the head and its retry state.
+		claimAt := time.Now()
+		until := claimAt.Add(inboxLeaseDuration)
+		claim := h.claimableInbox(ctx, claimAt).
+			Where("id = ? AND attempts = ?", row.ID, row.Attempts).
 			Updates(map[string]any{
 				"processing_owner": leaseOwner,
 				"processing_until": until,
@@ -266,8 +284,7 @@ func (h *Handler) claimInboxNext(ctx context.Context) (model.FetchInbox, string,
 // extends the lease so slow-but-bounded work is not taken over mid-flight.
 func (h *Handler) renewInboxClaim(ctx context.Context, id uuid.UUID, owner string) (bool, error) {
 	now := time.Now()
-	result := h.db.WithContext(ctx).Model(&model.FetchInbox{}).
-		Where("id = ? AND processed_at IS NULL AND processing_owner = ? AND processing_until > ?", id, owner, now).
+	result := h.ownedInbox(ctx, id, owner, now).
 		Update("processing_until", now.Add(inboxLeaseDuration))
 	return result.RowsAffected == 1, result.Error
 }
@@ -288,8 +305,7 @@ func (h *Handler) processInboxNext(ctx context.Context) (bool, error) {
 	var r api.FetchResult
 	if err := json.Unmarshal(row.Payload, &r); err != nil {
 		finished := time.Now()
-		result := h.db.WithContext(ctx).Model(&model.FetchInbox{}).
-			Where("id = ? AND processed_at IS NULL AND processing_owner = ? AND processing_until IS NOT NULL AND processing_until > ?", row.ID, owner, finished).
+		result := h.ownedInbox(ctx, row.ID, owner, finished).
 			Updates(map[string]any{
 				"processed_at":     &finished,
 				"last_error":       err.Error(),
@@ -357,8 +373,8 @@ func (h *Handler) processInboxNext(ctx context.Context) (bool, error) {
 		// Only the current claim owner with an unexpired lease may record a
 		// failure/backoff; otherwise this update is a no-op.
 		now := time.Now()
-		result := h.db.WithContext(ctx).Model(&model.FetchInbox{}).
-			Where("id = ? AND processed_at IS NULL AND attempts = ? AND processing_owner = ? AND processing_until IS NOT NULL AND processing_until > ?", row.ID, row.Attempts, owner, now).
+		result := h.ownedInbox(ctx, row.ID, owner, now).
+			Where("attempts = ?", row.Attempts).
 			Updates(updates)
 		if result.Error == nil && result.RowsAffected > 0 && attempts >= inboxMaxAttempts {
 			log.Error().Err(workErr).
@@ -377,8 +393,7 @@ func (h *Handler) processInboxNext(ctx context.Context) (bool, error) {
 	}
 
 	finished := time.Now()
-	result := h.db.WithContext(ctx).Model(&model.FetchInbox{}).
-		Where("id = ? AND processed_at IS NULL AND processing_owner = ? AND processing_until IS NOT NULL AND processing_until > ?", row.ID, owner, finished).
+	result := h.ownedInbox(ctx, row.ID, owner, finished).
 		Updates(inboxProcessedUpdates(finished))
 	if result.Error != nil {
 		log.Error().
