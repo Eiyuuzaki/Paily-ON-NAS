@@ -262,6 +262,11 @@ func normalizePlaceholder(s string) string {
 // is 42 characters — long enough to satisfy minJWTSecretLen, so an exact-match
 // blacklist accepted it and a copied .env.example started a server whose JWT
 // key was public. Any suffix, any separator spelling is now rejected.
+// IsWeakSecret exposes the startup placeholder check to the panel token
+// setter: a token the binary would refuse at boot must not become
+// acceptable just because it was typed into the panel (reaudit5 M5).
+func IsWeakSecret(v string) bool { return isWeakSecret(v) }
+
 func isWeakSecret(v string) bool {
 	n := normalizePlaceholder(v)
 	if weakSecrets[n] {

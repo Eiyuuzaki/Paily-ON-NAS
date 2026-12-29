@@ -512,6 +512,15 @@ type NameConfig struct {
 // entry-colo cache, falling back to the same defaults configFloat carried on
 // any error.
 func LoadNameConfig(ctx context.Context, db *gorm.DB) *NameConfig {
+	cfg, _ := LoadNameConfigWithError(ctx, db)
+	return cfg
+}
+
+// LoadNameConfigWithError is LoadNameConfig for callers that must fail
+// closed instead of silently renaming every node with defaults when the
+// naming rows cannot be read (reaudit5 L8). The returned config is the
+// default-filled one even on error.
+func LoadNameConfigWithError(ctx context.Context, db *gorm.DB) (*NameConfig, error) {
 	cfg := &NameConfig{
 		GradeS:   0.85,
 		GradeA:   0.78,
@@ -524,7 +533,7 @@ func LoadNameConfig(ctx context.Context, db *gorm.DB) *NameConfig {
 	if err := db.WithContext(ctx).
 		Where("key IN ?", []string{"grade_s_min", "grade_a_min", "grade_b_min", "grade_c_min", "node_name_template"}).
 		Find(&rows).Error; err != nil {
-		return cfg
+		return cfg, err
 	}
 	grades := map[string]*float64{
 		"grade_s_min": &cfg.GradeS,
@@ -550,7 +559,7 @@ func LoadNameConfig(ctx context.Context, db *gorm.DB) *NameConfig {
 			cfg.Template = defaultTemplate
 		}
 	}
-	return cfg
+	return cfg, nil
 }
 
 // Render generates a display name for a node using the configured expr template.

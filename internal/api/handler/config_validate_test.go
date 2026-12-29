@@ -198,3 +198,32 @@ func TestValidateDistributeFilter(t *testing.T) {
 		t.Fatalf("empty filter rejected: %v", err)
 	}
 }
+
+func TestValidateDistConfigs(t *testing.T) {
+	cases := []struct {
+		name    string
+		in      map[string]string
+		wantErr bool
+	}{
+		{"negative interval", map[string]string{"dist_profile_update_interval": "-1"}, true},
+		{"interval ok", map[string]string{"dist_profile_update_interval": "24"}, false},
+		{"max nodes zero is unlimited", map[string]string{"dist_max_nodes": "0"}, false},
+		{"max nodes negative", map[string]string{"dist_max_nodes": "-5"}, true},
+		{"score below zero", map[string]string{"dist_other_min_score": "-1"}, true},
+		{"score above one", map[string]string{"dist_selfbuilt_min_score": "1.5"}, true},
+		{"score ok", map[string]string{"dist_other_fallback_min": "0.35"}, false},
+		{"bool true spelling", map[string]string{"dist_require_ipv4": "true"}, false},
+		{"bool junk", map[string]string{"dist_require_ipv4": "yes"}, true},
+		{"fallback junk", map[string]string{"dist_selfsigned_fallback": "sometimes"}, true},
+		{"port junk", map[string]string{"dist_cf_port_variants": "8443,99999"}, true},
+		{"region junk", map[string]string{"dist_smart_regions": "HK,HKG"}, true},
+		{"untouched keys ignored", map[string]string{"cleanup_interval_minutes": "-1"}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if err := validateDistConfigs(c.in); (err != nil) != c.wantErr {
+				t.Fatalf("validateDistConfigs(%v) err=%v, wantErr=%v", c.in, err, c.wantErr)
+			}
+		})
+	}
+}

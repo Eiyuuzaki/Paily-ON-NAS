@@ -262,7 +262,7 @@ func loadNodeMaps(ctx context.Context, db *gorm.DB, ids []uuid.UUID, expr string
 						PARTITION BY node_id
 						ORDER BY `+dbtime.Latest(db, "checked_at")+`
 					) AS rn
-				FROM node_deep_checks WHERE node_id IN ?
+				FROM node_deep_checks WHERE node_id IN ? AND source = 'direct'
 			) ranked
 			WHERE rn = 1
 		) t ON dc.id = t.id`, ids).
@@ -374,8 +374,15 @@ func sourceDataForIDs(ids []string, sources map[string]filter.SourceData) []filt
 
 // handlerNodeEnv builds the expression environment for preview/search through
 // the same constructor distribution uses, so one expression means one thing
-// on every path (A-02). Score is the global nodes.score: preview/search have
-// no checker tag in scope, while rebuild evaluates per tag.
+// on every path (A-02): region normalisation, the AI gate and the IPv6 raw
+// rewrite all happen inside filter.NewNodeEnv. Streaming reads the latest
+// DIRECT deep row, matching rebuild's source filter (reaudit5 M6).
+// Remaining, deliberate divergence: preview/search have no checker tag in
+// scope, so Score is the global nodes.score and Streaming/Latency are the
+// latest across tags, while rebuild evaluates per tag; and preview/search
+// include dead/stale nodes (Alive is in the env) while rebuild only caches
+// alive, fresh ones. A distribute-filter preview is therefore an
+// approximation for multi-tag pools — see docs/configuration-and-api.md.
 func handlerNodeEnv(n model.Node, sourceIDs []string, sources map[string]filter.SourceData, latency int, hasLatency bool, streamingRaw string) filter.NodeFilterEnv {
 	srcs := sourceDataForIDs(sourceIDs, sources)
 	return filter.NewNodeEnv(filter.NodeEnvInputs{

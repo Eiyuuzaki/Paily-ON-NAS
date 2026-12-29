@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"time"
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
@@ -273,6 +274,11 @@ func nodeToSummary(n *model.Node, latestInitial *model.NodeInitialCheck, latestD
 		// completes — that node is dropped. Collapsing them into one field
 		// would make "not yet probed" look like a failure.
 		checked, verified := cache.ParsePathVerdict(latestDeep.Metadata)
+		if checked && time.Since(latestDeep.CheckedAt) > cache.PathVerdictMaxAge {
+			// Same expiry distribution applies (reaudit5 M4): an expired
+			// verdict displays as unverified, not as a live ban/pass.
+			checked = false
+		}
 		if checked {
 			s.PathChecked = &checked
 			s.PathVerified = &verified

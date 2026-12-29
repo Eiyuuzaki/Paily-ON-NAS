@@ -2,6 +2,7 @@ package cache
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -30,6 +31,15 @@ import (
 // simply has not reached yet is never confused with one that stopped working.
 const defaultMaxStaleHours = 12
 
+// PathVerdictMaxAge bounds how long a data-path verdict (and, by the same
+// cadence argument, a streaming/unlock result) may describe a node. Deep
+// rounds refresh both, so a verdict older than a week means the probe
+// stopped writing it — a stale path_ok=false must not ban a node forever,
+// and a stale path_ok=true/unlock must not vouch for it forever either
+// (reaudit5 M4). Expired evidence reads as "never probed", the same
+// absence-of-evidence state distribution already keeps.
+const PathVerdictMaxAge = 7 * 24 * time.Hour
+
 // Rebuild reads alive nodes from db, partitions them by checker tag, and
 // atomically replaces the per-tag and global sub-caches inside c.
 //
@@ -40,6 +50,27 @@ const defaultMaxStaleHours = 12
 //	C – build global sub-cache (union, score = nodes.score AVG across tags)
 //	D – atomic swap
 func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache) error {
+	// Pin every read below to one DB generation. Without a snapshot a
+	// checker round / archive / account-disable landing mid-rebuild could
+	// publish a combination (old alive set + new scores, disabled account's
+	// nodes + new exhausted set) that never coexisted in the database
+	// (reaudit5 M2). Repeatable-read on PostgreSQL; SQLite read transactions
+	// already pin a snapshot. The transaction is read-only and rolled back:
+	// rebuild never writes.
+	txOpts := &sql.TxOptions{ReadOnly: true}
+	if db.Dialector.Name() == "postgres" {
+		// PostgreSQL's default read-committed would re-snapshot per query;
+		// SQLite read transactions pin a snapshot at any level, and its
+		// driver rejects explicit isolation levels it cannot honour.
+		txOpts.Isolation = sql.LevelRepeatableRead
+	}
+	tx := db.WithContext(ctx).Begin(txOpts)
+	if tx.Error != nil {
+		return fmt.Errorf("cache rebuild: begin snapshot: %w", tx.Error)
+	}
+	defer tx.Rollback()
+	db = tx
+
 	// ── Phase A: bulk DB queries ───────────────────────────────────────────
 
 	// A1. All alive nodes.
@@ -379,6 +410,10 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 		}
 	}
 
+	// Every DB read is done; release the snapshot before the CPU-bound
+	// per-tag build instead of holding a connection through it.
+	tx.Rollback()
+
 	filterEvalErrors := 0
 	var firstFilterEvalErr error
 	newTags := make(map[string]*tagSubCache, len(tagSet)+1)
@@ -422,6 +457,12 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 
 			dc := latestDeepByTag[n.ID][tag]
 			streaming := decodeStreaming(dc.StreamingResult)
+			if !dc.CheckedAt.IsZero() && time.Since(dc.CheckedAt) > PathVerdictMaxAge {
+				// Unlock evidence far older than the node's alive evidence
+				// (deep stopped, initial kept succeeding) must not keep
+				// vouching for services (reaudit5 M4).
+				streaming = nil
+			}
 			// Defensive: legacy rows may carry non-canonical regions
 			// ("cn", " HK ") that would split quota blocks and bypass
 			// exact-match exclusions (B3-S6).
@@ -509,6 +550,12 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 			entry.PathChecked, entry.PathVerified = ParsePathVerdict(dc.Metadata)
 			if dc.PathCheckedAt != nil {
 				entry.PathCheckedAt = *dc.PathCheckedAt
+			}
+			if entry.PathChecked && (entry.PathCheckedAt.IsZero() || time.Since(entry.PathCheckedAt) > PathVerdictMaxAge) {
+				// Expired verdict = never probed (reaudit5 M4): neither a
+				// permanent ban nor a permanent pass.
+				entry.PathChecked = false
+				entry.PathVerified = false
 			}
 
 			entries[n.ID] = entry

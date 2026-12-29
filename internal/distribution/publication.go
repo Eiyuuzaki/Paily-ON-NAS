@@ -41,18 +41,21 @@ func recordEmittedNames(rendered map[uuid.UUID]struct{}, candidates map[string]u
 
 // publishRenderedSelection leaves the last delivered set intact on
 // generation failure; selection alone does not establish checker
-// coverage (C-L19). An empty rendered set with a non-empty selection
-// is a recording failure, not a genuine empty delivery: publishing it
-// would wipe the coverage set the checker schedules speed probes from
-// (F1-9), so the previous set stands. A genuinely empty selection
-// publishes the empty set.
+// coverage (C-L19). An empty rendered set never publishes: with a
+// non-empty selection it is a recording failure (F1-9), and with an
+// empty selection it carries no coverage signal — either way it must
+// not wipe the set the checker schedules speed probes from, which a
+// narrow filtered request used to do (reaudit5 L1). The recorder
+// unions with expiry, so coverage decays on its own.
 func publishRenderedSelection(recorder distributionSelectionRecorder, rendered map[uuid.UUID]struct{}, selectedCount int, generateErr error) {
 	if recorder == nil || generateErr != nil {
 		return
 	}
-	if len(rendered) == 0 && selectedCount > 0 {
-		log.Warn().Int("selected", selectedCount).
-			Msg("distribution: rendered selection empty despite selection; keeping previous coverage set")
+	if len(rendered) == 0 {
+		if selectedCount > 0 {
+			log.Warn().Int("selected", selectedCount).
+				Msg("distribution: rendered selection empty despite selection; keeping previous coverage set")
+		}
 		return
 	}
 	recorder.RecordDistributionSelection(rendered)

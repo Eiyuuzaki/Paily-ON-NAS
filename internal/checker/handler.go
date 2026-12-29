@@ -18,6 +18,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cfquota"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/checkqueue"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	nodePkg "github.com/Eiyuuzaki/paily-on-nas/internal/node"
@@ -560,7 +561,9 @@ func (h *Handler) GetNodes(c *gin.Context) {
 			if err := h.db.WithContext(c.Request.Context()).
 				Model(&model.NodeDeepCheck{}).
 				Select("node_id").
-				Where("source = 'direct' AND speed_kbps > 0 AND checked_at > ?", cutoff).
+				// dbtime-normalised (reaudit5 L4): legacy SQLite offset rows
+				// misjudge the freshness window under a bare comparison.
+				Where("source = 'direct' AND speed_kbps > 0 AND "+dbtime.Column(h.db, "checked_at")+" > ?", dbtime.Value(h.db, cutoff)).
 				Group("node_id").
 				Scan(&freshRows).Error; err != nil {
 				checkDBError(c, "failed to read speed history", err)

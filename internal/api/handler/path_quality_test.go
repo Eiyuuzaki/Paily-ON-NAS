@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
@@ -70,7 +71,7 @@ func TestPathCoverageQuerySplitsVerdictCoverageFromPassed(t *testing.T) {
 		"AS passed",
 		"AS has_verdict",
 		"AS failed",
-		"jsonb_typeof(l.verdict) IS DISTINCT FROM 'boolean'",
+		"jsonb_typeof(v.verdict) IS DISTINCT FROM 'boolean'",
 		"WHERE n.alive AND n.archived_at IS NULL",
 	} {
 		if !strings.Contains(q, want) {
@@ -99,7 +100,7 @@ func TestPathCoverageQuerySplitsVerdictCoverageFromPassed(t *testing.T) {
 func TestPathCoverageDistributablePathGate(t *testing.T) {
 	common := []string{"HK", "JP"}
 	q := pathCoverageQuery(common, "postgres")
-	want := "AND (NOT ? OR l.verdict IS DISTINCT FROM 'false'::jsonb)"
+	want := "AND (NOT ? OR v.verdict IS DISTINCT FROM 'false'::jsonb)"
 	if !strings.Contains(q, want) {
 		t.Fatalf("coverage query missing path gate %q:\n%s", want, q)
 	}
@@ -109,14 +110,15 @@ func TestPathCoverageDistributablePathGate(t *testing.T) {
 
 	cutoff := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
 	for _, requirePathOK := range []bool{true, false} {
-		args := pathCoverageArgs(common, 70, 70, requirePathOK, cutoff)
-		if len(args) != 7 {
-			t.Fatalf("args=%v, want 7 arguments", args)
+		verdictCutoff := cutoff.Add(-6 * 24 * time.Hour)
+		args := pathCoverageArgs(common, 70, 70, requirePathOK, cutoff, verdictCutoff)
+		if len(args) != 8 {
+			t.Fatalf("args=%v, want 8 arguments", args)
 		}
-		if args[0] != true || args[1] != 70 ||
-			args[2] != cutoff ||
-			args[3] != "HK" || args[4] != "JP" ||
-			args[5] != float64(70) || args[6] != requirePathOK {
+		if args[0] != verdictCutoff || args[1] != true || args[2] != 70 ||
+			args[3] != cutoff ||
+			args[4] != "HK" || args[5] != "JP" ||
+			args[6] != float64(70) || args[7] != requirePathOK {
 			t.Fatalf("require_path_ok=%v: args=%v", requirePathOK, args)
 		}
 
@@ -135,8 +137,8 @@ func TestPathCoverageDistributablePathGate(t *testing.T) {
 }
 
 func TestPathCoverageArgsDisabledUnverifiedAdmission(t *testing.T) {
-	args := pathCoverageArgs([]string{"JP"}, 0, 55, true, time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC))
-	if args[0] != false || args[1] != 0 {
+	args := pathCoverageArgs([]string{"JP"}, 0, 55, true, time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC))
+	if args[1] != false || args[2] != 0 {
 		t.Fatalf("disabled unverified admission args=%v", args)
 	}
 	if args[len(args)-2] != float64(55) || args[len(args)-1] != true {
@@ -213,7 +215,7 @@ func TestPathCoverageQueryRunsOnSQLite(t *testing.T) {
 
 	common := []string{"HK"}
 	query := pathCoverageQuery(common, "sqlite")
-	args := pathCoverageArgs(common, 70, 70, true, now.Add(-24*time.Hour))
+	args := pathCoverageArgs(common, 70, 70, true, dbtime.Value(db, now.Add(-24*time.Hour)), dbtime.Value(db, now.Add(-7*24*time.Hour)))
 	var row struct {
 		Alive          int64 `gorm:"column:alive"`
 		Passed         int64 `gorm:"column:passed"`

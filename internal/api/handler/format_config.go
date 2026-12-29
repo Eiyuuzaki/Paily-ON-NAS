@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -78,7 +80,29 @@ func (h *FormatConfigHandler) Get(c *gin.Context, formatName string) {
 		formatReadError(c, err)
 		return
 	}
+	if etag, err := h.formatConfigETag(c, formatName, factory); err == nil {
+		c.Header("ETag", etag)
+	}
 	c.JSON(http.StatusOK, entry)
+}
+
+// formatConfigETag fingerprints the stored config document (or the factory
+// default when no row exists) for If-Match optimistic concurrency.
+func (h *FormatConfigHandler) formatConfigETag(c *gin.Context, formatName string, factory format.FormatFactory) (string, error) {
+	var row model.FormatConfig
+	err := h.db.WithContext(c.Request.Context()).First(&row, "format_name = ?", formatName).Error
+	data := factory.DefaultConfig()
+	switch {
+	case errors.Is(err, gorm.ErrRecordNotFound):
+	case err != nil:
+		return "", err
+	default:
+		if row.Config != "" {
+			data = []byte(row.Config)
+		}
+	}
+	sum := sha256.Sum256(data)
+	return `"` + hex.EncodeToString(sum[:]) + `"`, nil
 }
 
 // Update persists a new config JSON for one format.
@@ -103,6 +127,22 @@ func (h *FormatConfigHandler) Update(c *gin.Context, formatName string) {
 		return
 	}
 
+	// Optimistic concurrency (reaudit5 L6): a client that read the config
+	// sends If-Match with the ETag it saw; a mismatch means someone else
+	// saved in between and this write would silently clobber theirs.
+	// Clients that send no If-Match keep the old last-write-wins behaviour.
+	if expected := c.GetHeader("If-Match"); expected != "" {
+		current, err := h.formatConfigETag(c, formatName, factory)
+		if err != nil {
+			formatReadError(c, err)
+			return
+		}
+		if expected != current {
+			c.JSON(http.StatusConflict, gin.H{"error": "format config changed; reload before saving"})
+			return
+		}
+	}
+
 	// Trial-generate before persisting: JSON validity alone let a config
 	// that breaks generation save cleanly and fail every subscription
 	// request afterwards (verify V-FormatConfig).
@@ -124,26 +164,64 @@ func (h *FormatConfigHandler) Update(c *gin.Context, formatName string) {
 		return
 	}
 
+	sum := sha256.Sum256(raw)
+	c.Header("ETag", `"`+hex.EncodeToString(sum[:])+`"`)
 	c.JSON(http.StatusOK, api.FormatConfigEntry{FormatName: formatName, Config: req.Config, UpdatedAt: &row.UpdatedAt})
 }
 
-// trialGenerate runs one generation with a synthetic node under the
+// trialGenerate runs one generation with synthetic nodes under the
 // candidate config, so a config that parses as JSON but breaks the format's
-// template or option handling is rejected at save time.
+// template or option handling is rejected at save time. The fixture spans
+// several regions and protocols and exercises the region-grouping surface
+// (PushWithRegion/PushSmart/region-main) that a single vless node never
+// touches: template errors that only fire with multiple groups used to
+// save cleanly and fail at subscription time (reaudit5 L6).
 func trialGenerate(factory format.FormatFactory, raw []byte) error {
 	gen := factory.NewGenerator()
-	if n, err := node.New(map[string]any{
-		"name":       "trial",
-		"type":       "vless",
-		"server":     "example.com",
-		"port":       443,
-		"uuid":       "00000000-0000-0000-0000-000000000000",
-		"tls":        true,
-		"network":    "ws",
-		"servername": "example.com",
-		"ws-opts":    map[string]any{"path": "/"},
-	}); err == nil {
-		gen.Push(n, "trial")
+	if rg, ok := gen.(interface{ EnableRegionMainSelection() }); ok {
+		rg.EnableRegionMainSelection()
+	}
+	fixtures := []struct {
+		name   string
+		region string
+		raw    map[string]any
+	}{
+		{"trial-hk-1", "HK", map[string]any{
+			"name": "trial-hk-1", "type": "vless", "server": "hk.example.com",
+			"port": 443, "uuid": "00000000-0000-0000-0000-000000000000",
+			"tls": true, "network": "ws", "servername": "hk.example.com",
+			"ws-opts": map[string]any{"path": "/"},
+		}},
+		{"trial-hk-2", "HK", map[string]any{
+			"name": "trial-hk-2", "type": "trojan", "server": "hk2.example.com",
+			"port": 443, "password": "trial-password", "sni": "hk2.example.com",
+		}},
+		{"trial-jp-1", "JP", map[string]any{
+			"name": "trial-jp-1", "type": "ss", "server": "jp.example.com",
+			"port": 8388, "cipher": "aes-256-gcm", "password": "trial-password",
+		}},
+		{"trial-us-1", "US", map[string]any{
+			"name": "trial-us-1", "type": "vmess", "server": "us.example.com",
+			"port": 443, "uuid": "00000000-0000-0000-0000-000000000000",
+			"alterId": 0, "cipher": "auto", "tls": true, "network": "ws",
+			"servername": "us.example.com", "ws-opts": map[string]any{"path": "/"},
+		}},
+	}
+	for _, f := range fixtures {
+		n, err := node.New(f.raw)
+		if err != nil {
+			continue
+		}
+		if rg, ok := gen.(interface {
+			PushWithRegion(n *node.ProxyNode, name, region string)
+		}); ok {
+			rg.PushWithRegion(n, f.name, f.region)
+		} else {
+			gen.Push(n, f.name)
+		}
+		if sg, ok := gen.(interface{ PushSmart(region, name string) }); ok {
+			sg.PushSmart(f.region, f.name)
+		}
 	}
 	_, err := gen.Generate(format.FormatConfig(raw))
 	return err

@@ -109,3 +109,19 @@ func TestSubscribeTokenAcceptsConfiguredToken(t *testing.T) {
 		})
 	}
 }
+
+func TestSubscribeTokenFailureThrottle(t *testing.T) {
+	r := newSubscribeEngine(func() string { return "0123456789abcdef-token" }, true)
+	for i := 0; i < subscribeFailureLimit; i++ {
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/clash?token=wrong", nil))
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: got %d, want 401", i, w.Code)
+		}
+	}
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/clash?token=wrong", nil))
+	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("over-limit attempt: got %d, want 429 with Retry-After", w.Code)
+	}
+}

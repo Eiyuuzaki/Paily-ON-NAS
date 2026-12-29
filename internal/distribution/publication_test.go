@@ -105,8 +105,8 @@ func TestPublishRenderedSelectionWithoutCache(t *testing.T) {
 // Keep the collector's entry type tied to the cache row used by the handler.
 var _ = (*cache.NodeCacheEntry)(nil)
 
-// F1-9: an empty rendered set with a non-empty selection must not wipe
-// the coverage set; a genuinely empty selection publishes empty.
+// F1-9/L1: an empty rendered set must not wipe the coverage set,
+// whatever the selection size.
 func TestPublishRenderedSelectionEmptyRenderedKeepsPrevious(t *testing.T) {
 	oldID := uuid.MustParse("00000000-0000-0000-0000-000000000031")
 	recorder := &selectionPublicationRecorder{served: map[uuid.UUID]struct{}{oldID: {}}}
@@ -119,15 +119,15 @@ func TestPublishRenderedSelectionEmptyRenderedKeepsPrevious(t *testing.T) {
 	}
 }
 
-func TestPublishRenderedSelectionEmptySelectionPublishesEmpty(t *testing.T) {
+func TestPublishRenderedSelectionEmptySelectionKeepsPrevious(t *testing.T) {
 	oldID := uuid.MustParse("00000000-0000-0000-0000-000000000032")
 	recorder := &selectionPublicationRecorder{served: map[uuid.UUID]struct{}{oldID: {}}}
 	publishRenderedSelection(recorder, map[uuid.UUID]struct{}{}, 0, nil)
-	if recorder.calls != 1 {
-		t.Fatalf("empty selection published %d times, want one", recorder.calls)
+	if recorder.calls != 0 {
+		t.Fatalf("empty selection published %d times, want none", recorder.calls)
 	}
-	if len(recorder.served) != 0 {
-		t.Fatal("empty selection did not publish the empty set")
+	if _, exists := recorder.served[oldID]; !exists || len(recorder.served) != 1 {
+		t.Fatal("empty selection wiped the previous coverage set")
 	}
 }
 

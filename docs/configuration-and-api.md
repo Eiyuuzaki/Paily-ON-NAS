@@ -180,6 +180,12 @@ SourcePriority, SourceIDs, Sources, RawConfig, Streaming
 > 注意：`node_distribute_filter` 的语义是「**返回 `true` 的节点被排除**」，
 > 所以上表写的是"排除"而不是"保留"。
 
+> 预览/搜索与分发共用同一表达式环境构造（地区归一化、AI gate、IPv6 raw
+> server 重写、Streaming 只读 direct 深检行），但预览没有 checker tag
+> 作用域：`Score` 是全局分、`Streaming`/`Latency` 是跨 tag 最新值，且预览
+> 包含 dead/过期节点（可用 `Alive` 字段过滤），分发缓存只含 alive 且新鲜
+> 的节点并按 tag 求值。多 tag 池里预览是近似，单 tag 时与分发一致。
+
 预览表达式（不改动配置）：
 
 ```bash

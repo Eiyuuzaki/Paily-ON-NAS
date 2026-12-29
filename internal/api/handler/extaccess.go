@@ -227,6 +227,8 @@ func NewExtAccessHandler(db *gorm.DB, mgr *SubscribeTokenManager, server config.
 // GET /api/v1/extaccess — full token included: the card copies URLs for the
 // admin, and the route is behind adminJWT.
 func (h *ExtAccessHandler) Root(c *gin.Context) {
+	// Full token in the body: never store in any cache (reaudit5 L2).
+	c.Header("Cache-Control", "private, no-store")
 	tok, err := h.mgr.GetContext(c.Request.Context())
 	if err != nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "subscription settings unavailable"})
@@ -260,6 +262,10 @@ func (h *ExtAccessHandler) SetToken(c *gin.Context) {
 		return
 	}
 	tok := strings.TrimSpace(req.Token)
+	if config.IsWeakSecret(tok) {
+		response.BadRequest(c, "token must not be a placeholder value")
+		return
+	}
 	if len(tok) < 16 {
 		response.BadRequest(c, "token must be at least 16 characters")
 		return
@@ -268,6 +274,7 @@ func (h *ExtAccessHandler) SetToken(c *gin.Context) {
 		response.BadRequest(c, "token must be at most 256 characters")
 		return
 	}
+	c.Header("Cache-Control", "private, no-store")
 	if err := h.mgr.SetContext(c.Request.Context(), tok); err != nil {
 		log.Error().Err(err).Msg("extaccess: store subscribe token failed")
 		response.InternalError(c, "failed to store token")
@@ -285,6 +292,7 @@ func (h *ExtAccessHandler) RotateToken(c *gin.Context) {
 		return
 	}
 	tok := base64.RawURLEncoding.EncodeToString(buf)
+	c.Header("Cache-Control", "private, no-store")
 	if err := h.mgr.SetContext(c.Request.Context(), tok); err != nil {
 		log.Error().Err(err).Msg("extaccess: store rotated token failed")
 		response.InternalError(c, "failed to store token")

@@ -101,33 +101,61 @@ type AliveCache struct {
 	mu        sync.RWMutex
 	tags      map[string]*tagSubCache // tag → sub-cache; "" = global view
 	rebuildCh chan struct{}           // capacity 1 debounce channel
-	status    RebuildStatus
-	// distSelected is the node set the distribution handler most recently
-	// served; checker speed relevance unions it (B2-S3).
+	status RebuildStatus
+	// everNonEmpty records whether any published snapshot ever held a node.
+	// Until it is true an empty snapshot is indistinguishable from a cold
+	// start whose nodes all aged out during downtime, so it must not be
+	// served as a genuine empty pool (reaudit5 M1).
+	everNonEmpty bool
+	// distSelected is the union of node sets distribution served recently,
+	// each stamped with its last serve time; checker speed relevance unions
+	// it (B2-S3). A union with expiry, not last-write-wins: a narrow
+	// ?region=/?tag= request must not evict the main subscription's nodes
+	// from speed coverage (reaudit5 L1).
 	distMu       sync.RWMutex
-	distSelected map[uuid.UUID]struct{}
+	distSelected map[uuid.UUID]time.Time
 }
 
-// RecordDistributionSelection stores the ids a distribution response just
-// served. Called by the distribution handler after selection.
+// servedSelectionTTL bounds how long a served node keeps its speed-coverage
+// relevance without being served again. 24h matches the default
+// Profile-Update-Interval: a node no client has polled for a full refresh
+// cycle is no longer part of any live subscription.
+const servedSelectionTTL = 24 * time.Hour
+
+// RecordDistributionSelection unions the ids a distribution response just
+// served into the recent served set. Called by the distribution handler
+// after selection. An empty set is a no-op: it carries no coverage signal
+// and must not wipe what earlier responses served.
 func (c *AliveCache) RecordDistributionSelection(ids map[uuid.UUID]struct{}) {
-	// Copy: the caller may reuse or mutate its map after publishing.
-	copied := make(map[uuid.UUID]struct{}, len(ids))
-	for id := range ids {
-		copied[id] = struct{}{}
+	if len(ids) == 0 {
+		return
 	}
+	now := time.Now().UTC()
 	c.distMu.Lock()
 	defer c.distMu.Unlock()
-	c.distSelected = copied
+	if c.distSelected == nil {
+		c.distSelected = make(map[uuid.UUID]time.Time, len(ids))
+	}
+	for id, at := range c.distSelected {
+		if now.Sub(at) > servedSelectionTTL {
+			delete(c.distSelected, id)
+		}
+	}
+	for id := range ids {
+		c.distSelected[id] = now
+	}
 }
 
-// DistributionSelection returns a copy of the last served node set.
+// DistributionSelection returns the node set served within servedSelectionTTL.
 func (c *AliveCache) DistributionSelection() map[uuid.UUID]struct{} {
+	cutoff := time.Now().UTC().Add(-servedSelectionTTL)
 	c.distMu.RLock()
 	defer c.distMu.RUnlock()
 	out := make(map[uuid.UUID]struct{}, len(c.distSelected))
-	for id := range c.distSelected {
-		out[id] = struct{}{}
+	for id, at := range c.distSelected {
+		if at.After(cutoff) {
+			out[id] = struct{}{}
+		}
 	}
 	return out
 }
@@ -161,12 +189,27 @@ func (c *AliveCache) TriggerRebuild(_ context.Context) {
 // rebuild requested after it. A healthy rebuild takes about a minute.
 const rebuildTimeout = 10 * time.Minute
 
-// Ready means a complete snapshot has been published, even if it was empty.
-// A later rebuild failure keeps the last successful snapshot available.
+// snapshotMaxAge caps how long a snapshot may be served without a
+// successful rebuild. Refresh failure keeps the previous snapshot (that is
+// what protects clients from a transient DB hiccup), but unbounded
+// staleness would keep serving dead/revoked nodes forever with no client
+// signal. 24h is twice the 12h stale flag in Status and one default
+// Profile-Update-Interval: rebuilds tick hourly and retry with backoff, so
+// a full day without one success is a broken pipeline, not a hiccup, and
+// 503 preserves the client's last subscription instead (reaudit5 M3).
+const snapshotMaxAge = 24 * time.Hour
+
+// Ready means a complete snapshot has been published, at least one published
+// snapshot was non-empty, and the latest success is within snapshotMaxAge.
+// A later rebuild failure keeps the last successful snapshot available
+// until that age cap.
 func (c *AliveCache) Ready() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.status.LastSuccess != nil
+	if c.status.LastSuccess == nil || !c.everNonEmpty {
+		return false
+	}
+	return time.Since(*c.status.LastSuccess) <= snapshotMaxAge
 }
 
 // swap atomically replaces the entire tag cache map.
@@ -174,6 +217,9 @@ func (c *AliveCache) swap(tags map[string]*tagSubCache) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.tags = tags
+	if global := tags[""]; global != nil && len(global.entries) > 0 {
+		c.everNonEmpty = true
+	}
 	now := time.Now().UTC()
 	c.status.LastSuccess = &now
 	c.status.Version++
