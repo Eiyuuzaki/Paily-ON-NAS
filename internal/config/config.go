@@ -56,6 +56,30 @@ func (c ServerConfig) EffectiveLanPort() int {
 	return c.Port
 }
 
+// normalizeLanBind strips the brackets compose/Docker require around an
+// IPv6 host binding (CORE_BIND=[::1]): LanBind carries the bare address,
+// and link builders re-bracket IPv6 literals when forming URLs.
+func normalizeLanBind(bind string) string {
+	bind = strings.TrimSpace(bind)
+	if len(bind) >= 2 && bind[0] == '[' && bind[len(bind)-1] == ']' {
+		if inner := strings.TrimSpace(bind[1 : len(bind)-1]); net.ParseIP(inner) != nil {
+			return inner
+		}
+	}
+	return bind
+}
+
+// isLoopbackLanBind reports whether a normalized lan_bind is loopback-only:
+// a loopback IP (127.0.0.0/8, ::1) or "localhost" in any case, with or
+// without the trailing root dot. Wildcards (0.0.0.0, ::) and specific LAN
+// addresses are not loopback.
+func isLoopbackLanBind(bind string) bool {
+	if ip := net.ParseIP(bind); ip != nil {
+		return ip.IsLoopback()
+	}
+	return strings.EqualFold(strings.TrimSuffix(bind, "."), "localhost")
+}
+
 type DatabaseConfig struct {
 	Type                   string `mapstructure:"type"` // "sqlite" | "postgres"
 	DSN                    string `mapstructure:"dsn"`
@@ -164,10 +188,13 @@ func Load(cfgFile string) (*Config, error) {
 	// A specific LAN address stays direct, but links must carry that
 	// address itself (server.lan_bind), not whatever hostname the panel
 	// was opened through.
-	bind := strings.Trim(strings.TrimSpace(os.Getenv("PAILY_SERVER_LAN_BIND")), "[]")
-	v.SetDefault("server.lan_bind", bind)
-	v.SetDefault("server.lan_via_ui", net.ParseIP(bind).IsLoopback() ||
-		strings.EqualFold(strings.TrimSuffix(bind, "."), "localhost"))
+	// These defaults only register the keys for AutomaticEnv: the env
+	// value (e.g. the bracketed IPv6 form "[::1]" compose passes through
+	// from CORE_BIND) overrides any default verbatim, so bracket
+	// stripping and the loopback derivation happen after Unmarshal,
+	// on whichever source actually won.
+	v.SetDefault("server.lan_bind", "")
+	v.SetDefault("server.lan_via_ui", false)
 
 	if configFile != "" {
 		if err := v.ReadInConfig(); err != nil {
@@ -196,6 +223,14 @@ func Load(cfgFile string) (*Config, error) {
 	var cfg Config
 	if err := v.Unmarshal(&cfg); err != nil {
 		return nil, err
+	}
+	cfg.Server.LanBind = normalizeLanBind(cfg.Server.LanBind)
+	// Derive the link mode from the normalized bind unless the operator
+	// set lan_via_ui explicitly (env or config file); the registered
+	// default above is only a placeholder for AutomaticEnv.
+	if strings.TrimSpace(os.Getenv("PAILY_SERVER_LAN_VIA_UI")) == "" &&
+		!v.InConfig("server.lan_via_ui") {
+		cfg.Server.LanViaUI = isLoopbackLanBind(cfg.Server.LanBind)
 	}
 	if err := cfg.validate(); err != nil {
 		return nil, fmt.Errorf("config: %w", err)
