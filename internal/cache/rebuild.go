@@ -13,6 +13,7 @@ import (
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cfhost"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cfquota"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/config"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/filter"
@@ -202,7 +203,7 @@ func Rebuild(ctx context.Context, db *gorm.DB, cfg *config.Config, c *AliveCache
 		// Measured 2026-12-05: 478 alive nodes carried a reading, but only 5 of the
 		// 120 distributed nodes showed one in their name.
 		if err := db.WithContext(ctx).
-			Raw(rebuildDeepSQL(db.Dialector.Name()), batch, batch, speedCutoff, batch).Scan(&batchRows).Error; err != nil {
+			Raw(rebuildDeepSQL(db.Dialector.Name()), batch, batch, dbtime.Value(db, speedCutoff), batch).Scan(&batchRows).Error; err != nil {
 			return fmt.Errorf("cache rebuild: query latest deep checks: %w", err)
 		}
 		deepRows = append(deepRows, batchRows...)

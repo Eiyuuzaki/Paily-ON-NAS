@@ -12,6 +12,7 @@ import (
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/cache"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	nodePkg "github.com/Eiyuuzaki/paily-on-nas/internal/node"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/paging"
@@ -21,6 +22,7 @@ import (
 	openapi_types "github.com/oapi-codegen/runtime/types"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // NodeHandler implements admin node management HTTP handlers.
@@ -167,7 +169,7 @@ func (h *NodeHandler) Get(c *gin.Context, id openapi_types.UUID) {
 	var deepByTagRows []model.NodeDeepCheck
 	if err := h.db.WithContext(ctx).Raw(`
 		SELECT * FROM (
-			SELECT dc.*, row_number() OVER (PARTITION BY checker_tag ORDER BY checked_at DESC, id DESC) AS rn
+			SELECT dc.*, row_number() OVER (PARTITION BY checker_tag ORDER BY `+dbtime.Latest(h.db, "checked_at")+`) AS rn
 			FROM node_deep_checks dc WHERE node_id = ?
 		) ranked WHERE rn = 1
 	`, nodeID).Scan(&deepByTagRows).Error; err != nil {
@@ -385,66 +387,54 @@ func (e *batchQueryError) Error() string {
 
 func (e *batchQueryError) Unwrap() error { return e.err }
 
-// latestInitialChecksBatch returns the most recent initial check per node ID.
-//
-// The correlated subquery here is deliberate and must not be "optimised" into
-// the GROUP BY MAX(id) + JOIN form that filter.go uses. That form wins only when
-// there is no node_id filter, because it aggregates the whole table first.
-// Measured on the production table (82,903 rows) with ids supplied:
-//
-//	no filter:            correlated 466.7ms   grouped 102.3ms   (grouped wins)
-//	200 node_id filter:   correlated  22.7ms   grouped  84.1ms   (correlated wins)
-//
-// This function always filters by node_id, so PostgreSQL narrows through
-// idx_node_initial_checks_node_id and runs the subquery only len(batch) times.
-// Switching it to the grouped form measured 3.7x slower.
-func latestInitialChecksBatch(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID) (map[uuid.UUID]*model.NodeInitialCheck, error) {
-	if len(nodeIDs) == 0 {
+// Look up one row per requested node. PostgreSQL can use the existing
+// (node_id, checked_at DESC) indexes once per ID instead of repeating a MAX
+// for every history row. SQLite ranks only rows for the requested batch.
+// When timestamps tie both paths choose the largest ID.
+func latestChecksBatch[T any](ctx context.Context, db *gorm.DB, ids []uuid.UUID, table, what string, nodeID func(*T) uuid.UUID) (map[uuid.UUID]*T, error) {
+	if len(ids) == 0 {
 		return nil, nil
 	}
-	var rows []model.NodeInitialCheck
-	for i, batch := range chunkUUIDs(nodeIDs, 10000) {
-		var batchRows []model.NodeInitialCheck
-		if err := db.WithContext(ctx).
-			Where("node_id IN ? AND checked_at = (SELECT MAX(ic2.checked_at) FROM node_initial_checks ic2 WHERE ic2.node_id = node_initial_checks.node_id)", batch).
-			Find(&batchRows).Error; err != nil {
-			return nil, &batchQueryError{what: "load initial checks", batch: i, err: err}
+	out := make(map[uuid.UUID]*T, len(ids))
+	name := clause.Table{Name: table}
+	for i, batch := range chunkUUIDs(ids, 10000) {
+		var rows []T
+		q := db.WithContext(ctx)
+		if db.Dialector.Name() == "postgres" {
+			keys := make([]string, len(batch))
+			for j, id := range batch {
+				keys[j] = id.String()
+			}
+			q = q.Raw(`SELECT c.* FROM unnest(string_to_array(?, ',')::uuid[]) AS src(id)
+				CROSS JOIN LATERAL (
+					SELECT * FROM ? t WHERE t.node_id=src.id
+					ORDER BY t.checked_at DESC, t.id DESC LIMIT 1
+				) c`, strings.Join(keys, ","), name)
+		} else {
+			q = q.Raw(`SELECT * FROM (
+					SELECT t.*, ROW_NUMBER() OVER (
+						PARTITION BY t.node_id ORDER BY `+dbtime.Column(db, "t.checked_at")+` DESC, t.id DESC
+					) AS row_num FROM ? t WHERE t.node_id IN ?
+				) ranked WHERE row_num=1`, name, batch)
 		}
-		rows = append(rows, batchRows...)
-	}
-	m := make(map[uuid.UUID]*model.NodeInitialCheck, len(rows))
-	for i := range rows {
-		if prev := m[rows[i].NodeID]; prev == nil || prev.ID < rows[i].ID {
-			m[rows[i].NodeID] = &rows[i]
+		if err := q.Scan(&rows).Error; err != nil {
+			return nil, &batchQueryError{what: what, batch: i, err: err}
+		}
+		for j := range rows {
+			out[nodeID(&rows[j])] = &rows[j]
 		}
 	}
-	return m, nil
+	return out, nil
 }
 
-// latestDeepChecksBatch returns the most recent deep check per node ID.
-// Same filtered-correlated form as latestInitialChecksBatch, for the same
-// measured reason - see the note there before changing it.
+func latestInitialChecksBatch(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID) (map[uuid.UUID]*model.NodeInitialCheck, error) {
+	return latestChecksBatch(ctx, db, nodeIDs, "node_initial_checks", "load initial checks",
+		func(row *model.NodeInitialCheck) uuid.UUID { return row.NodeID })
+}
+
 func latestDeepChecksBatch(ctx context.Context, db *gorm.DB, nodeIDs []uuid.UUID) (map[uuid.UUID]*model.NodeDeepCheck, error) {
-	if len(nodeIDs) == 0 {
-		return nil, nil
-	}
-	var rows []model.NodeDeepCheck
-	for i, batch := range chunkUUIDs(nodeIDs, 10000) {
-		var batchRows []model.NodeDeepCheck
-		if err := db.WithContext(ctx).
-			Where("node_id IN ? AND checked_at = (SELECT MAX(dc2.checked_at) FROM node_deep_checks dc2 WHERE dc2.node_id = node_deep_checks.node_id)", batch).
-			Find(&batchRows).Error; err != nil {
-			return nil, &batchQueryError{what: "load deep checks", batch: i, err: err}
-		}
-		rows = append(rows, batchRows...)
-	}
-	m := make(map[uuid.UUID]*model.NodeDeepCheck, len(rows))
-	for i := range rows {
-		if prev := m[rows[i].NodeID]; prev == nil || prev.ID < rows[i].ID {
-			m[rows[i].NodeID] = &rows[i]
-		}
-	}
-	return m, nil
+	return latestChecksBatch(ctx, db, nodeIDs, "node_deep_checks", "load deep checks",
+		func(row *model.NodeDeepCheck) uuid.UUID { return row.NodeID })
 }
 
 // nodeSourcesBatch returns all sources per node ID for a batch of nodes.

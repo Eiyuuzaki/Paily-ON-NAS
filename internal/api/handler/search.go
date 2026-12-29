@@ -8,6 +8,7 @@ import (
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/filter"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/source"
@@ -259,7 +260,7 @@ func loadNodeMaps(ctx context.Context, db *gorm.DB, ids []uuid.UUID, expr string
 				SELECT id,
 					ROW_NUMBER() OVER (
 						PARTITION BY node_id
-						ORDER BY checked_at DESC, id DESC
+						ORDER BY `+dbtime.Latest(db, "checked_at")+`
 					) AS rn
 				FROM node_deep_checks WHERE node_id IN ?
 			) ranked
@@ -287,7 +288,7 @@ func loadNodeMaps(ctx context.Context, db *gorm.DB, ids []uuid.UUID, expr string
 				SELECT id,
 					ROW_NUMBER() OVER (
 						PARTITION BY node_id
-						ORDER BY checked_at DESC, id DESC
+						ORDER BY `+dbtime.Latest(db, "checked_at")+`
 					) AS rn
 				FROM node_initial_checks WHERE node_id IN ?
 			) ranked

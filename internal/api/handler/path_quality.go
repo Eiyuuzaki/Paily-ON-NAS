@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/distribution"
 	"github.com/gin-gonic/gin"
@@ -159,7 +160,8 @@ func (h *PathQualityHandler) Coverage(c *gin.Context) {
 		CheckedLast24h int64 `gorm:"column:checked_last_24h"`
 		Distributable  int64 `gorm:"column:distributable"`
 	}
-	args := pathCoverageArgs(common, minScore, otherFloorPct, requirePathOK, time.Now().UTC().Add(-24*time.Hour))
+	cutoff := dbtime.Value(h.db, time.Now().UTC().Add(-24*time.Hour))
+	args := pathCoverageArgs(common, minScore, otherFloorPct, requirePathOK, cutoff)
 	if err := h.db.WithContext(c.Request.Context()).Raw(q, args...).Scan(&row).Error; err != nil {
 		response.InternalError(c, "failed to compute path coverage")
 		return
@@ -240,12 +242,13 @@ func pathCoverageQuery(common []string, dialect string) string {
 	}
 	verdict, verdictType := pathCoverageVerdictExpressions(dialect)
 	hasVerdict, passed, failed, unverified, notFailed := pathCoverageVerdictPredicates(dialect)
+	checked := dbtime.ColumnSQL(dialect, "dc.checked_at")
 	return fmt.Sprintf(`
 WITH ranked AS (
-	SELECT dc.node_id, dc.checked_at, %s AS verdict, %s AS verdict_type,
+	SELECT dc.node_id, %s AS checked_at, %s AS verdict, %s AS verdict_type,
 		ROW_NUMBER() OVER (
 			PARTITION BY dc.node_id
-			ORDER BY dc.checked_at DESC, dc.id DESC
+			ORDER BY %s DESC, dc.id DESC
 		) AS rn
 	FROM node_deep_checks dc
 	WHERE dc.source = 'direct'
@@ -272,11 +275,11 @@ SELECT
 FROM nodes n
 LEFT JOIN latest l ON l.node_id = n.id
 WHERE n.alive AND n.archived_at IS NULL`,
-		verdict, verdictType, passed, hasVerdict, failed, unverified, unverified,
+		checked, verdict, verdictType, checked, passed, hasVerdict, failed, unverified, unverified,
 		strings.Join(placeholders, ","), notFailed)
 }
 
-func pathCoverageArgs(common []string, minScore int, otherFloorPct float64, requirePathOK bool, cutoff24h time.Time) []any {
+func pathCoverageArgs(common []string, minScore int, otherFloorPct float64, requirePathOK bool, cutoff24h any) []any {
 	args := make([]any, 0, 5+len(common))
 	args = append(args, minScore > 0, minScore, cutoff24h)
 	for _, region := range common {
@@ -299,16 +302,17 @@ func NewPathQualityHandler(db *gorm.DB) *PathQualityHandler { return &PathQualit
 // paily_safe_jsonb.
 func pathQualityQuery(dialect string) string {
 	if dialect == "sqlite" {
+		checked := dbtime.ColumnSQL(dialect, "checked_at")
 		return `
 WITH run_counts AS (
     SELECT json_extract(metadata, '$.path_key') AS path_key, COUNT(DISTINCT check_run_id) AS observed_runs
     FROM node_deep_checks
-    WHERE checked_at >= ? AND CASE WHEN json_valid(metadata) THEN json_type(metadata, '$.path_key') = 'text' AND NULLIF(json_extract(metadata, '$.path_key'), '') IS NOT NULL END
+    WHERE ` + checked + ` >= ? AND CASE WHEN json_valid(metadata) THEN json_type(metadata, '$.path_key') = 'text' AND NULLIF(json_extract(metadata, '$.path_key'), '') IS NOT NULL END
     GROUP BY json_extract(metadata, '$.path_key')
 ), egress_counts AS (
     SELECT json_extract(metadata, '$.path_key') AS path_key, COUNT(DISTINCT check_run_id) AS egress_observed_runs
     FROM node_deep_checks
-    WHERE checked_at >= ?
+    WHERE ` + checked + ` >= ?
       AND CASE WHEN json_valid(metadata) THEN json_type(metadata, '$.path_key') = 'text'
            AND NULLIF(json_extract(metadata, '$.path_key'), '') IS NOT NULL
            AND json_extract(metadata, '$.region_source') = 'native_egress'
@@ -318,13 +322,13 @@ WITH run_counts AS (
 ), ranked AS (
     SELECT node_id, avg_latency_ms, jitter_ms, checked_at,
            streaming_result, metadata, json_extract(metadata, '$.path_key') AS path_key,
-           ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY checked_at DESC, id DESC) AS rn
+           ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY ` + checked + ` DESC, id DESC) AS rn
     FROM node_deep_checks
     -- Non-empty string path_key is required HERE, before ranking: an
     -- empty/null/non-string latest row otherwise wins rn=1 and is then
     -- dropped by the outer path_key<>'' filter, shadowing the node's
     -- older valid observation (R11 B-7).
-    WHERE checked_at >= ? AND CASE WHEN json_valid(metadata) THEN json_type(metadata, '$.path_key') = 'text' AND NULLIF(json_extract(metadata, '$.path_key'), '') IS NOT NULL END
+    WHERE ` + checked + ` >= ? AND CASE WHEN json_valid(metadata) THEN json_type(metadata, '$.path_key') = 'text' AND NULLIF(json_extract(metadata, '$.path_key'), '') IS NOT NULL END
 ), latest AS (
     SELECT node_id, avg_latency_ms, jitter_ms, checked_at, streaming_result, metadata, path_key
     FROM ranked WHERE rn = 1
@@ -332,7 +336,7 @@ WITH run_counts AS (
     SELECT nic.node_id, json_group_object(nic.reason, nic.reason_count) AS fail_reasons_json
     FROM (
         SELECT node_id, COALESCE(NULLIF(fail_reason, ''), 'unknown') AS reason, COUNT(*) AS reason_count
-        FROM node_initial_checks WHERE checked_at >= ? AND latency_ms = -1
+        FROM node_initial_checks WHERE ` + checked + ` >= ? AND latency_ms = -1
         GROUP BY node_id, COALESCE(NULLIF(fail_reason, ''), 'unknown')
     ) nic GROUP BY nic.node_id
 )
@@ -351,7 +355,7 @@ LEFT JOIN run_counts ON run_counts.path_key = latest.path_key
 LEFT JOIN egress_counts ON egress_counts.path_key = latest.path_key
 LEFT JOIN failure_counts ON failure_counts.node_id = latest.node_id
 WHERE n.archived_at IS NULL AND latest.path_key <> ''
-ORDER BY latest.checked_at DESC
+ORDER BY ` + dbtime.ColumnSQL(dialect, "latest.checked_at") + ` DESC
 `
 	}
 	return `
@@ -415,7 +419,7 @@ func (h *PathQualityHandler) Get(c *gin.Context) {
 			hours = value
 		}
 	}
-	cutoff := time.Now().UTC().Add(-time.Duration(hours) * time.Hour)
+	cutoff := dbtime.Value(h.db, time.Now().UTC().Add(-time.Duration(hours)*time.Hour))
 	query := pathQualityQuery(h.db.Dialector.Name())
 	var observations []pathQualityObservation
 	if err := h.db.WithContext(c.Request.Context()).Raw(query, cutoff, cutoff, cutoff, cutoff).Scan(&observations).Error; err != nil {

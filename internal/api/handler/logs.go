@@ -5,6 +5,7 @@ import (
 
 	api "github.com/Eiyuuzaki/paily-on-nas/internal/api/generated"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/api/response"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -26,7 +27,7 @@ func (h *LogHandler) FetchList(c *gin.Context, params api.LogFetchListParams) {
 	// replaced), so reusing q for Find relies on GORM restoring every
 	// clause it touched.
 	base := func() *gorm.DB {
-		q := h.db.WithContext(c.Request.Context()).Model(&model.SourceFetchHistory{}).Order("fetched_at DESC, id DESC")
+		q := h.db.WithContext(c.Request.Context()).Model(&model.SourceFetchHistory{}).Order(dbtime.Latest(h.db, "fetched_at"))
 		if params.SourceId != nil {
 			q = q.Where("source_id = ?", uuid.UUID(*params.SourceId))
 		}
@@ -70,7 +71,7 @@ func (h *LogHandler) CheckList(c *gin.Context, params api.LogCheckListParams) {
 	page, limit := handlerNormalise(params.Page, params.Limit)
 
 	base := func() *gorm.DB {
-		q := h.db.WithContext(c.Request.Context()).Model(&model.NodeInitialCheck{}).Order("checked_at DESC, id DESC")
+		q := h.db.WithContext(c.Request.Context()).Model(&model.NodeInitialCheck{}).Order(dbtime.Latest(h.db, "checked_at"))
 		if params.NodeId != nil {
 			q = q.Where("node_id = ?", uuid.UUID(*params.NodeId))
 		}

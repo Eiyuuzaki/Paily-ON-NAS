@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/paging"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/sourcelock"
@@ -93,7 +94,7 @@ func (s *Service) List(ctx context.Context, f NodeListFilter) ([]model.Node, int
 			q = q.Where(
 				"nodes.id IN (SELECT node_id FROM ("+
 					"SELECT node_id, streaming_result, "+
-					"ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY checked_at DESC, id DESC) AS rn "+
+					"ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY "+dbtime.Latest(s.db, "checked_at")+") AS rn "+
 					"FROM node_deep_checks"+
 					") ranked WHERE rn = 1 AND "+condition+")",
 				args...,
@@ -210,7 +211,7 @@ func (s *Service) GetInitialChecks(ctx context.Context, nodeID uuid.UUID, page, 
 		return nil, 0, err
 	}
 	page, limit = paging.Normalise(page, limit)
-	q := s.db.WithContext(ctx).Model(&model.NodeInitialCheck{}).Where("node_id = ?", nodeID).Order("checked_at DESC, id DESC")
+	q := s.db.WithContext(ctx).Model(&model.NodeInitialCheck{}).Where("node_id = ?", nodeID).Order(dbtime.Latest(s.db, "checked_at"))
 	if tag != nil && *tag != "" {
 		q = q.Where("checker_tag = ?", *tag)
 	}
@@ -232,7 +233,7 @@ func (s *Service) GetDeepChecks(ctx context.Context, nodeID uuid.UUID, page, lim
 		return nil, 0, err
 	}
 	page, limit = paging.Normalise(page, limit)
-	q := s.db.WithContext(ctx).Model(&model.NodeDeepCheck{}).Where("node_id = ?", nodeID).Order("checked_at DESC, id DESC")
+	q := s.db.WithContext(ctx).Model(&model.NodeDeepCheck{}).Where("node_id = ?", nodeID).Order(dbtime.Latest(s.db, "checked_at"))
 	if tag != nil && *tag != "" {
 		q = q.Where("checker_tag = ?", *tag)
 	}
@@ -250,7 +251,7 @@ func (s *Service) GetDeepChecks(ctx context.Context, nodeID uuid.UUID, page, lim
 // GetLatestDeepCheck returns the most recent deep check for a node, or nil if none exists.
 func (s *Service) GetLatestDeepCheck(ctx context.Context, nodeID uuid.UUID) (*model.NodeDeepCheck, error) {
 	var check model.NodeDeepCheck
-	err := s.db.WithContext(ctx).Where("node_id = ?", nodeID).Order("checked_at DESC, id DESC").First(&check).Error
+	err := s.db.WithContext(ctx).Where("node_id = ?", nodeID).Order(dbtime.Latest(s.db, "checked_at")).First(&check).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, nil
 	}

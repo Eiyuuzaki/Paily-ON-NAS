@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/glebarez/sqlite"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -44,7 +45,9 @@ func TestRebuildQueriesSQLite(t *testing.T) {
 
 	node, other := uuid.New(), uuid.New()
 	cutoff := time.Date(2026, 12, 22, 3, 0, 0, 0, time.UTC)
-	earlier, latest := cutoff.Add(time.Hour), cutoff.Add(2*time.Hour)
+	// The older reading has a later wall clock time than the newer one.
+	earlier := cutoff.Add(time.Hour).In(time.FixedZone("east", 8*3600))
+	latest := cutoff.Add(2 * time.Hour).In(time.FixedZone("west", -10*3600))
 	initial := []rebuildInitialCheckFixture{
 		{ID: 1, NodeID: node, CheckerTag: "a", LatencyMs: 10, CheckedAt: earlier},
 		{ID: 2, NodeID: node, CheckerTag: "a", LatencyMs: 20, CheckedAt: latest},
@@ -83,7 +86,7 @@ func TestRebuildQueriesSQLite(t *testing.T) {
 		t.Fatal(err)
 	}
 	var results []rebuildDeepCheckFixture
-	if err := db.Raw(rebuildDeepSQL(db.Dialector.Name()), []uuid.UUID{node}, []uuid.UUID{node}, cutoff, []uuid.UUID{node}).
+	if err := db.Raw(rebuildDeepSQL(db.Dialector.Name()), []uuid.UUID{node}, []uuid.UUID{node}, dbtime.Value(db, cutoff), []uuid.UUID{node}).
 		Scan(&results).Error; err != nil {
 		t.Fatal(err)
 	}

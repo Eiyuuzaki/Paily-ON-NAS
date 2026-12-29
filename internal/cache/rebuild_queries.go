@@ -1,12 +1,15 @@
 package cache
 
+import "github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
+
 func rebuildLatencySQL(dialect string) string {
 	if dialect == "sqlite" {
+		checked := dbtime.ColumnSQL(dialect, "checked_at")
 		return `
 SELECT node_id, checker_tag, latency_ms
 FROM (
 	SELECT node_id, checker_tag, latency_ms,
-	       ROW_NUMBER() OVER (PARTITION BY node_id, checker_tag ORDER BY checked_at DESC, id DESC) AS rn
+	       ROW_NUMBER() OVER (PARTITION BY node_id, checker_tag ORDER BY ` + checked + ` DESC, id DESC) AS rn
 	FROM node_initial_checks
 	WHERE node_id IN ?
 ) ranked
@@ -21,20 +24,21 @@ ORDER BY node_id, checker_tag, checked_at DESC, id DESC`
 
 func rebuildDeepSQL(dialect string) string {
 	if dialect == "sqlite" {
+		checked := dbtime.ColumnSQL(dialect, "checked_at")
 		return `
 WITH latest AS (
 	SELECT node_id, checker_tag, streaming_result, metadata, checked_at,
-	       ROW_NUMBER() OVER (PARTITION BY node_id, checker_tag ORDER BY checked_at DESC, id DESC) AS rn
+	       ROW_NUMBER() OVER (PARTITION BY node_id, checker_tag ORDER BY ` + checked + ` DESC, id DESC) AS rn
 	FROM node_deep_checks
 	WHERE node_id IN ? AND source = 'direct'
 ), latest_speed AS (
 	SELECT node_id, checker_tag, speed_kbps, checked_at,
-	       ROW_NUMBER() OVER (PARTITION BY node_id, checker_tag ORDER BY checked_at DESC, id DESC) AS rn
+	       ROW_NUMBER() OVER (PARTITION BY node_id, checker_tag ORDER BY ` + checked + ` DESC, id DESC) AS rn
 	FROM node_deep_checks
-	WHERE node_id IN ? AND source = 'direct' AND speed_kbps > 0 AND checked_at > ?
+	WHERE node_id IN ? AND source = 'direct' AND speed_kbps > 0 AND ` + checked + ` > ?
 ), latest_path AS (
 	SELECT node_id, checker_tag, metadata, checked_at,
-	       ROW_NUMBER() OVER (PARTITION BY node_id, checker_tag ORDER BY checked_at DESC, id DESC) AS rn
+	       ROW_NUMBER() OVER (PARTITION BY node_id, checker_tag ORDER BY ` + checked + ` DESC, id DESC) AS rn
 	FROM node_deep_checks
 	WHERE node_id IN ? AND source = 'direct' AND CASE WHEN json_valid(metadata) THEN json_type(metadata, '$.path_ok') END IN ('true', 'false')
 )
