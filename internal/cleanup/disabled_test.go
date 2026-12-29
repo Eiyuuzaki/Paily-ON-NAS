@@ -11,7 +11,7 @@ import (
 
 func TestDisabledPruningStillRefreshesTimeHealth(t *testing.T) {
 	db := dbtest.Open(t, dbtest.Step{SQL: "configs", Columns: "key value", Rows: []dbtest.Row{
-		{"fetch_history_window_days", "0"}, {"check_run_history_days", "0"}, {"node_never_alive_retention_days", "0"}, {"node_dead_retention_days", "0"}, {"node_never_alive_min_checks", "0"}, {"node_exhausted_min_checks", "0"}, {"cleanup_interval_minutes", "17"}}},
+		{"fetch_history_window_days", "0"}, {"fetch_dead_window_days", "0"}, {"check_run_history_days", "0"}, {"node_never_alive_retention_days", "0"}, {"node_dead_retention_days", "0"}, {"node_never_alive_min_checks", "0"}, {"node_exhausted_min_checks", "0"}, {"cleanup_interval_minutes", "17"}}},
 		// R11 B-2: ever-succeeded stamping runs before pruning even
 		// when every pruning/archive window is disabled.
 		dbtest.Step{SQL: "UPDATE nodes SET ever_succeeded = true", Write: true},

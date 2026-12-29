@@ -32,8 +32,11 @@ type Source struct {
 	// content); content itself is too long for a Postgres unique index, so
 	// the unique index rides on this hash (verify V-sources).
 	ContentHash string `gorm:"not null;default:''"`
-	Status      string `gorm:"not null;default:active"` // "active" | "dead"
-	IgnoreDead  bool   `gorm:"not null;default:false"`
+	// Observation boundary for a replacement subscription or config-only
+	// import. NULL preserves the existing history of unchanged sources.
+	ContentChangedAt *time.Time `json:"-"`
+	Status           string     `gorm:"not null;default:active"` // "active" | "dead"
+	IgnoreDead       bool       `gorm:"not null;default:false"`
 
 	// Origin classifies where the nodes come from. Values:
 	//   self-built      自己的机器/账号（最高优先）

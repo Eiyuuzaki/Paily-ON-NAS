@@ -5,10 +5,12 @@ import (
 	"errors"
 	"time"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // CheckNodeDead evaluates dead logic ② for a source.
@@ -39,8 +41,17 @@ import (
 //
 // Returns true if the source should be marked dead.
 func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, error) {
+	return checkNodeDead(ctx, db, sourceID, false)
+}
+
+func checkNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID, lockSource bool) (bool, error) {
 	var src model.Source
-	if err := db.WithContext(ctx).First(&src, "id = ?", sourceID).Error; err != nil {
+	q := db.WithContext(ctx)
+	if lockSource && db.Dialector.Name() == "postgres" {
+		// Serialize the final decision with a replacement of this content.
+		q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	if err := q.First(&src, "id = ?", sourceID).Error; err != nil {
 		return false, err
 	}
 	if src.Status == "dead" || src.IgnoreDead {
@@ -67,6 +78,9 @@ func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, 
 		return false, err
 	}
 	lowerBound := src.CreatedAt
+	if src.ContentChangedAt != nil && src.ContentChangedAt.After(lowerBound) {
+		lowerBound = *src.ContentChangedAt
+	}
 	nodeIDs := make([]uuid.UUID, 0, len(mappings))
 	for _, mapping := range mappings {
 		nodeIDs = append(nodeIDs, mapping.NodeID)
@@ -76,7 +90,7 @@ func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, 
 		}
 	}
 	if len(nodeIDs) == 0 {
-		// No mappings: lowerBound is still the source's creation time.
+		// No mappings: use the start of the current observation window.
 		threshold := time.Now().Add(-windowDur)
 		if lowerBound.Before(threshold) || lowerBound.Equal(threshold) {
 			return true, nil
@@ -85,6 +99,8 @@ func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, 
 	}
 
 	const batchSize = 10000
+	checked := dbtime.Column(db, "checked_at")
+	lower := dbtime.Value(db, lowerBound.UTC())
 
 	// Find the oldest check since this source-and-mapping-set
 	// existed, so shared nodes' pre-association failures cannot satisfy coverage.
@@ -93,8 +109,8 @@ func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, 
 	for _, batch := range chunkUUIDs(nodeIDs, batchSize) {
 		var candidate model.NodeInitialCheck
 		err := db.WithContext(ctx).
-			Where("node_id IN ? AND checked_at >= ?", batch, lowerBound.UTC()).
-			Order("checked_at ASC").
+			Where("node_id IN ? AND "+checked+" >= ?", batch, lower).
+			Order(checked + " ASC").
 			First(&candidate).Error
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -117,8 +133,8 @@ func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, 
 	for _, batch := range chunkUUIDs(nodeIDs, batchSize) {
 		var candidate model.NodeInitialCheck
 		err := db.WithContext(ctx).
-			Where("node_id IN ? AND checked_at >= ?", batch, lowerBound.UTC()).
-			Order("checked_at DESC").
+			Where("node_id IN ? AND "+checked+" >= ?", batch, lower).
+			Order(checked + " DESC").
 			First(&candidate).Error
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -144,7 +160,7 @@ func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, 
 			var count int64
 			if err := db.WithContext(ctx).
 				Model(&model.NodeInitialCheck{}).
-				Where("node_id IN ? AND checked_at >= ? AND checked_at <= ?", batch, windowStart.UTC(), now).
+				Where("node_id IN ? AND "+checked+" BETWEEN ? AND ?", batch, dbtime.Value(db, windowStart.UTC()), dbtime.Value(db, now)).
 				Count(&count).Error; err != nil {
 				return false, err
 			}
@@ -156,7 +172,7 @@ func CheckNodeDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool, 
 			var aliveRow model.NodeInitialCheck
 			err := db.WithContext(ctx).
 				Select("id").
-				Where("node_id IN ? AND checked_at >= ? AND checked_at <= ? AND latency_ms != ?", batch, windowStart.UTC(), now, -1).
+				Where("node_id IN ? AND "+checked+" BETWEEN ? AND ? AND latency_ms != ?", batch, dbtime.Value(db, windowStart.UTC()), dbtime.Value(db, now), -1).
 				Take(&aliveRow).Error
 			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 				return false, err

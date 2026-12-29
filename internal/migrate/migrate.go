@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/glebarez/sqlite"
@@ -93,8 +94,12 @@ func Run(srcPath, dstDSN string) error {
 	}); err != nil {
 		return fmt.Errorf("source snapshot: %w", err)
 	}
+	// Config-only imports contain neither fetch history nor node mappings.
+	// Newly inserted rows need a full observation window on this server.
+	importedAt := time.Now()
 	for i := range sources {
 		sources[i].ContentHash = model.ContentHashFor(sources[i].Content)
+		sources[i].ContentChangedAt = &importedAt
 	}
 	sources, err = dedupeSources(sources)
 	if err != nil {

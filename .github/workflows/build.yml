@@ -188,7 +188,7 @@ jobs:
       - name: go test (PostgreSQL suites)
         env:
           CHECKER_TEST_POSTGRES: '1'
-        run: go test ./cmd/server/ ./internal/api/handler/ ./internal/checker/ ./internal/checkqueue/ ./internal/fetcher/ -count=1 -p 1
+        run: go test ./cmd/server/ ./internal/api/handler/ ./internal/checker/ ./internal/checkqueue/ ./internal/cleanup/ ./internal/fetcher/ ./internal/source/ ./internal/migrate/ -count=1 -p 1
 
   # ── 2. 交叉编译 paily-core 多架构二进制 ─────────────────────────────────────
   build:

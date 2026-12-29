@@ -6,9 +6,12 @@ import (
 	"context"
 	"time"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/node"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/scoring"
+	"github.com/Eiyuuzaki/paily-on-nas/internal/source"
 	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
@@ -83,6 +86,17 @@ func doCleanup(ctx context.Context, db *gorm.DB, rebuild RebuildTrigger, scorer 
 	// ── Source fetch history ──────────────────────────────────────────────
 	fetchWindowDays := limits["fetch_history_window_days"]
 	fetchDeadDays := limits["fetch_dead_window_days"]
+	if fetchDeadDays > 0 {
+		svc := source.NewService(db, node.NewService(db))
+		n, err := svc.SweepSilentSubscriptions(ctx, now, fetchDeadDays)
+		if n > 0 {
+			changed = true
+			log.Info().Int("count", n).Msg("cleanup: retired silent subscriptions")
+		}
+		if err != nil {
+			log.Warn().Err(err).Msg("cleanup: silent subscription check deferred")
+		}
+	}
 	effectiveFetchDays := maxInt(fetchWindowDays, fetchDeadDays) + 1
 	fetchCutoff := now.AddDate(0, 0, -effectiveFetchDays)
 
@@ -361,9 +375,11 @@ func pruneOrphanTagScores(ctx context.Context, db *gorm.DB, scorer *scoring.Serv
 // initial checks, bucketed by the UTC hour of checked_at. Full refresh:
 // small table (nodes x 24) and correctness beats incrementality here.
 func refreshTimeHealth(ctx context.Context, db *gorm.DB) error {
+	checked := dbtime.Column(db, "checked_at")
 	hourExpr := "EXTRACT(hour FROM checked_at AT TIME ZONE 'UTC')::int"
 	if db.Dialector.Name() == "sqlite" {
-		hourExpr = "CAST(strftime('%H', checked_at) AS INTEGER)"
+		// Use the normalized hour without rounding 59.999999s into the next one.
+		hourExpr = "CAST(substr(" + checked + ", 12, 2) AS INTEGER)"
 	}
 	var rows []struct {
 		NodeID     uuid.UUID
@@ -374,7 +390,7 @@ func refreshTimeHealth(ctx context.Context, db *gorm.DB) error {
 	err := db.WithContext(ctx).Table("node_initial_checks").
 		Select("node_id, "+hourExpr+" AS hour, "+
 			"COUNT(*) FILTER (WHERE latency_ms >= 0) AS alive_count, COUNT(*) AS total_count").
-		Where("checked_at > ?", time.Now().UTC().AddDate(0, 0, -7)).
+		Where(checked+" > ?", dbtime.Value(db, time.Now().UTC().AddDate(0, 0, -7))).
 		Group("node_id, hour").
 		Scan(&rows).Error
 	if err != nil {
@@ -444,7 +460,7 @@ func deleteOldUintRows[T any](ctx context.Context, db *gorm.DB, timeColumn strin
 		case *model.NodeInitialCheck, *model.NodeDeepCheck:
 			q = q.Where("check_run_id NOT IN (SELECT run_id FROM check_works WHERE finished_at IS NULL OR dead_lettered_at IS NOT NULL)")
 		}
-		if err := q.Where(timeColumn+" < ?", cutoff).
+		if err := q.Where(dbtime.Column(db, timeColumn)+" < ?", dbtime.Value(db, cutoff)).
 			Order("id ASC").
 			Limit(deleteBatchSize).
 			Pluck("id", &ids).Error; err != nil {
@@ -466,20 +482,14 @@ func deleteOldUintRows[T any](ctx context.Context, db *gorm.DB, timeColumn strin
 
 func deleteOldCheckerRuns(ctx context.Context, db *gorm.DB, cutoff time.Time) (int64, error) {
 	var total int64
+	completed := dbtime.Column(db, "completed_at")
 	for {
 		var ids []string
 		if err := db.WithContext(ctx).
 			Model(&model.CheckerRun{}).
-			Where(`
-				completed_at < ?
-				AND id NOT IN (SELECT run_id FROM check_works WHERE finished_at IS NULL)
-				AND NOT EXISTS (
-					SELECT 1
-					FROM check_works cw
-					WHERE cw.run_id = checker_runs.id
-						AND cw.dead_lettered_at IS NOT NULL
-				)`, cutoff).
-			Order("completed_at ASC").
+			Where(completed+" < ?", dbtime.Value(db, cutoff)).
+			Where("id NOT IN (SELECT run_id FROM check_works WHERE finished_at IS NULL OR dead_lettered_at IS NOT NULL)").
+			Order(completed+" ASC").
 			Limit(deleteBatchSize).
 			Pluck("id", &ids).Error; err != nil {
 			return total, err
@@ -571,13 +581,15 @@ func stampEverSucceeded(ctx context.Context, db *gorm.DB) error {
 	}
 	// last_success_at only moves forward: once the newest success row is
 	// pruned, MAX over surviving rows would regress it.
+	checked := dbtime.Column(db, "c.checked_at")
+	last := dbtime.Column(db, "nodes.last_success_at")
 	return db.WithContext(ctx).Exec(
 		"UPDATE nodes SET last_success_at = (" +
-			"SELECT MAX(c.checked_at) FROM node_initial_checks c" +
+			"SELECT MAX(" + checked + ") FROM node_initial_checks c" +
 			" WHERE c.node_id = nodes.id AND c.latency_ms <> -1)" +
 			" WHERE EXISTS (SELECT 1 FROM node_initial_checks c" +
 			" WHERE c.node_id = nodes.id AND c.latency_ms <> -1" +
-			" AND (nodes.last_success_at IS NULL OR c.checked_at > nodes.last_success_at))",
+			" AND (nodes.last_success_at IS NULL OR " + checked + " > " + last + "))",
 	).Error
 }
 
@@ -645,17 +657,18 @@ func archiveNeverAliveNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) 
 		" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c" +
 		" WHERE c.node_id = nodes.id AND c.latency_ms <> -1)" +
 		" AND EXISTS (SELECT 1 FROM node_initial_checks c" +
-		" WHERE c.node_id = nodes.id AND c.checked_at > ?)" +
+		" WHERE c.node_id = nodes.id AND " + dbtime.Column(db, "c.checked_at") + " > ?)" +
 		" AND id IN (" +
 		"SELECT n.id FROM nodes n JOIN (" +
 		"SELECT node_id, MAX(CASE WHEN latency_ms <> -1 THEN 1 ELSE 0 END) AS has_success," +
-		" MAX(checked_at) AS last_probe FROM node_initial_checks WHERE node_id IN ? GROUP BY node_id" +
+		" MAX(" + dbtime.Column(db, "checked_at") + ") AS last_probe FROM node_initial_checks WHERE node_id IN ? GROUP BY node_id" +
 		") c ON c.node_id = n.id" +
 		" WHERE n.id IN ? AND n.alive = false AND n.archived_at IS NULL AND n.ever_succeeded = false" +
-		" AND n.created_at < ? AND c.has_success = 0" +
+		" AND " + dbtime.Column(db, "n.created_at") + " < ? AND c.has_success = 0" +
 		" AND c.last_probe > ?)"
 	return archiveCandidatePages(ctx, db, query, func(now, freshCutoff time.Time, ids []string) []any {
-		return []any{now, freshCutoff, ids, ids, cutoff, freshCutoff}
+		fresh := dbtime.Value(db, freshCutoff)
+		return []any{now, fresh, ids, ids, dbtime.Value(db, cutoff), fresh}
 	})
 }
 
@@ -684,18 +697,19 @@ func archiveNeverAliveByChecks(ctx context.Context, db *gorm.DB, minChecks int) 
 		" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c" +
 		" WHERE c.node_id = nodes.id AND c.latency_ms <> -1)" +
 		" AND EXISTS (SELECT 1 FROM node_initial_checks c" +
-		" WHERE c.node_id = nodes.id AND c.checked_at > ?)" +
+		" WHERE c.node_id = nodes.id AND " + dbtime.Column(db, "c.checked_at") + " > ?)" +
 		" AND id IN (" +
 		"SELECT n.id FROM nodes n JOIN (" +
 		"SELECT node_id, COUNT(*) AS checks," +
 		" MAX(CASE WHEN latency_ms <> -1 THEN 1 ELSE 0 END) AS has_success," +
-		" MAX(checked_at) AS last_probe FROM node_initial_checks WHERE node_id IN ? GROUP BY node_id" +
+		" MAX(" + dbtime.Column(db, "checked_at") + ") AS last_probe FROM node_initial_checks WHERE node_id IN ? GROUP BY node_id" +
 		") c ON c.node_id = n.id" +
 		" WHERE n.id IN ? AND n.alive = false AND n.archived_at IS NULL AND n.ever_succeeded = false" +
 		" AND c.has_success = 0 AND c.checks >= ?" +
 		" AND c.last_probe > ?)"
 	return archiveCandidatePages(ctx, db, query, func(now, freshCutoff time.Time, ids []string) []any {
-		return []any{now, freshCutoff, ids, ids, minChecks, freshCutoff}
+		fresh := dbtime.Value(db, freshCutoff)
+		return []any{now, fresh, ids, ids, minChecks, fresh}
 	})
 }
 
@@ -720,32 +734,40 @@ func archiveExhaustedNodes(ctx context.Context, db *gorm.DB, cutoff time.Time, m
 	// last_success forward and resetting the failure count. Other concurrent
 	// checks only add failures; retention is serialized in this goroutine,
 	// so no correlated failure aggregate is needed.
+	checked := dbtime.Column(db, "checked_at")
+	probe := dbtime.Column(db, "c.checked_at")
+	success := archiveLastSuccess(db, "e.last_success")
 	query := "WITH evidence AS (" +
-		"SELECT node_id, MAX(CASE WHEN latency_ms >= 0 THEN checked_at END) AS last_success," +
-		" MAX(checked_at) AS last_probe FROM node_initial_checks WHERE node_id IN ? GROUP BY node_id" +
+		"SELECT node_id, MAX(CASE WHEN latency_ms >= 0 THEN " + checked + " END) AS last_success," +
+		" MAX(" + checked + ") AS last_probe FROM node_initial_checks WHERE node_id IN ? GROUP BY node_id" +
 		"), failures AS (" +
 		"SELECT c.node_id, COUNT(*) AS checks FROM node_initial_checks c" +
 		" JOIN evidence e ON e.node_id = c.node_id" +
 		" JOIN nodes n ON n.id = c.node_id" +
-		" WHERE c.latency_ms < 0 AND c.checked_at > (" +
-		"CASE WHEN e.last_success IS NULL OR n.last_success_at > e.last_success" +
-		" THEN n.last_success_at ELSE e.last_success END) GROUP BY c.node_id" +
+		" WHERE c.latency_ms < 0 AND " + probe + " > (" + success + ") GROUP BY c.node_id" +
 		") UPDATE nodes SET archived_at = ? WHERE alive = false AND archived_at IS NULL" +
 		" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c" +
-		" WHERE c.node_id = nodes.id AND c.latency_ms >= 0 AND c.checked_at > ?)" +
+		" WHERE c.node_id = nodes.id AND c.latency_ms >= 0 AND " + probe + " > ?)" +
 		" AND EXISTS (SELECT 1 FROM node_initial_checks c" +
-		" WHERE c.node_id = nodes.id AND c.checked_at > ?)" +
+		" WHERE c.node_id = nodes.id AND " + probe + " > ?)" +
 		" AND id IN (" +
 		"SELECT n.id FROM nodes n JOIN evidence e ON e.node_id = n.id" +
 		" JOIN failures f ON f.node_id = n.id" +
 		" WHERE n.id IN ? AND n.alive = false AND n.archived_at IS NULL" +
-		" AND f.checks >= ? AND (" +
-		"CASE WHEN e.last_success IS NULL OR n.last_success_at > e.last_success" +
-		" THEN n.last_success_at ELSE e.last_success END) <= ?" +
+		" AND f.checks >= ? AND (" + success + ") <= ?" +
 		" AND e.last_probe > ?)"
 	return archiveCandidatePages(ctx, db, query, func(now, freshCutoff time.Time, ids []string) []any {
-		return []any{ids, now, cutoff, freshCutoff, ids, minChecks, cutoff, freshCutoff}
+		expired, fresh := dbtime.Value(db, cutoff), dbtime.Value(db, freshCutoff)
+		return []any{ids, now, expired, fresh, ids, minChecks, expired, fresh}
 	})
+}
+
+// The history aggregate already contains normalized instants. Compare it
+// with the persisted success even if its original check has been pruned.
+func archiveLastSuccess(db *gorm.DB, history string) string {
+	last := dbtime.Column(db, "n.last_success_at")
+	return "CASE WHEN " + history + " IS NULL OR " + last + " > " + history +
+		" THEN " + last + " ELSE " + history + " END"
 }
 
 // archiveStaleDeadNodes retires currently-dead nodes whose most recent
@@ -762,21 +784,23 @@ func archiveStaleDeadNodes(ctx context.Context, db *gorm.DB, cutoff time.Time) (
 	// aggregate NULL and disable this rule for the node forever.
 	// C-M1: success and probe evidence must also be outer predicates;
 	// the candidate aggregate alone cannot provide EPQ predicate rechecks.
+	checked := dbtime.Column(db, "checked_at")
+	probe := dbtime.Column(db, "c.checked_at")
 	query := "UPDATE nodes SET archived_at = ? WHERE alive = false AND archived_at IS NULL" +
 		" AND NOT EXISTS (SELECT 1 FROM node_initial_checks c" +
-		" WHERE c.node_id = nodes.id AND c.latency_ms <> -1 AND c.checked_at > ?)" +
+		" WHERE c.node_id = nodes.id AND c.latency_ms <> -1 AND " + probe + " > ?)" +
 		" AND EXISTS (SELECT 1 FROM node_initial_checks c" +
-		" WHERE c.node_id = nodes.id AND c.checked_at > ?)" +
+		" WHERE c.node_id = nodes.id AND " + probe + " > ?)" +
 		" AND id IN (" +
 		"SELECT n.id FROM nodes n JOIN (" +
-		"SELECT node_id, MAX(CASE WHEN latency_ms <> -1 THEN checked_at END) AS last_success," +
-		" MAX(checked_at) AS last_probe FROM node_initial_checks WHERE node_id IN ? GROUP BY node_id" +
+		"SELECT node_id, MAX(CASE WHEN latency_ms <> -1 THEN " + checked + " END) AS last_success," +
+		" MAX(" + checked + ") AS last_probe FROM node_initial_checks WHERE node_id IN ? GROUP BY node_id" +
 		") c ON c.node_id = n.id" +
 		" WHERE n.id IN ? AND n.alive = false AND n.archived_at IS NULL" +
-		" AND (CASE WHEN c.last_success IS NULL OR n.last_success_at > c.last_success" +
-		" THEN n.last_success_at ELSE c.last_success END) <= ?" +
+		" AND (" + archiveLastSuccess(db, "c.last_success") + ") <= ?" +
 		" AND c.last_probe > ?)"
 	return archiveCandidatePages(ctx, db, query, func(now, freshCutoff time.Time, ids []string) []any {
-		return []any{now, cutoff, freshCutoff, ids, ids, cutoff, freshCutoff}
+		expired, fresh := dbtime.Value(db, cutoff), dbtime.Value(db, freshCutoff)
+		return []any{now, expired, fresh, ids, ids, expired, fresh}
 	})
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/settings"
 	"github.com/google/uuid"
@@ -22,7 +23,7 @@ import (
 //
 // Path B — expiry / silent-fail:
 //
-//	source is old enough (created_at <= now - window) AND
+//	current content is old enough (observation start <= now - window) AND
 //	(no history at all OR latest fetched_at <= now - window) → dead
 //
 // Returns true if the source should be marked dead.
@@ -51,11 +52,22 @@ func CheckFetchDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool,
 	now := time.Now()
 	windowStart := now.Add(-windowDur)
 
+	// A replacement starts a new observation window. Older history remains
+	// queryable in the log but cannot establish coverage for this version.
+	fetched := dbtime.Column(db, "fetched_at")
+	history := db.WithContext(ctx).Where("source_id = ?", sourceID)
+	if start := src.ContentChangedAt; start != nil {
+		if start.After(windowStart) {
+			return false, nil
+		}
+		history = history.Where(fetched+" >= ?", dbtime.Value(db, *start))
+	}
+	history = history.Session(&gorm.Session{})
+
 	// Find the oldest fetch record to verify window coverage.
 	var oldest model.SourceFetchHistory
-	oldestErr := db.WithContext(ctx).
-		Where("source_id = ?", sourceID).
-		Order("fetched_at ASC").
+	oldestErr := history.
+		Order(fetched + " ASC").
 		First(&oldest).Error
 	if oldestErr != nil && !errors.Is(oldestErr, gorm.ErrRecordNotFound) {
 		return false, oldestErr
@@ -63,9 +75,8 @@ func CheckFetchDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool,
 
 	// Find the latest fetch record for Path B.
 	var latest model.SourceFetchHistory
-	latestErr := db.WithContext(ctx).
-		Where("source_id = ?", sourceID).
-		Order("fetched_at DESC").
+	latestErr := history.
+		Order(fetched + " DESC").
 		First(&latest).Error
 	if latestErr != nil && !errors.Is(latestErr, gorm.ErrRecordNotFound) {
 		return false, latestErr
@@ -75,17 +86,17 @@ func CheckFetchDead(ctx context.Context, db *gorm.DB, sourceID uuid.UUID) (bool,
 	// Evaluate all records within [windowStart, now]; if every one failed → dead.
 	if oldestErr == nil && oldest.FetchedAt.Before(windowStart) {
 		var windowCount int64
-		if err := db.WithContext(ctx).
-			Model(&model.SourceFetchHistory{}).
-			Where("source_id = ? AND fetched_at >= ? AND fetched_at <= ?", sourceID, windowStart, now).
+		window := history.Model(&model.SourceFetchHistory{}).
+			Where(fetched+" BETWEEN ? AND ?", dbtime.Value(db, windowStart), dbtime.Value(db, now)).Session(&gorm.Session{})
+		if err := window.
 			Count(&windowCount).Error; err != nil {
 			return false, err
 		}
 		if windowCount > 0 {
 			var successRow model.SourceFetchHistory
-			err := db.WithContext(ctx).
+			err := window.
 				Select("id").
-				Where("source_id = ? AND fetched_at >= ? AND fetched_at <= ? AND success = ?", sourceID, windowStart, now, true).
+				Where("success = ?", true).
 				Take(&successRow).Error
 			if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 				return false, err

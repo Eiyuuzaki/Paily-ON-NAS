@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Eiyuuzaki/paily-on-nas/internal/db/dbtime"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/db/model"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/paging"
 	"github.com/Eiyuuzaki/paily-on-nas/internal/sourcelock"
@@ -158,8 +159,7 @@ func (s *Service) List(ctx context.Context, f ListFilter) ([]model.Source, int64
 		// Project only source_id and node_count so source filters stay unambiguous.
 		q = q.Joins(`LEFT JOIN (
 			SELECT h.source_id, h.node_count FROM source_fetch_histories h
-			JOIN (SELECT source_id, MAX(id) AS latest_id FROM source_fetch_histories
-			      WHERE success = true GROUP BY source_id) last_success
+			JOIN (` + latestSuccessfulFetch(s.db) + ` GROUP BY hist.source_id) last_success
 			  ON h.id = last_success.latest_id
 		) latest ON latest.source_id = sources.id`).
 			Order("(latest.node_count IS NULL), latest.node_count " + dir + ", sources.id")
@@ -238,6 +238,7 @@ func (s *Service) Update(ctx context.Context, id uuid.UUID, identifier, info, co
 			updates["content"] = *content
 			updates["content_hash"] = hash
 			if hash != current.ContentHash {
+				updates["content_changed_at"] = updates["updated_at"]
 				// A5: a content change is a subscription switch. Reset the
 				// usage baseline in the same UPDATE so the new
 				// subscription's counters are never booked against the old
@@ -581,7 +582,7 @@ func (s *Service) MarkDeadAndClean(ctx context.Context, id uuid.UUID) (bool, err
 	defer unlock()
 	changed := false
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		dead, err := CheckNodeDead(ctx, tx, id)
+		dead, err := checkNodeDead(ctx, tx, id, true)
 		if err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return nil
@@ -624,11 +625,15 @@ func (s *Service) MarkFetchDeadAndClean(ctx context.Context, id uuid.UUID) (bool
 // is skipped under the source row lock (F01). An empty contentHash is a
 // legacy row and is treated as the current version.
 func (s *Service) MarkFetchDeadAndCleanVersioned(ctx context.Context, id uuid.UUID, contentHash string) (bool, error) {
+	return s.markFetchDeadAndClean(ctx, id, contentHash, nil)
+}
+
+func (s *Service) markFetchDeadAndClean(ctx context.Context, id uuid.UUID, contentHash string, silent *silentCheck) (bool, error) {
 	unlock := sourcelock.Lock(id)
 	defer unlock()
 	changed := false
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if contentHash != "" {
+		if contentHash != "" || silent != nil {
 			lock := tx
 			if tx.Dialector.Name() == "postgres" {
 				lock = lock.Clauses(clause.Locking{Strength: "UPDATE"})
@@ -642,6 +647,11 @@ func (s *Service) MarkFetchDeadAndCleanVersioned(ctx context.Context, id uuid.UU
 			}
 			if src.ContentHash != contentHash {
 				return nil
+			}
+		}
+		if silent != nil {
+			if ok, err := silent.stillSilent(tx, id); err != nil || !ok {
+				return err
 			}
 		}
 		dead, err := CheckFetchDead(ctx, tx, id)
@@ -750,12 +760,9 @@ func (s *Service) LatestFetchNodeCounts(ctx context.Context, sourceIDs []uuid.UU
 	err := s.db.WithContext(ctx).Raw(`
 		SELECT s.source_id, s.node_count
 		FROM source_fetch_histories s
-		INNER JOIN (
-			SELECT source_id, MAX(id) AS max_id
-			FROM source_fetch_histories
-			WHERE source_id IN (?) AND success = true
-			GROUP BY source_id
-		) t ON s.id = t.max_id
+		INNER JOIN (`+latestSuccessfulFetch(s.db)+`
+			AND hist.source_id IN (?) GROUP BY hist.source_id
+		) t ON s.id = t.latest_id
 	`, sourceIDs).Scan(&rows).Error
 	if err != nil {
 		return nil, err
@@ -765,6 +772,16 @@ func (s *Service) LatestFetchNodeCounts(ctx context.Context, sourceIDs []uuid.UU
 		m[r.SourceID] = r.NodeCount
 	}
 	return m, nil
+}
+
+// List ordering and the displayed counts must select the same history row.
+func latestSuccessfulFetch(db *gorm.DB) string {
+	return `
+	SELECT hist.source_id, MAX(hist.id) AS latest_id
+	FROM source_fetch_histories hist
+	JOIN sources src ON src.id = hist.source_id
+	WHERE hist.success = true
+	  AND (src.content_changed_at IS NULL OR ` + dbtime.Column(db, "hist.fetched_at") + " >= " + dbtime.Column(db, "src.content_changed_at") + ")"
 }
 
 // AliveNodeCounts returns how many nodes of each source are currently alive,

@@ -284,7 +284,8 @@ func TestG9ListNodeCountPostgresOrderBy(t *testing.T) {
 							t.Fatal("correlated sort")
 						}
 						for _, fragment := range []string{
-							"MAX(id) AS latest_id", "WHERE success = true GROUP BY source_id",
+							"MAX(hist.id) AS latest_id", "WHERE hist.success = true",
+							"hist.fetched_at >= src.content_changed_at", "GROUP BY hist.source_id",
 							"ORDER BY (latest.node_count IS NULL), latest.node_count " + strings.ToUpper(dir) + ", sources.id",
 						} {
 							if !strings.Contains(sql, fragment) {
