@@ -60,7 +60,7 @@ cp config.example.yaml config.yaml
 
 ```text
 paily-on-nas/
-├── docker-compose.yml           # 四服务编排
+├── docker-compose.yml           # 五服务编排（含 ui profile）
 ├── .env.example                 # 环境变量模板 → 复制为 .env
 ├── etc/
 │   ├── core.yaml.example        # 主服务配置 → 复制为 core.yaml
@@ -123,7 +123,7 @@ docker compose --profile ui up -d
 | `auth.admin_password` | `PAILY_AUTH_ADMIN_PASSWORD` | 管理端登录密码 |
 | `auth.service_secret` | `PAILY_AUTH_SERVICE_SECRET` | fetch / check 上报用的共享密钥 |
 | `auth.jwt_secret` | `PAILY_AUTH_JWT_SECRET` | JWT 签名密钥（≥32 字符） |
-| `checkers[].secret` | — | 每个测活后端的独立密钥（**列表，无法用环境变量覆盖**） |
+| `checkers[].secret` | `PAILY_CHECKERS`（JSON 数组，整体覆盖列表） | 每个测活后端的独立密钥；compose 部署仍手工写两份 YAML，不走环境变量 |
 
 环境变量优先级高于配置文件，前缀 `PAILY_`，嵌套键的 `.` 替换为 `_`。
 
@@ -192,8 +192,45 @@ checker 日志应先出现 `checker: processing done`，再出现 `cache: rebuil
 ### 6. 管理界面容器
 
 nginx 配置做了同源反代（`/api/` → core，`/clash`、`/singbox`、`/base64` 同步代理）。
-界面里的订阅链接按当前访问地址推导出完整 URL（`http://<主机>:21380/clash` 等），
-复制在 http 内网也可用（Clipboard API 不可用时退回 execCommand）。
+界面里的订阅链接按部署形态推导：`CORE_BIND` 为回环/`localhost` 时走 UI 同源
+反代（链接即面板的协议/主机/端口）；填具体 LAN IP 时直连链接携带该 IP 与
+`CORE_PORT`；未设/全网卡时用打开面板的主机名加 `CORE_PORT`（默认 21380）。
+`PAILY_SERVER_LAN_VIA_UI` 可强制选择。收紧暴露面时 `CORE_BIND` 与 `UI_BIND`
+要一起设——ui 反代的是同一套管理/订阅面。复制在 http 内网也可用
+（Clipboard API 不可用时退回 execCommand）。
 
 前端构建产物放 `ui/dist/`（`cd ui && npm ci && npm run build` 生成，不入库），
 用 `docker compose --profile ui up -d` 启动。
+
+### 7. 网络排查：网段冲突 / 宿主 IPv6 受限
+
+compose 固定网段 `172.20.0.0/16` + `fd00:beef:10::/64` 并强制
+`enable_ipv6: true`。与宿主既有网段冲突、或宿主 Docker 的 IPv6
+受限时整栈起不来（`docker compose up` 在建网络阶段报错）。
+
+换网段须三处同步（compose 文件注释亦有）：① `networks.paily` 的两个
+subnet；② ui 服务的静态 `ipv4_address`/`ipv6_address`（须落在新网段）；
+③ core 的 `PAILY_SERVER_TRUSTED_PROXIES`（`.env` 覆盖或 compose 默认值，
+须与 ui 新静态 IP 一致），否则登录节流按 ui 容器 IP 合并计数。
+
+宿主完全不能开 IPv6 时，用 override 关掉（`docker-compose.override.yml`，
+与测 WARP 的 override 是同一文件，按需合并两段）：
+
+```yaml
+services:
+  ui:
+    networks:
+      paily:
+        ipv6_address: !reset null
+networks:
+  paily:
+    enable_ipv6: false
+    ipam:
+      config: !override
+        - subnet: 172.20.0.0/16
+```
+
+关 IPv6 后 v6 入口那套（entryip 的 v6 colo、v6 节点分发）不可用；
+`PAILY_SERVER_TRUSTED_PROXIES` 里的 v6 条目留着无害，ui 的 v4 静态
+地址仍被信任。改完先 `docker compose --profile ui config` 校验渲染，
+再 `docker compose down` 后重新 `up -d`（旧网络需先删）。

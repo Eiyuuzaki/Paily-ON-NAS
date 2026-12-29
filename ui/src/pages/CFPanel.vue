@@ -37,15 +37,32 @@ async function activate() {
   } finally { activating.value = false }
 }
 
+const deactivating = ref(false)
 async function deactivate() {
+  if (deactivating.value) return
+  deactivating.value = true
   bootstrapSeq++
+  // Invalidate every in-flight load: a reloadAll that started before
+  // deactivation must not refill account/usage state afterwards
+  // (reaudit5 deploy L10). The seq counters are declared below; by the
+  // time this runs the setup has finished, so they are initialized.
+  reloadSeq++
+  accountsSeq++
+  summarySeq++
+  usagesSeq++
+  extAccessSeq++
   try {
     await deactivateCF()
     activated.value = false
+    accounts.value = []
+    summary.value = null
+    usageMap.value = {}
     notify("已停用 CF 模块")
   } catch (e: unknown) {
     // A rejected promise here was left unhandled: nothing on screen changed.
     notify("停用失败：" + errMsg(e), "error")
+  } finally {
+    deactivating.value = false
   }
 }
 
@@ -392,6 +409,7 @@ let qrSession = 0
 // as a deployment moved the port.
 const lanPort = ref(21380)
 const lanViaUI = ref<boolean>()
+const lanBind = ref('')
 function safeHref(value: string): string {
   try {
     const url = new URL(value)
@@ -404,7 +422,7 @@ function safeHref(value: string): string {
 const subUrl = computed(() => {
   // A required but missing token would make the QR link return 401.
   if (!extAccessReady.value || (!extToken.value && extRequireToken.value)) return ''
-  const base = linkBase(lanPort.value, lanViaUI.value)
+  const base = linkBase(lanPort.value, lanViaUI.value, lanBind.value)
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''
   return `${base}/clash${q}`
 })
@@ -425,6 +443,7 @@ async function loadExtToken(isCurrent: () => boolean = () => true, sink?: string
     extRequireToken.value = info.require_token ?? false
     lanPort.value = info.lan_port ?? lanPort.value
     lanViaUI.value = info.lan_via_ui
+    lanBind.value = info.lan_bind ?? ''
     extAccessReady.value = true
     return true
   } catch (e) {
@@ -592,11 +611,18 @@ const remainingQuota = computed(() => {
   return Math.max(0, quotaTotal.value - poolUsage.value.sum)
 })
 
+const checkingAll = ref(false)
 async function checkAll() {
-  for (const a of accounts.value) {
-    await check(a, false)
+  if (checkingAll.value) return
+  checkingAll.value = true
+  try {
+    for (const a of accounts.value) {
+      await check(a, false)
+    }
+    await loadSummary()
+  } finally {
+    checkingAll.value = false
   }
-  await loadSummary()
 }
 
 // 加载失败时 activated 停在 null，而模板里激活向导 v-if="activated === false"、
@@ -674,6 +700,7 @@ onMounted(bootstrap)
           variant="text"
           size="small"
           color="on-surface-variant"
+          :disabled="deactivating"
           @click="deactivate"
         >停用模块</v-btn>
       </div>
@@ -771,7 +798,7 @@ onMounted(bootstrap)
           <v-spacer />
           <v-tooltip text="依次检测所有账号的 Worker 可用性" location="bottom">
             <template #activator="{ props }">
-              <v-btn v-bind="props" size="small" variant="tonal" prepend-icon="mdi-pulse" :loading="checking.size > 0" @click="checkAll">全部探活</v-btn>
+              <v-btn v-bind="props" size="small" variant="tonal" prepend-icon="mdi-pulse" :loading="checking.size > 0" :disabled="checkingAll" @click="checkAll">全部探活</v-btn>
             </template>
           </v-tooltip>
           <v-tooltip text="重新加载账号列表、统计与用量" location="bottom">

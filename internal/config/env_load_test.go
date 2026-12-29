@@ -83,13 +83,18 @@ func TestLoadEnvironmentOnly(t *testing.T) {
 		{"127.0.0.1", "", true},
 		{"[::1]", "", true},
 		{"192.0.2.20", "", false},
+		{"localhost", "", true},
+		{"LOCALHOST.", "", true},
+		{"0.0.0.0", "", false},
+		{"[::]", "", false},
 		{"[::1]", "false", false},
 		{"", "true", true},
 	} {
 		t.Setenv("PAILY_SERVER_LAN_BIND", tc.bind)
 		t.Setenv("PAILY_SERVER_LAN_VIA_UI", tc.override)
 		got, err := Load("")
-		if err != nil || got.Server.LanViaUI != tc.viaUI || got.Server.EffectiveLanPort() != 23457 {
+		wantBind := strings.Trim(tc.bind, "[]")
+		if err != nil || got.Server.LanViaUI != tc.viaUI || got.Server.LanBind != wantBind || got.Server.EffectiveLanPort() != 23457 {
 			t.Fatalf("LAN link mode for %q override %q, want proxy=%v, err=%v", tc.bind, tc.override, tc.viaUI, err)
 		}
 	}

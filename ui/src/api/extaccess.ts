@@ -10,6 +10,7 @@ export interface ExtAccessInfo {
   public_host: string
   urls: { clash: string; singbox: string; base64: string }
   lan_port: number
+  lan_bind?: string
   lan_via_ui?: boolean
 }
 

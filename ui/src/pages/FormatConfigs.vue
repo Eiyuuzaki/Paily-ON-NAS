@@ -16,7 +16,8 @@ const oneShot = useOneShot()
 // The port comes from the core, which reports the one it actually listens on.
 const lanPort = ref(21380)
 const lanViaUI = ref<boolean>()
-const BASE = computed(() => linkBase(lanPort.value, lanViaUI.value))
+const lanBind = ref('')
+const BASE = computed(() => linkBase(lanPort.value, lanViaUI.value, lanBind.value))
 
 const formats: FormatName[] = ['clash', 'singbox', 'base64']
 const extToken = ref('')
@@ -47,6 +48,7 @@ async function loadExtToken() {
     extRequireToken.value = info.require_token ?? false
     lanPort.value = info.lan_port ?? lanPort.value
     lanViaUI.value = info.lan_via_ui
+    lanBind.value = info.lan_bind ?? ''
     extAccessReady.value = true
   } catch (e) {
     if (seq !== extAccessSeq) return
@@ -57,13 +59,14 @@ async function loadExtToken() {
 
 // The card below owns token rotation; keep this page's links on the
 // confirmed config it emits instead of the mount-time snapshot (A25).
-function updateExtAccess(info: { token?: string; lan_port?: number; lan_via_ui?: boolean; require_token?: boolean } | null) {
+function updateExtAccess(info: { token?: string; lan_port?: number; lan_bind?: string; lan_via_ui?: boolean; require_token?: boolean } | null) {
   ++extAccessSeq
   extAccessReady.value = !!info
   extToken.value = info?.token ?? ''
   extRequireToken.value = info?.require_token ?? false
   if (info?.lan_port) lanPort.value = info.lan_port
   lanViaUI.value = info?.lan_via_ui
+  lanBind.value = info?.lan_bind ?? ''
 }
 const formatLabels: Record<FormatName, string> = {
   clash: 'Clash',
@@ -150,6 +153,7 @@ async function saveTab(fmt: FormatName) {
 }
 
 async function copyUrl(fmt: FormatName, url: string) {
+  if (!url) return
   const ok = await copyText(url)
   if (ok) {
     copied.value = fmt
@@ -255,7 +259,7 @@ onMounted(() => { loadTab('clash'); loadExtToken() })
                 size="small"
                 variant="tonal"
                 :prepend-icon="copied === fmt ? 'mdi-check' : 'mdi-content-copy'"
-                :disabled="!extAccessReady"
+                :disabled="!extAccessReady || !subUrls[fmt]"
                 @click="copyUrl(fmt, subUrls[fmt])"
               >
                 {{ copied === fmt ? '已复制' : '复制' }}

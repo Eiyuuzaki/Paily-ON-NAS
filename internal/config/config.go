@@ -34,7 +34,13 @@ type ServerConfig struct {
 	// it differs from the listen port — compose maps CORE_PORT onto the
 	// fixed container port and injects it here (PAILY_SERVER_LAN_PORT).
 	// Zero means "same as Port" (direct binary runs).
-	LanPort        int      `mapstructure:"lan_port"`
+	LanPort int `mapstructure:"lan_port"`
+	// LanBind is the host address compose bound CORE_PORT to
+	// (PAILY_SERVER_LAN_BIND, brackets stripped). A specific non-loopback
+	// address is the only host direct subscription links can use: the
+	// panel may be opened via another hostname/interface where core is
+	// not listening (reaudit5 deploy M2).
+	LanBind        string   `mapstructure:"lan_bind"`
 	LanViaUI       bool     `mapstructure:"lan_via_ui"`
 	CORSOrigins    []string `mapstructure:"cors_origins"`
 	TrustedProxies []string `mapstructure:"trusted_proxies"` // 默认空：不信任任何代理，ClientIP 使用 RemoteAddr；经反代部署时填写反代网段 CIDR 或具体 IP。
@@ -153,9 +159,15 @@ func Load(cfgFile string) (*Config, error) {
 	// PAILY_SERVER_LAN_PORT; zero falls back to server.port.
 	v.SetDefault("server.lan_port", 0)
 	// Compose exposes the host binding only to the core. When the listener
-	// is loopback-only the UI's subscription proxy is the reachable origin.
+	// is loopback-only the UI's subscription proxy is the reachable origin;
+	// "localhost" is loopback too even though it is not an IP literal.
+	// A specific LAN address stays direct, but links must carry that
+	// address itself (server.lan_bind), not whatever hostname the panel
+	// was opened through.
 	bind := strings.Trim(strings.TrimSpace(os.Getenv("PAILY_SERVER_LAN_BIND")), "[]")
-	v.SetDefault("server.lan_via_ui", net.ParseIP(bind).IsLoopback())
+	v.SetDefault("server.lan_bind", bind)
+	v.SetDefault("server.lan_via_ui", net.ParseIP(bind).IsLoopback() ||
+		strings.EqualFold(strings.TrimSuffix(bind, "."), "localhost"))
 
 	if configFile != "" {
 		if err := v.ReadInConfig(); err != nil {

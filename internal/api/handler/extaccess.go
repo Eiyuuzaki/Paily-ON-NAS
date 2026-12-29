@@ -212,6 +212,7 @@ type ExtAccessHandler struct {
 	// container listen port: hardcoding 21380 here sent every copied
 	// link to a dead port once CORE_PORT was remapped.
 	lanPort  int
+	lanBind  string
 	lanViaUI bool
 	// requireToken mirrors auth.subscribe_require_token so the panel can
 	// tell "open because explicitly allowed" apart from "disabled: empty
@@ -221,7 +222,7 @@ type ExtAccessHandler struct {
 }
 
 func NewExtAccessHandler(db *gorm.DB, mgr *SubscribeTokenManager, server config.ServerConfig, requireToken bool) *ExtAccessHandler {
-	return &ExtAccessHandler{db: db, mgr: mgr, lanPort: server.EffectiveLanPort(), lanViaUI: server.LanViaUI, requireToken: requireToken}
+	return &ExtAccessHandler{db: db, mgr: mgr, lanPort: server.EffectiveLanPort(), lanBind: server.LanBind, lanViaUI: server.LanViaUI, requireToken: requireToken}
 }
 
 // GET /api/v1/extaccess — full token included: the card copies URLs for the
@@ -246,6 +247,7 @@ func (h *ExtAccessHandler) Root(c *gin.Context) {
 		"public_host":   host,
 		"urls":          subURLs(host, tok),
 		"lan_port":      h.lanPort,
+		"lan_bind":      h.lanBind,
 		"lan_via_ui":    h.lanViaUI,
 	})
 }

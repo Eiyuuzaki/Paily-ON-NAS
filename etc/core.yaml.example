@@ -17,6 +17,12 @@ server:
   # PAILY_SERVER_LAN_PORT 注入并覆盖这里，改 CORE_PORT 时链接端口自动跟随，
   # 这里不用填、填了也会被 env 覆盖。
   lan_port: 0
+  # 绑定地址与链接方式由 compose 从 .env 的 CORE_BIND 注入
+  # （PAILY_SERVER_LAN_BIND / PAILY_SERVER_LAN_VIA_UI），这里保持注释
+  # 即可；显式写 lan_via_ui 会覆盖按绑定地址的自动判定（回环/
+  # localhost 走 UI 反代，具体 LAN IP 直连且链接携带该 IP）。
+  # lan_bind: ""
+  # lan_via_ui: true
   # 浏览器跨域白名单；界面走同源反代时用不到，留作本地调试
   cors_origins:
     - "http://localhost:5173"

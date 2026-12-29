@@ -80,17 +80,21 @@ const publicMissing = computed(() => linkMode.value === 'public' && extAccessRea
 // The core reports the LAN port it listens on; it was a literal here.
 const lanPort = ref(21380)
 const lanViaUI = ref<boolean>()
+const lanBind = ref('')
 
 // 订阅链接带访问 token：无 token 的链接在开启鉴权后是 401 死链
 const subscriptionDisabled = computed(() =>
   extAccessReady.value && !extToken.value && extRequireToken.value,
 )
 const subscriptions = computed(() => {
-  if (subscriptionDisabled.value) return []
+  // Not loaded / load failed / public mode without a host: render no
+  // links at all instead of token-less, stale-token or wrong-mode LAN
+  // URLs that can still be selected and copied by hand (reaudit5 L1/L2).
+  if (!extAccessReady.value || subscriptionDisabled.value || publicMissing.value) return []
   const q = extToken.value ? `?token=${encodeURIComponent(extToken.value)}` : ''
   // 公网模式用后端配置的域名；没配就退回局域网地址，避免拼出死链
   const configured = publicHost.value.trim()
-  const lanBase = linkBase(lanPort.value, lanViaUI.value)
+  const lanBase = linkBase(lanPort.value, lanViaUI.value, lanBind.value)
   const base = linkMode.value === 'public' && configured
     ? `https://${formatPublicHostForUrl(configured)}`
     : lanBase
@@ -116,6 +120,7 @@ async function loadExtToken() {
     publicHost.value = info?.public_host ?? ''
     lanPort.value = info?.lan_port ?? lanPort.value
     lanViaUI.value = info?.lan_via_ui
+    lanBind.value = info?.lan_bind ?? ''
     extAccessReady.value = true
   } catch (e) {
     if (seq !== extAccessSeq) return
@@ -206,6 +211,7 @@ const trafficSplit = computed(() => {
 })
 
 async function copyUrl(key: string, url: string) {
+  if (!url) return
   const ok = await copyText(url)
   if (ok) {
     copiedKey.value = key

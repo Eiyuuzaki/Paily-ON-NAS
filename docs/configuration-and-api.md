@@ -23,16 +23,22 @@ Paily 主服务的配置分为两层：
 | --- | --- | --- |
 | `server.port` | `PAILY_SERVER_PORT` | HTTP 监听端口（1–65535），内置默认值 `21380`。 |
 | `server.lan_port` | `PAILY_SERVER_LAN_PORT` | 直连订阅使用的宿主侧端口。默认 0 表示跟随 `server.port`。Compose 会注入 `CORE_PORT`，必须是 1–65535 的纯数字端口。 |
-| `server.lan_via_ui` | `PAILY_SERVER_LAN_VIA_UI` | 为 true 时，局域网订阅使用 UI 同源反代。默认根据 Compose 从 `CORE_BIND` 传入的 `PAILY_SERVER_LAN_BIND` 判断，回环地址走反代，其余地址直连。前端配置的 `VITE_API_BASE` 优先。 |
+| `server.lan_bind` | `PAILY_SERVER_LAN_BIND` | 宿主侧绑定地址，Compose 从 `.env` 的 `CORE_BIND` 传入（方括号已剥离）。填具体 LAN IP 时直连订阅链接直接携带该 IP，不依赖打开面板用的主机名/网卡；不设或全网卡（`0.0.0.0`/`::`）时链接用面板主机名。 |
+| `server.lan_via_ui` | `PAILY_SERVER_LAN_VIA_UI` | 为 true 时，局域网订阅使用 UI 同源反代。默认根据 `server.lan_bind` 判断：回环 IP 或 `localhost` 走反代，其余（具体 LAN IP、全网卡、未设）直连。显式设置可覆盖自动判定。前端配置的 `VITE_API_BASE` 优先。 |
 | `server.cors_origins` | `PAILY_SERVER_CORS_ORIGINS` | 精确允许的浏览器 Origin；`*` 会被忽略。 |
 | `server.trusted_proxies` | `PAILY_SERVER_TRUSTED_PROXIES` | 可信反向代理 IP/CIDR 列表；二进制默认空 = 不信任任何代理，ClientIP 取连接地址，登录节流不会被伪造 `X-Forwarded-For` 绕过；非法 IP/CIDR 启动失败。Compose 部署使用 docker-compose.yml 中 ui（nginx）服务的固定地址，须与该文件中配置的可信代理地址一致，经 UI 的登录按真实客户端 IP 节流；不要放宽成整个网段。 |
 | `server.verbose` | `PAILY_SERVER_VERBOSE` | 是否记录全部请求。 |
 | `database.type` | `PAILY_DATABASE_TYPE` | `postgres`（默认）或 `sqlite`；sqlite 驱动为纯 Go 实现，`CGO_ENABLED=0` 的发布二进制也可用，生产仍推荐 `postgres`。 |
 | `database.dsn` | `PAILY_DATABASE_DSN` | 数据库 DSN；内置默认为空，必须通过配置文件或环境变量显式提供，为空时启动失败。 |
+| `database.max_open_conns` | `PAILY_DATABASE_MAX_OPEN_CONNS` | 连接池最大打开连接数；0 = 内置默认（6）。 |
+| `database.max_idle_conns` | `PAILY_DATABASE_MAX_IDLE_CONNS` | 连接池最大空闲连接数；0 = 内置默认（2）。 |
+| `database.conn_max_lifetime_minutes` | `PAILY_DATABASE_CONN_MAX_LIFETIME_MINUTES` | 连接最长存活分钟数；0 = 内置默认（30）。 |
 | `auth.admin_password` | `PAILY_AUTH_ADMIN_PASSWORD` | 管理员密码或 bcrypt 哈希；必填且不可为占位值。明文至少 8 字符；bcrypt 哈希 cost 至少 10。 |
 | `auth.service_secret` | `PAILY_AUTH_SERVICE_SECRET` | Paily Fetch、Paily 测活后端和源提交器使用的服务密钥；必填，至少 16 字符，不可为占位值。 |
 | `auth.jwt_secret` | `PAILY_AUTH_JWT_SECRET` | JWT HMAC 密钥；必填，至少 32 字符，不可为占位值。 |
 | `auth.subscribe_token` | `PAILY_AUTH_SUBSCRIBE_TOKEN` | `/clash` `/singbox` `/base64` 的订阅 token 初始值；运行期以 `configs.subscribe_token` 为准（可热改）。compose 部署必填（未设拒绝启动）；`auth.subscribe_require_token` 代码默认即为 true，空 token 时订阅返回 401，不无鉴权放行（脱离 compose 直跑同样如此），开放必须显式写 false。 |
+| `auth.subscribe_require_token` | `PAILY_AUTH_SUBSCRIBE_REQUIRE_TOKEN` | 默认 true：`subscribe_token` 为空时订阅返回 401（fail-closed）。仅在明确接受无鉴权分发时才显式设 false，启动时仍会警告。Compose 固定注入 true。 |
+| `checkers` | `PAILY_CHECKERS` | 测活后端列表的 JSON 数组环境变量，如 `[{"tag":"local","secret":"<随机值>","default_preset":"common"}]`；设置后整体覆盖配置文件里的 `checkers`。Compose 部署不用它，测活密钥仍手工写两份 YAML。 |
 | `checkers[].tag` | 配置文件 | 测活后端 tag；必填非空。 |
 | `checkers[].secret` | 配置文件 | 该测活后端专用密钥；必填，至少 16 字符，不可为占位值。 |
 | `checkers[].default_preset` | 配置文件 | 该 tag 订阅未指定 preset 时的默认预设。 |
